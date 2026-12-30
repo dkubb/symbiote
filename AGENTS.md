@@ -24,21 +24,27 @@
     the minimum declarative Petri-net primitive set (simpler by design than
     conventional harnesses so required processes are baked into the net, not
     left to the model). Make end-to-end workflows work with the current
-    featureset first, and align any genuinely new Tier 6 `Add` feature with
-    Dan's explicit intent before filing or implementing it.
+    featureset first, never add features speculatively (wait until a concrete
+    use case blocks intended work), and align any genuinely new Tier 6 `Add`
+    feature with Dan's explicit intent before filing or implementing it.
 - For reviews and small code tasks invoking `codex` or `agy`, dogfood them
     through `sym run-plan` (each in its own worktree, using a `sym` binary
-    copied outside every worktree) rather than calling `codex` or `agy`
-    directly. Call `codex` or `agy` directly only when `sym` cannot do the job;
-    log every fallback in `Outputs` §5 (exact `sym` command, exit code, and why
-    — or the blocking tracked task ID when a verified live defect makes an
-    attempt unnecessary). If the blocker is an untracked **bug in an existing
-    `sym` feature**, file a repro and `T-BUG-*` task in `plan.yaml` (in its own
-    PR); if it is an unproposed missing capability, exhaust the current
-    featureset first and escalate a Tier 6 feature proposal to Dan instead of
-    filing it as a bug (see
+    copied outside every worktree; for personal Claude reviews call unmodified
+    `claude -p` directly without proxying consumer OAuth tokens; pair the other
+    two model families in Stage 2 review and use a non-author reviewer in
+    Stage 3 history review) rather
+    than calling `codex` or `agy` directly. Call `codex` or `agy` directly only
+    when `sym` cannot do the job; log every fallback in `Outputs` §5 (exact
+    `sym` command, exit code, and why — or the blocking tracked task ID when a
+    verified live defect makes an attempt unnecessary). If the blocker is an
+    untracked **bug in an existing `sym` feature**, file a repro and `T-BUG-*`
+    task in `plan.yaml` (in its own PR); if it is an unproposed missing
+    capability, exhaust the current featureset first and escalate a Tier 6
+    feature proposal to Dan instead of filing it as a bug (see
     [skills/symbiote-sdlc/references/gates.md](skills/symbiote-sdlc/references/gates.md)
-    §9 and
+    §9,
+    [skills/symbiote-sdlc/references/workflow-nets.md](skills/symbiote-sdlc/references/workflow-nets.md),
+    and
     [skills/symbiote-sdlc/references/recursive-ratchet.md](skills/symbiote-sdlc/references/recursive-ratchet.md)
     §4; standardized 10-line templates and unconditional default routing
     `planned (T-WORKFLOW-REVIEWS-THROUGH-SYM)`).

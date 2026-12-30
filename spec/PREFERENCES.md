@@ -420,13 +420,14 @@ stratum rubric plus compact hard constraints:
        stereotypes as a Symbiote bug; real defects inside existing worker
        adapters or runners (`agy`/`codex` adapters) remain bugs only when they
        violate an existing Symbiote contract.
-    1. **Current-featureset-first and explicit user-intent gate:** When an
-       end-to-end process hits a gap, work hard to make it succeed cleanly with
-       the **current featureset** first (existing flags, workflow composition,
-       or fixing a real defect in an existing feature). If a genuinely new
-       feature is still needed, classify it honestly as a Tier 6 `Add` proposal
-       and align it with Dan's explicit intent before adding or implementing
-       it.
+    1. **Current-featureset-first and concrete-use-case gate (no speculative
+       features):** When an end-to-end process hits a gap, work hard to make it
+       succeed cleanly with the **current featureset** first (existing flags,
+       workflow composition, or fixing a real defect in an existing feature).
+       Never add a feature speculatively — wait until a concrete use case
+       blocks intended work, then classify it honestly as a Tier 6 `Add`
+       proposal aligned with Dan's explicit intent before adding or
+       implementing it.
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-SDLC-STRICT-BUG-VS-FEATURE-SCOPE`.
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,

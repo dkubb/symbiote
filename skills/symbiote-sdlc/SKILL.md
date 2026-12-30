@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v16"
+  version: "2026-12-v17"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -22,7 +22,7 @@ triggers:
 
 # Symbiote SDLC (`symbiote-sdlc`)
 
-Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v11`) and
+Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v12`) and
 `daas`. Portable rules live in `sdlc`. This SOP binds only Symbiote's crates,
 `dag-chart` and `plan.yaml` workflow, `verin`/Verus laws, and `cargo xtask`
 gates.
@@ -63,7 +63,7 @@ contradictions to Dan instead of choosing silently):
 
 ## Utilities and Local References
 
-Compose focused skills for their owned methods: `sdlc` (`2026-12-v11`), `daas`,
+Compose focused skills for their owned methods: `sdlc` (`2026-12-v12`), `daas`,
 `dag-chart`, `code-review`, `data-modelling`, `state-space-minimization`,
 `state-space-minimization-formal`, `asd-ste100`
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
@@ -89,6 +89,9 @@ Load only the local references required for your Work Stratum:
   probe-only policy, and artifact-class verifiers.
 - [`references/babl-f-pack-schema.md`](references/babl-f-pack-schema.md) —
   portable `babl-f` SDLC Pack manifest mapping `skills/symbiote-sdlc/`.
+- [`references/workflow-nets.md`](references/workflow-nets.md) — ready-to-run
+  external `sym run-plan` Petri-net workflow nets (`gated-fix-and-review`,
+  `review-focused-lenses`, `pre-publish-history-check`).
 - [`references/dst-hunt-loop.md`](references/dst-hunt-loop.md) — continuous
   `sym watch` / `cargo xtask dst-canary` runbook, triage, and resource caps.
 
@@ -101,28 +104,35 @@ strict Bug vs. Missing Feature scope (`spec/PREFERENCES.md` §4: a bug is
 strictly an existing feature failing an intended contract — never an unproposed
 capability or imperative-harness stereotype; Symbiote targets the minimum
 declarative Petri-net primitive set, simpler by design than model-driven
-imperative loops; exhaust the current featureset first and align new features
-with Dan's intent), five-rung shift-left ladder
-`Types -> Proofs -> Lints -> Tests -> Prose` per `spec/PREFERENCES.md` §1,
-sequential `rti --mutate` per checkout, never treat `rti` exit `2` as pass,
+imperative loops; exhaust the current featureset first, never add features
+speculatively, and align new features with Dan's intent), five-rung shift-left
+ladder `Types -> Proofs -> Lints -> Tests -> Prose` per `spec/PREFERENCES.md`
+§1, four-stage convergence (`cargo xtask gate --level provisional` +
+`lint`/`verify`/conditional `docs`/`verus` during Stage 1 → focused
+single-skill review with the other two model families → `atomic-changes` +
+`git-review` → full per-commit `publishable` gates including direct
+`cargo xtask rti --jobs 4 --verbose HEAD` per
+[`references/workflow-nets.md`](references/workflow-nets.md)), sequential
+`rti --mutate` per checkout, never treat `rti` exit `2` as pass,
 pre-finalization two-tier cross-model review per
 [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4, and
 dogfooding `codex`/`agy` reviews and small code tasks through `sym run-plan`
-instead of calling `codex`/`agy` directly — attempting `sym run-plan` first
-unless a verified live `sym` defect blocks the capability, falling back
-directly only when `sym` cannot do the job, and logging every fallback
-(command, exit code, and why — or the blocking known defect ID) in `Outputs` §5
-plus filing a repro and `T-BUG-*` task only for an untracked bug in an existing
-`sym` feature (escalating missing capabilities to Dan) per
+instead of calling `codex`/`agy` directly (personal unmodified `claude -p`
+directly for Claude reviews) — attempting `sym run-plan` first unless a
+verified live `sym` defect blocks the capability, falling back directly only
+when `sym` cannot do the job, and logging every fallback (command, exit code,
+and why — or the blocking known defect ID) in `Outputs` §5 plus filing a repro
+and `T-BUG-*` task only for an untracked bug in an existing `sym` feature
+(escalating missing capabilities to Dan) per
 [`references/gates.md`](references/gates.md) §9), plus their active Work
 Stratum (and one adjacent stratum if crossing a boundary):
 
 | Work Stratum | Load These Rubrics |
 | --- | --- |
-| `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `gates.md` § 9; `babl-f-pack-schema.md`; `dst-hunt-loop.md` § 1; `L4` rules in `spec/PREFERENCES.md` |
-| `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 6; `L3` rules in `spec/PREFERENCES.md` |
-| `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` §§ 8, 9; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 2, 4, 5; `L2` rules in `spec/PREFERENCES.md` |
-| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1–7, 9; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 3, 6; `L1` rules in `spec/PREFERENCES.md` |
+| `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `workflow-nets.md`; `gates.md` § 9; `babl-f-pack-schema.md`; `dst-hunt-loop.md` § 1; `L4` rules in `spec/PREFERENCES.md` |
+| `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `workflow-nets.md` § 1; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 6; `L3` rules in `spec/PREFERENCES.md` |
+| `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` §§ 8, 9; `workflow-nets.md` § 2; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 2, 4, 5; `L2` rules in `spec/PREFERENCES.md` |
+| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1–7, 9; `workflow-nets.md`; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 3, 6; `L1` rules in `spec/PREFERENCES.md` |
 
 ## Process
 
@@ -203,12 +213,20 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   [`references/gates.md`](references/gates.md) §1 and pick Direct Atomic,
   `[WIP]`-to-Atomic, `trailblazer`, or Discovery Mode (`sdlc`
   `references/verification-and-testing.md` §8).
-- Pass diff-scoped `cargo xtask rti` on `publishable` commits and full `HEAD`
-  gates plus pre-finalization two-tier cross-model review
-  ([`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4,
-  keeping code convergence strictly in `fixup!` commits before a single
-  unshared `PRE_TREE == POST_TREE` history-normalization pass) before
-  `cargo xtask merge-pr`.
+- Follow the four-stage convergence sequence for non-trivial `publishable` PRs
+  (provisional work stops at Stage 1; trivial `publishable` PRs follow
+  [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4's
+  trivial exemption; see [`references/gates.md`](references/gates.md) §2 and
+  [`references/workflow-nets.md`](references/workflow-nets.md)): iterate with
+  `cargo xtask gate --level provisional` (plus `lint`, `verify`, and
+  conditional `docs`/`verus`) during Stage 1, converge code via focused
+  single-skill cross-model review with the other two model families in Stage 2,
+  shape canonical atomic commits (`PRE_TREE == REVIEWED_TREE == POST_TREE`) and
+  pass focused `git-review` + `atomic-changes` in Stage 3, and in Stage 4 run
+  per-commit `publishable` gates (including direct
+  `cargo xtask rti --jobs 4 --verbose HEAD`) plus full Stage 3 tip `HEAD` gates
+  to produce executed evidence, commit reconciled `plan.yaml`, and verify the
+  final `HEAD` before `cargo xtask merge-pr`.
 - Never weaken gates or mix product commits with SDLC/SOP commits.
 
 ### 5. Hand off, integrate, and ratchet `[L4]`
