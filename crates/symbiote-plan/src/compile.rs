@@ -27,13 +27,27 @@ use crate::net_size::{
 };
 use crate::proofs::gate_trial_capability;
 
-struct OutputPortOwnerDisplay<'a>(Option<&'a TaskId>);
+struct OutputPortLimitDisplay<'a> {
+    task_id: Option<&'a TaskId>,
+    count: usize,
+    max: usize,
+}
 
-impl fmt::Display for OutputPortOwnerDisplay<'_> {
+impl fmt::Display for OutputPortLimitDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Some(id) => write!(f, "task `{}`", id.as_str()),
-            None => f.write_str("synthetic plan fork"),
+        match self.task_id {
+            Some(id) => write!(
+                f,
+                "task `{}` has {} direct dependents, maximum is {}",
+                id.as_str(),
+                self.count,
+                self.max
+            ),
+            None => write!(
+                f,
+                "{} tasks can start at once, maximum is {}; add a dependency",
+                self.count, self.max
+            ),
         }
     }
 }
@@ -73,8 +87,8 @@ pub enum CompileError {
     },
     /// A task or synthetic `PlanFork` requires more than `MAX_OUTPUT_PLACES` output places.
     #[error(
-        "{} requires {count} output places, exceeding maximum {max}",
-        OutputPortOwnerDisplay(.task_id.as_ref())
+        "{}",
+        OutputPortLimitDisplay { task_id: .task_id.as_ref(), count: *.count, max: *.max }
     )]
     OutputPortLimitExceeded {
         /// Violating `TaskId`, or `None` when synthetic `PlanFork` exceeded the limit.

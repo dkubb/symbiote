@@ -1424,8 +1424,10 @@ fn excludes_blocked_dependents_from_the_reported_cycle() {
 
 /// Bound to `spec/features/plan.feature` (`@PLAN-07`).
 ///
-/// `@PLAN-07` checks output ports in emission order (`PlanFork`, then tasks, then `PlanJoin`)
-/// across all compilation modes.
+/// `@PLAN-07` checks port limits in topological emission order (`PlanFork`, then tasks, then
+/// `PlanJoin`), reports only the first overflow across all compilation modes, and phrases a
+/// `PlanFork` overflow in plan terms (how many tasks can start at once, the maximum, and advice to
+/// add a dependency).
 #[test]
 fn reports_fork_overflow_before_task_overflow() -> TestResult {
     let entry = |i: usize| {
@@ -1452,6 +1454,15 @@ fn reports_fork_overflow_before_task_overflow() -> TestResult {
     });
     assert_eq!(errors, [fork.clone(), fork.clone()], "PlanFork must report overflow before R0");
     assert_eq!(trial_error, fork, "gate-trials mode must report PlanFork overflow before R0");
+    let display = trial_error.ok_or("missing fork overflow error")?.to_string();
+    assert_eq!(
+        display,
+        format!(
+            "{} tasks can start at once, maximum is {}; add a dependency",
+            MAX_OUTPUT_PLACES + 1,
+            MAX_OUTPUT_PLACES
+        )
+    );
     Ok(())
 }
 

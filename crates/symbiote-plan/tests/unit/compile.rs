@@ -60,6 +60,21 @@ mod error_display {
     fn formats_every_compile_error_variant() -> TestResult {
         let t1 = id("T-1")?;
         let p1 = PlaceId::const_new::<1>();
+        let task_out = CompileError::OutputPortLimitExceeded {
+            task_id: Some(t1),
+            count: 65,
+            max: MAX_OUTPUT_PLACES,
+        };
+        let fork_out = CompileError::OutputPortLimitExceeded {
+            task_id: None,
+            count: 65,
+            max: MAX_OUTPUT_PLACES,
+        };
+        assert_eq!(task_out.to_string(), "task `T-1` has 65 direct dependents, maximum is 64");
+        assert_eq!(
+            fork_out.to_string(),
+            "65 tasks can start at once, maximum is 64; add a dependency"
+        );
         let variants = [
             CompileError::EmptySubgraph { filter: PlanFilter::Runnable },
             CompileError::PlaceLimitExceeded { required: MAX_PLACES + 1, max: MAX_PLACES },
@@ -68,16 +83,8 @@ mod error_display {
                 max: MAX_TRANSITIONS,
             },
             CompileError::InputPortLimitExceeded { count: 65, max: MAX_INPUT_PORTS },
-            CompileError::OutputPortLimitExceeded {
-                task_id: Some(t1),
-                count: 65,
-                max: MAX_OUTPUT_PLACES,
-            },
-            CompileError::OutputPortLimitExceeded {
-                task_id: None,
-                count: 65,
-                max: MAX_OUTPUT_PLACES,
-            },
+            task_out,
+            fork_out,
             CompileError::Transition(TransitionError::EmptyInputs),
             CompileError::PetriNet(PetriNetError::EmptyPlaces),
             CompileError::WorkflowNet(WorkflowNetError::SameEntryAndExit(p1)),
