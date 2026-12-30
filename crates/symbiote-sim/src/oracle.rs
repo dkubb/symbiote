@@ -1067,17 +1067,7 @@ pub const fn verify_enospc_probe_outcome(outcome: EnospcProbeOutcome) -> Result<
     }
 }
 
-/// Closed result of probing whether any member of a Unix process group is alive.
-///
-/// Shell or probe invocation errors are returned as `Err` rather than coerced
-/// into [`Self::Dead`], preventing broken probes from passing vacuously.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessGroupProbeStatus {
-    /// At least one member of the process group is still alive (`kill -0` exited 0).
-    Alive,
-    /// No member of the process group exists (`kill -0` exited 1).
-    Dead,
-}
+pub use crate::process_group_probe::ProcessGroupProbeStatus;
 
 /// Classify the exit code of a POSIX `kill -0 -<pgid>` liveness probe.
 ///

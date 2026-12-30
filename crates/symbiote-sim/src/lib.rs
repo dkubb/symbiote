@@ -55,6 +55,7 @@ mod ports;
 mod power_loss;
 #[cfg(feature = "adapters")]
 mod process_control_chaos;
+mod process_group_probe;
 mod rng;
 mod runtime_edge_tracks;
 mod scenario;
@@ -204,6 +205,14 @@ pub use crate::process_control_chaos::{
     SetsidContainmentReport, build_process_control_workflow,
     run_clock_deadline_and_stop_contract_track, run_port_lifecycle_and_orphan_drain_track,
     run_process_control_chaos, run_setsid_containment_chaos,
+};
+#[cfg(all(feature = "adapters", unix))]
+pub use crate::process_group_probe::classify_probe_helper_error;
+pub use crate::process_group_probe::{
+    HOST_PS_DIALECT, MAX_PROBE_PGID, ProbePgid, ProbePgidError, PsDialect, PsMemberState,
+    PsRowObservation, PsRowScanState, PsScanFailure, classify_linux_nlwp_member,
+    classify_ps_process_group_probe, classify_ps_stat_bytes, classify_ps_stat_first_byte,
+    is_valid_ps_stat_modifier_byte,
 };
 pub use crate::rng::{
     SeedDimension, SimRng, SimSeed, SimulationSeedTriple, normalize_failure_signature,
