@@ -708,7 +708,7 @@ impl ExecutionState {
         if self.jobs.contains_key(&replacement) {
             return Err(KernelError::DuplicateJob(replacement));
         }
-        let has_evidence = match mode {
+        let has_doubt_evidence = match mode {
             ValidationMode::Live => job_state.doubt.has_evidence(evidence_event),
             // Logs persisted before evidence was scoped to its doubt may cite evidence from
             // an earlier doubt; replay accepts them so historical logs remain readable.
@@ -716,9 +716,14 @@ impl ExecutionState {
                 self.view().retry_evidence(superseded, evidence_event).is_some()
             }
         };
-        let in_doubt_event = admit_retry(job_state.record.lifecycle, has_evidence)
-            .map_err(|refusal| retry_error(&job_state.record, refusal, evidence_event))?;
-        let causes = dedup_causes(&[evidence_event, in_doubt_event, job_state.latest_event]);
+        let cause = admit_retry(
+            job_state.record.lifecycle,
+            job_state.latest_event,
+            evidence_event,
+            has_doubt_evidence,
+        )
+        .map_err(|refusal| retry_error(&job_state.record, refusal, evidence_event))?;
+        let causes = dedup_causes(&[evidence_event, cause, job_state.latest_event]);
         let fact = Fact::JobRetried { superseded, replacement, evidence_event, causes };
         let replacement_record = JobRecord {
             job_id: replacement,

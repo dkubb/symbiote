@@ -111,13 +111,13 @@ pub enum Command {
         /// Typed retry-authorization attestation.
         evidence: RetrySafetyEvidence,
     },
-    /// Supersede an `InDoubt` `Job` into `Retried` and materialize a fresh replacement `Job`.
+    /// Supersede an `InDoubt` or `Failed` `Job` into `Retried` and materialize a fresh replacement `Job`.
     RetryJob {
-        /// Superseded `InDoubt` `JobId`.
+        /// Superseded `JobId`.
         superseded: JobId,
         /// Fresh replacement `JobId` created in `JobPhase::Created`.
         replacement: JobId,
-        /// Accepted `EventId` of a `RetryEvidenceRecorded` fact in the current doubt of `superseded`.
+        /// The job's own `JobFailed` or a `RetryEvidenceRecorded` in its current doubt.
         evidence_event: EventId,
     },
     /// Issue a cooperative cancellation signal on a `Submitted` or `Running` `Job`.
@@ -343,15 +343,15 @@ pub enum Fact {
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
-    /// `InDoubt` `Job` moved to `Retried` and materialized a fresh replacement `Job`.
+    /// `InDoubt` or `Failed` `Job` moved to `Retried` and materialized a fresh replacement `Job`.
     JobRetried {
         /// Superseded `JobId`.
         superseded: JobId,
         /// Replacement `JobId` created in `JobPhase::Created`.
         replacement: JobId,
-        /// Accepted `RetryEvidenceRecorded` event authorizing the retry.
+        /// Accepted `JobFailed` or `RetryEvidenceRecorded` event authorizing the retry.
         evidence_event: EventId,
-        /// Causal ancestor `EventId`s (`RetryEvidenceRecorded` and `JobInDoubt`).
+        /// Causal ancestor `EventId`s (failure or doubt and evidence).
         causes: Vec<EventId>,
     },
     /// Cooperative cancellation signal recorded on a `Submitted` or `Running` `Job`.
@@ -634,9 +634,9 @@ pub enum KernelError {
         /// Rejected [`FailureKind`].
         reason: FailureKind,
     },
-    /// `RetryJob` cited an `EventId` that did not record evidence in the current doubt of `job`.
+    /// `RetryJob` cited an `EventId` that did not authorize replacement of `job`.
     #[error(
-        "retry safety evidence {evidence_event} not found in the current doubt of job {}",
+        "retry safety evidence {evidence_event} not valid for job {}",
         .job.as_u64()
     )]
     RetryEvidenceNotFound {

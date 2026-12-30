@@ -1,5 +1,78 @@
 use super::*;
 
+/// Bound to `spec/features/runtime.feature` (`@RT-20`).
+#[test]
+fn distinguishes_not_done_from_a_failed_provider_after_recovery() {
+    let checked = (|| -> Option<()> {
+        let job = JobId::const_new::<1>();
+        let replacement = JobId::const_new::<2>();
+        let mut coord = make_coordinator(1);
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    wf,
+                    Context::empty(),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+        for _ in 0..2 {
+            assert_eq!(coord.tick().ok()?.kind(), TickKind::Progressed);
+        }
+        coord
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::Failed { job, reason: FailureKind::CapabilityError });
+        let TickOutcome::Progressed(failed) = coord.tick().ok()? else { return None };
+        let mut recovered = Coordinator::recover(
+            coord.store().clone(),
+            InMemoryPatternCatalog::new(),
+            MockWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            coord.contexts().clone(),
+        )
+        .ok()?;
+        assert!(!recovered.store().accepted_report_metadata(failed.id())?.is_not_done(job));
+
+        let retry = recovered.retry_job(job, failed.id()).ok()?;
+
+        assert!(
+            matches!(retry.payload(), Fact::JobRetried { superseded, replacement: id, evidence_event, .. }
+            if *superseded == job && *id == replacement && *evidence_event == failed.id())
+        );
+        assert_eq!(recovered.view().admission_count(), 0);
+        let not_done = WorkerReport::NotDone { job: replacement };
+        assert!(not_done.is_terminal());
+        recovered.worker_mut().reports.push_back(not_done.clone());
+        assert_eq!(recovered.tick().ok()?.kind(), TickKind::ReportRefused);
+        assert_eq!(recovered.view().job(replacement)?.phase(), JobPhase::Created);
+        assert_eq!(recovered.tick().ok()?.kind(), TickKind::Progressed);
+        recovered.worker_mut().reports.push_back(not_done.clone());
+        let TickOutcome::Progressed(stop) = recovered.tick().ok()? else { return None };
+        let meta = recovered.store().accepted_report_metadata(stop.id())?;
+        assert!(meta.is_not_done(replacement));
+        assert!(!meta.is_not_done(job));
+        let recorded = |report| {
+            crate::coordinator::is_unacknowledged_report_already_persisted(
+                &recovered.persisted,
+                &recovered.catalog,
+                &recovered.contexts,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &report,
+            )
+        };
+        assert!(recorded(not_done));
+        assert!(!recorded(WorkerReport::NotDone { job }));
+        assert_eq!(recovered.view().job(replacement)?.phase(), JobPhase::Failed);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 #[test]
 fn rejects_retry_job_while_pending_report_awaits_flush_and_preserves_reconciliation() {
     let checked = (|| -> Option<()> {

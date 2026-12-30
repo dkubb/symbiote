@@ -309,7 +309,10 @@ pub(super) fn translate_cli_output(
             AnswerJudgement::Accepted => {}
             AnswerJudgement::NotDone => {
                 let diag = CliFailureDiagnostic::from_kind(CliFailureKind::ProviderError, detail);
-                return CompletedCliJob::failed(job_id, diag);
+                return CompletedCliJob {
+                    report: WorkerReport::NotDone { job: job_id },
+                    ..CompletedCliJob::failed(job_id, diag)
+                };
             }
             AnswerJudgement::Refused => {
                 let diag =

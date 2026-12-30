@@ -4,8 +4,7 @@ use std::collections::BTreeSet;
 
 use symbiote_atlas::{InMemoryPatternCatalog, guarded_branch};
 use symbiote_context::ContextStore;
-use symbiote_event_log::EventId;
-use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, SessionId, UnmatchedDataToken};
+use symbiote_kernel::{CapabilityId, ExecutionView, Fact, SessionId, UnmatchedDataToken};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{Coordinator, DeterministicEnv, EventLogStore, TickKind, TickOutcome};
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
@@ -13,7 +12,7 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use crate::fault::FaultProfile;
 use crate::oracle::verify_replay_confluence;
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::{SimError, build_workflow_net};
+use crate::scenario::{SimError, build_workflow_net, find_pending_retry};
 use crate::store::{
     FaultyEventLogStore, drain_while_some_dyn, drive_ticks_until_done_dyn, load_snapshot_for_sim,
     retry_coord_write, start_session_with_retries, step_sim_worker_or_halt,
@@ -594,17 +593,6 @@ fn collect_executed_branches(view: ExecutionView<'_>) -> Vec<CapabilityId> {
         }
     }
     executed.into_iter().collect()
-}
-
-fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
-    for accepted in view.event_log().accepted() {
-        if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
-        {
-            return Some((*job, accepted.id()));
-        }
-    }
-    None
 }
 
 /// Run [`GuardedBranchingScenario`] for a single `seed` and `profile`.

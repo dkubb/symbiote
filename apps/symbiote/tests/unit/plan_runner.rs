@@ -11399,6 +11399,258 @@ mod execute_plan_with_ports_tests {
     }
 }
 
+pub(super) mod failure_retries {
+    use super::*;
+    use symbiote::SyncRunnerSpawner;
+    use symbiote_adapter_cli::{CliTimeoutSecs, ExitCode};
+
+    fn fixture(dir: &Path, plan: &str) -> io::Result<RunPlanOptions> {
+        let path = dir.join("tasks.yaml");
+        fs::write(&path, plan)?;
+        super::execute_plan_with_ports::options(&[
+            "run-plan",
+            &path.to_string_lossy(),
+            "--state-dir",
+            &dir.join("state").to_string_lossy(),
+            "--capacity",
+            "2",
+        ])
+    }
+
+    fn run(
+        opts: &RunPlanOptions,
+        runner: &mut FakeProcessRunner,
+        retries: &mut Vec<Value>,
+    ) -> Result<PlanExecutionOutput, AppError> {
+        execute_plan_with_spawner(
+            opts,
+            SyncRunnerSpawner(runner),
+            |_| {},
+            |line| {
+                let value: Value = serde_json::from_str(line).expect("progress");
+                if value["event"] == "job_retried" {
+                    retries.push(value);
+                }
+            },
+        )
+    }
+
+    pub(crate) fn check_parallel(dir: &Path, code: u8) -> io::Result<()> {
+        fs::create_dir(dir.join("second"))?;
+        fs::create_dir(dir.join("third"))?;
+        let mut opts = fixture(
+            dir,
+            "tasks:
+- id: T-A
+  title: First
+  status: pending
+- id: T-B
+  title: Second
+  status: pending
+  depends_on: [T-A]
+  git_worktree_path: second
+- id: T-C
+  title: Third
+  status: pending
+  depends_on: [T-A]
+  git_worktree_path: third
+",
+        )?;
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(agy_ok("earlier-result"));
+        runner.push_output(ProcessOutput::new(ProcessExit::Exited(ExitCode::new(code)), "", ""));
+        runner.push_error(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<1>() });
+        let mut retries = Vec::new();
+        assert_eq!(
+            run(&opts, &mut runner, &mut retries),
+            Err(AppError::SessionHalted(HaltKind::Idle))
+        );
+        assert_eq!(retries, Vec::<Value>::new());
+        assert_eq!(runner.recorded().len(), 3);
+
+        opts.resume = ResumeMode::Resume;
+        runner.push_stdout(agy_ok("second-result"));
+        runner.push_stdout(agy_ok("third-result"));
+        let result = run(&opts, &mut runner, &mut retries);
+
+        let Ok(PlanExecutionOutput::Executed(summary)) = result else {
+            return Err(io::Error::other(format!("resume: {result:?}")));
+        };
+        // Process results are queued in dispatch order. The join uses plan order.
+        let mut expected_context = vec!["earlier-result"];
+        assert_ne!(runner.recorded()[1].working_dir, runner.recorded()[2].working_dir);
+        assert_eq!(runner.recorded().len(), 5);
+        assert_eq!(retries.len(), 2);
+        for (i, task, reason) in [(0, "T-B", "capability_error"), (1, "T-C", "timed_out")] {
+            assert_eq!(retries[i]["task_id"], task);
+            assert_eq!(retries[i]["reason"], reason);
+            assert_eq!(retries[i]["attempt"], 2);
+            assert_eq!(retries[i]["max_tries"], 3);
+            let (index, spec) = runner.recorded()[3..]
+                .iter()
+                .enumerate()
+                .find(|(_, spec)| spec.args.as_slice().join(" ").contains(task))
+                .expect("replacement for this task");
+            expected_context.push(["second-result", "third-result"][index]);
+            assert_eq!(spec.working_dir, runner.recorded()[1 + i].working_dir);
+            let prompt = format!("{} {}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+            for expected in [
+                task,
+                reason,
+                "earlier-result",
+                "earlier attempt failed",
+                "unfinished work",
+                "continue",
+                "Do not start over",
+            ] {
+                assert!(prompt.contains(expected), "missing {expected} in {prompt}");
+            }
+        }
+        assert_eq!(&summary.final_context.items()[1..], expected_context);
+        assert!(run(&opts, &mut runner, &mut retries).is_ok());
+        assert_eq!(runner.recorded().len(), 5);
+        assert_eq!(retries.len(), 2);
+        Ok(())
+    }
+
+    pub(crate) fn check_limit(dir: &Path, invalid: &str) -> io::Result<()> {
+        let mut opts = fixture(dir, "tasks:\n- id: T-A\n  title: Work\n  status: pending\n")?;
+        let mut runner = FakeProcessRunner::new();
+        let mut retries = Vec::new();
+        for turn in 1..=4 {
+            runner.push_stdout(invalid);
+            let result = run(&opts, &mut runner, &mut retries);
+            let expected = if turn < 3 {
+                AppError::SessionHalted(HaltKind::Idle)
+            } else {
+                AppError::InvalidConfig {
+                    field: "resume",
+                    detail: "Task `T-A` reached the retry limit of 3 attempts. Last failure: validation_rejected.".to_owned(),
+                }
+            };
+            assert_eq!(result, Err(expected));
+            assert_eq!(runner.recorded().len(), turn.min(3));
+            assert_eq!(retries.len(), turn.min(3) - 1);
+            opts.resume = ResumeMode::Resume;
+        }
+        assert_eq!(retries[1]["superseded_job_id"], retries[0]["replacement_job_id"]);
+        assert_eq!(retries[1]["attempt"], 3);
+        Ok(())
+    }
+
+    pub(crate) fn check_not_done(dir: &Path, delta: &str) -> io::Result<()> {
+        let mut opts = fixture(dir, "tasks:\n- id: T-A\n  title: Work\n  status: pending\n")?;
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout("");
+        runner.push_stdout("");
+        runner.push_stdout(
+            json!({
+                "status": "SUCCESS", "structured_output": {"outcome": 2, "context_delta": [delta]}
+            })
+            .to_string(),
+        );
+        runner.push_stdout(agy_ok("unexpected"));
+        let mut retries = Vec::new();
+        for mode in [ResumeMode::Fresh, ResumeMode::Resume, ResumeMode::Resume, ResumeMode::Resume]
+        {
+            opts.resume = mode;
+            assert_eq!(
+                run(&opts, &mut runner, &mut retries),
+                Err(AppError::SessionHalted(HaltKind::Idle))
+            );
+        }
+        assert_eq!(retries.len(), 2);
+        assert_eq!(runner.recorded().len(), 3);
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_queued_retry(dir: &Path, delta: &str) -> io::Result<()> {
+        use symbiote_adapter_cli::worker_log::MAX_WORKER_LOG_BYTES;
+        use symbiote_sim::{run_until_simulated_crash, simulate_crash};
+
+        let mut opts = fixture(dir, "tasks:\n- id: T-A\n  title: Work\n  status: pending\n")?;
+        opts.provider = CliProviderChoice::Codex;
+        opts.worker_mode = CliExecutionMode::WorkspaceWrite;
+        let mut runner = FakeProcessRunner::new();
+        runner.push_error(ProcessError::IoFailed(format!(
+            "Codex worker log exceeded {MAX_WORKER_LOG_BYTES} byte limit (stdout and stderr)"
+        )));
+        let mut retries = Vec::new();
+        assert_eq!(
+            run(&opts, &mut runner, &mut retries),
+            Err(AppError::SessionHalted(HaltKind::Idle))
+        );
+        opts.resume = ResumeMode::Resume;
+        let stopped = run_until_simulated_crash(|| {
+            execute_plan_with_spawner(
+                &opts,
+                SyncRunnerSpawner(&mut runner),
+                |_| {},
+                |line| {
+                    let value: Value = serde_json::from_str(line).expect("progress");
+                    if value["event"] == "job_retried" {
+                        retries.push(value);
+                        simulate_crash();
+                    }
+                },
+            )
+        });
+        assert!(stopped.is_err());
+        assert_eq!(runner.recorded().len(), 1);
+        runner.push_stdout(
+            json!({
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json!({"outcome": 1, "context_delta": [delta]}).to_string()
+                }
+            })
+            .to_string(),
+        );
+
+        let result = run(&opts, &mut runner, &mut retries);
+
+        let Ok(PlanExecutionOutput::Executed(summary)) = result else {
+            return Err(io::Error::other(format!("resume: {result:?}")));
+        };
+        assert_eq!(&summary.final_context.items()[1..], [delta]);
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0]["task_id"], "T-A");
+        assert_eq!(retries[0]["reason"], "capability_error");
+        assert_eq!(runner.recorded().len(), 2);
+        let retry = &runner.recorded()[1];
+        assert_eq!(retry.working_dir, runner.recorded()[0].working_dir);
+        let prompt = retry.stdin.as_str();
+        for phrase in ["capability_error", "unfinished work", "continue", "Do not start over"] {
+            assert!(prompt.contains(phrase), "missing {phrase} in {prompt}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn restores_the_prompt_after_a_crash_between_retry_and_dispatch() -> io::Result<()> {
+        check_queued_retry(&TempPlanDir::new("queued-retry")?.path, "continued")
+    }
+
+    /// Bound to `spec/features/app.feature` (`@APP-51`).
+    #[test]
+    fn retries_failed_siblings_with_their_own_prompts_and_inputs() -> io::Result<()> {
+        check_parallel(&TempPlanDir::new("parallel-retry")?.path, 1)
+    }
+
+    #[test]
+    fn stops_after_three_failed_tries_across_resumes() -> io::Result<()> {
+        check_limit(&TempPlanDir::new("retry-limit")?.path, "")
+    }
+
+    #[test]
+    fn leaves_an_explicit_not_done_final_on_resume() -> io::Result<()> {
+        check_not_done(&TempPlanDir::new("not-done")?.path, "unfinished")
+    }
+}
+
 pub(super) mod gate_trials {
     use super::*;
     use symbiote::{CliExitCode, SyncRunnerSpawner, format_plan_dry_run};
@@ -11523,10 +11775,31 @@ pub(super) mod gate_trials {
                 }
             );
             opts.resume = ResumeMode::Resume;
+            // A nonzero exit on retry permits work. A later provider failure
+            // must not be attributed to the earlier timeout or launch failure.
+            runner.push_output(ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), "", ""));
+            runner.push_stdout("");
             let resumed =
                 execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
-            assert_eq!(resumed, Err(error));
-            assert_eq!(runner.recorded().len(), 1);
+            if reason == "passes without any work" {
+                assert_eq!(resumed, Err(error));
+                assert_eq!(runner.recorded().len(), 1);
+            } else {
+                assert_eq!(resumed, Err(AppError::SessionHalted(HaltKind::Idle)));
+                assert_eq!(runner.recorded().len(), 3);
+                assert_eq!(runner.recorded()[1].program.as_str(), "check");
+                assert_eq!(runner.recorded()[2].program.as_str(), "agy");
+                runner.push_stdout(agy_ok("fixed"));
+                runner.push_stdout("");
+                let finished = execute_plan_with_spawner(
+                    &opts,
+                    SyncRunnerSpawner(&mut runner),
+                    |_| {},
+                    |_| {},
+                );
+                assert!(finished.is_ok(), "{finished:?}");
+                assert_eq!(runner.recorded().len(), 5);
+            }
             assert_eq!(runner.recorded()[0].program.as_str(), "check");
             assert_eq!(runner.recorded()[0].args.as_slice(), ["regression\ntest"]);
         }

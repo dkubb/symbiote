@@ -446,8 +446,8 @@ where
         })
     }
 
-    /// Supersede an `InDoubt` `Job` into `Retried` using an accepted [`Fact::RetryEvidenceRecorded`]
-    /// event and materialize a fresh replacement `Job`.
+    /// Create a replacement for an unowned job. Cite its own [`Fact::JobFailed`] for a
+    /// failed job or [`Fact::RetryEvidenceRecorded`] for a job in doubt.
     ///
     /// # Errors
     ///

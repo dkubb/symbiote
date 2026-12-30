@@ -154,6 +154,10 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         self.cli_worker.inner()
     }
 
+    pub(super) fn task_router_mut(&mut self) -> &mut symbiote_adapter_cli::CapabilityTaskRouter {
+        self.cli_worker.inner_mut().task_router_mut()
+    }
+
     pub(crate) const fn clock(&self) -> &Clk {
         &self.clock
     }

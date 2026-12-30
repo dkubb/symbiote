@@ -279,6 +279,12 @@ pub enum WorkerReport<Item> {
         /// Optional child `WorkflowNet` expansion awaiting `AdmitSplice`.
         expansion: Option<ExpansionProposal>,
     },
+    /// The worker explicitly answered that it did not complete the job. This records
+    /// the same capability failure as before, with a distinct durable report digest.
+    NotDone {
+        /// Target `JobId`.
+        job: JobId,
+    },
     /// Worker terminated the `Job` without emitting data tokens (`ReportFailure`).
     Failed {
         /// Target `JobId`.
@@ -311,16 +317,17 @@ impl<Item> WorkerReport<Item> {
             | Self::RetryEvidence { job, .. }
             | Self::CancelAcknowledged { job, .. }
             | Self::Succeeded { job, .. }
+            | Self::NotDone { job }
             | Self::Failed { job, .. }
             | Self::LateNotification { job, .. } => *job,
         }
     }
 
-    /// Return `true` when this report carries a terminal job outcome (`Succeeded` or `Failed`).
+    /// Return `true` when this report carries a terminal job outcome (`Succeeded`, `NotDone` or `Failed`).
     #[inline]
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
-        matches!(self, Self::Succeeded { .. } | Self::Failed { .. })
+        matches!(self, Self::Succeeded { .. } | Self::NotDone { .. } | Self::Failed { .. })
     }
 }
 

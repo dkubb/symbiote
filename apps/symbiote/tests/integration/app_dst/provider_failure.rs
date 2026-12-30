@@ -85,11 +85,10 @@ fn run_with_failure<T>(
     Ok((starts, ended, look(&state)?))
 }
 
-/// Known flaw: `T-BUG-ONE-FAILED-TASK-ENDS-SESSION`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/app.feature` (`@APP-51`).
 #[test]
-#[should_panic(expected = "no resume can end a plan after one failure of its provider")]
 fn a_plan_can_end_after_its_provider_failed_once() {
-    let ran = run_with_failure("rate limit reached, try again in 30 seconds", 1, 3, |_| Ok(()));
+    let ran = run_with_failure("rate limit reached, try again in 30 seconds", 1, 1, |_| Ok(()));
     assert!(ran.is_ok(), "setup: {ran:?}");
     let ended = matches!(ran, Ok((3, Ok(()), ())));
     assert!(ended, "no resume can end a plan after one failure of its provider");

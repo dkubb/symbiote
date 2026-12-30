@@ -8,9 +8,8 @@
 
 use symbiote_atlas::{InMemoryPatternCatalog, fan_out_join};
 use symbiote_context::ContextStore;
-use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    CapabilityId, ExecutionView, Fact, JobId, JobPhase, SessionId, SessionStatus, SteeringGuidance,
+    CapabilityId, ExecutionView, Fact, JobPhase, SessionId, SessionStatus, SteeringGuidance,
 };
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{Coordinator, DeterministicEnv, TickKind, TickOutcome};
@@ -21,7 +20,7 @@ use crate::oracle::{
     OracleError, check_session_context_invariants, verify_replay_confluence_with_contexts,
 };
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::SimError;
+use crate::scenario::{SimError, find_pending_retry};
 use crate::store::{
     FaultyEventLogStore, all_true, ensure_oracle, load_snapshot_for_sim,
     retry_coord_write_with_contexts, start_session_with_retries, step_sim_worker_or_halt,
@@ -155,17 +154,6 @@ fn build_multi_session_worker(seed: SimSeed, profile: FaultProfile) -> SimWorker
         .register_capability(CAP_MS_BRANCH_B, CapabilityBehavior::ok("ms-branch-b"))
         .register_capability(CAP_MS_JOIN, CapabilityBehavior::ok("ms-join"));
     worker
-}
-
-fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
-    for accepted in view.event_log().accepted() {
-        if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
-        {
-            return Some((*job, accepted.id()));
-        }
-    }
-    None
 }
 
 fn start_three_sessions(

@@ -927,9 +927,31 @@ fn read_durable_job_hints(state_dir: &Path) -> Result<DurableJobHints, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoggedEnd {
     event: String,
+    job: u64,
+    attempt: usize,
+    provider_failure: bool,
     well: bool,
     /// How often the task had been started by then.
     starts: u32,
+}
+
+impl LoggedEnd {
+    const fn retryable(&self) -> bool {
+        self.provider_failure && self.attempt < 3
+    }
+
+    const fn at_limit(&self) -> bool {
+        self.provider_failure && self.attempt == 3
+    }
+}
+
+fn expected_halt(error: &AppError, ends: &BTreeMap<String, LoggedEnd>) -> bool {
+    if ends.values().any(LoggedEnd::at_limit) {
+        matches!(error, AppError::InvalidConfig { field: "resume", detail }
+            if detail.contains("retry limit") && ends.iter().any(|(task, end)| end.at_limit() && detail.contains(task)))
+    } else {
+        matches!(error, AppError::SessionHalted(HaltKind::Idle))
+    }
 }
 
 /// The plan task of each job in the log.
@@ -950,9 +972,14 @@ fn task_names(state_dir: &Path) -> Result<BTreeMap<u64, String>, String> {
 }
 
 /// The plan tasks that ended according to the log.
-fn ends_in_log(state_dir: &Path) -> Result<BTreeMap<String, LoggedEnd>, String> {
+fn ends_in_log(
+    state_dir: &Path,
+    model: &PlanModel,
+    before: &BTreeSet<String>,
+) -> Result<BTreeMap<String, LoggedEnd>, String> {
     let path = state_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
-    let mut ends = BTreeMap::new();
+    let mut ends = BTreeMap::<String, LoggedEnd>::new();
+    let mut attempts = BTreeMap::<String, usize>::new();
     if !path.exists() {
         return Ok(ends);
     }
@@ -963,13 +990,43 @@ fn ends_in_log(state_dir: &Path) -> Result<BTreeMap<String, LoggedEnd>, String> 
         let record: Value =
             serde_json::from_str(line).map_err(|e| format!("parse event_log: {e}"))?;
         let event = &record["event"];
+        let retry = &event["payload"]["JobRetried"];
+        if let Some(old) = retry["superseded"].as_u64()
+            && let Some(task) = tasks.get(&old)
+            && let Some(end) = ends.remove(task)
+        {
+            // An in-doubt replacement has no end. A failure must predate this run
+            // and be the superseded job's own evidence, even across power loss.
+            let evidence = &retry["evidence_event"];
+            let id = format!("{}:{}", evidence["producer"], evidence["seq"]);
+            if end.job != old || end.event != id || !before.contains(&id) || !end.retryable() {
+                return Err(format!("invalid replacement of task `{task}` after {end:?}"));
+            }
+        }
         for (kind, well) in [("JobSucceeded", true), ("JobFailed", false)] {
             let Some(job) = event["payload"][kind]["job"].as_u64() else {
                 continue;
             };
             if let Some(task) = tasks.get(&job) {
                 let id = format!("{}:{}", event["id"]["producer"], event["id"]["seq"]);
-                let end = LoggedEnd { event: id, well, starts: 0 };
+                let spec = model.task_spec(task).ok_or("unknown task ended")?;
+                let provider_failure = !well
+                    && matches!(
+                        spec.expected,
+                        ExpectedTaskOutcome::FailCapability
+                            | ExpectedTaskOutcome::AskAgainThenFail
+                            | ExpectedTaskOutcome::Timeout
+                    );
+                let count = attempts.entry(task.clone()).or_default();
+                *count += 1;
+                let end = LoggedEnd {
+                    event: id,
+                    job,
+                    well,
+                    starts: 0,
+                    attempt: *count,
+                    provider_failure,
+                };
                 if ends.insert(task.clone(), end).is_some() {
                     return Err(format!("task `{task}` ended twice"));
                 }
@@ -1272,7 +1329,7 @@ impl FinishedTasks {
     /// Learn the ends that the log holds and that were not printed before a crash.
     fn learn_ends(
         &mut self,
-        ends: BTreeMap<String, LoggedEnd>,
+        ends: &BTreeMap<String, LoggedEnd>,
         model: &PlanModel,
         world: &Mutex<AppWorldState>,
     ) -> Result<(), String> {
@@ -1280,7 +1337,7 @@ impl FinishedTasks {
             return Err(format!("the end of task `{task}` was printed, and is not in the log"));
         }
         for (task, end) in ends {
-            let spec = model.task_spec(&task).ok_or("the log has an unknown task")?;
+            let spec = model.task_spec(task).ok_or("the log has an unknown task")?;
             let ends_well = matches!(
                 spec.expected,
                 ExpectedTaskOutcome::Succeed | ExpectedTaskOutcome::AskAgainThenSucceed
@@ -1288,8 +1345,8 @@ impl FinishedTasks {
             if end.well != ends_well {
                 return Err(format!("task `{task}` ended with {end:?} in the log"));
             }
-            let starts = starts_of(world, &task);
-            let _starts = self.starts.entry(task).or_insert(starts);
+            let starts = starts_of(world, task);
+            let _starts = self.starts.entry(task.clone()).or_insert(starts);
         }
         Ok(())
     }
@@ -1315,6 +1372,9 @@ impl FinishedTasks {
                 if let (Some(old), Some(new)) =
                     (number("superseded_job_id"), number("replacement_job_id"))
                 {
+                    if let Some(task) = self.task_of_job.get(&old) {
+                        let _previous = self.starts.remove(task);
+                    }
                     self.replace(old, new);
                 }
             }
@@ -1330,7 +1390,7 @@ impl FinishedTasks {
         }
     }
 
-    /// No task may end twice, or start again after it ended.
+    /// Each attempt ends at most once. Only a logged replacement may restart a task.
     fn check(&self, world: &Mutex<AppWorldState>) -> Result<(), String> {
         if let Some(task) = &self.twice {
             return Err(format!("task `{task}` ended twice"));
@@ -1412,7 +1472,7 @@ fn build_random_plan(rng: &mut SimRng, seed: u64) -> PlanModel {
 /// Run one session that crashes at random progress lines until it is done.
 ///
 /// Its plan, its capacity and the crash points are drawn from the seed. After each crash
-/// `sym status` must tell the truth, and no task may start again after it ended. In the end
+/// `sym status` must tell the truth, and only a failed attempt may be replaced. In the end
 /// exactly the tasks that no failed task comes before have run, and the whole trace and the final
 /// context must be those of the plan. A plan with a failed task halts, also if it is resumed.
 #[allow(clippy::too_many_lines, reason = "one linear script of a session with its crashes")]
@@ -1447,6 +1507,7 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
 
     let mut trace: Vec<String> = Vec::new();
     let mut finished = FinishedTasks::default();
+    let mut ends = BTreeMap::<String, LoggedEnd>::new();
     // What happened so far, for the message of a failure.
     let mut story = format!("seed {seed} capacity {capacity}");
     // A run may also stop for a job in doubt, and is then resumed after a reconcile.
@@ -1486,6 +1547,7 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
             }
             finished.learn(read_durable_job_hints(&state_dir)?);
         }
+        let prior_ids = read_event_log_ids(&state_dir)?;
         let before: Vec<u32> = model.tasks.iter().map(|task| starts_of(&world, &task.id)).collect();
         let mut lines: Vec<String> = Vec::new();
         let run = run_until_simulated_crash(|| {
@@ -1512,8 +1574,10 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
         });
         opts = resume_opts.clone();
         let _ = write!(story, "; run {round} gave {} lines", lines.len());
-        ends_in_log(&state_dir)
-            .and_then(|ends| finished.learn_ends(ends, &model, &world))
+        let previous = ends;
+        ends = ends_in_log(&state_dir, &model, &prior_ids)?;
+        finished
+            .learn_ends(&ends, &model, &world)
             .and_then(|()| finished.check(&world))
             .map_err(|e| format!("{story}: {e}"))?;
         for (task, before) in model.tasks.iter().zip(before) {
@@ -1545,9 +1609,6 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
             }
             Ok(Err(AppError::JobsInDoubt(jobs))) => {
                 validate_resume_in_doubt_stop(&story, reconciled, &in_flight, &jobs)?;
-                if report.halted {
-                    return Err(format!("{story}: jobs in doubt after the session halted"));
-                }
                 if can_go_on && !went_on {
                     return Err(format!("{story}: status said active, but a resume did nothing"));
                 }
@@ -1555,7 +1616,7 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
             Ok(ended) => {
                 let context = match &ended {
                     Ok(out) if model.can_complete() => Some(extract_final_context(out)?),
-                    Err(AppError::SessionHalted(HaltKind::Idle)) if !model.can_complete() => None,
+                    Err(error) if !model.can_complete() && expected_halt(error, &ends) => None,
                     Ok(_) | Err(_) => return Err(format!("{story} ended with {ended:?}")),
                 };
                 verify_plan_trace(
@@ -1569,11 +1630,20 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
                 if !finished.starts.keys().map(String::as_str).eq(reachable.iter().copied()) {
                     return Err(format!("{story}: ended {:?}, not {reachable:?}", finished.starts));
                 }
-                if report.halted && went_on {
-                    return Err(format!("{story}: a halted session went on"));
+                for (task, end) in &previous {
+                    if end.retryable() && ends.get(task).is_some_and(|new| new.event == end.event) {
+                        return Err(format!("{story}: failed task `{task}` was not retried"));
+                    }
+                }
+                if previous.len() == reachable.len()
+                    && !previous.values().any(LoggedEnd::retryable)
+                    && went_on
+                    && !model.can_complete()
+                {
+                    return Err(format!("{story}: a final halt was resumed"));
                 }
                 if !report.halted && !model.can_complete() {
-                    // Resume it once more: it must halt again, and start nothing.
+                    // Only failures still below the limit may start again.
                     report.halted = true;
                     continue;
                 }

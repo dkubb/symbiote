@@ -138,6 +138,7 @@ fn records(fact: &Fact, report: &WorkerReport<String>) -> bool {
         }
         WorkerReport::RetryEvidence { .. }
         | WorkerReport::CancelAcknowledged { .. }
+        | WorkerReport::NotDone { .. }
         | WorkerReport::Failed { .. }
         | WorkerReport::LateNotification { .. } => false,
     }

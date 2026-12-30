@@ -18,7 +18,6 @@ use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
 };
 use symbiote_context::ContextStore;
-use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, ExecutionView, Fact, JobId, ROOT_SCOPE_ID, ScopeDrainState, ScopeInstanceId,
     ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
@@ -30,7 +29,7 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use crate::fault::FaultProfile;
 use crate::oracle::{OracleError, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::{SimError, build_workflow_net};
+use crate::scenario::{SimError, build_workflow_net, find_pending_retry};
 use crate::store::{
     FaultyEventLogStore, SimTickStep, drain_while_some_dyn, drive_ticks_until_done_dyn,
     load_and_verify_confluence, load_snapshot_for_sim, retry_coord_write,
@@ -717,17 +716,6 @@ type NtCoordinator = Coordinator<
     DeterministicEnv,
     CausalFifoRanker,
 >;
-
-fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
-    for accepted in view.event_log().accepted() {
-        if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
-        {
-            return Some((*job, accepted.id()));
-        }
-    }
-    None
-}
 
 fn validate_nested_terminal_rollup(scope_rollup: &[ScopeRollup]) -> Result<(), SimError> {
     if scope_rollup.len() != 6

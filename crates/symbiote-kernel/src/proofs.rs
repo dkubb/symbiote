@@ -49,7 +49,7 @@ verin::verus! {
         Succeed,
         /// Terminate an open `Job` without emitting data tokens.
         Fail(FailureKind),
-        /// Supersede an uncancelled `InDoubt` `Job` after accepted retry safety evidence.
+        /// Supersede an uncancelled `InDoubt` or `Failed` `Job` with its evidence.
         Retry,
     }
 
@@ -240,6 +240,15 @@ verin::verus! {
                 emits_data_tokens: false,
                 admission_delta: -1i8,
             }),
+            (JobLifecycle::Failed { cancel_request: None }, LifecycleAction::Retry)
+                if has_retry_evidence =>
+            {
+                Some(TransitionOutcome {
+                    next_lifecycle: JobLifecycle::Retried,
+                    emits_data_tokens: false,
+                    admission_delta: 0i8,
+                })
+            }
             (JobLifecycle::InDoubt { cancel_request: None, .. }, LifecycleAction::Retry)
                 if has_retry_evidence =>
             {
@@ -386,6 +395,15 @@ verin::verus! {
                 emits_data_tokens: false,
                 admission_delta: -1i8,
             }),
+            (JobLifecycle::Failed { cancel_request: None }, LifecycleAction::Retry)
+                if has_retry_evidence =>
+            {
+                Some(TransitionOutcome {
+                    next_lifecycle: JobLifecycle::Retried,
+                    emits_data_tokens: false,
+                    admission_delta: 0i8,
+                })
+            }
             (JobLifecycle::InDoubt { cancel_request: None, .. }, LifecycleAction::Retry)
                 if has_retry_evidence =>
             {
@@ -499,6 +517,27 @@ verin::verus! {
     pub proof fn retry_requires_accepted_evidence(lifecycle: JobLifecycle)
         ensures
             spec_valid_transition(lifecycle, false, LifecycleAction::Retry) is None,
+    {
+    }
+
+    /// Only eligible jobs can be replaced. The superseded job has no further transitions.
+    pub proof fn retry_is_final(
+        lifecycle: JobLifecycle,
+        evidence: bool,
+        next: LifecycleAction,
+    )
+        ensures
+            (spec_valid_transition(lifecycle, evidence, LifecycleAction::Retry) is Some)
+                <==> lifecycle.spec_can_retry() && evidence,
+            spec_valid_transition(lifecycle, evidence, LifecycleAction::Retry)
+                matches Some(result) ==> (
+                    result.next_lifecycle == JobLifecycle::Retried
+                    && !result.emits_data_tokens
+                    && spec_valid_transition(result.next_lifecycle, true, next) is None
+                    && spec_valid_transition(result.next_lifecycle, false, next) is None
+                ),
+            matches!(lifecycle.spec_phase(), JobPhase::Succeeded | JobPhase::Cancelled | JobPhase::Retried)
+                ==> spec_valid_transition(lifecycle, evidence, LifecycleAction::Retry) is None,
     {
     }
 
@@ -683,7 +722,8 @@ verin::verus! {
         lifecycle: JobLifecycle,
         recorded_count: RetryEvidenceCount,
     ) -> bool {
-        lifecycle.spec_can_retry() && recorded_count.spec_can_record()
+        lifecycle.spec_phase() == JobPhase::InDoubt && lifecycle.spec_can_retry()
+            && recorded_count.spec_can_record()
     }
 
     /// Check whether a `Job` in `lifecycle` with `recorded_count` evidence records may
@@ -705,7 +745,7 @@ verin::verus! {
             !lifecycle.spec_can_retry() ==> out is None,
             !recorded_count.spec_can_record() ==> out is None,
     {
-        if lifecycle.can_retry() {
+        if matches!(lifecycle, JobLifecycle::InDoubt { cancel_request: None, .. }) {
             recorded_count.increment()
         } else {
             None

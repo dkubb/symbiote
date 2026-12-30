@@ -1410,6 +1410,7 @@ mod batch_c4_worker_contracts {
             let out_zero_outcome = ProcessOutput::new(ProcessExit::SUCCESS, r#"{"outcome":0,"context_delta":[]}"#, "");
             prop_assert_eq!(translate_cli_output(fmt_agy_done, j1, &out_zero_outcome).diagnostic.map(|d| d.class()), Some(CliFailureClass::ValidationRejected));
             let out_not_done = ProcessOutput::new(ProcessExit::SUCCESS, r#"{"outcome":2,"context_delta":[]}"#, "");
+            prop_assert_eq!(translate_cli_output(fmt_agy_done, j1, &out_not_done).report, WorkerReport::NotDone { job: j1 });
             prop_assert_eq!(translate_cli_output(fmt_agy_done, j1, &out_not_done).diagnostic.map(|d| d.class()), Some(CliFailureClass::ProviderError));
             let out_refused = ProcessOutput::new(ProcessExit::SUCCESS, r#"{"outcome":3,"context_delta":[]}"#, "");
             let done_refused = translate_cli_output(fmt_agy_done, j1, &out_refused);

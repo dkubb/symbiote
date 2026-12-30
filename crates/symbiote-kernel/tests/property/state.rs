@@ -3,7 +3,7 @@ mod common_support;
 
 use proptest::prelude::*;
 use symbiote_context::ContextId;
-use symbiote_event_log::{EventId, Proposal, Refusal};
+use symbiote_event_log::{CausalRecord, EventId, Proposal, Refusal};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
@@ -11,6 +11,99 @@ use symbiote_petri::{
 use symbiote_kernel::{
     CapabilityId, Command, ExecutionState, JobId, KernelError, ROOT_SCOPE_ID, SessionId,
 };
+
+proptest! {
+    #[test]
+    fn replaces_failed_jobs_once_with_their_own_event(
+        cap in 1u16..=100,
+        cancel in any::<bool>(),
+        failure in prop::sample::select(vec![
+            symbiote_kernel::FailureKind::TimedOut,
+            symbiote_kernel::FailureKind::CapabilityError,
+            symbiote_kernel::FailureKind::ValidationRejected,
+        ]),
+    ) {
+        let checked = (|| -> Option<()> {
+            let mut state = ExecutionState::new();
+            let job = JobId::const_new::<1>();
+            let replacement = JobId::const_new::<2>();
+            let mut seq = 0;
+            let mut next = || {
+                seq += 1;
+                EventId::try_new(1, seq).ok()
+            };
+            for command in [
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(), workflow: atomic_wf(cap)?,
+                    initial_context_id: ContextId::const_new::<1>(),
+                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                },
+                Command::CreateJob { scope: ROOT_SCOPE_ID, job, transition: TransitionId::const_new::<1>(), selected_indices: vec![0] },
+                Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
+            ] {
+                state.apply(Proposal::new(next()?, command)).ok()?;
+            }
+            if cancel {
+                state.apply(Proposal::new(next()?, Command::RequestCancel { job })).ok()?;
+            }
+            let failed = next()?;
+            state.apply(Proposal::new(failed, Command::ReportFailure { job, reason: failure })).ok()?;
+            let late = next()?;
+            state.apply(Proposal::new(late, Command::RecordLateNotification { job, detail: "late".to_owned() })).ok()?;
+            assert!(state.view().is_all_scopes_drained());
+            let retry = |evidence_event| Command::RetryJob { superseded: job, replacement, evidence_event };
+            assert!(state.apply(Proposal::new(next()?, retry(late))).is_err());
+
+            let result = state.apply(Proposal::new(next()?, retry(failed)));
+
+            if cancel {
+                assert_eq!(result, Err(Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(job))));
+                assert!(state.view().job(replacement).is_none());
+            } else {
+                assert_eq!(result.ok()?.payload().causes(), &[failed]);
+                let old = state.view().job(job)?;
+                let new = state.view().job(replacement)?;
+                assert_eq!(old.phase(), symbiote_kernel::JobPhase::Retried);
+                assert_eq!(new.phase(), symbiote_kernel::JobPhase::Created);
+                assert_eq!(old.input_tokens, new.input_tokens);
+                assert_eq!(old.scope, new.scope);
+                assert_eq!(old.revision, new.revision);
+                assert_eq!(old.transition, new.transition);
+                assert_eq!(old.capability, new.capability);
+                assert_eq!(state.view().late_notifications(replacement), &[]);
+                assert!(!state.view().is_all_scopes_drained());
+                assert_eq!(state.view().admission_count(), 0);
+                let third = JobId::const_new::<3>();
+                let reuse = |superseded| Command::RetryJob {
+                    superseded, replacement: third, evidence_event: failed,
+                };
+                assert_eq!(state.apply(Proposal::new(next()?, reuse(job))),
+                    Err(Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+                        job, phase: symbiote_kernel::JobPhase::Retried,
+                    })));
+                state.apply(Proposal::new(next()?, Command::SubmitJob {
+                    job: replacement, deadline_epoch_ms: None, producer_descriptor_id: None,
+                })).ok()?;
+                state.apply(Proposal::new(next()?, Command::ReportFailure {
+                    job: replacement, reason: failure,
+                })).ok()?;
+                assert_eq!(state.apply(Proposal::new(next()?, reuse(replacement))),
+                    Err(Refusal::DomainRejected(KernelError::RetryEvidenceNotFound {
+                        job: replacement, evidence_event: failed,
+                    })));
+                assert!(state.view().job(third).is_none());
+            }
+            assert!(state.view().is_all_scopes_drained());
+            assert_eq!(state.view().late_notifications(job), &[late]);
+            assert_eq!(state.view().admission_count(), 0);
+            assert_eq!(state.view().root_exit_tokens(), []);
+            let replay = ExecutionState::replay(state.event_log().accepted()).ok()?;
+            assert_eq!(replay.view().job(replacement), state.view().job(replacement));
+            Some(())
+        })();
+        prop_assert_eq!(checked, Some(()));
+    }
+}
 
 fn atomic_wf(cap_raw: u16) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p1 = PlaceId::const_new::<1>();

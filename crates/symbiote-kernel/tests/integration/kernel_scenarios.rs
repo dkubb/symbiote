@@ -7263,3 +7263,98 @@ fn unmatched_guarded_tokens_skips_cancelled_sessions() -> TestResult {
 
     Ok(())
 }
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-25`).
+#[test]
+fn kernel_25_replaces_only_the_failed_job_with_its_own_evidence() -> TestResult {
+    let mut d = Driver::new();
+    let job = JobId::const_new::<1>();
+    let replacement = JobId::const_new::<2>();
+    let third = JobId::const_new::<3>();
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    d.start(1, wf, ContextId::const_new::<1>(), GuardTag::const_new::<1>())?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+    let failed = d.ok(Command::ReportFailure { job, reason: FailureKind::TimedOut })?.id();
+    let late = d.ok(Command::RecordLateNotification { job, detail: "late".to_owned() })?.id();
+    assert_eq!(d.state.view().admission_count(), 0);
+    assert!(d.state.view().is_all_scopes_drained());
+    assert_eq!(
+        d.reject(Command::RetryJob { superseded: job, replacement, evidence_event: late })?,
+        Refusal::DomainRejected(KernelError::RetryEvidenceNotFound { job, evidence_event: late })
+    );
+
+    let retry = d.ok(Command::RetryJob { superseded: job, replacement, evidence_event: failed })?;
+
+    assert_eq!(retry.payload().causes(), &[failed]);
+    let view = d.state.view();
+    let old = view.job(job).ok_or("missing failed job")?;
+    let new = view.job(replacement).ok_or("missing replacement")?;
+    assert_eq!(old.phase(), JobPhase::Retried);
+    assert_eq!(new.phase(), JobPhase::Created);
+    assert_eq!(new.input_tokens, old.input_tokens);
+    assert_eq!(new.scope, old.scope);
+    assert_eq!(new.revision, old.revision);
+    assert_eq!(new.transition, old.transition);
+    assert_eq!(new.capability, old.capability);
+    assert!(!view.is_all_scopes_drained());
+    assert_eq!(view.admission_count(), 0);
+    assert_eq!(view.root_exit_tokens(), []);
+    assert_eq!(view.late_notifications(job), &[late]);
+    assert_eq!(view.late_notifications(replacement), &[]);
+    assert_eq!(
+        d.reject(Command::RetryJob {
+            superseded: job,
+            replacement: third,
+            evidence_event: failed
+        })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job,
+            phase: JobPhase::Retried
+        })
+    );
+    d.ok(Command::SubmitJob {
+        job: replacement,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
+    let second =
+        d.ok(Command::ReportFailure { job: replacement, reason: FailureKind::TimedOut })?;
+    assert_eq!(
+        d.reject(Command::RetryJob {
+            superseded: replacement,
+            replacement: third,
+            evidence_event: failed,
+        })?,
+        Refusal::DomainRejected(KernelError::RetryEvidenceNotFound {
+            job: replacement,
+            evidence_event: failed,
+        })
+    );
+    assert!(d.state.view().job(third).is_none());
+    let next = d.ok(Command::RetryJob {
+        superseded: replacement,
+        replacement: third,
+        evidence_event: second.id(),
+    })?;
+    assert_eq!(next.payload().causes(), &[second.id()]);
+    d.ok(Command::SubmitJob { job: third, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+    d.ok(Command::RequestCancel { job: third })?;
+    let timeout = d.ok(Command::ReportFailure { job: third, reason: FailureKind::TimedOut })?;
+    let fourth = JobId::const_new::<4>();
+    assert_eq!(
+        d.reject(Command::RetryJob {
+            superseded: third,
+            replacement: fourth,
+            evidence_event: timeout.id(),
+        })?,
+        Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(third))
+    );
+    assert!(d.state.view().job(fourth).is_none());
+    assert_replay_matches_driver(&d)
+}

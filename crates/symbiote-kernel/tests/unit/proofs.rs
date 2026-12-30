@@ -845,3 +845,24 @@ mod should_advance_session_head {
         assert_eq!(checked, Some(()));
     }
 }
+
+#[test]
+fn failed_retry_preserves_capacity_and_forbids_further_replacement() {
+    let failed = JobLifecycle::Failed { cancel_request: None };
+    let expected = TransitionOutcome {
+        next_lifecycle: JobLifecycle::Retried,
+        emits_data_tokens: false,
+        admission_delta: 0,
+    };
+
+    assert_eq!(check_phase_transition(failed, true, LifecycleAction::Retry), Some(expected));
+    assert_eq!(check_phase_transition(failed, false, LifecycleAction::Retry), None);
+    for lifecycle in [
+        JobLifecycle::Failed { cancel_request: ev(1, 1) },
+        JobLifecycle::Succeeded { cancel_request: None },
+        JobLifecycle::Cancelled { cancel_request: None },
+        JobLifecycle::Retried,
+    ] {
+        assert_eq!(check_phase_transition(lifecycle, true, LifecycleAction::Retry), None);
+    }
+}

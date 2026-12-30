@@ -475,7 +475,7 @@ pub enum JobPhase {
     /// Terminal phase for a `Job` that ended due to cancellation.
     #[verin(wire = "cancelled")]
     Cancelled,
-    /// Terminal phase for an `InDoubt` `Job` replaced by a fresh retry `Job`.
+    /// Terminal phase for an `InDoubt` or `Failed` `Job` replaced by a fresh retry `Job`.
     #[verin(wire = "retried")]
     Retried,
 }
@@ -1865,7 +1865,7 @@ verin::verus! {
             /// Prior `Fact::CancelRequested` `EventId`, if cancellation was formally signalled.
             cancel_request: Option<EventId>,
         },
-        /// Terminal state for an uncancelled `InDoubt` `Job` replaced by a fresh retry `Job`.
+        /// Terminal state for an uncancelled `InDoubt` or `Failed` `Job` replaced by a fresh retry `Job`.
         Retried,
     }
 
@@ -2056,19 +2056,21 @@ verin::verus! {
             }
         }
 
-        /// Spec predicate: `true` iff this lifecycle state is `InDoubt` without an active cancellation signal.
+        /// Spec predicate: `true` iff this `InDoubt` or `Failed` `Job` has no active cancel signal.
         pub open spec fn spec_can_retry(self) -> bool {
-            matches!(self, JobLifecycle::InDoubt { cancel_request: None, .. })
+            matches!(self, JobLifecycle::InDoubt { cancel_request: None, .. }
+                | JobLifecycle::Failed { cancel_request: None })
         }
 
-        /// Return `true` iff this lifecycle state is `InDoubt` without an active cancellation signal.
+        /// Return `true` iff this `InDoubt` or `Failed` `Job` has no active cancel signal.
         #[inline]
         #[must_use]
         pub const fn can_retry(self) -> (out: bool)
             ensures
                 out == self.spec_can_retry(),
         {
-            matches!(self, Self::InDoubt { cancel_request: None, .. })
+            matches!(self, Self::InDoubt { cancel_request: None, .. }
+                | Self::Failed { cancel_request: None })
         }
     }
 

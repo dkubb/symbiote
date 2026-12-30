@@ -4,7 +4,9 @@ use core::hash::Hash;
 
 use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
 use symbiote_context::{ContextError, ContextId, ContextItemBytes, ContextStore};
-use symbiote_kernel::{CapabilityId, Command, FailureKind, JobId, JobPhase, KernelError};
+use symbiote_kernel::{
+    CapabilityId, Command, ExecutionView, FailureKind, JobId, JobPhase, KernelError,
+};
 use symbiote_petri::GuardTag;
 
 use super::persisted::PersistedState;
@@ -45,14 +47,10 @@ where
             Ok((Command::AcknowledgeCancel { job: *job, cancel_event: *cancel_event }, None))
         }
         WorkerReport::Failed { job, reason } => {
-            if persisted.view().job(*job).is_some_and(|rec| rec.phase() == JobPhase::Created) {
-                // Workers only observe admitted Jobs; route premature Created failures
-                // to a kernel-refused transition so EventId rejection persists cleanly
-                // without killing undispatched work.
-                Ok((Command::MarkRunning { job: *job }, None))
-            } else {
-                Ok((Command::ReportFailure { job: *job, reason: *reason }, None))
-            }
+            Ok((failure_command(persisted.view(), *job, *reason), None))
+        }
+        WorkerReport::NotDone { job } => {
+            Ok((failure_command(persisted.view(), *job, FailureKind::CapabilityError), None))
         }
         WorkerReport::LateNotification { job, detail } => {
             Ok((Command::RecordLateNotification { job: *job, detail: detail.clone() }, None))
@@ -69,6 +67,16 @@ where
                 expansion.as_ref(),
             )
         }
+    }
+}
+
+fn failure_command(view: ExecutionView<'_>, job: JobId, reason: FailureKind) -> Command {
+    if view.job(job).is_some_and(|rec| rec.phase() == JobPhase::Created) {
+        // Route premature reports to a refused transition so the event ID is
+        // consumed without terminating work the worker has never received.
+        Command::MarkRunning { job }
+    } else {
+        Command::ReportFailure { job, reason }
     }
 }
 

@@ -214,6 +214,8 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When Coordinator recovers with Unknown WorkerJobOwnership on a non-persistent store or durable disk persistence
       Then Coordinator ticks emit a Job-cancelled Fact directly without entering InDoubt or violating observed cancellation and release admission capacity
       And when an orphaned Running Job enters InDoubt on recovery, recording RetrySafetyEvidence and retrying the Job directly complete the Session with replay parity
+      And the Coordinator can replace an unowned Failed Job with its own failure as evidence
+      And the persisted worker report digest distinguishes a worker that answered not done from a capability error
       And WorkerPort declares required ownership, deadline, retention, session-binding, cursor-restore, steering, sequenced-report, and typed CancelSignal methods with zero silent fail-open defaults
 
   Rule: Coordinator recovery redelivers outstanding cancel signals before polling launches work

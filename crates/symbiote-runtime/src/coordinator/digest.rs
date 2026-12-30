@@ -2,13 +2,13 @@
 
 use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
 use symbiote_kernel::{
-    CapabilityId, ExecutionView, Fact, FailureKind, RetrySafetyEvidence, RetrySafetyKind,
+    CapabilityId, ExecutionView, Fact, FailureKind, JobId, RetrySafetyEvidence, RetrySafetyKind,
 };
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 
 use super::RuntimeError;
 use crate::domain::{SessionBinding, SessionOriginDigest, WorkerReportDigest, WorkerSessionError};
-use crate::event_store::ContextStoreSink;
+use crate::event_store::{AcceptedReportMetadata, ContextStoreSink};
 use crate::worker::{ExpansionProposal, WorkerPort, WorkerReport};
 
 /// Deterministic byte sink for canonical domain-separated FNV-1a-128 digests.
@@ -126,6 +126,15 @@ impl CanonicalDigestEncoder {
     }
 }
 
+impl AcceptedReportMetadata {
+    /// Whether this event records an explicit `NotDone` answer for this job.
+    #[must_use]
+    pub fn is_not_done(&self, job: JobId) -> bool {
+        self.report_digest
+            == Some(compute_worker_report_digest(&WorkerReport::<String>::NotDone { job }))
+    }
+}
+
 pub(super) fn compute_worker_report_digest<Item: ContextItemBytes>(
     report: &WorkerReport<Item>,
 ) -> WorkerReportDigest {
@@ -183,6 +192,10 @@ pub(super) fn compute_worker_report_digest<Item: ContextItemBytes>(
                     }
                 }
             }
+        }
+        WorkerReport::NotDone { job } => {
+            encoder.write_u8(9);
+            encoder.write_u64(job.as_u64());
         }
         WorkerReport::Failed { job, reason } => {
             encoder.write_u8(7);
