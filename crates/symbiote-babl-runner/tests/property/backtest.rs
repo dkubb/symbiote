@@ -2560,6 +2560,28 @@ mod derive_burndown_task_id {
                     symbiote_kernel::sha256_hex(&preimage)[..16].to_ascii_uppercase();
                 let expected_suffix = format!("-{expected_hex}");
                 prop_assert!(t1.ends_with(&expected_suffix));
+
+                let short_stem = &stem[..stem.len().min(16)];
+                if let (Ok(r_edges), Ok(r_punct)) = (
+                    RuleId::try_new(format!("rule::{short_stem}:")),
+                    RuleId::try_new("---".to_owned()),
+                ) {
+                    let t_edges = derive_burndown_task_id(&r_edges);
+                    let t_punct = derive_burndown_task_id(&r_punct);
+                    let mut edges_preimage = Vec::new();
+                    edges_preimage.extend_from_slice(b"symbiote-burndown-task-v1\0");
+                    edges_preimage.extend_from_slice(r_edges.as_str().as_bytes());
+                    let edges_hex =
+                        symbiote_kernel::sha256_hex(&edges_preimage)[..16].to_ascii_uppercase();
+                    let expected_edges = format!(
+                        "T-BURNDOWN-RULE-{}-{edges_hex}",
+                        short_stem.to_ascii_uppercase()
+                    );
+                    prop_assert_eq!(&t_edges, &expected_edges);
+                    prop_assert!(!t_edges.contains("--"), "{t_edges}");
+                    prop_assert!(t_punct.starts_with("T-BURNDOWN-CANDIDATE-"));
+                    prop_assert!(!t_punct.contains("--"), "{t_punct}");
+                }
             }
         }
     }
@@ -3773,28 +3795,39 @@ mod dag_chart_add_command_spec {
                 BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT),
                 PlanPath::try_new(format!("/repo/{plan_seg}/plan.yaml")),
             ) {
-                let spec = dag_chart_add_command_spec(
+                if let Ok(spec) = dag_chart_add_command_spec(
                     &programs,
                     &plan,
                     &id_seg,
                     "Burn down ratified rule r",
                     "Apply ratified clippy_config candidate `c` from fix commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ) {
+                    prop_assert_eq!(spec.program.as_str(), "dag-chart");
+                    prop_assert!(spec.working_dir.is_none());
+                    prop_assert_eq!(
+                        spec.args.as_slice(),
+                        &[
+                            "--file".to_owned(),
+                            plan.as_str().to_owned(),
+                            "add".to_owned(),
+                            "--title".to_owned(),
+                            "Burn down ratified rule r".to_owned(),
+                            "--description".to_owned(),
+                            "Apply ratified clippy_config candidate `c` from fix commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                            id_seg.clone(),
+                        ]
+                    );
+                } else {
+                    prop_assert!(false, "valid dag_chart_add_command_spec must succeed");
+                }
+                let bad = dag_chart_add_command_spec(
+                    &programs,
+                    &plan,
+                    &id_seg,
+                    "Title",
+                    &format!("sekrit-{id_seg}\0desc"),
                 );
-                prop_assert_eq!(spec.program.as_str(), "dag-chart");
-                prop_assert!(spec.working_dir.is_none());
-                prop_assert_eq!(
-                    spec.args.as_slice(),
-                    &[
-                        "--file".to_owned(),
-                        plan.as_str().to_owned(),
-                        "add".to_owned(),
-                        "--title".to_owned(),
-                        "Burn down ratified rule r".to_owned(),
-                        "--description".to_owned(),
-                        "Apply ratified clippy_config candidate `c` from fix commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                        id_seg,
-                    ]
-                );
+                prop_assert!(bad.as_ref().is_err_and(|err| !err.to_string().contains("sekrit")));
             }
         }
     }
@@ -3815,18 +3848,23 @@ mod dag_chart_show_command_spec {
                 BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT),
                 PlanPath::try_new(format!("/repo/{plan_seg}/plan.yaml")),
             ) {
-                let spec = dag_chart_show_command_spec(&programs, &plan, &id_seg);
-                prop_assert_eq!(spec.program.as_str(), "dag-chart");
-                prop_assert!(spec.working_dir.is_none());
-                prop_assert_eq!(
-                    spec.args.as_slice(),
-                    &[
-                        "--file".to_owned(),
-                        plan.as_str().to_owned(),
-                        "show".to_owned(),
-                        id_seg,
-                    ]
-                );
+                if let Ok(spec) = dag_chart_show_command_spec(&programs, &plan, &id_seg) {
+                    prop_assert_eq!(spec.program.as_str(), "dag-chart");
+                    prop_assert!(spec.working_dir.is_none());
+                    prop_assert_eq!(
+                        spec.args.as_slice(),
+                        &[
+                            "--file".to_owned(),
+                            plan.as_str().to_owned(),
+                            "show".to_owned(),
+                            id_seg.clone(),
+                        ]
+                    );
+                } else {
+                    prop_assert!(false, "valid dag_chart_show_command_spec must succeed");
+                }
+                let bad = dag_chart_show_command_spec(&programs, &plan, &format!("sekrit-{id_seg}\0"));
+                prop_assert!(bad.as_ref().is_err_and(|err| !err.to_string().contains("sekrit")));
             }
         }
     }

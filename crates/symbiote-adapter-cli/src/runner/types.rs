@@ -524,10 +524,384 @@ pub struct WorkingDir(String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ValidCommandArgs(Vec<String>);
 
-/// Typed error returned when constructing [`CommandArgs`] fails validation.
+/// Typed error returned when constructing [`CommandArg`] or [`CommandArgs`] fails validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct CommandArgsError(String);
+
+mod nul_free_sealed {
+    pub trait NulFreeSealed {}
+}
+
+/// Marker proving a [`verin::CharPredicate`] excludes NUL (`'\0'`).
+pub trait NulFreeChar: nul_free_sealed::NulFreeSealed {
+    /// Compile-time guard verified whenever this predicate is used to construct [`CommandArg`].
+    const ASSERT_NO_NUL: () = ();
+}
+
+/// Marker witnessing that a `verin` string predicate is directly satisfied by [`verin::EachChar`].
+#[derive(Debug, Clone, Copy)]
+pub struct NulFreeHere;
+
+impl nul_free_sealed::NulFreeSealed for NulFreeHere {}
+
+/// Marker witnessing that the left branch of [`verin::And`] excludes NUL (`'\0'`).
+#[derive(Debug, Clone, Copy)]
+pub struct NulFreeLeft<M>(core::marker::PhantomData<fn() -> M>);
+
+impl<M: nul_free_sealed::NulFreeSealed> nul_free_sealed::NulFreeSealed for NulFreeLeft<M> {}
+
+/// Marker witnessing that the right branch of [`verin::And`] excludes NUL (`'\0'`).
+#[derive(Debug, Clone, Copy)]
+pub struct NulFreeRight<M>(core::marker::PhantomData<fn() -> M>);
+
+impl<M: nul_free_sealed::NulFreeSealed> nul_free_sealed::NulFreeSealed for NulFreeRight<M> {}
+
+/// Marker proving a `verin` string predicate excludes NUL (`'\0'`) from every string it accepts.
+///
+/// Both the predicate and its proof-path marker `M` are sealed, so downstream code cannot
+/// certify a NUL-permitting predicate with a local marker type:
+///
+/// ```compile_fail
+/// use symbiote_adapter_cli::NulFreeStrPredicate;
+/// use symbiote_runtime::SteeringGuidance;
+///
+/// struct ForgeMarker;
+/// impl NulFreeStrPredicate<ForgeMarker>
+///     for <SteeringGuidance as verin::DomainType>::Predicate
+/// {}
+/// ```
+pub trait NulFreeStrPredicate<M: nul_free_sealed::NulFreeSealed>:
+    nul_free_sealed::NulFreeSealed
+{
+    /// Compile-time guard verified whenever this predicate is used to construct [`CommandArg`].
+    const ASSERT_NO_NUL: () = ();
+}
+
+impl nul_free_sealed::NulFreeSealed for verin::PrintableLineChar {}
+impl NulFreeChar for verin::PrintableLineChar {}
+
+impl nul_free_sealed::NulFreeSealed for verin::AsciiAlphanumeric {}
+impl NulFreeChar for verin::AsciiAlphanumeric {}
+
+impl nul_free_sealed::NulFreeSealed for verin::AsciiAlphabetic {}
+impl NulFreeChar for verin::AsciiAlphabetic {}
+
+impl nul_free_sealed::NulFreeSealed for verin::AsciiDigit {}
+impl NulFreeChar for verin::AsciiDigit {}
+
+impl nul_free_sealed::NulFreeSealed for verin::AsciiHexDigit {}
+impl NulFreeChar for verin::AsciiHexDigit {}
+
+impl nul_free_sealed::NulFreeSealed for verin::AsciiHexLower {}
+impl NulFreeChar for verin::AsciiHexLower {}
+
+impl nul_free_sealed::NulFreeSealed for verin::AsciiHexUpper {}
+impl NulFreeChar for verin::AsciiHexUpper {}
+
+impl nul_free_sealed::NulFreeSealed for verin::AsciiLowercase {}
+impl NulFreeChar for verin::AsciiLowercase {}
+
+impl nul_free_sealed::NulFreeSealed for verin::AsciiUppercase {}
+impl NulFreeChar for verin::AsciiUppercase {}
+
+impl<const B: u8> nul_free_sealed::NulFreeSealed for verin::AsciiByte<B> {}
+impl<const B: u8> NulFreeChar for verin::AsciiByte<B> {
+    const ASSERT_NO_NUL: () = {
+        assert!(B != 0, "NulFreeChar cannot include NUL");
+    };
+}
+
+impl<const C: char> nul_free_sealed::NulFreeSealed for verin::CharLiteral<C> {}
+impl<const C: char> NulFreeChar for verin::CharLiteral<C> {
+    const ASSERT_NO_NUL: () = {
+        assert!(C != '\0', "NulFreeChar cannot include NUL");
+    };
+}
+
+impl<A: NulFreeChar, B: NulFreeChar> nul_free_sealed::NulFreeSealed for verin::CharOr<A, B> {}
+impl<A: NulFreeChar, B: NulFreeChar> NulFreeChar for verin::CharOr<A, B> {
+    const ASSERT_NO_NUL: () = {
+        let () = A::ASSERT_NO_NUL;
+        let () = B::ASSERT_NO_NUL;
+    };
+}
+
+impl<C: NulFreeChar> nul_free_sealed::NulFreeSealed for verin::EachChar<C> {}
+impl<C: NulFreeChar> NulFreeStrPredicate<NulFreeHere> for verin::EachChar<C> {
+    const ASSERT_NO_NUL: () = C::ASSERT_NO_NUL;
+}
+
+impl<L, R> nul_free_sealed::NulFreeSealed for verin::And<L, R> {}
+impl<L: NulFreeStrPredicate<M>, R, M: nul_free_sealed::NulFreeSealed>
+    NulFreeStrPredicate<NulFreeLeft<M>> for verin::And<L, R>
+{
+    const ASSERT_NO_NUL: () = L::ASSERT_NO_NUL;
+}
+impl<L, R: NulFreeStrPredicate<M>, M: nul_free_sealed::NulFreeSealed>
+    NulFreeStrPredicate<NulFreeRight<M>> for verin::And<L, R>
+{
+    const ASSERT_NO_NUL: () = R::ASSERT_NO_NUL;
+}
+
+impl<P> nul_free_sealed::NulFreeSealed for verin::StrRule<P> {}
+impl<P: NulFreeStrPredicate<M>, M: nul_free_sealed::NulFreeSealed> NulFreeStrPredicate<M>
+    for verin::StrRule<P>
+{
+    const ASSERT_NO_NUL: () = P::ASSERT_NO_NUL;
+}
+
+/// Compile-time static string witness for [`CommandArg::from_static`].
+pub trait StaticCommandArg {
+    /// Static string literal checked at compile time to contain no NUL (`\0`) byte.
+    const VALUE: &'static str;
+}
+
+/// Single Unicode scalar value guaranteed not to be NUL (`'\0'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommandChar(char);
+
+impl CommandChar {
+    /// Return the underlying non-NUL `char`.
+    #[inline]
+    #[must_use]
+    pub const fn as_char(self) -> char {
+        self.0
+    }
+
+    /// Return the ASCII-uppercase equivalent of this non-NUL character.
+    #[inline]
+    #[must_use]
+    pub const fn to_ascii_uppercase(self) -> Self {
+        Self(self.0.to_ascii_uppercase())
+    }
+}
+
+const fn is_nul_free(mut bytes: &[u8]) -> bool {
+    while let [first, rest @ ..] = bytes {
+        if *first == 0 {
+            return false;
+        }
+        bytes = rest;
+    }
+    true
+}
+
+/// Validated single command-line argument guaranteed free of embedded NUL (`\0`) bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommandArg(String);
+
+impl CommandArg {
+    /// Validate that `raw` contains no embedded NUL (`\0`) byte and construct [`CommandArg`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if `raw` contains a NUL (`\0`) byte, without
+    /// echoing the argument contents.
+    pub fn try_new(raw: String) -> Result<Self, CommandArgsError> {
+        if !is_nul_free(raw.as_bytes()) {
+            return Err(CommandArgsError("command argument contains a NUL byte".to_owned()));
+        }
+        Ok(Self(raw))
+    }
+
+    /// Construct [`CommandArg`] from a compile-time `&'static str` verified to contain no NUL byte.
+    ///
+    /// Static literals containing an embedded NUL (`\0`) byte fail the compile-time guard:
+    ///
+    /// ```compile_fail,E0080
+    /// use symbiote_adapter_cli::{CommandArg, StaticCommandArg};
+    ///
+    /// struct NulFlag;
+    /// impl StaticCommandArg for NulFlag {
+    ///     const VALUE: &'static str = "--bad\0flag";
+    /// }
+    ///
+    /// let _arg = CommandArg::from_static::<NulFlag>();
+    /// ```
+    #[must_use]
+    pub fn from_static<S: StaticCommandArg>() -> Self {
+        const {
+            assert!(
+                is_nul_free(S::VALUE.as_bytes()),
+                "static command argument must not contain a NUL byte"
+            );
+        }
+        Self(S::VALUE.to_owned())
+    }
+
+    /// Construct [`CommandArg`] infallibly from any [`verin::DomainType`] whose
+    /// carried predicate proves every value is free of NUL (`\0`) bytes.
+    ///
+    /// Reads the string directly from [`verin::DomainType::as_refined`] so a custom
+    /// `DomainType` implementation cannot bypass the carried predicate proof.
+    ///
+    /// NUL-permitting domain types such as `SteeringGuidance` are rejected at compile time:
+    ///
+    /// ```compile_fail
+    /// use symbiote_adapter_cli::CommandArg;
+    /// use symbiote_runtime::SteeringGuidance;
+    ///
+    /// let guidance = SteeringGuidance::try_new("bad\0guidance".to_owned()).unwrap();
+    /// let _arg = CommandArg::from_domain(&guidance);
+    /// ```
+    ///
+    /// Trait-eligible domains whose character predicate permits `CharLiteral<'\0'>` fail the
+    /// compile-time `ASSERT_NO_NUL` guard:
+    ///
+    /// ```compile_fail,E0080
+    /// use symbiote_adapter_cli::CommandArg;
+    /// use verin::{CharLiteral, DomainType, EachChar, Refined, Schema, StrRule, Value};
+    ///
+    /// struct NulCharDomain(Refined<String, StrRule<EachChar<CharLiteral<'\0'>>>>);
+    /// impl Value for NulCharDomain {}
+    /// impl DomainType for NulCharDomain {
+    ///     type Raw = String;
+    ///     type Predicate = StrRule<EachChar<CharLiteral<'\0'>>>;
+    ///     type Error = ();
+    ///
+    ///     fn try_new(raw: String) -> Result<Self, ()> {
+    ///         Refined::try_new(raw).map(Self).map_err(|_| ())
+    ///     }
+    ///     fn as_inner(&self) -> &String { self.0.as_inner() }
+    ///     fn into_inner(self) -> String { self.0.into_inner() }
+    ///     fn as_refined(&self) -> &Refined<String, Self::Predicate> { &self.0 }
+    ///     fn into_refined(self) -> Refined<String, Self::Predicate> { self.0 }
+    ///     fn from_refined(refined: Refined<String, Self::Predicate>) -> Self { Self(refined) }
+    ///     fn schema() -> Schema { Schema::Empty }
+    /// }
+    ///
+    /// let domain = NulCharDomain::try_new("\0".to_owned()).unwrap();
+    /// let _arg = CommandArg::from_domain(&domain);
+    /// ```
+    ///
+    /// Trait-eligible domains whose character predicate permits `AsciiByte<0>` also fail the
+    /// compile-time `ASSERT_NO_NUL` guard:
+    ///
+    /// ```compile_fail,E0080
+    /// use symbiote_adapter_cli::CommandArg;
+    /// use verin::{AsciiByte, DomainType, EachChar, Refined, Schema, StrRule, Value};
+    ///
+    /// struct NulByteDomain(Refined<String, StrRule<EachChar<AsciiByte<0>>>>);
+    /// impl Value for NulByteDomain {}
+    /// impl DomainType for NulByteDomain {
+    ///     type Raw = String;
+    ///     type Predicate = StrRule<EachChar<AsciiByte<0>>>;
+    ///     type Error = ();
+    ///
+    ///     fn try_new(raw: String) -> Result<Self, ()> {
+    ///         Refined::try_new(raw).map(Self).map_err(|_| ())
+    ///     }
+    ///     fn as_inner(&self) -> &String { self.0.as_inner() }
+    ///     fn into_inner(self) -> String { self.0.into_inner() }
+    ///     fn as_refined(&self) -> &Refined<String, Self::Predicate> { &self.0 }
+    ///     fn into_refined(self) -> Refined<String, Self::Predicate> { self.0 }
+    ///     fn from_refined(refined: Refined<String, Self::Predicate>) -> Self { Self(refined) }
+    ///     fn schema() -> Schema { Schema::Empty }
+    /// }
+    ///
+    /// let domain = NulByteDomain::try_new("\0".to_owned()).unwrap();
+    /// let _arg = CommandArg::from_domain(&domain);
+    /// ```
+    #[must_use]
+    pub fn from_domain<D, M>(value: &D) -> Self
+    where
+        D: verin::DomainType<Raw = String>,
+        M: nul_free_sealed::NulFreeSealed,
+        D::Predicate: NulFreeStrPredicate<M>,
+    {
+        const {
+            let () = <D::Predicate as NulFreeStrPredicate<M>>::ASSERT_NO_NUL;
+        }
+        Self(value.as_refined().as_inner().clone())
+    }
+
+    /// Construct [`CommandArg`] infallibly from a [`serde_json::Value`], whose RFC 8259
+    /// JSON serialization escapes control characters and never emits a raw NUL byte.
+    #[must_use]
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        Self(value.to_string())
+    }
+
+    /// Concatenate a fixed-size sequence of validated NUL-free [`CommandArg`] parts.
+    #[must_use]
+    pub fn concat<const N: usize>(parts: [Self; N]) -> Self {
+        let total_len = parts.iter().map(|part| part.0.len()).sum();
+        let mut combined = String::with_capacity(total_len);
+        for part in parts {
+            combined.push_str(&part.0);
+        }
+        Self(combined)
+    }
+
+    /// Iterate over the validated non-NUL characters of this argument.
+    pub fn chars(&self) -> impl Iterator<Item = CommandChar> + '_ {
+        self.0.chars().map(CommandChar)
+    }
+
+    /// Append one validated non-NUL [`CommandChar`] to this argument.
+    pub fn push_char(&mut self, ch: CommandChar) {
+        self.0.push(ch.0);
+    }
+
+    /// Remove and return the last [`CommandChar`], if any.
+    pub fn pop(&mut self) -> Option<CommandChar> {
+        self.0.pop().map(CommandChar)
+    }
+
+    /// Borrow the underlying NUL-free argument string.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this [`CommandArg`] and return the underlying NUL-free `String`.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl From<u32> for CommandArg {
+    #[inline]
+    fn from(value: u32) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<u64> for CommandArg {
+    #[inline]
+    fn from(value: u64) -> Self {
+        Self(value.to_string())
+    }
+}
+
+/// Construct a [`CommandArg`] from a compile-time `&'static str` literal verified
+/// to contain no embedded NUL (`\0`) byte.
+#[macro_export]
+macro_rules! static_command_arg {
+    ($lit:expr) => {{
+        struct StaticArg;
+        impl $crate::StaticCommandArg for StaticArg {
+            const VALUE: &'static str = $lit;
+        }
+        $crate::CommandArg::from_static::<StaticArg>()
+    }};
+}
+
+fn reject_embedded_nul(args: &[String]) -> Result<(), CommandArgsError> {
+    for (index, arg) in args.iter().enumerate() {
+        if arg.as_bytes().contains(&0) {
+            return Err(CommandArgsError(format!(
+                "command argument {} contains a NUL byte",
+                index + 1,
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Bounded sequence of command-line arguments (`0..=128` entries).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -543,25 +917,45 @@ impl CommandArgs {
         Self { items: Vec::new() }
     }
 
-    /// Validate `args` against [`MAX_COMMAND_ARGS`] and construct [`CommandArgs`].
+    /// Validate `args` against [`MAX_COMMAND_ARGS`] and NUL-byte freedom and
+    /// construct [`CommandArgs`].
     ///
     /// # Errors
     ///
-    /// Returns [`CommandArgsError`] if `args.len() > MAX_COMMAND_ARGS`.
+    /// Returns [`CommandArgsError`] if `args.len() > MAX_COMMAND_ARGS` or if
+    /// any argument contains a NUL (`\0`) byte, without echoing argument contents.
     pub fn try_new(args: Vec<String>) -> Result<Self, CommandArgsError> {
-        ValidCommandArgs::try_new(args)
-            .map(|validated| Self { items: validated.into_inner() })
-            .map_err(|err| CommandArgsError(err.to_string()))
+        let items = ValidCommandArgs::try_new(args)
+            .map_err(|err| CommandArgsError(err.to_string()))?
+            .into_inner();
+        reject_embedded_nul(&items)?;
+        Ok(Self { items })
     }
 
-    /// Construct [`CommandArgs`] infallibly from a fixed-size array whose length
-    /// is verified at compile time against [`MAX_COMMAND_ARGS`].
-    #[must_use]
-    pub fn from_array<const N: usize>(args: [String; N]) -> Self {
+    /// Validate that every element in the compile-time-bounded array is free of
+    /// embedded NUL (`\0`) bytes and construct [`CommandArgs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if any argument contains a NUL (`\0`) byte,
+    /// without echoing argument contents.
+    pub fn from_array<const N: usize>(args: [String; N]) -> Result<Self, CommandArgsError> {
         const {
             assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
         }
-        Self { items: args.into_iter().collect() }
+        reject_embedded_nul(&args)?;
+        Ok(Self { items: args.into_iter().collect() })
+    }
+
+    /// Construct [`CommandArgs`] infallibly from a fixed-size array of
+    /// validated NUL-free [`CommandArg`] values whose length is verified at
+    /// compile time against [`MAX_COMMAND_ARGS`].
+    #[must_use]
+    pub fn from_validated_array<const N: usize>(args: [CommandArg; N]) -> Self {
+        const {
+            assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
+        }
+        Self { items: args.into_iter().map(CommandArg::into_inner).collect() }
     }
 
     /// Construct [`CommandArgs`] from fixed provider prefix flags, an optional
@@ -572,22 +966,36 @@ impl CommandArgs {
     /// nothing that Symbiote passes.
     ///
     /// The maximum argument count is verified at compile time against [`MAX_COMMAND_ARGS`].
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if any assembled argument contains an embedded
+    /// NUL (`\0`) byte, without echoing argument contents.
     pub(crate) fn from_provider_parts<const PREFIX: usize>(
         prefix: [&'static str; PREFIX],
         schema_flag: Option<(crate::provider::BuiltInOption, String)>,
         model: Option<&symbiote_provider_contract::ModelName>,
         prompt: String,
         extra: &crate::provider::ExtraCliArgs,
-    ) -> Self {
+    ) -> Result<Self, CommandArgsError> {
         const {
             assert!(
                 PREFIX + 4 + crate::provider::MAX_EXTRA_CLI_ARGS < MAX_COMMAND_ARGS,
                 "provider command arguments must fit within MAX_COMMAND_ARGS"
             );
         }
-        let mut items = Vec::with_capacity(PREFIX + 4 + extra.len() + 1);
-        items.extend(prefix.into_iter().map(str::to_owned));
+        Self::from_provider_parts_slice(&prefix, schema_flag, model, prompt, extra)
+    }
+
+    fn from_provider_parts_slice(
+        prefix: &[&'static str],
+        schema_flag: Option<(crate::provider::BuiltInOption, String)>,
+        model: Option<&symbiote_provider_contract::ModelName>,
+        prompt: String,
+        extra: &crate::provider::ExtraCliArgs,
+    ) -> Result<Self, CommandArgsError> {
+        let mut items = Vec::with_capacity(prefix.len() + 4 + extra.len() + 1);
+        items.extend(prefix.iter().copied().map(str::to_owned));
         if let Some((flag, schema)) = schema_flag {
             items.push(flag.as_str().to_owned());
             items.push(schema);
@@ -598,7 +1006,8 @@ impl CommandArgs {
         }
         items.push(prompt);
         items.extend(extra.iter().map(|arg| arg.as_str().to_owned()));
-        Self { items }
+        reject_embedded_nul(&items)?;
+        Ok(Self { items })
     }
 
     /// Borrow the underlying argument slice.
@@ -632,8 +1041,8 @@ impl<'de> serde::Deserialize<'de> for CommandArgs {
     where
         D: serde::Deserializer<'de>,
     {
-        ValidCommandArgs::deserialize(deserializer)
-            .map(|validated| Self { items: validated.into_inner() })
+        let validated = ValidCommandArgs::deserialize(deserializer)?;
+        Self::try_new(validated.into_inner()).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1156,3 +1565,11 @@ pub struct CommandSpec {
     /// Optional validated working directory applied before spawning the child process.
     pub working_dir: Option<WorkingDir>,
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/runner_types.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/runner_types.rs"]
+mod proptests;

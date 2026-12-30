@@ -30,8 +30,9 @@ use vstd::prelude::{Seq, int, nat};
 
 use serde_json::json;
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessError,
-    ProcessFailure, ProcessOutput, ProcessRunner, ProgramName, SharedBuildCacheMode, WorkingDir,
+    ChildEnvPolicy, CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin,
+    ProcessError, ProcessFailure, ProcessOutput, ProcessRunner, ProgramName, SharedBuildCacheMode,
+    WorkingDir, static_command_arg,
 };
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
@@ -3725,43 +3726,48 @@ fn pass_command_args(
     dst_scope: WatchDstSweepScope,
 ) -> CommandArgs {
     match pass {
-        WatchPassKind::StaticVerify => {
-            CommandArgs::from_array(["xtask".to_owned(), "verify".to_owned()])
-        }
+        WatchPassKind::StaticVerify => CommandArgs::from_validated_array([
+            static_command_arg!("xtask"),
+            static_command_arg!("verify"),
+        ]),
         WatchPassKind::DstSweep => {
             if dst_scope.uses_seed_tracks_only_flag() {
-                CommandArgs::from_array([
-                    "xtask".to_owned(),
-                    "dst".to_owned(),
-                    "--profile".to_owned(),
-                    "bounded".to_owned(),
-                    "--start-seed".to_owned(),
-                    start_seed.to_string(),
-                    "--seeds".to_owned(),
-                    dst_seeds.as_u32().to_string(),
-                    "--seed-tracks-only".to_owned(),
+                CommandArgs::from_validated_array([
+                    static_command_arg!("xtask"),
+                    static_command_arg!("dst"),
+                    static_command_arg!("--profile"),
+                    static_command_arg!("bounded"),
+                    static_command_arg!("--start-seed"),
+                    CommandArg::from(start_seed),
+                    static_command_arg!("--seeds"),
+                    CommandArg::from(dst_seeds.as_u32()),
+                    static_command_arg!("--seed-tracks-only"),
                 ])
             } else {
-                CommandArgs::from_array([
-                    "xtask".to_owned(),
-                    "dst".to_owned(),
-                    "--profile".to_owned(),
-                    "bounded".to_owned(),
-                    "--start-seed".to_owned(),
-                    start_seed.to_string(),
-                    "--seeds".to_owned(),
-                    dst_seeds.as_u32().to_string(),
+                CommandArgs::from_validated_array([
+                    static_command_arg!("xtask"),
+                    static_command_arg!("dst"),
+                    static_command_arg!("--profile"),
+                    static_command_arg!("bounded"),
+                    static_command_arg!("--start-seed"),
+                    CommandArg::from(start_seed),
+                    static_command_arg!("--seeds"),
+                    CommandArg::from(dst_seeds.as_u32()),
                 ])
             }
         }
-        WatchPassKind::DstCovProbe => {
-            CommandArgs::from_array(["xtask".to_owned(), "dst-cov".to_owned()])
-        }
-        WatchPassKind::DstMutantsProbe => CommandArgs::from_array([
-            "xtask".to_owned(),
-            "dst-mutants".to_owned(),
-            "--base".to_owned(),
-            format!("{}~1", commit_oid.as_str()),
+        WatchPassKind::DstCovProbe => CommandArgs::from_validated_array([
+            static_command_arg!("xtask"),
+            static_command_arg!("dst-cov"),
+        ]),
+        WatchPassKind::DstMutantsProbe => CommandArgs::from_validated_array([
+            static_command_arg!("xtask"),
+            static_command_arg!("dst-mutants"),
+            static_command_arg!("--base"),
+            CommandArg::concat([
+                crate::types::git_oid_command_arg(commit_oid),
+                static_command_arg!("~1"),
+            ]),
         ]),
     }
 }

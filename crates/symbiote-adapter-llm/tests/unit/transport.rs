@@ -4587,3 +4587,24 @@ fn http_worker_is_reaped_though_the_payload_of_its_panic_panics() {
     assert!(reaped.is_ok());
     assert_eq!(was_told_rx.try_recv(), Ok(true));
 }
+
+#[test]
+fn clamp_cli_timeout_to_http_clamps_caps_above_http_maximum() {
+    use std::num::NonZeroU16;
+
+    use crate::config::MAX_TIMEOUT_SECS;
+
+    assert_eq!(super::clamp_cli_timeout_to_http(None), None);
+    let below = NonZeroU16::new(MAX_TIMEOUT_SECS)
+        .and_then(|nz| symbiote_adapter_cli::CliTimeoutSecs::try_new(nz).ok());
+    assert_eq!(
+        super::clamp_cli_timeout_to_http(below).map(crate::config::TimeoutSecs::as_u16),
+        Some(MAX_TIMEOUT_SECS)
+    );
+    let above = NonZeroU16::new(MAX_TIMEOUT_SECS.saturating_add(1))
+        .and_then(|nz| symbiote_adapter_cli::CliTimeoutSecs::try_new(nz).ok());
+    assert_eq!(
+        super::clamp_cli_timeout_to_http(above).map(crate::config::TimeoutSecs::as_u16),
+        Some(MAX_TIMEOUT_SECS)
+    );
+}

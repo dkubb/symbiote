@@ -17,8 +17,8 @@ use crate::env_policy::{
     SharedBuildCacheMode,
 };
 use crate::runner::{
-    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, LivenessPolicy, LivenessTimeoutSecs,
-    ProgramName, WorkingDir,
+    CliTimeoutSecs, CommandArgs, CommandArgsError, CommandSpec, CommandStdin, LivenessPolicy,
+    LivenessTimeoutSecs, ProgramName, WorkingDir,
 };
 
 /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
@@ -601,8 +601,16 @@ pub enum CliGatewayError {
 ///
 /// [`CliProviderConfig::extra_args`] come last, so an extra option that takes a value can't take
 /// one of Symbiote's own arguments.
-#[must_use]
-pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
+///
+/// # Errors
+///
+/// Returns [`CommandArgsError`] if any resulting process argument contains an
+/// embedded NUL (`\0`) byte (for example, an `agy` `--print=` prompt containing
+/// a raw NUL byte), without echoing prompt contents.
+pub fn build_command_spec(
+    config: &CliProviderConfig,
+    prompt: &PromptText,
+) -> Result<CommandSpec, CommandArgsError> {
     build_command_spec_with_output_schema(config, prompt, None)
 }
 
@@ -614,12 +622,16 @@ pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> Co
 /// `codex` (such as [`crate::CliWorkerPort`] and
 /// [`crate::ConcurrentCliWorkerPort`]) manage the RAII temporary schema file
 /// lifecycle around child execution and pass its validated path here.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`CommandArgsError`] if any resulting process argument contains an
+/// embedded NUL (`\0`) byte, without echoing prompt contents.
 pub fn build_command_spec_with_output_schema(
     config: &CliProviderConfig,
     prompt: &PromptText,
     output_schema_path: Option<&CliArg>,
-) -> CommandSpec {
+) -> Result<CommandSpec, CommandArgsError> {
     let (args, stdin) = match config.provider {
         CliProviderKind::Agy => {
             let mode_arg = match config.execution_mode {
@@ -671,12 +683,13 @@ pub fn build_command_spec_with_output_schema(
         }
     };
 
-    CommandSpec {
+    let args = args?;
+    Ok(CommandSpec {
         program: config.program.clone(),
         args,
         stdin,
         working_dir: config.working_dir.clone(),
-    }
+    })
 }
 
 /// Extract the final assistant text payload from provider-specific CLI `stdout`.

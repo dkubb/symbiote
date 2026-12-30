@@ -103,19 +103,20 @@ pub use crate::run_verdict::{RunVerdict, StoppedRun};
 pub use crate::runner::probe_helper_exit_code;
 pub use crate::runner::{
     BoxedSpawnedProcess, ChildOutputSender, ChildOutputStream, ChildStdinStream, CliTimeoutSecs,
-    CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError,
-    ConfirmedTermination, ContainmentTier, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_LIVENESS_TIMEOUT_SECS,
-    ExitCode, FailedProcessExit, FakeProcessRunner, GroupKillOutcome, GroupProbeStatus,
-    LeaderPollStatus, LivenessPolicy, LivenessState, LivenessTimeoutSecs, MAX_CLI_TIMEOUT_SECS,
-    MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_LIVENESS_TIMEOUT_SECS, MAX_POSIX_PID,
-    MAX_POST_EXIT_GROUP_REAP_RETRIES, MAX_PROCESS_OUTPUT_BYTES, ManagedChildPort, NonZeroExitCode,
-    OsManagedChild, OsProcessControl, PosixPid, PosixPidError, PostExitGroupReapRetries,
-    PostExitGroupReapState, PostExitGroupReapStep, ProcStatPgid, ProcStatusZombieProbe,
-    ProcessControlPort, ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
-    ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError, SessionEscapeStatus,
-    SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, StdinDeliveryState,
-    TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
-    ZeroExitCodeError,
+    CommandArg, CommandArgs, CommandArgsError, CommandChar, CommandSpec, CommandStdin,
+    CommandStdinError, ConfirmedTermination, ContainmentTier, DEFAULT_CLI_TIMEOUT_SECS,
+    DEFAULT_LIVENESS_TIMEOUT_SECS, ExitCode, FailedProcessExit, FakeProcessRunner,
+    GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, LivenessPolicy, LivenessState,
+    LivenessTimeoutSecs, MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES,
+    MAX_LIVENESS_TIMEOUT_SECS, MAX_POSIX_PID, MAX_POST_EXIT_GROUP_REAP_RETRIES,
+    MAX_PROCESS_OUTPUT_BYTES, ManagedChildPort, NonZeroExitCode, NulFreeChar, NulFreeHere,
+    NulFreeLeft, NulFreeRight, NulFreeStrPredicate, OsManagedChild, OsProcessControl, PosixPid,
+    PosixPidError, PostExitGroupReapRetries, PostExitGroupReapState, PostExitGroupReapStep,
+    ProcStatPgid, ProcStatusZombieProbe, ProcessControlPort, ProcessError, ProcessExit,
+    ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
+    ProgramNameError, SessionEscapeStatus, SharedProcessRunner, SpawnedProcess, StaticCommandArg,
+    StdProcessRunner, StdSpawnedProcess, StdinDeliveryState, TerminationProofBasis,
+    ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir, ZeroExitCodeError,
 };
 pub use crate::unwinding::without_unwinding;
 pub use crate::worker::{

@@ -1830,6 +1830,23 @@ mod cli_worker_port {
                     result.err().map(|diag| diag.class()),
                     Some(CliFailureClass::PollFailed)
                 );
+
+                let nul_prompt = PromptText::try_new("secret\0prompt".to_owned()).expect("prompt");
+                let nul_rendered = RenderedCliJob::Prompt {
+                    prompt: nul_prompt,
+                    instructions: None,
+                    working_dir: None,
+                    answer_rule: crate::AnswerRule::AnyOutcome,
+                };
+                let nul_diag =
+                    prepare_cli_job(&CliProviderConfig::agy(), nul_rendered, &mut || {
+                        Err(io::Error::other("unused"))
+                    })
+                    .err()
+                    .expect("agy prompt with NUL must fail closed in prepare_cli_job");
+                assert_eq!(nul_diag.class(), CliFailureClass::ValidationRejected);
+                assert!(nul_diag.summary().contains("NUL byte"), "{}", nul_diag.summary());
+                assert!(!nul_diag.summary().contains("secret"), "{}", nul_diag.summary());
             });
             assert_eq!(checked, Some(()));
         }

@@ -14,6 +14,15 @@ mod extra_cli_args {
 
         proptest! {
             #[test]
+            fn rejects_embedded_nul_bytes_in_cli_arg_at_any_position(
+                prefix in "[ -~]{0,16}",
+                suffix in "[ -~]{0,16}",
+            ) {
+                let with_nul = format!("{prefix}\0{suffix}");
+                prop_assert!(CliArg::try_new(with_nul).is_err());
+            }
+
+            #[test]
             fn rejects_reserved_flags_and_overflow_while_accepting_bounded_args(
                 count in 0usize..=8,
                 reserved_idx in 0usize..6,
@@ -97,45 +106,80 @@ mod build_command_spec {
                 agy_cfg.model.clone_from(&model);
                 let expected_schema = provider_response_json_schema().to_string();
                 let agy_spec = build_command_spec(&agy_cfg, &prompt);
-                prop_assert_eq!(agy_spec.program.as_str(), "agy");
-                prop_assert_eq!(agy_spec.stdin.as_str(), "");
-                prop_assert_eq!(
-                    &agy_spec.args.as_slice()[..7],
-                    &[
-                        "--sandbox",
-                        "--output-format",
-                        "json",
-                        "--mode",
-                        expected_agy_mode,
-                        "--json-schema",
-                        expected_schema.as_str(),
-                    ]
-                );
-                let expected_flag = format!("--print={prompt_raw}");
-                prop_assert_eq!(
-                    agy_spec.args.last().map(String::as_str),
-                    Some(expected_flag.as_str())
-                );
+                prop_assert!(agy_spec.is_ok());
+                if let Ok(agy_spec) = agy_spec {
+                    prop_assert_eq!(agy_spec.program.as_str(), "agy");
+                    prop_assert_eq!(agy_spec.stdin.as_str(), "");
+                    prop_assert_eq!(
+                        &agy_spec.args.as_slice()[..7],
+                        &[
+                            "--sandbox",
+                            "--output-format",
+                            "json",
+                            "--mode",
+                            expected_agy_mode,
+                            "--json-schema",
+                            expected_schema.as_str(),
+                        ]
+                    );
+                    let expected_flag = format!("--print={prompt_raw}");
+                    prop_assert_eq!(
+                        agy_spec.args.last().map(String::as_str),
+                        Some(expected_flag.as_str())
+                    );
+                    let encoded = serde_json::to_string(&agy_spec.args).ok();
+                    let decoded = encoded.as_deref().and_then(|s| {
+                        serde_json::from_str::<crate::runner::CommandArgs>(s).ok()
+                    });
+                    prop_assert_eq!(decoded, Some(agy_spec.args));
+                }
 
                 let mut codex_cfg = CliProviderConfig::codex().with_execution_mode(mode);
                 codex_cfg.model = model;
                 let codex_spec = build_command_spec(&codex_cfg, &prompt);
-                prop_assert_eq!(codex_spec.program.as_str(), "codex");
-                prop_assert_eq!(codex_spec.stdin.as_str(), prompt_raw.as_str());
-                prop_assert!(!codex_spec.args.iter().any(|arg| arg == "--json-schema"));
-                prop_assert_eq!(
-                    &codex_spec.args.as_slice()[..7],
-                    &[
-                        "exec",
-                        "--json",
-                        "--ephemeral",
-                        "--sandbox",
-                        expected_codex_sandbox,
-                        "--color",
-                        "never",
-                    ]
-                );
-                prop_assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
+                prop_assert!(codex_spec.is_ok());
+                if let Ok(codex_spec) = codex_spec {
+                    prop_assert_eq!(codex_spec.program.as_str(), "codex");
+                    prop_assert_eq!(codex_spec.stdin.as_str(), prompt_raw.as_str());
+                    prop_assert!(!codex_spec.args.iter().any(|arg| arg == "--json-schema"));
+                    prop_assert_eq!(
+                        &codex_spec.args.as_slice()[..7],
+                        &[
+                            "exec",
+                            "--json",
+                            "--ephemeral",
+                            "--sandbox",
+                            expected_codex_sandbox,
+                            "--color",
+                            "never",
+                        ]
+                    );
+                    prop_assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
+                    let encoded = serde_json::to_string(&codex_spec.args).ok();
+                    let decoded = encoded.as_deref().and_then(|s| {
+                        serde_json::from_str::<crate::runner::CommandArgs>(s).ok()
+                    });
+                    prop_assert_eq!(decoded, Some(codex_spec.args));
+                }
+
+                if let Ok(nul_prompt) = PromptText::try_new(format!("sekrit-{prompt_raw}\0end")) {
+                    let agy_nul = build_command_spec(&agy_cfg, &nul_prompt);
+                    prop_assert!(agy_nul.is_err());
+                    if let Err(err) = agy_nul {
+                        let msg = err.to_string();
+                        prop_assert!(msg.contains("NUL byte"), "{msg}");
+                        prop_assert!(!msg.contains("sekrit"), "{msg}");
+                    }
+                    let codex_nul = build_command_spec(&codex_cfg, &nul_prompt);
+                    prop_assert!(codex_nul.is_ok());
+                    if let Ok(spec) = codex_nul {
+                        let encoded = serde_json::to_string(&spec.args).ok();
+                        let decoded = encoded.as_deref().and_then(|s| {
+                            serde_json::from_str::<crate::runner::CommandArgs>(s).ok()
+                        });
+                        prop_assert_eq!(decoded, Some(spec.args));
+                    }
+                }
             }
         }
     }

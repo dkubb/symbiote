@@ -47,6 +47,21 @@ pub(super) const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
     },
     PublicTraitManifestEntry {
         crate_name: "symbiote-adapter-cli",
+        trait_name: "NulFreeChar",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
+        trait_name: "NulFreeSealed",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
+        trait_name: "NulFreeStrPredicate",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
         trait_name: "Orphan",
         kind: PublicTraitKind::DomainTrait,
     },
@@ -69,6 +84,11 @@ pub(super) const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
         crate_name: "symbiote-adapter-cli",
         trait_name: "SpawnedProcess",
         kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
+        trait_name: "StaticCommandArg",
+        kind: PublicTraitKind::DomainTrait,
     },
     PublicTraitManifestEntry {
         crate_name: "symbiote-adapter-llm",

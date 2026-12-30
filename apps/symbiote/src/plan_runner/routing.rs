@@ -5,14 +5,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{View, int, nat};
+
 use symbiote_adapter_cli::{
     AnswerRule, CapabilityTaskRouter, CliExecutionMode, CliTaskRoute, CliTimeoutSecs, CommandSpec,
-    ProcessError, ProcessSpawner, PromptText, SyntheticOutcome, TaskRoute, TaskRouteKey,
-    WorkingDir,
+    ProcessError, ProcessSpawner, PromptText, ResponseSchemaProfile, SyntheticOutcome, TaskRoute,
+    TaskRouteKey, WorkingDir, render_routed_job_prompt_for_profile,
 };
-use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
+use symbiote_atlas::PatternId;
+use symbiote_context::{Context, EffectiveInput};
+use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{BoundTask, CompiledPlan, TaskBinding, TaskBindingBody, TaskId};
+use symbiote_runtime::DispatchedJob;
 use symbiote_scheduler::Capacity;
 
 use crate::cli::{ExecutionMode, PlanPath};
@@ -377,7 +383,14 @@ pub(super) fn render_task_instructions(task: &BoundTask) -> Result<PromptText, A
     let _ = writeln!(text, "Execute Symbiote plan task `{task_id}`.");
     let _ = writeln!(text, "Title: {title}");
     if let Some(description) = task.description() {
-        let _ = writeln!(text, "Description: {}", description.as_str());
+        match PromptText::quote_control_text(description.as_str()) {
+            Some(quoted) => {
+                let _ = writeln!(text, "Description (quoted): {quoted}");
+            }
+            None => {
+                let _ = writeln!(text, "Description: {}", description.as_str());
+            }
+        }
     }
     if task.depends_on().is_empty() {
         let _ = writeln!(text, "Depends on: none");
@@ -440,10 +453,131 @@ pub(super) fn build_plan_router_with_base(
     Ok((router, steps, base_dir))
 }
 
+verin::verus! {
+    /// Recursive ASCII decimal digit width for any positive integer `n >= 1`.
+    spec fn spec_decimal_width(n: int) -> nat
+        decreases n,
+    {
+        if n < 10 {
+            1
+        } else {
+            1 + spec_decimal_width(n / 10)
+        }
+    }
+
+    /// Formal proof that decimal digit width is monotonically non-decreasing on positive integers.
+    proof fn lemma_decimal_width_monotonic(a: int, b: int)
+        requires
+            1 <= a,
+            a <= b,
+        ensures
+            spec_decimal_width(a) <= spec_decimal_width(b),
+        decreases b,
+    {
+        if b >= 10 && a >= 10 {
+            lemma_decimal_width_monotonic(a / 10, b / 10);
+        }
+    }
+
+    /// Formal proof that every valid [`JobId`] satisfies `1 <= job_id@ <= MAX_JOB_ID`
+    /// via [`JobId`]'s `#[verifier::type_invariant]` and therefore has decimal digit
+    /// width at most [`JobId::MAX`]'s decimal width.
+    proof fn lemma_preflight_job_id_bounds_all_job_ids(tracked job_id: &JobId)
+        ensures
+            1 <= job_id@ && job_id@ <= symbiote_kernel::MAX_JOB_ID as int,
+            spec_decimal_width(job_id@)
+                <= spec_decimal_width(symbiote_kernel::MAX_JOB_ID as int),
+    {
+        job_id.lemma_domain_bounds();
+        lemma_decimal_width_monotonic(job_id@, symbiote_kernel::MAX_JOB_ID as int);
+    }
+
+    /// Return the worst-case [`JobId`] ([`JobId::MAX`]) used during preflight prompt
+    /// rendering, proving its decimal width upper-bounds every valid [`JobId`] value.
+    fn preflight_worst_case_job_id() -> (out: JobId)
+        ensures
+            out@ == symbiote_kernel::MAX_JOB_ID as int,
+            forall|raw: u64| 1 <= raw && raw <= symbiote_kernel::MAX_JOB_ID ==>
+                #[trigger] spec_decimal_width(raw as int) <= spec_decimal_width(out@),
+    {
+        let out = JobId::const_new::<{ symbiote_kernel::MAX_JOB_ID }>();
+        proof {
+            assert forall|raw: u64| 1 <= raw && raw <= symbiote_kernel::MAX_JOB_ID implies
+                #[trigger] spec_decimal_width(raw as int) <= spec_decimal_width(out@)
+            by {
+                lemma_decimal_width_monotonic(raw as int, out@);
+            }
+        }
+        out
+    }
+}
+
+const _: () = assert!(
+    symbiote_kernel::MAX_JOB_ID == JobId::MAX.as_u64(),
+    "preflight worst-case JobId ceiling must match JobId::MAX"
+);
+
+pub(super) struct PromptPreflight<'a> {
+    pub(super) initial_context: &'a Context<String>,
+    pub(super) catalog_ids: &'a [PatternId],
+    pub(super) profile: ResponseSchemaProfile,
+}
+
+fn preflight_routed_task_prompt(
+    transition: TransitionId,
+    capability: CapabilityId,
+    instructions: &PromptText,
+    preflight: &PromptPreflight<'_>,
+) -> Result<(), AppError> {
+    let preflight_job = DispatchedJob {
+        job_id: preflight_worst_case_job_id(),
+        scope: ROOT_SCOPE_ID,
+        transition,
+        input: EffectiveInput::new(capability, preflight.initial_context.clone()),
+        deadline_epoch_ms: None,
+    };
+    let mut rendered = render_routed_job_prompt_for_profile(
+        &preflight_job,
+        preflight.catalog_ids,
+        Some(instructions),
+        preflight.profile,
+    );
+    AnswerRule::DoneOrNotDone.append_to(&mut rendered);
+    checked_prompt_text(rendered).map(|_| ())
+}
+
+fn route_task_binding(
+    binding: &TaskBinding,
+    task: &BoundTask,
+    routing: &PlanRouting,
+    preflight: &PromptPreflight<'_>,
+) -> (Result<Option<TaskRoute>, AppError>, CompiledStepSummary) {
+    let working_dir =
+        routing.workdirs_by_task.get(task.task_id()).unwrap_or(&routing.fallback_dir).clone();
+    let route_res = render_task_instructions(task).and_then(|instructions| {
+        preflight_routed_task_prompt(
+            binding.transition_id(),
+            binding.capability_id(),
+            &instructions,
+            preflight,
+        )
+        .map(|()| task_route(instructions, working_dir.clone()))
+    });
+    (
+        route_res.map(Some),
+        CompiledStepSummary::Task {
+            transition_id: binding.transition_id(),
+            task: task.clone(),
+            working_dir,
+        },
+    )
+}
+
 fn route_plan_binding(
     binding: &TaskBinding,
     routing: &PlanRouting,
     trial: Option<&super::gates::GateCommandSpec>,
+    preflight: &PromptPreflight<'_>,
     router: &mut CapabilityTaskRouter,
     gate_routes: &mut GateRouteTable,
 ) -> Result<CompiledStepSummary, AppError> {
@@ -461,19 +595,7 @@ fn route_plan_binding(
                 leaves: leaves.clone(),
             },
         ),
-        TaskBindingBody::Task(task) => {
-            let working_dir = workdirs_by_task.get(task.task_id()).unwrap_or(fallback_dir).clone();
-            let route_res = render_task_instructions(task)
-                .map(|instructions| task_route(instructions, working_dir.clone()));
-            (
-                route_res.map(Some),
-                CompiledStepSummary::Task {
-                    transition_id: binding.transition_id(),
-                    task: task.clone(),
-                    working_dir,
-                },
-            )
-        }
+        TaskBindingBody::Task(task) => route_task_binding(binding, task, routing, preflight),
         TaskBindingBody::GateTrial(id) => {
             let command = trial.ok_or_else(|| AppError::InvalidConfig {
                 field: "gate_loop",
@@ -558,8 +680,14 @@ pub(super) fn build_plan_router_with_gates(
     ),
     AppError,
 > {
+    let empty_context = Context::empty();
+    let preflight = PromptPreflight {
+        initial_context: &empty_context,
+        catalog_ids: &[],
+        profile: ResponseSchemaProfile::Standard,
+    };
     let routing = PlanRouting::resolve(plan_path, compiled, mode, gate_config)?;
-    let (router, gate_routes, steps) = routing.bind(compiled)?;
+    let (router, gate_routes, steps) = routing.bind(compiled, &preflight)?;
     Ok((router, gate_routes, steps, routing.fallback_dir, routing.policy))
 }
 
@@ -603,6 +731,7 @@ impl PlanRouting {
     pub(super) fn bind(
         &self,
         compiled: &CompiledPlan,
+        preflight: &PromptPreflight<'_>,
     ) -> Result<(CapabilityTaskRouter, GateRouteTable, CompiledStepList), AppError> {
         let mut router = CapabilityTaskRouter::new();
         let mut gate_routes = GateRouteTable::new();
@@ -619,7 +748,14 @@ impl PlanRouting {
             } else {
                 None
             };
-            steps.push(route_plan_binding(binding, self, trial, &mut router, &mut gate_routes)?);
+            steps.push(route_plan_binding(
+                binding,
+                self,
+                trial,
+                preflight,
+                &mut router,
+                &mut gate_routes,
+            )?);
         }
         Ok((router, gate_routes, CompiledStepList::from_proven_bounded(steps)))
     }
@@ -783,3 +919,11 @@ pub fn validate_concurrent_write_workdirs(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plan_runner_routing.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/plan_runner_routing.rs"]
+mod proptests;

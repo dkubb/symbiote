@@ -16,8 +16,8 @@ use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use symbiote_adapter_cli::{
-    CommandArgs, CommandSpec, CommandStdin, MAX_PROCESS_OUTPUT_BYTES, ProcessError, ProcessRunner,
-    ProgramName,
+    CommandArg, CommandArgs, CommandSpec, CommandStdin, MAX_PROCESS_OUTPUT_BYTES, ProcessError,
+    ProcessRunner, ProgramName, static_command_arg,
 };
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
@@ -1558,19 +1558,27 @@ impl PinnedRange {
         format!("{}..{}", self.base.as_str(), self.head.as_str())
     }
 
+    fn diff_command_arg(&self) -> CommandArg {
+        CommandArg::concat([
+            crate::types::git_oid_command_arg(&self.base),
+            static_command_arg!(".."),
+            crate::types::git_oid_command_arg(&self.head),
+        ])
+    }
+
     /// Build canonical `git diff --name-status -z` arguments strictly from the
     /// pinned commit OIDs.
     #[must_use]
     pub fn name_status_diff_args(&self) -> CommandArgs {
-        CommandArgs::from_array([
-            "diff".to_owned(),
-            "--name-status".to_owned(),
-            "-z".to_owned(),
-            "--no-ext-diff".to_owned(),
-            "--no-textconv".to_owned(),
-            "--no-relative".to_owned(),
-            self.diff_arg(),
-            "--".to_owned(),
+        CommandArgs::from_validated_array([
+            static_command_arg!("diff"),
+            static_command_arg!("--name-status"),
+            static_command_arg!("-z"),
+            static_command_arg!("--no-ext-diff"),
+            static_command_arg!("--no-textconv"),
+            static_command_arg!("--no-relative"),
+            self.diff_command_arg(),
+            static_command_arg!("--"),
         ])
     }
 
@@ -1578,19 +1586,19 @@ impl PinnedRange {
     /// commit OIDs.
     #[must_use]
     pub fn unified_patch_diff_args(&self) -> CommandArgs {
-        CommandArgs::from_array([
-            "diff".to_owned(),
-            "--unified=0".to_owned(),
-            "--no-color".to_owned(),
-            "--no-ext-diff".to_owned(),
-            "--no-textconv".to_owned(),
-            "--no-relative".to_owned(),
-            "--inter-hunk-context=0".to_owned(),
-            "--submodule=short".to_owned(),
-            "--src-prefix=a/".to_owned(),
-            "--dst-prefix=b/".to_owned(),
-            self.diff_arg(),
-            "--".to_owned(),
+        CommandArgs::from_validated_array([
+            static_command_arg!("diff"),
+            static_command_arg!("--unified=0"),
+            static_command_arg!("--no-color"),
+            static_command_arg!("--no-ext-diff"),
+            static_command_arg!("--no-textconv"),
+            static_command_arg!("--no-relative"),
+            static_command_arg!("--inter-hunk-context=0"),
+            static_command_arg!("--submodule=short"),
+            static_command_arg!("--src-prefix=a/"),
+            static_command_arg!("--dst-prefix=b/"),
+            self.diff_command_arg(),
+            static_command_arg!("--"),
         ])
     }
 }
@@ -3454,13 +3462,14 @@ fn resolve_commit_oid(
     ref_spec: &GitRefSpec,
     runner: &mut dyn ProcessRunner,
 ) -> Result<GitOid, RunnerError> {
-    let commit_spec = format!("{}^{{commit}}", ref_spec.as_str());
+    let commit_spec =
+        CommandArg::concat([CommandArg::from_domain(ref_spec), static_command_arg!("^{commit}")]);
     let out = run_readonly_git(
         runner,
-        CommandArgs::from_array([
-            "rev-parse".to_owned(),
-            "--verify".to_owned(),
-            "--quiet".to_owned(),
+        CommandArgs::from_validated_array([
+            static_command_arg!("rev-parse"),
+            static_command_arg!("--verify"),
+            static_command_arg!("--quiet"),
             commit_spec,
         ]),
     )?;

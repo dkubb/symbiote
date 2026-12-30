@@ -354,6 +354,11 @@ pub struct JobId(NonZeroU64);
 
 const _: () = assert!(core::mem::size_of::<Option<JobId>>() == core::mem::size_of::<JobId>());
 
+impl JobId {
+    /// Maximum representable [`JobId`] (`9223372036854775807`, `i64::MAX`).
+    pub const MAX: Self = Self::const_new::<MAX_JOB_ID>();
+}
+
 /// Bounded identifier for an isolated `ScopeInstance` in `1..=9223372036854775807`.
 ///
 /// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
@@ -1332,14 +1337,26 @@ verin::verus! {
         }
     }
 
+    /// Maximum raw [`JobId`] value (`9_223_372_036_854_775_807`, `i64::MAX`).
+    pub const MAX_JOB_ID: u64 = 9_223_372_036_854_775_807;
+
     impl JobId {
+        /// Prove from [`JobId`]'s `#[verifier::type_invariant]` that every valid
+        /// [`JobId`] lies in `1..=MAX_JOB_ID`.
+        pub proof fn lemma_domain_bounds(tracked &self)
+            ensures
+                1 <= self@ && self@ <= MAX_JOB_ID as int,
+        {
+            vstd::prelude::use_type_invariant(self);
+        }
+
         /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
         #[inline]
         #[must_use]
         pub const fn as_u64(self) -> (out: u64)
             ensures
                 out == self@,
-                1 <= out && out <= 9_223_372_036_854_775_807,
+                1 <= out && out <= MAX_JOB_ID,
         {
             self.as_inner().get()
         }
@@ -1349,7 +1366,7 @@ verin::verus! {
         #[must_use]
         pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
             ensures
-                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                (1 <= raw && raw <= MAX_JOB_ID) <==> out is Some,
                 out matches Some(id) ==> id@ == raw,
         {
             let nz = NonZeroU64::new(raw)?;

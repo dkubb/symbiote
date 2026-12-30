@@ -442,7 +442,7 @@ fn acli_05_pre_execution_cancel_avoids_spawning_subprocess() {
 fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
     let checked = PromptText::from_str("--help should not run").ok().map(|prompt| {
         let expected_schema = provider_response_json_schema().to_string();
-        let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt);
+        let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt).expect("agy spec");
         assert_eq!(agy_spec.program.as_str(), "agy");
         assert_eq!(
             &agy_spec.args.as_slice()[..7],
@@ -462,7 +462,8 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
         let agy_write = build_command_spec(
             &CliProviderConfig::agy().with_execution_mode(CliExecutionMode::WorkspaceWrite),
             &prompt,
-        );
+        )
+        .expect("agy write spec");
         assert_eq!(
             &agy_write.args.as_slice()[..7],
             &[
@@ -477,7 +478,8 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
         );
         assert_eq!(agy_write.stdin.as_str(), "");
 
-        let codex_spec = build_command_spec(&CliProviderConfig::codex(), &prompt);
+        let codex_spec =
+            build_command_spec(&CliProviderConfig::codex(), &prompt).expect("codex spec");
         assert_eq!(codex_spec.program.as_str(), "codex");
         assert_eq!(
             &codex_spec.args.as_slice()[..7],
@@ -489,7 +491,8 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
         let codex_write = build_command_spec(
             &CliProviderConfig::codex().with_execution_mode(CliExecutionMode::WorkspaceWrite),
             &prompt,
-        );
+        )
+        .expect("codex write spec");
         assert_eq!(
             &codex_write.args.as_slice()[..7],
             &["exec", "--json", "--ephemeral", "--sandbox", "workspace-write", "--color", "never"]
@@ -3947,6 +3950,30 @@ fn acli_24_liveness_timeout_and_shared_build_cache() {
 fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
     use symbiote_adapter_cli::{CliArg, ExtraCliArgs, build_command_spec};
 
+    let cli_arg_err = CliArg::try_new("secret\0arg".to_owned())
+        .expect_err("NUL byte in CliArg::try_new must fail closed");
+    assert!(!cli_arg_err.to_string().contains("secret"), "{cli_arg_err}");
+    let extra_json_ok = serde_json::from_str::<ExtraCliArgs>(r#"["--flag=secretarg"]"#)
+        .expect("NUL-free flag in JSON ExtraCliArgs must succeed");
+    assert_eq!(extra_json_ok.len(), 1);
+    assert_eq!(extra_json_ok[0].as_str(), "--flag=secretarg");
+    let extra_json_err = serde_json::from_str::<ExtraCliArgs>(r#"["--flag=secret\u0000arg"]"#)
+        .expect_err("NUL byte in JSON ExtraCliArgs must fail closed");
+    assert!(!extra_json_err.to_string().contains("secret"), "{extra_json_err}");
+    let try_err = CommandArgs::try_new(vec!["--ok".to_owned(), "secret\0arg".to_owned()])
+        .expect_err("NUL byte in CommandArgs::try_new must fail closed");
+    assert!(!try_err.to_string().contains("secret"), "{try_err}");
+    let arr_err = CommandArgs::from_array(["--ok".to_owned(), "secret\0arg".to_owned()])
+        .expect_err("NUL byte in CommandArgs::from_array must fail closed");
+    assert!(!arr_err.to_string().contains("secret"), "{arr_err}");
+    let json_err = serde_json::from_str::<CommandArgs>(r#"["secret\u0000arg"]"#)
+        .expect_err("NUL byte in JSON CommandArgs must fail closed");
+    assert!(!json_err.to_string().contains("secret"), "{json_err}");
+    let nul_prompt = symbiote_provider_contract::PromptText::try_new("secret\0prompt".to_owned())
+        .expect("nul prompt");
+    let spec_nul_err = build_command_spec(&CliProviderConfig::agy(), &nul_prompt)
+        .expect_err("NUL byte in agy prompt must fail closed");
+    assert!(!spec_nul_err.to_string().contains("secret"), "{spec_nul_err}");
     let prompt: symbiote_provider_contract::PromptText = "hi".parse().expect("prompt");
     let mut passed_on: Vec<Vec<String>> = Vec::new();
     for (mut config, extra) in [
@@ -3964,7 +3991,7 @@ fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
         let args = extra.iter().map(|arg| arg.parse::<CliArg>().expect("arg")).collect();
         if let Ok(list) = ExtraCliArgs::try_new(args) {
             config.extra_args = list;
-            let spec = build_command_spec(&config, &prompt);
+            let spec = build_command_spec(&config, &prompt).expect("valid prompt spec");
             passed_on.push(spec.args.iter().filter(|arg| !arg.starts_with('{')).cloned().collect());
         }
     }
@@ -4420,5 +4447,108 @@ fn corrected_job_counts_output_from_both_asks() {
         progress.and_then(|p| usize::try_from(p.bytes_observed).ok()),
         Some(first.len() + second.len()),
         "job telemetry must count both answers"
+    );
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-27`).
+#[test]
+fn acli_27_worker_quotes_control_steering_guidance_uniformly() {
+    use symbiote_runtime::WorkerPort as _;
+
+    let job = DispatchedJob {
+        job_id: JobId::const_new::<1>(),
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        deadline_epoch_ms: None,
+    };
+    let plain = symbiote_runtime::SteeringGuidance::try_new(r"Keep a\0b literal".to_owned())
+        .expect("plain steering");
+    let ctrl =
+        symbiote_runtime::SteeringGuidance::try_new("Handle a\0b and \\0 and \x1b".to_owned())
+            .expect("control steering");
+    let raw_nul = symbiote_runtime::SteeringGuidance::try_new("\0".to_owned()).expect("raw nul");
+    let plain_quoted_like =
+        symbiote_runtime::SteeringGuidance::try_new(r#"(quoted) "\0""#.to_owned())
+            .expect("plain quoted prefix");
+    let multiline_forged =
+        symbiote_runtime::SteeringGuidance::try_new("a\n* (quoted) \"\\0\"".to_owned())
+            .expect("multiline forged");
+    let guidance = [plain, ctrl, raw_nul.clone(), plain_quoted_like, multiline_forged.clone()];
+
+    let mut agy_runner = FakeProcessRunner::new();
+    agy_runner.push_stdout(
+        r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+    );
+    let mut agy_worker = CliWorkerPort::new(CliProviderConfig::agy(), agy_runner, Vec::new());
+    assert_eq!(agy_worker.dispatch_with_guidance(job.clone(), &guidance), Ok(()));
+    assert!(agy_worker.poll_report().is_some());
+    assert!(agy_worker.poll_report().is_some());
+    let agy_spec = &agy_worker.runner().recorded()[0];
+    for arg in agy_spec.args.as_slice() {
+        assert!(!arg.contains('\0'), "agy argv must not contain raw NUL: {arg:?}");
+    }
+    let agy_prompt = agy_spec
+        .args
+        .as_slice()
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--print="))
+        .expect("agy --print= prompt");
+
+    let mut codex_runner = FakeProcessRunner::new();
+    codex_runner.push_stdout(
+        r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[]}"}}"#,
+    );
+    let mut codex_worker = CliWorkerPort::new(CliProviderConfig::codex(), codex_runner, Vec::new());
+    assert_eq!(codex_worker.dispatch_with_guidance(job.clone(), &guidance), Ok(()));
+    assert!(codex_worker.poll_report().is_some());
+    assert!(codex_worker.poll_report().is_some());
+    let codex_prompt = codex_worker.runner().recorded()[0].stdin.as_str();
+
+    let expected_tail = "\n\n## Operator Steering Guidance\n- Keep a\\0b literal\n* (quoted) \"Handle a\\0b and \\\\0 and \\u{001b}\"\n* (quoted) \"\\0\"\n- (quoted) \"\\0\"\n* (quoted) \"a\\n* (quoted) \\\"\\\\0\\\"\"\n";
+    assert!(agy_prompt.ends_with(expected_tail), "{agy_prompt}");
+    assert!(codex_prompt.ends_with(expected_tail), "{codex_prompt}");
+    assert!(!agy_prompt.contains('\0'));
+    assert!(!codex_prompt.contains('\0'));
+
+    // Explicitly verify ["a", "\0"] and ["a\n* (quoted) \"\\0\""] stay distinct on both providers.
+    let entry_a = symbiote_runtime::SteeringGuidance::try_new("a".to_owned()).expect("a");
+    let pair = [entry_a, raw_nul];
+    let single = [multiline_forged];
+    let mut agy_cmp = FakeProcessRunner::new();
+    for _ in 0..2 {
+        agy_cmp.push_stdout(
+            r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+        );
+    }
+    let mut agy_cmp_worker = CliWorkerPort::new(CliProviderConfig::agy(), agy_cmp, Vec::new());
+    assert_eq!(agy_cmp_worker.dispatch_with_guidance(job.clone(), &pair), Ok(()));
+    assert!(agy_cmp_worker.poll_report().is_some());
+    assert!(agy_cmp_worker.poll_report().is_some());
+    assert_eq!(agy_cmp_worker.dispatch_with_guidance(job.clone(), &single), Ok(()));
+    assert!(agy_cmp_worker.poll_report().is_some());
+    assert!(agy_cmp_worker.poll_report().is_some());
+    assert_ne!(
+        agy_cmp_worker.runner().recorded()[0].args,
+        agy_cmp_worker.runner().recorded()[1].args
+    );
+
+    let mut codex_cmp = FakeProcessRunner::new();
+    for _ in 0..2 {
+        codex_cmp.push_stdout(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[]}"}}"#,
+        );
+    }
+    let mut codex_cmp_worker =
+        CliWorkerPort::new(CliProviderConfig::codex(), codex_cmp, Vec::new());
+    assert_eq!(codex_cmp_worker.dispatch_with_guidance(job.clone(), &pair), Ok(()));
+    assert!(codex_cmp_worker.poll_report().is_some());
+    assert!(codex_cmp_worker.poll_report().is_some());
+    assert_eq!(codex_cmp_worker.dispatch_with_guidance(job, &single), Ok(()));
+    assert!(codex_cmp_worker.poll_report().is_some());
+    assert!(codex_cmp_worker.poll_report().is_some());
+    assert_ne!(
+        codex_cmp_worker.runner().recorded()[0].stdin,
+        codex_cmp_worker.runner().recorded()[1].stdin
     );
 }

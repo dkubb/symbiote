@@ -137,6 +137,28 @@ pub(super) fn enqueue_completed_cli_job(
     }
 }
 
+fn quote_steering_entry(raw: &str) -> Option<String> {
+    if let Some(quoted) = PromptText::quote_control_text(raw) {
+        return Some(quoted);
+    }
+    if !raw.contains('\n') {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\t' => out.push_str(r"\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
 pub(super) fn append_steering_guidance(
     mut rendered: String,
     steering: &[SteeringGuidance],
@@ -146,8 +168,13 @@ pub(super) fn append_steering_guidance(
     }
     rendered.push_str("\n\n## Operator Steering Guidance\n");
     for entry in steering {
-        rendered.push_str("- ");
-        rendered.push_str(entry.as_str());
+        if let Some(quoted) = quote_steering_entry(entry.as_str()) {
+            rendered.push_str("* (quoted) ");
+            rendered.push_str(&quoted);
+        } else {
+            rendered.push_str("- ");
+            rendered.push_str(entry.as_str());
+        }
         rendered.push('\n');
     }
     rendered
@@ -218,7 +245,13 @@ pub(super) fn prepare_cli_job(
         config,
         &prompt,
         schema_file.as_ref().map(CodexSchemaTempFile::arg),
-    );
+    )
+    .map_err(|err| {
+        CliFailureDiagnostic::from_kind(
+            CliFailureKind::ValidationRejected,
+            make_summary_detail(&err.to_string()),
+        )
+    })?;
     if let Some(dir) = working_dir {
         spec.working_dir = Some(dir);
     }
@@ -354,3 +387,11 @@ pub(super) fn effective_cli_timeout(
         _ => config_timeout,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/worker_prepare.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/worker_prepare.rs"]
+mod proptests;

@@ -62,6 +62,7 @@ Feature: Local CLI provider adapter for agy and codex
       And codex uses exec --json --ephemeral with --sandbox read-only in read-only mode, --sandbox workspace-write in workspace-write mode, and stdin delivery
       And every option that Symbiote passes, and the listed other extra CLI arguments that set the sandbox, execution or approval mode, working directory, model, instructions, prompt, or output of either provider are refused with an error that says what Symbiote controls and names a setting to use instead if there is one
       And extra CLI arguments come after every argument that Symbiote passes, so that an option among them cannot take the instruction text as its value
+      And command arguments and extra CLI arguments reject embedded NUL bytes at construction and JSON decoding without echoing argument contents
 
   Rule: Shared structured response schema and instruction rendering remain closed and deterministic
 
@@ -247,3 +248,13 @@ Feature: Local CLI provider adapter for agy and codex
       And once process-group termination is confirmed, both synchronous executions and concurrent worker polls return the finished answer intact
       And if live process-group members remain past the bounded retry limit, execution fails closed with unconfirmed termination without releasing output
       And if the wall-clock deadline expires while confirming process-group termination, execution still fails as timed out
+
+  Rule: CLI workers quote control characters and multiline entries in operator steering guidance across providers
+
+    @ACLI-27
+    Scenario: Steering guidance with embedded NUL bytes or line breaks renders quoted and uniformly across agy and codex
+      Given CLI worker ports configured for agy and codex
+      When a job dispatches with single-line plain steering guidance, multiline steering guidance, and steering guidance containing an embedded NUL byte and an escape byte
+      Then single-line plain steering guidance renders verbatim without quoting for both providers
+      And multiline or control-bearing steering guidance renders losslessly quoted on one line without raw NUL bytes for both providers
+      And steering guidance lists containing a raw NUL byte stay distinct from literal backslash-zero, plain quoted-prefix, and multiline lookalike entries

@@ -32,7 +32,7 @@ workflow nets on demand to accomplish a goal.
     the core `Coordinator` in `symbiote-runtime`) keep state transitions pure
     and clock-free. All external effects enter through injectable `Port` traits
     tracked in `PUBLIC_TRAIT_MANIFEST` (20 `Port` traits across `scheduler`,
-    `runtime`, `adapter-cli`, and `adapter-llm`, plus 5 `DomainTrait`
+    `runtime`, `adapter-cli`, and `adapter-llm`, plus 9 `DomainTrait`
     abstractions across `petri`, `event-log`, `context`, `atlas`, and
     `adapter-cli`), making single-threaded Deterministic Simulation Testing
     (DST) first-class.
@@ -334,11 +334,15 @@ against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
 | --- | --- | --- | --- |
 | `symbiote-adapter-cli` | `CgroupV2Fs` | `Port` | Injectable cgroup v2 filesystem operations for delegated leaf containment. |
 | `symbiote-adapter-cli` | `ManagedChildPort` | `Port` | Injectable per-child handle for leader polling, reaping, and process-group probes. |
+| `symbiote-adapter-cli` | `NulFreeChar` | `DomainTrait` | Sealed compile-time marker proving a `verin` character predicate excludes embedded NUL bytes. |
+| `symbiote-adapter-cli` | `NulFreeSealed` | `DomainTrait` | Private sealing supertrait preventing external crates from forging NUL-free predicate proofs. |
+| `symbiote-adapter-cli` | `NulFreeStrPredicate` | `DomainTrait` | Sealed compile-time marker proving a `verin` string predicate excludes embedded NUL bytes for `CommandArg::from_domain`. |
 | `symbiote-adapter-cli` | `Orphan` | `DomainTrait` | How to end a run that nobody holds any more and whose stop is not confirmed. |
 | `symbiote-adapter-cli` | `ProcessControlPort` | `Port` | Injectable OS process spawning, stream setup, signaling, and group inspection seam. |
 | `symbiote-adapter-cli` | `ProcessRunner` | `Port` | Synchronous bounded subprocess execution seam for CLI provider commands. |
 | `symbiote-adapter-cli` | `ProcessSpawner` | `Port` | Non-blocking subprocess spawner seam for concurrent CLI worker execution. |
 | `symbiote-adapter-cli` | `SpawnedProcess` | `Port` | Handle to one spawned non-blocking subprocess supporting polling and cancellation. |
+| `symbiote-adapter-cli` | `StaticCommandArg` | `DomainTrait` | Compile-time `&'static str` witness verified free of embedded NUL bytes for `CommandArg::from_static`. |
 | `symbiote-adapter-llm` | `HttpTransport` | `Port` | Synchronous bounded HTTP POST JSON transport seam for `OpenResponses` requests. |
 | `symbiote-adapter-llm` | `HttpTransportSpawner` | `Port` | Non-blocking HTTP request spawner seam for concurrent `OpenResponses` execution. |
 | `symbiote-adapter-llm` | `SpawnedHttpRequest` | `Port` | Handle to one in-flight HTTP request supporting polling and cancellation. |

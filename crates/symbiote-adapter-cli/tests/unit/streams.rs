@@ -136,7 +136,8 @@ mod stream_slots {
                 let spec = build_command_spec(
                     &config,
                     &PromptText::try_new("hello".to_owned()).expect("short prompt"),
-                );
+                )
+                .expect("valid command spec");
                 assert_eq!(
                     runner.run(&spec),
                     Ok(ProcessOutput::new(ProcessExit::SUCCESS, answer, ""))

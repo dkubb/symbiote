@@ -894,7 +894,7 @@ proptest! {
             run_readonly_git_with_program(
                 &mut FakeProcessRunner::new(),
                 "",
-                CommandArgs::from_array(["x".to_owned()])
+                CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!("x")])
             )
             .is_err()
         );
@@ -2119,10 +2119,16 @@ mod pinned_range {
             fn embeds_pinned_oid_range_in_canonical_name_status_args(
                 base_hex in "[0-9a-f]{40}",
                 head_hex in "[0-9a-f]{40}",
+                sha256_mode in any::<bool>(),
             ) {
-                if let (Ok(base), Ok(head)) = (GitOid::try_new(&base_hex), GitOid::try_new(&head_hex)) {
+                let (base_raw, head_raw) = if sha256_mode {
+                    (format!("{base_hex}{}", &base_hex[..24]), format!("{head_hex}{}", &head_hex[..24]))
+                } else {
+                    (base_hex, head_hex)
+                };
+                if let (Ok(base), Ok(head)) = (GitOid::try_new(&base_raw), GitOid::try_new(&head_raw)) {
                     let pinned = PinnedRange::new(base, head);
-                    let expected = format!("{base_hex}..{head_hex}");
+                    let expected = format!("{base_raw}..{head_raw}");
                     let args = pinned.name_status_diff_args();
                     prop_assert_eq!(
                         args.as_slice(),
@@ -2726,7 +2732,9 @@ mod run_readonly_git_with_program {
             let limit_err = run_readonly_git_with_program(
                 &mut limit_runner,
                 "git",
-                CommandArgs::from_array(["diff".to_owned()]),
+                CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                    "diff"
+                )]),
             );
             let is_guided = matches!(
                 limit_err,
@@ -2741,7 +2749,9 @@ mod run_readonly_git_with_program {
             let io_err = run_readonly_git_with_program(
                 &mut io_runner,
                 "git",
-                CommandArgs::from_array(["diff".to_owned()]),
+                CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                    "diff"
+                )]),
             );
             let is_plain = matches!(
                 io_err,
@@ -2756,7 +2766,9 @@ mod run_readonly_git_with_program {
                 run_readonly_git_with_program(
                     &mut ok_runner,
                     "git",
-                    CommandArgs::from_array(["status".to_owned()]),
+                    CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                        "status"
+                    )]),
                 ),
                 Ok(payload.clone())
             );
@@ -2771,7 +2783,9 @@ mod run_readonly_git_with_program {
                 run_readonly_git_with_program(
                     &mut fail_runner,
                     "git",
-                    CommandArgs::from_array(["rev-parse".to_owned()]),
+                    CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                        "rev-parse"
+                    )]),
                 ),
                 Err(RunnerError::InvalidConfig { field: "rev", ref detail })
                     if detail.contains(&payload)
@@ -2782,7 +2796,9 @@ mod run_readonly_git_with_program {
                 run_readonly_git_with_program(
                     &mut FakeProcessRunner::new(),
                     "",
-                    CommandArgs::from_array(["status".to_owned()]),
+                    CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                        "status"
+                    )]),
                 ),
                 Err(RunnerError::InvalidConfig { field: "rev", .. })
             );
