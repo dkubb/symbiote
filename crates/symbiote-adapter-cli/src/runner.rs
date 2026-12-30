@@ -69,9 +69,9 @@ pub use self::types::{
 pub use self::wrappers::{FakeProcessRunner, SharedProcessRunner};
 
 #[cfg(unix)]
-pub use self::helper::probe_helper_exit_code;
-#[cfg(unix)]
 pub(crate) use self::helper::{Answer, Reads, ask};
+#[cfg(unix)]
+pub use self::helper::{ProbeHelperError, probe_helper_exit_code, probe_helper_stdout};
 use self::lifecycle::{
     ActiveChild, ManagedLifecycle, ManagedProcess, cleanup_managed_on_init_error,
     drive_managed_to_completion, drive_managed_to_completion_uncancellable,

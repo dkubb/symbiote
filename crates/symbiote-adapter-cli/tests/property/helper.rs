@@ -3,19 +3,25 @@
     reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
 )]
 
+use core::str::FromStr;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 
 use proptest::prelude::*;
-use symbiote_runtime::SystemClock;
+use symbiote_runtime::{ManualClock, SystemClock};
+use verin::ClosedSet as _;
 
 use super::{
-    Helpers, MOST_OUTPUT_BYTES, Reads, Waited, probe_helper_exit_code, read_all, wait_for_with,
-    waited,
+    Helpers, MOST_OUTPUT_BYTES, ProbeHelperError, Reads, TypedHelperError, Waited,
+    probe_helper_exit_code, read_all, spawn_helper_with_pipe, wait_for_with, waited,
 };
 use crate::runner::output_reader::ReadyPipe;
+
+fn timed_out_error() -> TypedHelperError {
+    TypedHelperError { kind: ProbeHelperError::TimedOut, io: io::ErrorKind::TimedOut.into() }
+}
 
 struct HelperReadyPipeState {
     ready: VecDeque<io::Result<bool>>,
@@ -59,7 +65,7 @@ impl ReadyPipe for HelperReadyPipe {
     }
 }
 
-mod helper_contracts {
+mod ask {
     use super::*;
 
     proptest! {
@@ -118,6 +124,40 @@ mod helper_contracts {
                 stuck: Mutex::new(Vec::new()),
             };
             prop_assert!(helpers_full.ask("/bin/sh", &["-c", "exit 0"], Reads::Stdout).is_err());
+            let full_phrase = helpers_full.ask_with_timeout_typed(
+                "/tmp/wrote too much/ps",
+                &[],
+                Reads::Stdout,
+                Duration::from_secs(5),
+            );
+            prop_assert_eq!(
+                full_phrase.err().map(|err| err.kind),
+                Some(ProbeHelperError::HelperLimitExceeded)
+            );
+            let pipe_err = spawn_helper_with_pipe(
+                Err(io::Error::other("emfile")),
+                "/no/such/helper",
+                &[],
+                Reads::Stdout,
+            );
+            prop_assert_eq!(pipe_err.err().map(|err| err.kind), Some(ProbeHelperError::IoFailed));
+
+            let manual_zero = Helpers {
+                clock: ManualClock::new(),
+                answer_within: Duration::ZERO,
+                most_stuck: 2,
+                stuck: Mutex::new(Vec::new()),
+            };
+            let manual_zero_res = manual_zero.ask_with_timeout_typed(
+                "/bin/sh",
+                &["-c", "exit 0"],
+                Reads::Stdout,
+                Duration::ZERO,
+            );
+            prop_assert_eq!(
+                manual_zero_res.err().map(|err| err.kind),
+                Some(ProbeHelperError::TimedOut)
+            );
 
             prop_assert_eq!(waited(Ok(None)), Waited::Runs);
             prop_assert_eq!(
@@ -147,21 +187,30 @@ mod helper_contracts {
                 }))),
                 &|| Ok(()),
             );
-            prop_assert!(ra_over.is_err());
+            prop_assert_eq!(
+                ra_over.err().map(|err| err.kind),
+                Some(ProbeHelperError::OutputLimitExceeded)
+            );
 
             let ra_err = HelperReadyPipe(Arc::new(Mutex::new(HelperReadyPipeState {
                 ready: VecDeque::from([Err(io::Error::other("boom"))]),
                 reads: VecDeque::new(),
                 fill_remaining: 0,
             })));
-            prop_assert!(read_all(ra_err, &|| Ok(())).is_err());
+            prop_assert_eq!(
+                read_all(ra_err, &|| Ok(())).err().map(|err| err.kind),
+                Some(ProbeHelperError::IoFailed)
+            );
 
             let ra_to = HelperReadyPipe(Arc::new(Mutex::new(HelperReadyPipeState {
                 ready: VecDeque::new(),
                 reads: VecDeque::new(),
                 fill_remaining: 0,
             })));
-            prop_assert!(read_all(ra_to, &|| Err(io::Error::new(io::ErrorKind::TimedOut, "to"))).is_err());
+            prop_assert_eq!(
+                read_all(ra_to, &|| Err(timed_out_error())).err().map(|err| err.kind),
+                Some(ProbeHelperError::TimedOut)
+            );
 
             let mut wait_calls = 0usize;
             let wf_err = wait_for_with(
@@ -172,13 +221,81 @@ mod helper_contracts {
                 &sys_clock,
                 &|| Ok(()),
             );
-            prop_assert!(wf_err.is_err());
-            let wf_to = wait_for_with(
-                &mut || Ok(None),
-                &sys_clock,
-                &|| Err(io::Error::new(io::ErrorKind::TimedOut, "to")),
+            prop_assert_eq!(wf_err.err().map(|err| err.kind), Some(ProbeHelperError::IoFailed));
+            let wf_to = wait_for_with(&mut || Ok(None), &sys_clock, &|| Err(timed_out_error()));
+            prop_assert_eq!(wf_to.err().map(|err| err.kind), Some(ProbeHelperError::TimedOut));
+        }
+    }
+}
+
+mod probe_helper_stdout {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn closed_set_round_trips_wire_json_and_schema(idx in 0usize..ProbeHelperError::COUNT) {
+            let variant = ProbeHelperError::members()[idx];
+            prop_assert_eq!(variant.index(), idx);
+            prop_assert_eq!(ProbeHelperError::parse(variant.as_str()), Ok(variant));
+            prop_assert_eq!(ProbeHelperError::from_str(variant.as_str()), Ok(variant));
+            prop_assert_eq!(variant.to_string(), variant.as_str());
+            let err_ref: &dyn std::error::Error = &variant;
+            prop_assert!(std::error::Error::source(err_ref).is_none());
+            prop_assert_eq!(
+                serde_json::to_string(&variant)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<ProbeHelperError>(&s).ok()),
+                Some(variant)
             );
-            prop_assert!(wf_to.is_err());
+            prop_assert!(ProbeHelperError::parse("bad").is_err());
+            prop_assert!(ProbeHelperError::from_str("bad").is_err());
+            prop_assert!(serde_json::from_str::<ProbeHelperError>("\"bad\"").is_err());
+            prop_assert!(serde_json::from_str::<ProbeHelperError>("123").is_err());
+            prop_assert!(schemars::schema_for!(ProbeHelperError).as_object().is_some());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn returns_exact_exit_code_and_stdout_or_typed_error(exit_code in 0u8..=3) {
+            let payload = format!("row-{exit_code}");
+            let cmd = format!("printf '%s' '{payload}'; exit {exit_code}");
+            let res = symbiote_adapter_cli::probe_helper_stdout(
+                "/bin/sh",
+                &["-c", &cmd],
+                Duration::from_secs(2),
+            );
+            prop_assert_eq!(res, Ok((Some(i32::from(exit_code)), payload)));
+
+            let missing = symbiote_adapter_cli::probe_helper_stdout(
+                "/no/such/helper",
+                &[],
+                Duration::from_secs(2),
+            );
+            prop_assert_eq!(missing, Err(ProbeHelperError::SpawnFailed));
+
+            let enotdir = symbiote_adapter_cli::probe_helper_stdout(
+                "/bin/sh/not-a-dir",
+                &[],
+                Duration::from_secs(2),
+            );
+            prop_assert_eq!(enotdir, Err(ProbeHelperError::SpawnFailed));
+
+            let phrase = symbiote_adapter_cli::probe_helper_stdout(
+                "/no/such/wrote too much/ps",
+                &[],
+                Duration::from_secs(2),
+            );
+            prop_assert_eq!(phrase, Err(ProbeHelperError::SpawnFailed));
+
+            let timed_out = symbiote_adapter_cli::probe_helper_stdout(
+                "/bin/sh",
+                &["-c", "exit 0"],
+                Duration::ZERO,
+            );
+            prop_assert_eq!(timed_out, Err(ProbeHelperError::TimedOut));
         }
     }
 }

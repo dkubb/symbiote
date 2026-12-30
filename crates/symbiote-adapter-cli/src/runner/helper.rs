@@ -53,6 +53,36 @@ pub(crate) enum Reads {
     Stderr,
 }
 
+/// Closed failure classification returned by [`probe_helper_stdout`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProbeHelperError {
+    /// Helper process could not be spawned (including `ENOENT`, `EACCES`, and `ENOTDIR`).
+    #[verin(wire = "spawn_failed")]
+    SpawnFailed,
+    /// Helper did not finish within the requested wall-clock deadline.
+    #[verin(wire = "timed_out")]
+    TimedOut,
+    /// Helper emitted more than the 4 MiB output cap.
+    #[verin(wire = "output_limit_exceeded")]
+    OutputLimitExceeded,
+    /// Too many previously killed helpers are still stuck awaiting exit.
+    #[verin(wire = "helper_limit_exceeded")]
+    HelperLimitExceeded,
+    /// Pipe creation, output reading, or child wait failed with an OS I/O error.
+    #[verin(wire = "io_failed")]
+    IoFailed,
+}
+
+impl std::error::Error for ProbeHelperError {}
+
+/// Internal error pairing a typed [`ProbeHelperError`] category with the underlying
+/// [`io::Error`] preserved for `io::Result`-returning callers.
+struct TypedHelperError {
+    kind: ProbeHelperError,
+    io: io::Error,
+}
+
 /// Captured exit status and selected output stream from a bounded helper call.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Answer {
@@ -88,6 +118,29 @@ pub fn probe_helper_exit_code(
         .map(|(status, _)| status.code())
 }
 
+/// Run a small system helper command with an explicit wall-clock timeout and
+/// return its exit code and captured standard output.
+///
+/// Uses the shared bounded helper runner (4 MiB output cap, max-64 stuck-helper
+/// limit, clean environment, and null stdin) so probe helpers outside
+/// `symbiote-adapter-cli` cannot block indefinitely.
+///
+/// # Errors
+///
+/// Returns a closed [`ProbeHelperError`] distinguishing spawn failure,
+/// wall-clock timeout, 4 MiB output-cap refusal, stuck-helper limit refusal,
+/// and other OS I/O errors without string-matching error messages.
+pub fn probe_helper_stdout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(Option<i32>, String), ProbeHelperError> {
+    HELPERS
+        .ask_with_timeout_typed(program, args, Reads::Stdout, timeout)
+        .map(|(status, stdout)| (status.code(), stdout))
+        .map_err(|err| err.kind)
+}
+
 impl<Clk: ClockPort> Helpers<Clk> {
     #[cfg(test)]
     fn ask(&self, program: &str, args: &[&str], reads: Reads) -> io::Result<Answer> {
@@ -112,31 +165,37 @@ impl<Clk: ClockPort> Helpers<Clk> {
         reads: Reads,
         answer_within: Duration,
     ) -> io::Result<(ExitStatus, String)> {
+        self.ask_with_timeout_typed(program, args, reads, answer_within).map_err(|err| err.io)
+    }
+
+    fn ask_with_timeout_typed(
+        &self,
+        program: &str,
+        args: &[&str],
+        reads: Reads,
+        answer_within: Duration,
+    ) -> Result<(ExitStatus, String), TypedHelperError> {
         if self.still_stuck() >= self.most_stuck {
             let detail = format!("too many helpers are stuck to start `{program}`");
-            return Err(io::Error::other(detail));
+            return Err(TypedHelperError {
+                kind: ProbeHelperError::HelperLimitExceeded,
+                io: io::Error::other(detail),
+            });
         }
         let started = self.clock.now();
-        let (pipe, mut child) = io::pipe().and_then(|(pipe, writer)| {
-            let (stdout, stderr) = match reads {
-                Reads::Stdout => (Stdio::from(writer), Stdio::null()),
-                Reads::Stderr => (Stdio::null(), Stdio::from(writer)),
-            };
-            // `command` drops here along with our write end of the pipe.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "bounded helper runner is the designated OS Command::new composition root for timeout- and byte-capped helpers"
-            )]
-            let mut command = Command::new(program);
-            let _ = command.env_clear().args(args).stdin(Stdio::null());
-            command.stdout(stdout).stderr(stderr).spawn().map(|child| (pipe, child))
-        })?;
+        let (pipe, mut child) = spawn_helper_with_pipe(io::pipe(), program, args, reads)?;
         let in_time = || {
             let waited_ms = self.clock.now().saturating_duration_since(started);
             if Duration::from_millis(waited_ms) < answer_within {
                 Ok(())
             } else {
-                Err(io::Error::new(io::ErrorKind::TimedOut, format!("`{program}` gave no answer")))
+                Err(TypedHelperError {
+                    kind: ProbeHelperError::TimedOut,
+                    io: io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("`{program}` gave no answer"),
+                    ),
+                })
             }
         };
         let answer = read_all(pipe, &in_time).and_then(|text| {
@@ -194,7 +253,37 @@ fn waited(answer: io::Result<Option<ExitStatus>>) -> Waited {
     }
 }
 
-fn read_all(mut pipe: impl ReadyPipe, in_time: &dyn Fn() -> io::Result<()>) -> io::Result<String> {
+fn spawn_helper_with_pipe(
+    pipe: io::Result<(io::PipeReader, io::PipeWriter)>,
+    program: &str,
+    args: &[&str],
+    reads: Reads,
+) -> Result<(io::PipeReader, Child), TypedHelperError> {
+    let (reader, writer) = match pipe {
+        Ok(pair) => pair,
+        Err(io) => return Err(TypedHelperError { kind: ProbeHelperError::IoFailed, io }),
+    };
+    let (stdout, stderr) = match reads {
+        Reads::Stdout => (Stdio::from(writer), Stdio::null()),
+        Reads::Stderr => (Stdio::null(), Stdio::from(writer)),
+    };
+    // `command` drops here along with our write end of the pipe.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded helper runner is the designated OS Command::new composition root for timeout- and byte-capped helpers"
+    )]
+    let mut command = Command::new(program);
+    let _ = command.env_clear().args(args).stdin(Stdio::null());
+    match command.stdout(stdout).stderr(stderr).spawn() {
+        Ok(child) => Ok((reader, child)),
+        Err(io) => Err(TypedHelperError { kind: ProbeHelperError::SpawnFailed, io }),
+    }
+}
+
+fn read_all(
+    mut pipe: impl ReadyPipe,
+    in_time: &dyn Fn() -> Result<(), TypedHelperError>,
+) -> Result<String, TypedHelperError> {
     let mut text = Vec::new();
     let mut buffer = [0; 8_192];
     loop {
@@ -205,12 +294,17 @@ fn read_all(mut pipe: impl ReadyPipe, in_time: &dyn Fn() -> io::Result<()>) -> i
         match read {
             Ok(Some(0)) => return Ok(String::from_utf8_lossy(&text).into_owned()),
             Ok(Some(read)) if text.len() + read > MOST_OUTPUT_BYTES => {
-                return Err(io::Error::other("a helper wrote too much"));
+                return Err(TypedHelperError {
+                    kind: ProbeHelperError::OutputLimitExceeded,
+                    io: io::Error::other("a helper wrote too much"),
+                });
             }
             Ok(Some(read)) => text.extend_from_slice(&buffer[..read]),
             Ok(None) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(TypedHelperError { kind: ProbeHelperError::IoFailed, io: error });
+            }
         }
     }
 }
@@ -222,20 +316,20 @@ fn read_all(mut pipe: impl ReadyPipe, in_time: &dyn Fn() -> io::Result<()>) -> i
 fn wait_for(
     child: &mut Child,
     clock: &dyn ClockPort,
-    in_time: &dyn Fn() -> io::Result<()>,
-) -> io::Result<ExitStatus> {
+    in_time: &dyn Fn() -> Result<(), TypedHelperError>,
+) -> Result<ExitStatus, TypedHelperError> {
     wait_for_with(&mut || child.try_wait(), clock, in_time)
 }
 
 fn wait_for_with(
     try_wait: &mut dyn FnMut() -> io::Result<Option<ExitStatus>>,
     clock: &dyn ClockPort,
-    in_time: &dyn Fn() -> io::Result<()>,
-) -> io::Result<ExitStatus> {
+    in_time: &dyn Fn() -> Result<(), TypedHelperError>,
+) -> Result<ExitStatus, TypedHelperError> {
     loop {
         let ended = try_wait();
         in_time()?;
-        match ended? {
+        match ended.map_err(|io| TypedHelperError { kind: ProbeHelperError::IoFailed, io })? {
             None => clock.sleep(Duration::from_millis(1)),
             Some(status) => return Ok(status),
         }

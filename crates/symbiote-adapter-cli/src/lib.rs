@@ -99,8 +99,6 @@ pub use crate::routing::{
     render_routed_job_prompt_for_profile,
 };
 pub use crate::run_verdict::{RunVerdict, StoppedRun};
-#[cfg(unix)]
-pub use crate::runner::probe_helper_exit_code;
 pub use crate::runner::{
     BoxedSpawnedProcess, ChildOutputSender, ChildOutputStream, ChildStdinStream, CliTimeoutSecs,
     CommandArg, CommandArgs, CommandArgsError, CommandChar, CommandSpec, CommandStdin,
@@ -118,6 +116,8 @@ pub use crate::runner::{
     StdProcessRunner, StdSpawnedProcess, StdinDeliveryState, TerminationProofBasis,
     ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir, ZeroExitCodeError,
 };
+#[cfg(unix)]
+pub use crate::runner::{ProbeHelperError, probe_helper_exit_code, probe_helper_stdout};
 pub use crate::unwinding::without_unwinding;
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
