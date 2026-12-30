@@ -219,7 +219,9 @@ pub(in crate::gate) fn check_routing(name: &str) -> Result<(), String> {
         if args[0] == "mutants" {
             assert!(args.contains(&"--list"));
             assert!(args.contains(&"--all-features"));
-            assert!(args.windows(2).any(|w| w == ["--timeout", "180"]));
+            assert!(!args.contains(&"--timeout"), "a fixed limit also ends the baseline");
+            assert!(args.windows(2).any(|w| w == ["--minimum-test-timeout", "180"]));
+            assert!(args.windows(2).any(|w| w == ["--timeout-multiplier", "3"]));
             assert!(args.windows(2).any(|w| w == ["--test-tool", "nextest"]));
             assert_eq!(args[1], "--in-diff");
             let diff = fs::read_to_string(args[2]).unwrap();

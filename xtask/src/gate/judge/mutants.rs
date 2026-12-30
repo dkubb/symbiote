@@ -99,8 +99,12 @@ impl Trial {
             "--all-features",
             "--test-tool",
             "nextest",
-            "--timeout",
+            // A fixed limit also ends the baseline, so slow tests or a busy machine
+            // would fail a good change. Derive it from the time of the baseline.
+            "--minimum-test-timeout",
             "180",
+            "--timeout-multiplier",
+            "3",
             "-o",
             &dir,
             "--no-shuffle",

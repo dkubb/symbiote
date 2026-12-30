@@ -101,8 +101,9 @@ Both levels reject added Rust uses of `unsafe`, `allow`, `ignore`,
     (exit 1) and superseded runs still fail the gate.
 
 The fallback refuses changes with more than 100 mutations. Split such changes.
-Each mutation has a 180-second test limit. A failed test or a build failure
-closes a mutation. A timeout needs evidence that a test already failed.
+The tests of a mutation may take three times as long as those of the unchanged
+code, and at least 180 seconds. A failed test or a build failure closes a
+mutation. A timeout needs evidence that a test already failed.
 If a surviving mutation preserves behavior, rewrite the code to remove the
 mutation opportunity. Run `cargo xtask ci` before pushing to check dependents too.
 
