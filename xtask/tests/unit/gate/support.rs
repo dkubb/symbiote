@@ -55,6 +55,31 @@ pub(super) fn read_log(message: &str) -> String {
     body
 }
 
+/// A base that is not part of the branch stops every level before a check.
+pub(super) fn check_non_ancestor(branch: &str) -> Result<(), String> {
+    let dir = repository()?;
+    let git = |args: &[&str]| diff::git(&dir.path, args);
+    git(&["checkout", "-qB", branch])?;
+    git(&["commit", "--allow-empty", "-qm", "Add other change"])?;
+    let sha = git(&["rev-parse", "HEAD"])?;
+    git(&["checkout", "-q", "--detach", "HEAD^"])?;
+    // At first the base is ahead of HEAD, then both have commits of their own.
+    for message in ["Add current change", "Add next change"] {
+        for level in ["provisional", "publishable"] {
+            let args = [format!("--level={level}"), format!("--base={branch}")];
+            let error = super::run(&dir.path, &args).unwrap_err();
+            assert!(error.contains("forbidden additions / diff"));
+            assert!(error.contains("not an ancestor of `HEAD`"));
+            assert!(read_log(&error).contains(sha.trim()));
+        }
+        git(&["commit", "--allow-empty", "-qm", message])?;
+    }
+    let earlier = super::parse(&["--base=HEAD~2".to_owned()])?;
+    let base = diff::inspect(&dir.path, &earlier)?.base;
+    assert_eq!(base.as_str(), git(&["rev-parse", "HEAD~2"])?.trim());
+    Ok(())
+}
+
 /// Check the Git and filesystem boundaries with a disposable checkout.
 pub(super) fn check_inputs(name: &str) -> Result<(), String> {
     use super::{Level, execute, failure_at, invoke, parse, run};
@@ -162,16 +187,24 @@ pub(super) fn check_discovery_failures(path: &str) -> Result<(), String> {
     let options = parse(&[])?;
     let revision = "c".repeat(40);
     let tracked = format!("{path}.rs\0");
-    let responses = [revision.as_str(), &tracked, "", "@@ -1 +0,0 @@", ""];
-    for stop in 0..responses.len() {
-        let mut seen = 0;
-        let result = diff::inspect_with(root, &options, &mut |_, _| {
-            let index = seen;
-            seen += 1;
-            if index == stop { Err("git failed".into()) } else { Ok(responses[index].to_owned()) }
-        });
-        assert_eq!(result.err().as_deref(), Some("git failed"));
-        assert_eq!(seen, stop + 1);
+    let based = parse(&["--base=HEAD".to_owned()])?;
+    let rest = [&*tracked, "", "@@ -1 +0,0 @@", ""];
+    for (options, first) in [(&options, vec![&*revision]), (&based, vec![&*revision, &*revision])] {
+        let responses = [first, rest.to_vec()].concat();
+        for stop in 0..responses.len() {
+            let mut seen = 0;
+            let result = diff::inspect_with(root, options, &mut |_, _| {
+                let index = seen;
+                seen += 1;
+                if index == stop {
+                    Err("git failed".into())
+                } else {
+                    Ok(responses[index].to_owned())
+                }
+            });
+            assert_eq!(result.err().as_deref(), Some("git failed"));
+            assert_eq!(seen, stop + 1);
+        }
     }
     assert!(diff::inspect_with(root, &options, &mut |_, _| Ok("bad sha".to_owned())).is_err());
     assert!(diff::inspect_rust(root, path, Some("@@ malformed"), false).is_err());

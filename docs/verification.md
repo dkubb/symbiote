@@ -82,8 +82,9 @@ or specialized mirror, bridged to runtime code via tests and DST).
 ### Check one change
 
 `cargo xtask gate` checks the working tree against the merge base of `HEAD`
-and `origin/main`. Use `--base <REV>` to compare directly with a revision.
-The diff includes committed, staged, unstaged and new non-ignored files.
+and `origin/main`. Use `--base <REV>` to compare with another ancestor of
+`HEAD`; other revisions are refused. The diff includes committed, staged,
+unstaged and new non-ignored files.
 Both levels reject added Rust uses of `unsafe`, `allow`, `ignore`,
 `coverage(off)` and `should_panic`, then check formatting. Use
 `--allow-should-panic` only for a commit that reproduces a bug.
