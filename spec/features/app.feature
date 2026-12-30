@@ -586,8 +586,12 @@ Feature: Symbiote composition root and CLI/session policy binary
       And without a handle that line says to interrupt the run instead of waiting for confirmation
       And the notice contains no program output or raw error text
       But a stop confirmed during the retries gives no notice
+      When the start or the check for exit fails at or after the command deadline without a confirmed stop
+      Then the error is a timeout at the effective limit even if the request to stop the program fails
+      But a start or check that fails before the deadline keeps its original error
       When the stop is confirmed
       Then run-plan reports the error unless it received a cancellation request
+      And a timeout fails the gate or ends a gate trial as timed out
       And it acknowledges a requested cancellation before reporting the Job as cancelled
       But it reports nothing for a Job retired without a cancellation request
 

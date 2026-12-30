@@ -218,6 +218,11 @@ proptest! {
     }
 
     #[test]
+    fn uses_the_gate_limit_at_the_failed_poll(late_ms in 0u64..=60_000) {
+        super::tests::check_gate_deadline(late_ms);
+    }
+
+    #[test]
     fn reports_a_trial_result_only_for_an_exit_code(nonzero in 1u8..=255) {
         super::tests::check_trial_exit(nonzero);
     }

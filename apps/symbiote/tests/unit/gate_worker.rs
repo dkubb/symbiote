@@ -95,6 +95,7 @@ enum SpawnOutcome {
     Ready(Result<ProcessOutput, ProcessError>),
     Pending,
     SpawnErr(ProcessError),
+    FailedAfter(Rc<ManualClock>, u64, ProcessFailure),
     Unconfirmed(ProcessError, Confirmation),
     UnconfirmedNoHandle(ProcessError),
     Delayed(Option<ProcessError>, Confirmation),
@@ -139,6 +140,10 @@ impl ProcessSpawner for MockSpawner {
             SpawnOutcome::Ready(res) => Ok(ScriptHandle::new(Some(res))),
             SpawnOutcome::Pending => Ok(ScriptHandle::new(None)),
             SpawnOutcome::SpawnErr(error) => Err(ProcessFailure::Terminal(error)),
+            SpawnOutcome::FailedAfter(clock, elapsed, failure) => {
+                let _ = clock.advance_millis(elapsed);
+                Err(failure)
+            }
             SpawnOutcome::Unconfirmed(error, confirmation) => {
                 let handle = ScriptHandle { result: None, kills: 0, confirmation };
                 Err(ProcessFailure::with_unconfirmed_stop(
@@ -905,6 +910,77 @@ pub(super) fn check_delayed_stop(attempt: u8, look: u8) {
 #[test]
 fn releases_the_gate_only_when_a_retry_or_later_status_confirms_the_stop() {
     check_delayed_stop(2, 3);
+}
+
+pub(super) fn check_gate_deadline(late_ms: u64) {
+    let job = JobId::const_new::<40>();
+    for (limit, elapsed, trial, expected) in [
+        (60, 59_999, false, WorkerReport::Failed { job, reason: FailureKind::CapabilityError }),
+        (10, 10_000 + late_ms, true, WorkerReport::Failed { job, reason: FailureKind::TimedOut }),
+        (
+            90,
+            60_000,
+            false,
+            WorkerReport::Succeeded {
+                job,
+                outcome: GATE_FAIL_GUARD,
+                context_delta: vec![
+                    "gate_failed task=T-A try=1/2 exit=timed_out timeout=PT1M cmd=`gate`"
+                        .to_owned(),
+                ],
+                expansion: None,
+            },
+        ),
+    ] {
+        let timeout =
+            CliTimeoutSecs::try_new(NonZeroU16::new(limit).expect("positive")).expect("limit");
+        let (key, mut route) = gate_route(vec![gate_cmd("gate", Some(timeout))]);
+        if trial {
+            route.attempt = None;
+        }
+        let routes = BTreeMap::from([(key, route)]);
+        let error = ProcessError::IoFailed("private error".to_owned());
+        let spawn = SpawnOutcome::Delayed(Some(error.clone()), Confirmation::OnAttempt(2));
+        let clock = ManualClock::new();
+        let mut port = make_port_with_clock(vec![spawn], routes.clone(), &clock);
+        port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
+        assert_eq!(port.next_gate_wait(), Duration::from_secs(u64::from(limit.min(60))));
+        let _ = clock.advance_millis(elapsed);
+
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+        assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+        let _ = clock.advance_millis(1);
+        assert_eq!(port.poll_report(), Some(expected.clone()));
+        assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+
+        let handle =
+            ScriptHandle { result: None, kills: 0, confirmation: Confirmation::OnAttempt(2) };
+        let unconfirmed = ProcessFailure::with_unconfirmed_stop(
+            error.clone(),
+            BoxedSpawnedProcess::new(Box::new(handle)),
+        );
+        for (failure, report) in [
+            (unconfirmed, expected),
+            (
+                ProcessFailure::Terminal(error),
+                WorkerReport::Failed { job, reason: FailureKind::CapabilityError },
+            ),
+        ] {
+            let clock = Rc::new(ManualClock::new());
+            let spawn = SpawnOutcome::FailedAfter(Rc::clone(&clock), elapsed, failure);
+            let mut port = make_port_with_clock(vec![spawn], routes.clone(), clock.as_ref());
+            port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
+            let _ = clock.advance_millis(1);
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(port.poll_report(), Some(report));
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+        }
+    }
+}
+
+#[test]
+fn uses_the_gate_limit_at_the_failed_poll_even_if_confirmation_comes_later() {
+    check_gate_deadline(1);
 }
 
 pub(super) fn check_trial_exit(nonzero: u8) {

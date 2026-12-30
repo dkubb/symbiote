@@ -359,14 +359,27 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
                 drop(self.gate_jobs.insert(job, ActiveGateJob::Running { command, handle }));
             }
             Err(ProcessFailure::Terminal(error)) => self.report_gate_error(job, &command, &error),
-            Err(ProcessFailure::Unconfirmed { error, stop_handle }) => self.poll_gate_stop(
+            Err(ProcessFailure::Unconfirmed { error, stop_handle }) => self.stop_failed_gate(
                 job,
                 command,
                 GateStopHandle::FailedStart(LastStop::new(stop_handle)),
-                GateStopReason::Error(error),
-                GATE_STOP_ATTEMPTS,
+                error,
             ),
         }
+    }
+
+    fn stop_failed_gate(
+        &mut self,
+        job: JobId,
+        command: GateCommand,
+        handle: GateStopHandle<S::Handle>,
+        mut error: ProcessError,
+    ) {
+        // A failed stop can hide the timeout that caused it.
+        if self.clock.now().has_reached(command.deadline()) {
+            error = ProcessError::TimedOut { timeout: command.limit };
+        }
+        self.poll_gate_stop(job, command, handle, GateStopReason::Error(error), GATE_STOP_ATTEMPTS);
     }
 
     fn poll_gate_stop(
@@ -501,13 +514,7 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
                     }
                     Ok(Some(output)) => self.handle_completed_gate_command(job, command, &output),
                     Err(error) => {
-                        self.poll_gate_stop(
-                            job,
-                            command,
-                            GateStopHandle::Started(handle),
-                            GateStopReason::Error(error),
-                            GATE_STOP_ATTEMPTS,
-                        );
+                        self.stop_failed_gate(job, command, GateStopHandle::Started(handle), error);
                     }
                 },
             }
