@@ -149,6 +149,35 @@ fn plan_02_task_graph_rejects_invalid_dag_structures() -> TestResult {
             cycle_members: vec![TaskId::from_str("T-A")?, TaskId::from_str("T-B")?],
         })
     );
+    assert_eq!(
+        TaskGraph::try_new(vec![
+            mk("T-PREP", &[])?,
+            mk("T-A", &["T-PREP", "T-B"])?,
+            mk("T-B", &["T-A"])?,
+            mk("T-WAIT", &["T-B"])?,
+        ]),
+        Err(TaskGraphError::CycleDetected {
+            cycle_members: vec![TaskId::from_str("T-A")?, TaskId::from_str("T-B")?],
+        })
+    );
+    assert_eq!(
+        TaskGraph::try_new(vec![
+            mk("T-A", &["T-B"])?,
+            mk("T-B", &["T-A"])?,
+            mk("T-C", &["T-B"])?,
+            mk("T-D", &["T-C"])?,
+            mk("T-E", &["T-D", "T-F"])?,
+            mk("T-F", &["T-E"])?,
+        ]),
+        Err(TaskGraphError::CycleDetected {
+            cycle_members: vec![
+                TaskId::from_str("T-A")?,
+                TaskId::from_str("T-B")?,
+                TaskId::from_str("T-E")?,
+                TaskId::from_str("T-F")?,
+            ],
+        })
+    );
     Ok(())
 }
 
@@ -1391,10 +1420,9 @@ fn text_fields_accept_letters_of_every_language() -> TestResult {
     Ok(())
 }
 
-/// Known flaw: `T-BUG-PLAN-CYCLE-NAMES-BLOCKED-TASKS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/plan.feature` (`@PLAN-02`): blocked dependents are excluded from reported cycles.
 #[test]
-#[should_panic(expected = "cycle diagnostic names a task that only waits for the cycle")]
-fn excludes_blocked_dependents_from_the_reported_cycle() {
+fn excludes_blocked_dependents_from_the_reported_cycle() -> TestResult {
     let yaml = "tasks:
 - id: Publish
   title: Publish the build
@@ -1410,16 +1438,19 @@ fn excludes_blocked_dependents_from_the_reported_cycle() {
   depends_on: [Build]
 ";
     let result = TaskGraph::from_str(yaml);
-    assert!(matches!(
+    assert_eq!(
         result,
-        Err(PlanParseError::InvalidGraph(TaskGraphError::CycleDetected { .. }))
-    ));
+        Err(PlanParseError::InvalidGraph(TaskGraphError::CycleDetected {
+            cycle_members: vec![TaskId::from_str("Build")?, TaskId::from_str("Test")?],
+        }))
+    );
     let message = result.err().map_or_default(|error| error.to_string());
     assert!(message.contains("Build") && message.contains("Test"));
     assert!(
         !message.contains("Publish"),
         "cycle diagnostic names a task that only waits for the cycle: {message}"
     );
+    Ok(())
 }
 
 /// Bound to `spec/features/plan.feature` (`@PLAN-07`).

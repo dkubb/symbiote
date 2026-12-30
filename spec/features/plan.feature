@@ -18,7 +18,7 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       Given task lists containing duplicate TaskId values, self-dependencies, duplicate dependencies, unknown dependencies, or a dependency cycle
       When TaskGraph validation runs on each task list
       Then validation fails closed with the matching typed TaskGraph rejection
-      And cycle rejections report participating TaskId values in sorted lexicographical order
+      And cycle rejections report the TaskId of every task that participates in at least one dependency cycle, exactly once, in sorted lexicographical order, excluding tasks that belong to no cycle (including those that only depend on a cycle or lie on a one-way path between cycles)
 
     @PLAN-03
     Scenario: TaskGraph filtering extracts deterministic All, Runnable, and PendingOnly subgraphs

@@ -85,11 +85,11 @@ pub enum TaskGraphError {
     },
     /// The dependency relation contains at least one cycle.
     #[error(
-        "task plan contains a dependency cycle involving: {}",
+        "task plan contains tasks participating in dependency cycles: {}",
         CycleMembersDisplay(.cycle_members)
     )]
     CycleDetected {
-        /// Sorted identifiers of tasks participating in or blocked by the cycle.
+        /// Sorted identifiers of tasks that participate in at least one dependency cycle.
         cycle_members: Vec<TaskId>,
     },
 }
@@ -178,11 +178,9 @@ impl TaskGraph {
 
         let ordered_raw_indices = kahn_canonical_indices(&tasks, &mut in_degree, &dependents);
         if ordered_raw_indices.len() < n {
-            let mut cycle_members: Vec<TaskId> = in_degree
-                .iter()
-                .enumerate()
-                .filter(|&(_, &deg)| deg > 0)
-                .map(|(idx, _)| tasks[idx].id().clone())
+            let mut cycle_members: Vec<TaskId> = cycle_member_indices(&dependents)
+                .into_iter()
+                .map(|idx| tasks[idx].id().clone())
                 .collect();
             cycle_members.sort();
             return Err(TaskGraphError::CycleDetected { cycle_members });
@@ -385,6 +383,75 @@ fn kahn_canonical_indices(
         }
     }
     ordered
+}
+
+/// Return raw indices of every task participating in a strongly connected
+/// component of size at least 2.
+///
+/// Uses an iterative Tarjan strongly connected components traversal so deep
+/// dependency chains cannot overflow the call stack.
+fn cycle_member_indices(dependents: &[Vec<usize>]) -> Vec<usize> {
+    let n = dependents.len();
+    let mut disc: Vec<Option<usize>> = vec![None; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut scc_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, &[usize], usize)> = Vec::new();
+    let mut next_disc = 0usize;
+    let mut members = Vec::new();
+
+    for start in 0..n {
+        if disc[start].is_some() {
+            continue;
+        }
+
+        let mut pending = Some(start);
+        loop {
+            if let Some(node) = pending.take() {
+                let d = next_disc;
+                next_disc += 1;
+                disc[node] = Some(d);
+                low[node] = d;
+                on_stack[node] = true;
+                let scc_pos = scc_stack.len();
+                scc_stack.push(node);
+                call_stack.push((node, dependents[node].as_slice(), scc_pos));
+            }
+
+            let Some(&mut (v, ref mut remaining_edges, scc_pos)) = call_stack.last_mut() else {
+                break;
+            };
+
+            if let Some((&w, rest)) = remaining_edges.split_first() {
+                *remaining_edges = rest;
+                match disc[w] {
+                    None => pending = Some(w),
+                    Some(d) => {
+                        if on_stack[w] {
+                            low[v] = low[v].min(d);
+                        }
+                    }
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if disc[v] == Some(low[v]) {
+                    let scc = &scc_stack[scc_pos..];
+                    for &member in scc {
+                        on_stack[member] = false;
+                    }
+                    if scc.len() > 1 {
+                        members.extend_from_slice(scc);
+                    }
+                    scc_stack.truncate(scc_pos);
+                }
+            }
+        }
+    }
+
+    members
 }
 
 /// Positions at which `counts` is zero.
