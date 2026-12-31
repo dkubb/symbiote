@@ -10,7 +10,7 @@ use core::str::FromStr;
 
 use serde_json::{Value, json};
 use symbiote_atlas::{PatternId, PatternVersion, sequence};
-use symbiote_context::{Context, EffectiveInput, MAX_CONTEXT_ITEMS};
+use symbiote_context::{Context, EffectiveInput, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES};
 use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_provider_contract::{
@@ -361,6 +361,37 @@ fn pc_05_acl_validates_domain_bounds_and_normalizes_inline_workflow_null_guards(
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/provider-contract.feature` (`@PC-05`).
+#[test]
+fn pc_05_context_delta_byte_limit_and_dual_overflow_precedence() {
+    let multi_item_bytes = json!({
+        "outcome": 1,
+        "context_delta": [
+            "a".repeat(MAX_CONTEXT_TOTAL_BYTES / 2),
+            "b".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1),
+        ]
+    })
+    .to_string();
+    assert_eq!(
+        parse_provider_response(&multi_item_bytes),
+        Err(ParseError::ContextDeltaBytesTooLarge {
+            actual: MAX_CONTEXT_TOTAL_BYTES + 1,
+            max: MAX_CONTEXT_TOTAL_BYTES,
+        })
+    );
+
+    let dual_overflow_items: Vec<String> =
+        vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES / MAX_CONTEXT_ITEMS + 1); MAX_CONTEXT_ITEMS + 1];
+    let dual_overflow = json!({ "outcome": 1, "context_delta": dual_overflow_items }).to_string();
+    assert_eq!(
+        parse_provider_response(&dual_overflow),
+        Err(ParseError::ContextDeltaTooLarge {
+            actual: MAX_CONTEXT_ITEMS + 1,
+            max: MAX_CONTEXT_ITEMS,
+        })
+    );
+}
+
 /// Bound to `spec/features/provider-contract.feature` (`@PC-06`).
 #[test]
 fn pc_06_redacted_parse_error_summaries_follow_strict_allowlist_grammar() {
@@ -389,6 +420,46 @@ fn pc_06_redacted_parse_error_summaries_follow_strict_allowlist_grammar() {
         "invalid inline workflow net: expected JSON object for Transition"
     );
 
+    assert_eq!(
+        ParseError::ContextDeltaTooLarge { actual: MAX_CONTEXT_ITEMS + 1, max: MAX_CONTEXT_ITEMS }
+            .redacted_summary(),
+        format!(
+            "context_delta length {} exceeds maximum {MAX_CONTEXT_ITEMS}",
+            MAX_CONTEXT_ITEMS + 1
+        )
+    );
+    assert_eq!(
+        ParseError::ContextDeltaBytesTooLarge {
+            actual: MAX_CONTEXT_TOTAL_BYTES + 1,
+            max: MAX_CONTEXT_TOTAL_BYTES,
+        }
+        .redacted_summary(),
+        format!(
+            "context_delta size {} bytes exceeds maximum {MAX_CONTEXT_TOTAL_BYTES} bytes",
+            MAX_CONTEXT_TOTAL_BYTES + 1
+        )
+    );
+    let oversized_secret =
+        json!({"outcome": 1, "context_delta": [format!("{secret}{}", "x".repeat(MAX_CONTEXT_TOTAL_BYTES))]})
+            .to_string();
+    let oversized_err = parse_provider_response(&oversized_secret);
+    assert_eq!(
+        oversized_err,
+        Err(ParseError::ContextDeltaBytesTooLarge {
+            actual: MAX_CONTEXT_TOTAL_BYTES + secret.len(),
+            max: MAX_CONTEXT_TOTAL_BYTES,
+        })
+    );
+    assert!(oversized_err.err().is_some_and(|err| {
+        let summary = err.redacted_summary();
+        summary
+            == format!(
+                "context_delta size {} bytes exceeds maximum {MAX_CONTEXT_TOTAL_BYTES} bytes",
+                MAX_CONTEXT_TOTAL_BYTES + secret.len()
+            )
+            && !summary.contains(secret)
+    }));
+
     let data_err = serde_json::from_str::<ProviderResponseDto>(&format!(
         r#"{{"outcome":"{secret}","context_delta":[]}}"#
     ));
@@ -415,20 +486,27 @@ fn preserves_markdown_in_a_fenced_answer() {
     );
 }
 
-/// Known flaw: `T-BUG-LARGE-ANSWER-GETS-WRONG-REASON`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/provider-contract.feature` (`@PC-05`, `@PC-06`).
 #[test]
-#[should_panic(expected = "the diagnostic must identify the byte limit")]
 fn reports_the_byte_limit_for_one_oversized_context_item() {
-    let limit = symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+    let limit = MAX_CONTEXT_TOTAL_BYTES;
     let answer = |size| json!({"outcome": 1, "context_delta": ["x".repeat(size)]}).to_string();
     assert!(parse_provider_response(&answer(limit)).is_ok(), "the limit is inclusive");
 
     let result = parse_provider_response(&answer(limit + 1));
-    assert!(result.is_err(), "the oversized answer must be rejected");
+    assert_eq!(
+        result,
+        Err(ParseError::ContextDeltaBytesTooLarge { actual: limit + 1, max: limit }),
+        "the oversized answer must be rejected with ContextDeltaBytesTooLarge"
+    );
     let summary = result.err().map(|error| error.redacted_summary());
-    assert!(
-        summary.as_deref().is_some_and(|text| text.contains("byte")),
-        "the diagnostic must identify the byte limit, got {summary:?}"
+    assert_eq!(
+        summary.as_deref(),
+        Some(
+            format!("context_delta size {} bytes exceeds maximum {limit} bytes", limit + 1)
+                .as_str()
+        ),
+        "the diagnostic must report exact observed and maximum byte counts"
     );
 }
 
