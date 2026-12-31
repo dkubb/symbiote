@@ -353,6 +353,60 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling target coverage execution parameters without an extra one-off struct"
+)]
+fn run_target_suites(
+    repo_root: &Path,
+    config: CoverageConfig,
+    toolchain: &CoverageToolchain,
+    cargo_program: &OsStr,
+    extra_envs: &[(OsString, OsString)],
+    xtask: bool,
+    has_property_binary: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<Result<(), String>, String> {
+    let (scope_label, title, write_err_label) = if xtask {
+        ("xtask", "XTASK COVERAGE SUMMARY", "failed to write xtask coverage report")
+    } else {
+        ("workspace", "WORKSPACE COVERAGE SUMMARY", "failed to write coverage report")
+    };
+    let (clean_spec, test_spec, report_spec) = if xtask {
+        build_xtask_command_specs_with(
+            cargo_program,
+            toolchain.as_str(),
+            config.suite,
+            has_property_binary,
+            extra_envs,
+        )
+    } else {
+        build_command_specs_with(
+            cargo_program,
+            toolchain.as_str(),
+            config.suite,
+            has_property_binary,
+            extra_envs,
+        )
+    };
+    run_command_spec(repo_root, &clean_spec)?;
+    run_command_spec(repo_root, &test_spec)?;
+
+    let json = run_command_stdout(repo_root, &report_spec)?;
+    let (totals, uncovered) = parse_llvm_cov_report(&json)?;
+    let (floor_name, floor, slack) = if xtask {
+        xtask_floor_for_suite(config.suite)
+    } else {
+        workspace_floor_for_suite(config.suite)
+    };
+    let report_text = append_uncovered_files(
+        format_report_for(title, floor_name, totals, config, toolchain, floor),
+        &uncovered,
+    );
+    out.write_all(report_text.as_bytes()).map_err(|err| format!("{write_err_label}: {err}"))?;
+    Ok(evaluate_gate_for(scope_label, floor_name, totals, config.mode, floor, slack))
+}
+
 fn run_with_cargo(
     repo_root: &Path,
     extra_args: &[String],
@@ -365,67 +419,30 @@ fn run_with_cargo(
     let toolchain = resolve_coverage_toolchain(toolchain_override)?;
     let ws_has_property_binary = workspace_has_property_test_binary(repo_root)?;
 
-    let (clean_spec, test_spec, report_spec) = build_command_specs_with(
+    let workspace_gate = run_target_suites(
+        repo_root,
+        config,
+        &toolchain,
         cargo_program,
-        toolchain.as_str(),
-        config.suite,
-        ws_has_property_binary,
         extra_envs,
-    );
-
-    // Clean stale `.profraw` and workspace coverage artifacts so line-number shifts
-    // never skew coverage totals.
-    run_command_spec(repo_root, &clean_spec)?;
-    run_command_spec(repo_root, &test_spec)?;
-
-    let json = run_command_stdout(repo_root, &report_spec)?;
-    let (totals, uncovered) = parse_llvm_cov_report(&json)?;
-    let (ws_floor_name, ws_floor, ws_slack) = workspace_floor_for_suite(config.suite);
-    let report_text = append_uncovered_files(
-        format_report_for(
-            "WORKSPACE COVERAGE SUMMARY",
-            ws_floor_name,
-            totals,
-            config,
-            &toolchain,
-            ws_floor,
-        ),
-        &uncovered,
-    );
-    out.write_all(report_text.as_bytes())
-        .map_err(|err| format!("failed to write coverage report: {err}"))?;
-    let workspace_gate =
-        evaluate_gate_for("workspace", ws_floor_name, totals, config.mode, ws_floor, ws_slack);
+        false,
+        ws_has_property_binary,
+        out,
+    )?;
 
     let xtask_manifest = repo_root.join("xtask/Cargo.toml");
     let xtask_gate = if xtask_manifest.is_file() {
         let xtask_has_property_binary = manifest_declares_property_test_binary(&xtask_manifest)?;
-        let (x_clean, x_test, x_report) = build_xtask_command_specs_with(
+        run_target_suites(
+            repo_root,
+            config,
+            &toolchain,
             cargo_program,
-            toolchain.as_str(),
-            config.suite,
-            xtask_has_property_binary,
             extra_envs,
-        );
-        run_command_spec(repo_root, &x_clean)?;
-        run_command_spec(repo_root, &x_test)?;
-        let x_json = run_command_stdout(repo_root, &x_report)?;
-        let (x_totals, x_uncovered) = parse_llvm_cov_report(&x_json)?;
-        let (x_floor_name, x_floor, x_slack) = xtask_floor_for_suite(config.suite);
-        let x_report_text = append_uncovered_files(
-            format_report_for(
-                "XTASK COVERAGE SUMMARY",
-                x_floor_name,
-                x_totals,
-                config,
-                &toolchain,
-                x_floor,
-            ),
-            &x_uncovered,
-        );
-        out.write_all(x_report_text.as_bytes())
-            .map_err(|err| format!("failed to write xtask coverage report: {err}"))?;
-        evaluate_gate_for("xtask", x_floor_name, x_totals, config.mode, x_floor, x_slack)
+            true,
+            xtask_has_property_binary,
+            out,
+        )?
     } else {
         Ok(())
     };
