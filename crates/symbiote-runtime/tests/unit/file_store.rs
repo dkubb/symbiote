@@ -5782,6 +5782,10 @@ mod file_context_log {
                         digest_status: LogDigestStatus::Verified,
                     }
                 );
+                assert_eq!(
+                    FileContextLog::<String>::load_readonly_with_health(dir.path()),
+                    Ok((loaded, LogTailHealth::Clean))
+                );
 
                 // Changed letter inside context payload fails closed with LineDigestMismatch.
                 let ctx_path = dir.path().join(CONTEXT_LOG_FILE_NAME);
@@ -5835,6 +5839,10 @@ mod file_context_log {
                         tail_health: LogTailHealth::TornTrailingLine,
                         digest_status: LogDigestStatus::Verified,
                     }
+                );
+                assert_eq!(
+                    FileContextLog::<String>::load_readonly_with_health(dir.path()),
+                    Ok((store, LogTailHealth::TornTrailingLine))
                 );
 
                 // Non-regular file and missing dir error paths.

@@ -1298,6 +1298,8 @@ mod session_persistence {
     mod open_session_logs {
         use std::io::Write as _;
 
+        use crate::LogTailHealth;
+
         use super::*;
 
         proptest! {
@@ -1372,6 +1374,15 @@ mod session_persistence {
                     let wrote = f.write_all(b"{\"kind\":\"entry\",\"torn").is_ok();
                     prop_assert!(wrote);
                 }
+                let expected_health = if torn_context {
+                    LogTailHealth::TornTrailingLine
+                } else {
+                    LogTailHealth::Clean
+                };
+                prop_assert_eq!(
+                    bundle.load_readonly_contexts_with_health::<String>(),
+                    Ok((ctxs, expected_health))
+                );
                 let Ok(ev_before) = fs::read(bundle.event_log_path()) else {
                     return Err(TestCaseError::fail("failed to read pre-lock event log"));
                 };
