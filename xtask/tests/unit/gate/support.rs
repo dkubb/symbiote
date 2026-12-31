@@ -288,6 +288,26 @@ pub(super) fn check_moved_head(subject: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_time_limit_summary(name: &str) {
+    let timeout = format!("time limit reached: `{name}` did not end within 5s and was terminated");
+    let body = format!(
+        "exit status: 1\nxtask `test` failed: {timeout}\nstdout:\nFAIL test\nstderr:\nerror: broken pipe"
+    );
+    let error = super::failure("nextest", &body);
+    assert_eq!(error.lines().next(), Some(format!("nextest: {timeout}").as_str()));
+    assert_eq!(read_log(&error), body);
+    let error = super::failure("nextest", &format!("{timeout}\nstdout:\nFAIL test"));
+    assert_eq!(error.lines().next(), Some(format!("nextest: {timeout}").as_str()));
+    // A failed test can print the error of a limit that it caused itself.
+    for body in [
+        format!("  got Err(\"{timeout}\")\n  FAIL {name}"),
+        format!("test stdout:\n{timeout}\n  FAIL {name}"),
+    ] {
+        let error = super::failure("nextest", &body);
+        assert_eq!(error.lines().next(), Some(format!("nextest:   FAIL {name}").as_str()));
+    }
+}
+
 /// Check the Git and filesystem boundaries with a disposable checkout.
 pub(super) fn check_inputs(name: &str) -> Result<(), String> {
     use super::{Level, execute, failure_at, invoke, parse, run};
@@ -357,6 +377,7 @@ pub(super) fn check_inputs(name: &str) -> Result<(), String> {
     assert!(
         error.starts_with("nextest:    FAIL case\nfailed check: nextest\ncannot save output: ")
     );
+    check_time_limit_summary(name);
     for cmd in ["cargo test\nother", &"x".repeat(513)] {
         let error = super::failure_with("lint", name, Some(cmd));
         assert_eq!(error.lines().rev().nth(1), Some("failed check: lint"));
