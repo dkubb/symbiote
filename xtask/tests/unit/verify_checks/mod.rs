@@ -413,6 +413,7 @@ pub(super) fn build_synthetic_repository(label: &str) -> Result<TempDir, String>
     let layout = collect_synthetic_workspace_layout()?;
     write_synthetic_workspace_crates(&dir, &layout, rev)?;
     write_synthetic_architecture_doc(&dir, &layout)?;
+    write_ensures_snapshot(&dir.path)?;
     Ok(dir)
 }
 
@@ -429,6 +430,10 @@ fn run_all_passes_on_synthetic_repository_and_fails_on_empty_dir() -> Result<(),
     let dir = build_synthetic_repository("run-all-synthetic")?;
 
     run_all(&dir.path, None)?;
+    let snapshot = dir.path.join("xtask/ensures-snapshot.txt");
+    fs::remove_file(snapshot).map_err(|err| err.to_string())?;
+    let err = run_all(&dir.path, None).expect_err("all checks require the snapshot");
+    assert!(err.contains("xtask/ensures-snapshot.txt"));
     let member_names: Vec<&str> =
         RatchetVerifyCheck::members().iter().map(|c| c.as_str()).collect();
     let descriptor_names: Vec<&str> = VERIFY_CHECK_DESCRIPTORS.iter().map(|d| d.name).collect();

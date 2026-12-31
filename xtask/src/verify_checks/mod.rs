@@ -6,6 +6,7 @@ mod cfg_resolver;
 mod composition_root;
 mod doc_refs;
 mod domain_backing;
+mod ensures_snapshot;
 mod gherkin;
 mod glossary;
 mod import_resolver;
@@ -53,6 +54,7 @@ pub(crate) use doc_refs::check_doc_repo_path_references;
 pub(crate) use domain_backing::check_verin_domain_backing;
 #[cfg(test)]
 use domain_backing::find_verin_domain_backing_violations;
+pub(crate) use ensures_snapshot::{check_ensures_clauses, write_ensures_snapshot};
 pub(crate) use gherkin::{
     check_gherkin_no_implementation_leakage, check_gherkin_scenario_tag_parity,
 };
@@ -399,6 +401,15 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         enforcement_owner: "xtask verify (xtask/src/verify_checks/domain_backing.rs::check_verin_domain_backing) (active)",
         revisit_when: "verin automatically infers minimal fixed-width and NonZero* integer backing types directly from declared #[verin::domain] bounds",
     },
+    VerifyCheckDescriptor {
+        name: "check_ensures_clauses",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Review changes to the generated snapshot of exported Verus postconditions in the five core crates.",
+        distinction: "Detects additions, removals, and modifications of postconditions even when Verus still proves the source.",
+        origin_task: "T-BUG-WEAKENED-ENSURES-PASS-UNNOTICED",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/ensures_snapshot.rs::check_ensures_clauses) and xtask verus (active)",
+        revisit_when: "a verified contract compatibility check can detect weakening and removal directly",
+    },
 ];
 
 /// Structured provenance manifest covering every allowlist and exemption
@@ -507,6 +518,7 @@ pub(crate) fn run_all(
             }
             RatchetVerifyCheck::DocRepoPathReferences => check_doc_repo_path_references(repo_root),
             RatchetVerifyCheck::VerinDomainBacking => check_verin_domain_backing(repo_root),
+            RatchetVerifyCheck::EnsuresSnapshot => check_ensures_clauses(repo_root),
         };
         result?;
     }

@@ -1656,6 +1656,9 @@ pub enum RatchetVerifyCheck {
     /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
     #[verin(wire = "check_verin_domain_backing")]
     VerinDomainBacking,
+    /// Verify the reviewed snapshot of exported Verus postconditions.
+    #[verin(wire = "check_ensures_clauses")]
+    EnsuresSnapshot,
 }
 
 mod verify_check {
@@ -1756,6 +1759,9 @@ mod verify_check {
         /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
         #[verin(wire = "check_verin_domain_backing")]
         VerinDomainBacking,
+        /// Verify the reviewed snapshot of exported Verus postconditions.
+        #[verin(wire = "check_ensures_clauses")]
+        EnsuresSnapshot,
     }
 }
 
@@ -3580,6 +3586,9 @@ verin::verus! {
                 VerifyCheck::VerinDomainBacking => {
                     VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinDomainBacking)
                 }
+                VerifyCheck::EnsuresSnapshot => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::EnsuresSnapshot)
+                }
             }
         }
 
@@ -3677,6 +3686,9 @@ verin::verus! {
                 VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinDomainBacking) => {
                     VerifyCheck::VerinDomainBacking
                 }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::EnsuresSnapshot) => {
+                    VerifyCheck::EnsuresSnapshot
+                }
             }
         }
 
@@ -3772,6 +3784,9 @@ verin::verus! {
                 }
                 Self::VerinDomainBacking => {
                     VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinDomainBacking)
+                }
+                Self::EnsuresSnapshot => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::EnsuresSnapshot)
                 }
             }
         }

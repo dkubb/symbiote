@@ -431,7 +431,7 @@ fn print_usage() {
                 "  gate [--base <REV>] [--level provisional|publishable|pre-push] [--allow-should-panic]"
             );
         } else if variant == TaskCommand::Verify {
-            eprintln!("  verify [--check <NAME>]");
+            eprintln!("  verify [--check <NAME> | --write-ensures]");
         } else if variant == TaskCommand::Coverage {
             eprintln!(
                 "  coverage [--floor|--report-only] [--suite <combined|fixed|property|both>|--fixed|--property|--combined|--both]"
@@ -849,7 +849,7 @@ pub(crate) const TOP_LEVEL_VERIFY_CHECK_DESCRIPTORS: &[verify_checks::VerifyChec
     },
 ];
 
-/// Parsed selection for `cargo xtask verify [--check <NAME>]`.
+/// Checks to run for `cargo xtask verify`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifySelection {
     /// Run every top-level hygiene check and every SDLC ratchet check.
@@ -865,7 +865,7 @@ fn valid_verify_check_names() -> String {
 fn parse_verify_check_name(raw: &str) -> Result<domain::VerifyCheck, String> {
     if raw.is_empty() {
         return Err(format!(
-            "missing value for `--check`; expected `cargo xtask verify [--check <NAME>]`; valid checks: {}",
+            "missing value for `--check`; expected `cargo xtask verify [--check <NAME> | --write-ensures]`; valid checks: {}",
             valid_verify_check_names(),
         ));
     }
@@ -878,7 +878,7 @@ fn parse_verify_args(extra_args: &[String]) -> Result<VerifySelection, String> {
     match extra_args {
         [] => Ok(VerifySelection::All),
         [flag] if flag == "--check" => Err(format!(
-            "missing value for `--check`; expected `cargo xtask verify [--check <NAME>]`; valid checks: {}",
+            "missing value for `--check`; expected `cargo xtask verify [--check <NAME> | --write-ensures]`; valid checks: {}",
             valid_verify_check_names(),
         )),
         [flag, raw] if flag == "--check" => {
@@ -889,13 +889,13 @@ fn parse_verify_args(extra_args: &[String]) -> Result<VerifySelection, String> {
                 parse_verify_check_name(raw).map(VerifySelection::Single)
             } else {
                 Err(format!(
-                    "unsupported verify argument `{single}`; expected `cargo xtask verify [--check <NAME>]`; valid checks: {}",
+                    "unsupported verify argument `{single}`; expected `cargo xtask verify [--check <NAME> | --write-ensures]`; valid checks: {}",
                     valid_verify_check_names(),
                 ))
             }
         }
         _ => Err(format!(
-            "unsupported verify arguments `{}`; expected `cargo xtask verify [--check <NAME>]`; valid checks: {}",
+            "unsupported verify arguments `{}`; expected `cargo xtask verify [--check <NAME> | --write-ensures]`; valid checks: {}",
             extra_args.join(" "),
             valid_verify_check_names(),
         )),
@@ -912,6 +912,9 @@ fn format_verify_pass_message(selection: VerifySelection) -> String {
 }
 
 fn run_verify(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    if extra_args == ["--write-ensures"] {
+        return verify_checks::write_ensures_snapshot(repo_root);
+    }
     let selection = parse_verify_args(extra_args)?;
     let top_filter = match selection {
         VerifySelection::All => None,

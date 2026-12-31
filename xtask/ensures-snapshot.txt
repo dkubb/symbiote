@@ -1,0 +1,730 @@
+crates/symbiote-context/src/lib.rs BoundedSlices::to_context
+  ensures out @ . len () == self . spec_items () . len () , obeys_clone_eq :: < Item > () ==> out @ =~= self . spec_items () , out . spec_total_bytes () == self . spec_total_bytes ()
+crates/symbiote-context/src/lib.rs BoundedSlices::try_new_with_size_fn
+  ensures ({ let items = spec_concat_slices (spec_slice_views (slices @)) ; match out { Ok (bounded) => bounded . spec_items () == items && items . len () <= MAX_CONTEXT_ITEMS && bounded . spec_total_bytes () <= MAX_CONTEXT_TOTAL_BYTES && forall | size : spec_fn (Item) -> nat | # [trigger] spec_has_sizes (size_of , size) ==> bounded . spec_total_bytes () == spec_item_bytes (items , size) , Err (ContextError :: LimitExceeded) => items . len () > MAX_CONTEXT_ITEMS , Err (err) => err == ContextError :: ByteLimitExceeded && items . len () <= MAX_CONTEXT_ITEMS && forall | size : spec_fn (Item) -> nat | # [trigger] spec_has_sizes (size_of , size) ==> spec_item_bytes (items , size) > MAX_CONTEXT_TOTAL_BYTES , } })
+crates/symbiote-context/src/lib.rs BoundedStaticStr::as_str
+  ensures vstd :: utf8 :: encode_utf8 (out @) . len () == self . spec_byte_len () , vstd :: utf8 :: encode_utf8 (out @) . len () <= MAX_CONTEXT_TOTAL_BYTES
+crates/symbiote-context/src/lib.rs BoundedStaticStr::empty
+  ensures out . spec_byte_len () == 0
+crates/symbiote-context/src/lib.rs BoundedStaticStr::try_new
+  ensures (vstd :: utf8 :: encode_utf8 (value @) . len () <= MAX_CONTEXT_TOTAL_BYTES) <==> out is Some , out matches Some (s) ==> s . spec_byte_len () == vstd :: utf8 :: encode_utf8 (value @) . len ()
+crates/symbiote-context/src/lib.rs Context::empty
+  ensures out @ . len () == 0 , out . spec_total_bytes () == 0
+crates/symbiote-context/src/lib.rs Context::extend_with_size_fn
+  ensures out matches Ok (ctx) ==> (ctx @ . len () == self @ . len () + suffix @ . len () && ctx @ . len () <= MAX_CONTEXT_ITEMS && ctx . spec_total_bytes () <= MAX_CONTEXT_TOTAL_BYTES && (obeys_clone_eq :: < Item > () ==> ctx @ =~= self @ + suffix @)) , forall | size : spec_fn (Item) -> nat | # [trigger] spec_has_sizes (size_of , size) ==> { let bytes = spec_item_bytes (self @ + suffix @ , size) ; match out { Ok (ctx) => ctx . spec_total_bytes () == bytes , Err (ContextError :: ByteLimitExceeded) => bytes > MAX_CONTEXT_TOTAL_BYTES , Err (_) => true , } } , out matches Err (ContextError :: LimitExceeded) ==> (self @ . len () + suffix @ . len () > MAX_CONTEXT_ITEMS) , out matches Err (ContextError :: ByteLimitExceeded) ==> (self @ . len () + suffix @ . len () <= MAX_CONTEXT_ITEMS) , out matches Err (err) ==> (err == ContextError :: LimitExceeded || err == ContextError :: ByteLimitExceeded)
+crates/symbiote-context/src/lib.rs Context::from_bounded_singleton
+  ensures out @ . len () == 1 , out @ [0] == item , out . spec_total_bytes () == total_bytes as nat
+crates/symbiote-context/src/lib.rs Context::is_empty
+  ensures out <==> self @ . len () == 0
+crates/symbiote-context/src/lib.rs Context::items
+  ensures out @ == self @ , out @ . len () <= MAX_CONTEXT_ITEMS
+crates/symbiote-context/src/lib.rs Context::join_with_size_fn
+  ensures inputs_in_port_order @ . len () == 0 ==> out == Err (ContextError :: EmptyJoin) , out matches Err (ContextError :: EmptyJoin) ==> inputs_in_port_order @ . len () == 0 , out matches Err (ContextError :: LimitExceeded) ==> (inputs_in_port_order @ . len () > 0 && (obeys_concrete_eq :: < Item > () ==> spec_join (spec_context_views (inputs_in_port_order @)) . len () > MAX_CONTEXT_ITEMS)) , out matches Err (ContextError :: ByteLimitExceeded) ==> (inputs_in_port_order @ . len () > 0 && (obeys_concrete_eq :: < Item > () ==> spec_join (spec_context_views (inputs_in_port_order @)) . len () <= MAX_CONTEXT_ITEMS)) , out matches Ok (ctx) ==> (inputs_in_port_order @ . len () > 0 && ctx @ . len () <= MAX_CONTEXT_ITEMS && ctx . spec_total_bytes () <= MAX_CONTEXT_TOTAL_BYTES && ((obeys_concrete_eq :: < Item > () && obeys_clone_eq :: < Item > ()) ==> (ctx @ =~= spec_join (spec_context_views (inputs_in_port_order @)) && ({ let views = spec_context_views (inputs_in_port_order @) ; let p = spec_common_prefix_len (views) ; p <= ctx @ . len () && ctx @ . subrange (0 , p) =~= views [0] . subrange (0 , p) && ctx @ . subrange (p , ctx @ . len () as int) =~= spec_suffix_concat (views , p) }) && (inputs_in_port_order @ . len () == 1 ==> ctx @ =~= inputs_in_port_order @ [0] @)))) , forall | size : spec_fn (Item) -> nat | # [trigger] spec_has_sizes (size_of , size) ==> { let bytes = spec_item_bytes (spec_join (spec_context_views (inputs_in_port_order @)) , size) ; obeys_concrete_eq :: < Item > () ==> match out { Ok (ctx) => ctx . spec_total_bytes () == bytes , Err (ContextError :: ByteLimitExceeded) => bytes > MAX_CONTEXT_TOTAL_BYTES , Err (_) => true , } }
+crates/symbiote-context/src/lib.rs Context::len
+  ensures out as nat == self @ . len () , out <= MAX_CONTEXT_ITEMS
+crates/symbiote-context/src/lib.rs Context::total_payload_bytes
+  ensures out as nat == self . spec_total_bytes () , out <= MAX_CONTEXT_TOTAL_BYTES
+crates/symbiote-context/src/lib.rs Context::try_from_slices_with_size_fn
+  ensures out matches Ok (ctx) ==> (ctx @ . len () <= MAX_CONTEXT_ITEMS && ctx @ . len () == spec_concat_slices (spec_slice_views (slices @)) . len () && ctx . spec_total_bytes () <= MAX_CONTEXT_TOTAL_BYTES && (obeys_clone_eq :: < Item > () ==> ctx @ =~= spec_concat_slices (spec_slice_views (slices @)))) , forall | size : spec_fn (Item) -> nat | # [trigger] spec_has_sizes (size_of , size) ==> { let bytes = spec_item_bytes (spec_concat_slices (spec_slice_views (slices @)) , size) ; match out { Ok (ctx) => ctx . spec_total_bytes () == bytes , Err (ContextError :: ByteLimitExceeded) => bytes > MAX_CONTEXT_TOTAL_BYTES , Err (_) => true , } } , out matches Err (ContextError :: LimitExceeded) ==> (spec_concat_slices (spec_slice_views (slices @)) . len () > MAX_CONTEXT_ITEMS) , out matches Err (ContextError :: ByteLimitExceeded) ==> (spec_concat_slices (spec_slice_views (slices @)) . len () <= MAX_CONTEXT_ITEMS) , out matches Err (err) ==> (err == ContextError :: LimitExceeded || err == ContextError :: ByteLimitExceeded)
+crates/symbiote-context/src/lib.rs ContextId::as_u64
+  ensures out == self @ , 1 <= out && out <= 9_223_372_036_854_775_807
+crates/symbiote-context/src/lib.rs ContextId::try_from_u64
+  ensures (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-context/src/lib.rs EffectiveInput::capability
+  ensures * out == self . spec_capability ()
+crates/symbiote-context/src/lib.rs EffectiveInput::context
+  ensures * out == self . spec_context ()
+crates/symbiote-context/src/lib.rs EffectiveInput::into_parts
+  ensures out . 0 == self . spec_capability () , out . 1 == self . spec_context ()
+crates/symbiote-context/src/lib.rs EffectiveInput::new
+  ensures out . spec_capability () == capability , out . spec_context () == context
+crates/symbiote-context/src/lib.rs PayloadByteAccumulator::add_item_bytes
+  ensures out matches Ok (()) ==> (final (self) . spec_total () == old (self) . spec_total () + item_bytes as nat && final (self) . spec_total () <= MAX_CONTEXT_TOTAL_BYTES) , out matches Err (err) ==> (err == ContextError :: ByteLimitExceeded && old (self) . spec_total () + item_bytes as nat > MAX_CONTEXT_TOTAL_BYTES && final (self) . spec_total () == old (self) . spec_total ())
+crates/symbiote-context/src/lib.rs PayloadByteAccumulator::new
+  ensures out . spec_total () == 0
+crates/symbiote-context/src/lib.rs PayloadByteAccumulator::total
+  ensures out as nat == self . spec_total () , out <= MAX_CONTEXT_TOTAL_BYTES
+crates/symbiote-context/src/lib.rs check_store_capacity
+  ensures out matches Ok (next_len) ==> (current_len < MAX_CONTEXT_STORE_ENTRIES && next_len == current_len + 1 && next_len <= MAX_CONTEXT_STORE_ENTRIES) , out matches Err (err) ==> (err == ContextError :: StoreCapacityExceeded && current_len >= MAX_CONTEXT_STORE_ENTRIES)
+crates/symbiote-context/src/lib.rs checked_add_payload_bytes
+  ensures out matches Ok (next) ==> (next as nat == total as nat + item_bytes as nat && next <= MAX_CONTEXT_TOTAL_BYTES) , out matches Err (err) ==> (err == ContextError :: ByteLimitExceeded && total as nat + item_bytes as nat > MAX_CONTEXT_TOTAL_BYTES)
+crates/symbiote-context/src/lib.rs checked_slices_byte_limit_streaming
+  ensures out matches Ok (total) ==> total <= MAX_CONTEXT_TOTAL_BYTES , out matches Err (err) ==> err == ContextError :: ByteLimitExceeded , forall | size : spec_fn (Item) -> nat | # [trigger] spec_has_sizes (size_of , size) ==> { let bytes = spec_item_bytes (spec_concat_slices (spec_slice_views (slices @)) , size) ; match out { Ok (total) => total == bytes , Err (_) => bytes > MAX_CONTEXT_TOTAL_BYTES , } }
+crates/symbiote-context/src/lib.rs checked_slices_limits
+  ensures out matches Ok ((items , bytes)) ==> (items as nat == spec_concat_slices (spec_slice_views (slices @)) . len () && items <= MAX_CONTEXT_ITEMS && bytes <= MAX_CONTEXT_TOTAL_BYTES) , forall | size : spec_fn (Item) -> nat | # [trigger] spec_has_sizes (size_of , size) ==> { let bytes = spec_item_bytes (spec_concat_slices (spec_slice_views (slices @)) , size) ; match out { Ok ((_ , total)) => total == bytes , Err (ContextError :: ByteLimitExceeded) => bytes > MAX_CONTEXT_TOTAL_BYTES , Err (_) => true , } } , out matches Err (ContextError :: LimitExceeded) ==> (spec_concat_slices (spec_slice_views (slices @)) . len () > MAX_CONTEXT_ITEMS) , out matches Err (ContextError :: ByteLimitExceeded) ==> (spec_concat_slices (spec_slice_views (slices @)) . len () <= MAX_CONTEXT_ITEMS) , out matches Err (err) ==> (err == ContextError :: LimitExceeded || err == ContextError :: ByteLimitExceeded)
+crates/symbiote-context/src/lib.rs common_prefix_len
+  ensures inputs @ . len () == 0 ==> out == 0 , inputs @ . len () > 0 ==> (forall | k : int | 0 <= k && k < inputs @ . len () ==> out <= (# [trigger] inputs @ [k]) @ . len ()) , (inputs @ . len () > 0 && obeys_concrete_eq :: < Item > ()) ==> (out as int == spec_common_prefix_len (spec_slice_views (inputs @)) && spec_is_common_prefix (spec_slice_views (inputs @) , out as int) && spec_is_maximal_common_prefix (spec_slice_views (inputs @) , out as int))
+crates/symbiote-context/src/verus_proofs.rs common_prefix_is_maximal
+  ensures spec_is_maximal_common_prefix (inputs , spec_common_prefix_len (inputs))
+crates/symbiote-context/src/verus_proofs.rs common_prefix_is_prefix_of_all
+  ensures spec_is_common_prefix (inputs , spec_common_prefix_len (inputs))
+crates/symbiote-context/src/verus_proofs.rs context_id_next_raw
+  ensures 2 <= out && out <= 9_223_372_036_854_775_808 , out == id @ + 1
+crates/symbiote-context/src/verus_proofs.rs join_preserves_common_prefix_and_port_order
+  ensures ({ let p = spec_common_prefix_len (inputs) ; let out = spec_join (inputs) ; p <= out . len () && out . subrange (0 , p) =~= inputs [0] . subrange (0 , p) && out . subrange (p , out . len () as int) =~= spec_suffix_concat (inputs , p) })
+crates/symbiote-context/src/verus_proofs.rs join_respects_bound
+  ensures spec_join (inputs) . len () <= MAX_CONTEXT_ITEMS
+crates/symbiote-context/src/verus_proofs.rs join_singleton_is_identity
+  ensures spec_join (seq ! [single]) =~= single
+crates/symbiote-context/src/verus_proofs.rs lemma_common_prefix_unique
+  ensures p == spec_common_prefix_len (inputs)
+crates/symbiote-context/src/verus_proofs.rs lemma_concat_slices_push
+  ensures spec_concat_slices (slices . push (last)) =~= spec_concat_slices (slices) + last
+crates/symbiote-context/src/verus_proofs.rs lemma_concat_slices_upto_prefix
+  ensures ({ let start = spec_concat_slices_upto (slices , lo) ; let all = spec_concat_slices_upto (slices , hi) ; start . len () <= all . len () && all . subrange (0 , start . len () as int) =~= start })
+crates/symbiote-context/src/verus_proofs.rs lemma_concat_slices_upto_step
+  ensures spec_concat_slices_upto (slices , count) =~= spec_concat_slices_upto (slices , count - 1) + slices [count - 1] , spec_concat_slices_upto (slices , count) . len () == spec_concat_slices_upto (slices , count - 1) . len () + slices [count - 1] . len ()
+crates/symbiote-context/src/verus_proofs.rs lemma_item_bytes_prefix
+  ensures spec_item_bytes (prefix , size) <= spec_item_bytes (prefix + rest , size)
+crates/symbiote-context/src/verus_proofs.rs lemma_item_bytes_push
+  ensures spec_item_bytes (items . push (item) , size) == spec_item_bytes (items , size) + size (item)
+crates/symbiote-context/src/verus_proofs.rs lemma_suffix_concat_upto_mono
+  ensures spec_suffix_concat_upto (inputs , p , lo) . len () <= spec_suffix_concat_upto (inputs , p , hi) . len ()
+crates/symbiote-context/src/verus_proofs.rs lemma_suffix_concat_upto_step
+  ensures spec_suffix_concat_upto (inputs , p , count) =~= spec_suffix_concat_upto (inputs , p , count - 1) + inputs [count - 1] . subrange (p , inputs [count - 1] . len () as int) , spec_suffix_concat_upto (inputs , p , count) . len () == spec_suffix_concat_upto (inputs , p , count - 1) . len () + (inputs [count - 1] . len () - p)
+crates/symbiote-event-log/src/causal_index.rs CausalIndex::insert
+  ensures forall | id : EventId | # [trigger] final (self) . spec_contains (id) <==> (spec_key (id) == spec_key (resolved . spec_id ()) || old (self) . spec_contains (id)) , final (self) . spec_position (resolved . spec_id ()) == position , final (self) . spec_depth (resolved . spec_id ()) == resolved . spec_depth () , final (self) . spec_clock (resolved . spec_id ()) == resolved . spec_clock () , forall | id : EventId | spec_key (id) != spec_key (resolved . spec_id ()) ==> (# [trigger] final (self) . spec_position (id) == old (self) . spec_position (id) && final (self) . spec_depth (id) == old (self) . spec_depth (id) && final (self) . spec_clock (id) == old (self) . spec_clock (id))
+crates/symbiote-event-log/src/causal_index.rs CausalIndex::new
+  ensures forall | id : EventId | ! # [trigger] out . spec_contains (id)
+crates/symbiote-event-log/src/causal_index.rs CausalIndex::position
+  ensures out is Some <==> self . spec_contains (id) , out matches Some (position) ==> position == self . spec_position (id)
+crates/symbiote-event-log/src/causal_index.rs CausalIndex::resolve
+  ensures match out { Ok (resolved) => (resolved . spec_id () == id && (forall | i : int | 0 <= i < causes @ . len () ==> (self . spec_contains (# [trigger] causes @ [i]) && (causes @ [i] . spec_producer () == id . spec_producer () ==> causes @ [i] . spec_seq () < id . spec_seq ()) && spec_precedes (self . spec_clock (causes @ [i]) , id))) && spec_is_merged_clock (resolved . spec_clock () , self . spec_clocks (causes @) , id ,) && spec_is_next_depth (resolved . spec_depth () , self . spec_depths (causes @))) , Err (CauseRefusal :: Missing (cause)) => (causes @ . contains (cause) && ! self . spec_contains (cause)) , Err (CauseRefusal :: NonMonotonic (ancestor)) => (ancestor . spec_producer () == id . spec_producer () && ancestor . spec_seq () >= id . spec_seq () && exists | i : int | 0 <= i < causes @ . len () && self . spec_contains (# [trigger] causes @ [i]) && self . spec_clock (causes @ [i]) . spec_lookup (id . spec_producer ()) == Some (ancestor)) , }
+crates/symbiote-event-log/src/causal_index.rs ResolvedCauses::depth
+  ensures out == self . spec_depth ()
+crates/symbiote-event-log/src/lib.rs CausalDepth::as_u16
+  ensures out == self @
+crates/symbiote-event-log/src/lib.rs CausalDepth::as_u32
+  ensures out == self @ , out <= 65_535
+crates/symbiote-event-log/src/lib.rs CausalDepth::increment
+  ensures out matches Some (next) ==> (next @ == self @ + 1 && next @ <= 65_535) , out is None ==> self @ == 65_535
+crates/symbiote-event-log/src/lib.rs EventCapacity::as_u32
+  ensures out == self @ , 1 <= out && out <= 65_536
+crates/symbiote-event-log/src/lib.rs EventCapacity::as_usize
+  ensures out == self @ as usize , 1 <= out && out <= 65_536
+crates/symbiote-event-log/src/lib.rs EventCapacity::try_from_u32
+  ensures (1 <= raw && raw <= 65_536) <==> out is Some , out matches Some (cap) ==> cap @ == raw
+crates/symbiote-event-log/src/lib.rs EventCapacity::try_from_usize
+  ensures (1 <= raw && raw <= 65_536) <==> out is Some , out matches Some (cap) ==> cap @ == raw
+crates/symbiote-event-log/src/lib.rs EventId::local_seq
+  ensures out @ == self . spec_seq ()
+crates/symbiote-event-log/src/lib.rs EventId::precedes_same_producer
+  ensures out <==> (self . spec_producer () == other . spec_producer () && self . spec_seq () < other . spec_seq ())
+crates/symbiote-event-log/src/lib.rs EventId::producer_id
+  ensures out @ == self . spec_producer ()
+crates/symbiote-event-log/src/lib.rs EventId::same_producer
+  ensures out <==> (self . spec_producer () == other . spec_producer ())
+crates/symbiote-event-log/src/lib.rs LocalSeq::as_u64
+  ensures out == self @ , 1 <= out && out <= 9_223_372_036_854_775_807
+crates/symbiote-event-log/src/lib.rs LocalSeq::next
+  ensures out matches Some (n) ==> (n @ == self @ + 1 && n @ <= 9_223_372_036_854_775_807) , out is None ==> self @ == 9_223_372_036_854_775_807
+crates/symbiote-event-log/src/lib.rs LocalSeq::try_from_u64
+  ensures (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some , out matches Some (seq) ==> seq @ == raw
+crates/symbiote-event-log/src/lib.rs ProducerId::as_u16
+  ensures out == self @ , 1 <= out && out <= 65_535
+crates/symbiote-event-log/src/lib.rs ProducerId::try_from_u16
+  ensures (raw >= 1) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-event-log/src/log.rs CausalClock::empty
+  ensures out @ . len () == 0 , forall | p : u16 | # [trigger] out . spec_lookup (p) is None
+crates/symbiote-event-log/src/log.rs CausalClock::get
+  ensures out == self . spec_lookup (producer) , out matches Some (ev) ==> ev . spec_producer () == producer
+crates/symbiote-event-log/src/log.rs can_record_rejected
+  ensures out <==> (rejected_len < max_rejected)
+crates/symbiote-event-log/src/log.rs check_causal_clock_monotonic
+  ensures out is Ok <==> spec_precedes (* clock , proposed) , out matches Err (anc) ==> (clock . spec_lookup (proposed . spec_producer ()) == Some (anc) && anc . spec_producer () == proposed . spec_producer () && anc . spec_seq () >= proposed . spec_seq ())
+crates/symbiote-event-log/src/log.rs compute_next_depth
+  ensures cause_depths @ . len () == 0 ==> (out matches Some (d) && d @ == 0) , cause_depths @ . len () > 0 ==> match out { Some (d) => (forall | i : int | 0 <= i < cause_depths @ . len () ==> (# [trigger] cause_depths @ [i]) @ < d @) && (exists | i : int | 0 <= i < cause_depths @ . len () && d @ == (# [trigger] cause_depths @ [i]) @ + 1) , None => exists | i : int | 0 <= i < cause_depths @ . len () && (# [trigger] cause_depths @ [i]) @ == 65_535 , }
+crates/symbiote-event-log/src/log.rs compute_next_depth_bounded
+  ensures spec_is_next_depth (out , cause_depths @)
+crates/symbiote-event-log/src/log.rs insert_clock_entry
+  ensures out . spec_lookup (id . spec_producer ()) == Some (id) , forall | p : u16 | p != id . spec_producer () ==> # [trigger] out . spec_lookup (p) == clock . spec_lookup (p)
+crates/symbiote-event-log/src/log.rs merge_causal_clock
+  ensures spec_is_merged_clock (out , cause_clocks @ , id)
+crates/symbiote-event-log/src/log.rs merge_two_clocks
+  ensures forall | p : u16 | # [trigger] out . spec_lookup (p) == spec_merge_option_entry (lhs . spec_lookup (p) , rhs . spec_lookup (p))
+crates/symbiote-event-log/src/proofs.rs accepted_rejected_disjoint
+  ensures ! log . rejected . contains (id)
+crates/symbiote-event-log/src/proofs.rs depth_stable_on_append
+  ensures spec_accept (log , item) . accepted [i] . id == log . accepted [i] . id , spec_accept (log , item) . accepted [i] . depth == log . accepted [i] . depth
+crates/symbiote-event-log/src/proofs.rs depth_strictly_greater_than_causes
+  ensures j < i , log . accepted [j] . depth < log . accepted [i] . depth
+crates/symbiote-event-log/src/proofs.rs depth_view_independent
+  ensures log_a . accepted [i] . depth == log_b . accepted [j] . depth
+crates/symbiote-event-log/src/proofs.rs lemma_accept_preserves_wf
+  ensures spec_log_wf (spec_accept (log , item))
+crates/symbiote-event-log/src/proofs.rs lemma_clock_monotonic_iff_cone_monotonic
+  ensures (! clock . dom () . contains (proposed . producer) || clock [proposed . producer] . seq < proposed . seq) <==> (forall | anc : SpecEventId | # [trigger] spec_in_causal_cone (accepted , anc , cause_idx) && anc . producer == proposed . producer ==> anc . seq < proposed . seq)
+crates/symbiote-event-log/src/proofs.rs lemma_depth_bounded_by_index
+  ensures accepted [i] . depth <= i as nat
+crates/symbiote-event-log/src/proofs.rs lemma_empty_log_wf
+  ensures spec_log_wf (spec_empty_log (max_events , max_rejected))
+crates/symbiote-event-log/src/proofs.rs lemma_merged_clock_matches_causal_cone
+  ensures spec_clock_matches_causal_cone (spec_accept (log , item) . accepted , log . accepted . len () as int , merged ,)
+crates/symbiote-event-log/src/proofs.rs lemma_reject_at_capacity_forbidden
+  ensures ! spec_step_allowed (log , SpecStep :: Reject (id))
+crates/symbiote-event-log/src/proofs.rs lemma_reject_preserves_wf
+  ensures spec_log_wf (spec_reject (log , id)) , spec_reject (log , id) . accepted == log . accepted , spec_reject (log , id) . rejected . contains (id) , spec_reject (log , id) . rejected . len () <= log . max_rejected
+crates/symbiote-event-log/src/proofs.rs rejected_id_never_reusable
+  ensures spec_log_wf (spec_apply_step (log , step)) , spec_apply_step (log , step) . rejected . contains (id) , ! spec_contains_accepted (spec_apply_step (log , step) . accepted , id)
+crates/symbiote-kernel/src/domain.rs ArtifactDigest::algorithm
+  ensures out == DigestAlgorithm :: Sha256 <==> spec_is_labeled_sha256_digest (self @) , out == DigestAlgorithm :: Fnv1a128 <==> (spec_is_legacy_fnv1a128_digest (self @) || spec_is_labeled_fnv1a128_digest (self @))
+crates/symbiote-kernel/src/domain.rs ArtifactDigest::as_inner
+  ensures out @ == self . spec_chars () , vstd :: utf8 :: encode_utf8 (out @) == self @
+crates/symbiote-kernel/src/domain.rs ArtifactDigest::as_str
+  ensures vstd :: utf8 :: encode_utf8 (out @) == self @ , out @ == self . spec_chars () , spec_valid_artifact_digest_bytes (vstd :: utf8 :: encode_utf8 (out @))
+crates/symbiote-kernel/src/domain.rs ArtifactDigest::first_hex_byte
+  ensures spec_is_legacy_fnv1a128_digest (self @) ==> out == self @ [0] , spec_is_labeled_fnv1a128_digest (self @) ==> out == self @ [9] , spec_is_labeled_sha256_digest (self @) ==> out == self @ [7] , self @ == vstd :: utf8 :: encode_utf8 (self . spec_chars ()) , spec_is_lower_hex_byte (out)
+crates/symbiote-kernel/src/domain.rs ArtifactDigest::into_inner
+  ensures out @ == self . spec_chars () , vstd :: utf8 :: encode_utf8 (out @) == self @
+crates/symbiote-kernel/src/domain.rs ArtifactDigest::is_cryptographic
+  ensures out <==> spec_is_labeled_sha256_digest (self @)
+crates/symbiote-kernel/src/domain.rs ArtifactDigest::is_labeled
+  ensures out <==> (spec_is_labeled_fnv1a128_digest (self @) || spec_is_labeled_sha256_digest (self @)) , ! out <==> spec_is_legacy_fnv1a128_digest (self @)
+crates/symbiote-kernel/src/domain.rs ArtifactDigest::try_new
+  ensures match out { Ok (valid) => { spec_valid_artifact_digest_bytes (vstd :: utf8 :: encode_utf8 (raw @)) && valid @ == vstd :: utf8 :: encode_utf8 (raw @) && valid . spec_chars () == raw @ } Err (error) => { ! spec_valid_artifact_digest_bytes (vstd :: utf8 :: encode_utf8 (raw @)) && spec_artifact_digest_check (vstd :: utf8 :: encode_utf8 (raw @)) == Err :: < DigestAlgorithm , _ > (error) } }
+crates/symbiote-kernel/src/domain.rs CapabilityId::as_u16
+  ensures out == self @ , 1 <= out && out <= 65_535
+crates/symbiote-kernel/src/domain.rs CapabilityId::saturating_from_u16
+  ensures raw == 0 ==> out @ == 1 , raw >= 1 ==> out @ == raw
+crates/symbiote-kernel/src/domain.rs CapabilityId::try_from_u16
+  ensures (raw >= 1) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-kernel/src/domain.rs ConsumedGuidanceCount::as_u8
+  ensures out == self @ , 1 <= out && out <= 64
+crates/symbiote-kernel/src/domain.rs ConsumedGuidanceCount::as_usize
+  ensures out == self @ as usize , 1 <= out && out <= 64
+crates/symbiote-kernel/src/domain.rs ConsumedGuidanceCount::from_len
+  ensures (1 <= len && len <= 64) <==> out is Some , out matches Some (count) ==> count @ as usize == len
+crates/symbiote-kernel/src/domain.rs CoordinatorSteeringState::allows_admissions
+  ensures out == self . spec_allows_admissions ()
+crates/symbiote-kernel/src/domain.rs CoordinatorSteeringState::is_paused
+  ensures out == ! self . spec_allows_admissions ()
+crates/symbiote-kernel/src/domain.rs DigestAlgorithm::hex_len
+  ensures out == self . spec_hex_len () , out == 32 || out == 64
+crates/symbiote-kernel/src/domain.rs DigestAlgorithm::is_cryptographic
+  ensures out == self . spec_is_cryptographic ()
+crates/symbiote-kernel/src/domain.rs DigestAlgorithm::labeled_len
+  ensures out == self . spec_prefix_len () + self . spec_hex_len () , out == 41 || out == 71
+crates/symbiote-kernel/src/domain.rs DigestAlgorithm::prefix_len
+  ensures out == self . spec_prefix_len () , out == 7 || out == 9
+crates/symbiote-kernel/src/domain.rs EpochMillis::as_millis
+  ensures out == self . spec_millis ()
+crates/symbiote-kernel/src/domain.rs EpochMillis::from_millis
+  ensures out . spec_millis () == millis
+crates/symbiote-kernel/src/domain.rs EpochMillis::has_reached
+  ensures out == (self . spec_millis () >= deadline . spec_millis ())
+crates/symbiote-kernel/src/domain.rs EpochMillis::saturating_add_millis
+  ensures out . spec_millis () >= self . spec_millis () , if (self . spec_millis () as int) + (delta_ms as int) <= u64 :: MAX as int { out . spec_millis () as int == (self . spec_millis () as int) + (delta_ms as int) } else { out . spec_millis () == u64 :: MAX }
+crates/symbiote-kernel/src/domain.rs ExpansionState::is_pending
+  ensures out == ! self . spec_is_resolved ()
+crates/symbiote-kernel/src/domain.rs ExpansionState::is_resolved
+  ensures out == self . spec_is_resolved ()
+crates/symbiote-kernel/src/domain.rs JobId::as_u64
+  ensures out == self @ , 1 <= out && out <= MAX_JOB_ID
+crates/symbiote-kernel/src/domain.rs JobId::lemma_domain_bounds
+  ensures 1 <= self @ && self @ <= MAX_JOB_ID as int
+crates/symbiote-kernel/src/domain.rs JobId::try_from_u64
+  ensures (1 <= raw && raw <= MAX_JOB_ID) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-kernel/src/domain.rs JobLifecycle::can_retry
+  ensures out == self . spec_can_retry ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::cancel_acknowledged_event
+  ensures out == self . spec_cancel_acknowledged_event ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::cancel_observed_deadline
+  ensures out == self . spec_cancel_observed_deadline ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::cancel_requested_event
+  ensures out == self . spec_cancel_requested_event ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::in_doubt_event
+  ensures out == self . spec_in_doubt_event ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::is_admitted
+  ensures out == self . spec_is_admitted ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::is_cancel_requested
+  ensures out == self . spec_is_cancel_requested ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::is_open
+  ensures out == self . spec_is_open ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::is_terminal
+  ensures out == ! self . spec_is_open ()
+crates/symbiote-kernel/src/domain.rs JobLifecycle::phase
+  ensures out == self . spec_phase ()
+crates/symbiote-kernel/src/domain.rs JobPhase::is_admitted
+  ensures out == self . spec_is_admitted ()
+crates/symbiote-kernel/src/domain.rs JobPhase::is_open
+  ensures out == self . spec_is_open ()
+crates/symbiote-kernel/src/domain.rs JobPhase::is_terminal
+  ensures out == ! self . spec_is_open ()
+crates/symbiote-kernel/src/domain.rs LateNotificationCount::as_u8
+  ensures out == self @ , out <= 64
+crates/symbiote-kernel/src/domain.rs LateNotificationCount::as_usize
+  ensures out as int == self @ , out <= 64
+crates/symbiote-kernel/src/domain.rs LateNotificationCount::can_record
+  ensures out == self . spec_can_record ()
+crates/symbiote-kernel/src/domain.rs LateNotificationCount::increment
+  ensures self . spec_can_record () <==> out is Some , out matches Some (next) ==> (next @ == self @ + 1 && next @ <= 64) , out is None ==> self @ == 64
+crates/symbiote-kernel/src/domain.rs PendingSteeringGuidance::as_slice
+  ensures out @ == self . spec_items () , out @ . len () <= MAX_PENDING_STEERING_GUIDANCE
+crates/symbiote-kernel/src/domain.rs PendingSteeringGuidance::can_push
+  ensures out == self . spec_can_push () , out <==> self . spec_items () . len () < MAX_PENDING_STEERING_GUIDANCE
+crates/symbiote-kernel/src/domain.rs PendingSteeringGuidance::consumed_count
+  ensures (self . spec_items () . len () > 0) <==> out is Some , out matches Some (count) ==> count @ as nat == self . spec_items () . len ()
+crates/symbiote-kernel/src/domain.rs PendingSteeringGuidance::is_empty
+  ensures out <==> self . spec_items () . len () == 0
+crates/symbiote-kernel/src/domain.rs PendingSteeringGuidance::len
+  ensures out as nat == self . spec_items () . len () , out <= MAX_PENDING_STEERING_GUIDANCE
+crates/symbiote-kernel/src/domain.rs PendingSteeringGuidance::new
+  ensures out . spec_items () . len () == 0
+crates/symbiote-kernel/src/domain.rs PendingSteeringGuidance::take_all
+  ensures out @ == old (self) . spec_items () , out @ . len () <= MAX_PENDING_STEERING_GUIDANCE , final (self) . spec_items () . len () == 0
+crates/symbiote-kernel/src/domain.rs PendingSteeringGuidance::try_push
+  ensures out == old (self) . spec_can_push () , out ==> (final (self) . spec_items () . len () == old (self) . spec_items () . len () + 1 && final (self) . spec_items () . len () <= MAX_PENDING_STEERING_GUIDANCE) , ! out ==> final (self) . spec_items () == old (self) . spec_items ()
+crates/symbiote-kernel/src/domain.rs RetryEvidenceCount::as_u8
+  ensures out == self @ , out <= 16
+crates/symbiote-kernel/src/domain.rs RetryEvidenceCount::as_usize
+  ensures out as int == self @ , out <= 16
+crates/symbiote-kernel/src/domain.rs RetryEvidenceCount::can_record
+  ensures out == self . spec_can_record ()
+crates/symbiote-kernel/src/domain.rs RetryEvidenceCount::increment
+  ensures self . spec_can_record () <==> out is Some , out matches Some (next) ==> (next @ == self @ + 1 && next @ <= 16) , out is None ==> self @ == 16
+crates/symbiote-kernel/src/domain.rs RetryWitnessId::as_u64
+  ensures out == self @ , 1 <= out && out <= 9_223_372_036_854_775_807
+crates/symbiote-kernel/src/domain.rs RetryWitnessId::from_job_id
+  ensures out @ == job_id @ , 1 <= out @ && out @ <= 9_223_372_036_854_775_807
+crates/symbiote-kernel/src/domain.rs RetryWitnessId::from_masked_u64
+  ensures 1 <= out @ && out @ <= 9_223_372_036_854_775_807 , out @ == if (hash & 0x7fff_ffff_ffff_ffffu64) == 0 { 1int } else { (hash & 0x7fff_ffff_ffff_ffffu64) as int }
+crates/symbiote-kernel/src/domain.rs RetryWitnessId::try_from_u64
+  ensures (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-kernel/src/domain.rs RevisionId::as_u64
+  ensures out == self @ , 1 <= out && out <= 9_223_372_036_854_775_807
+crates/symbiote-kernel/src/domain.rs RevisionId::has_next
+  ensures out == self . spec_has_next ()
+crates/symbiote-kernel/src/domain.rs RevisionId::next
+  ensures self . spec_has_next () <==> out is Some , out matches Some (next) ==> (next @ == self @ + 1 && next @ <= 9_223_372_036_854_775_807) , out is None ==> self @ == 9_223_372_036_854_775_807
+crates/symbiote-kernel/src/domain.rs RevisionId::try_from_u64
+  ensures (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-kernel/src/domain.rs ScopeDrainState::is_drained
+  ensures out == self . spec_is_drained ()
+crates/symbiote-kernel/src/domain.rs ScopeInstanceId::as_u64
+  ensures out == self @ , 1 <= out && out <= 9_223_372_036_854_775_807
+crates/symbiote-kernel/src/domain.rs ScopeInstanceId::try_from_u64
+  ensures (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-kernel/src/domain.rs ScopeOutputState::is_returned
+  ensures out == self . spec_is_returned ()
+crates/symbiote-kernel/src/domain.rs SessionId::as_u64
+  ensures out == self @ , 1 <= out && out <= 9_223_372_036_854_775_807
+crates/symbiote-kernel/src/domain.rs SessionId::try_from_u64
+  ensures (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-kernel/src/domain.rs SessionLateNotificationCount::as_u16
+  ensures out == self @ , out <= 512
+crates/symbiote-kernel/src/domain.rs SessionLateNotificationCount::as_usize
+  ensures out as int == self @ , out <= 512
+crates/symbiote-kernel/src/domain.rs SessionLateNotificationCount::can_record
+  ensures out == self . spec_can_record ()
+crates/symbiote-kernel/src/domain.rs SessionLateNotificationCount::increment
+  ensures self . spec_can_record () <==> out is Some , out matches Some (next) ==> (next @ == self @ + 1 && next @ <= 512) , out is None ==> self @ == 512
+crates/symbiote-kernel/src/domain.rs SessionStatus::is_active
+  ensures out == self . spec_is_active ()
+crates/symbiote-kernel/src/domain.rs SessionStatus::is_terminal
+  ensures out == ! self . spec_is_active ()
+crates/symbiote-kernel/src/domain.rs SpliceAdmissibility::is_admissible
+  ensures out == self . spec_is_admissible ()
+crates/symbiote-kernel/src/domain.rs lemma_session_status_partition
+  ensures status . spec_is_active () <==> (status == SessionStatus :: Active) , ! status . spec_is_active () <==> (status == SessionStatus :: Completed || status == SessionStatus :: Cancelled)
+crates/symbiote-kernel/src/domain.rs lemma_steering_state_partition
+  ensures state . spec_allows_admissions () != (state == CoordinatorSteeringState :: Paused) , CoordinatorSteeringState :: Running . spec_allows_admissions () , ! CoordinatorSteeringState :: Paused . spec_allows_admissions ()
+crates/symbiote-kernel/src/job_rules.rs admit_cancel_acknowledgement
+  ensures match out { Err (AcknowledgeRefusal :: Phase) => lifecycle . spec_phase () != JobPhase :: Running , Err (AcknowledgeRefusal :: NotRequested) => { lifecycle == JobLifecycle :: Running { cancel_request : None } } Err (AcknowledgeRefusal :: Mismatch { expected , supplied }) => { lifecycle == JobLifecycle :: Running { cancel_request : Some (expected) } && supplied == cancel_event && ! spec_event_ids_match (cancel_event , expected) } Ok ((expected , next)) => { lifecycle == JobLifecycle :: Running { cancel_request : Some (expected) } && spec_event_ids_match (cancel_event , expected) && (spec_valid_transition (lifecycle , false , LifecycleAction :: AcknowledgeCancel { cancel_event , ack_event , bounding_deadline , } ,) matches Some (outcome) && outcome . next_lifecycle == next) } }
+crates/symbiote-kernel/src/job_rules.rs admit_cancel_request
+  ensures ({ let is_open = lifecycle . spec_phase () == JobPhase :: Submitted || lifecycle . spec_phase () == JobPhase :: Running ; match out { Err (CancelRefusal :: Phase) => ! is_open , Err (CancelRefusal :: AlreadyRequested) => { is_open && lifecycle . spec_is_cancel_requested () } Ok (next) => { is_open && ! lifecycle . spec_is_cancel_requested () && (spec_valid_transition (lifecycle , false , LifecycleAction :: RequestCancel (cancel_event) ,) matches Some (outcome) && outcome . next_lifecycle == next) } } })
+crates/symbiote-kernel/src/job_rules.rs admit_late_notification
+  ensures match out { Err (LateRefusal :: Phase) => ! spec_accepts_late_notification_phase (phase) , Err (LateRefusal :: JobLimit) => spec_accepts_late_notification_phase (phase) && ! job . spec_can_record () , Err (LateRefusal :: SessionLimit) => spec_accepts_late_notification_phase (phase) && job . spec_can_record () && ! session . spec_can_record () && mode == ValidationMode :: Live , Ok ((next_job , next_session)) => spec_accepts_late_notification_phase (phase) && next_job @ == job @ + 1 && (mode == ValidationMode :: Live ==> session . spec_can_record ()) && next_session @ == if session . spec_can_record () { session @ + 1 } else { session @ as int } , }
+crates/symbiote-kernel/src/job_rules.rs admit_retry
+  ensures ({ let failed = lifecycle . spec_phase () == JobPhase :: Failed ; let evidence = if failed { spec_event_ids_match (evidence_event , latest_event) } else { has_doubt_evidence } ; let eligible = failed || lifecycle . spec_phase () == JobPhase :: InDoubt ; &&& (out is Ok <==> spec_valid_transition (lifecycle , evidence , LifecycleAction :: Retry ,) is Some) &&& match out { Err (RetryRefusal :: Phase) => ! eligible , Err (RetryRefusal :: CancelRequested) => eligible && lifecycle . spec_is_cancel_requested () , Err (RetryRefusal :: NoEvidence) => lifecycle . spec_can_retry () && ! evidence , Ok (cause) => lifecycle . spec_can_retry () && if failed { cause == latest_event && spec_event_ids_match (evidence_event , latest_event) } else { lifecycle . spec_in_doubt_event () == Some (cause) && has_doubt_evidence } , } })
+crates/symbiote-kernel/src/job_rules.rs admit_retry_evidence
+  ensures match out { Err (EvidenceRefusal :: Phase) => lifecycle . spec_phase () != JobPhase :: InDoubt , Err (EvidenceRefusal :: CancelRequested) => { lifecycle . spec_phase () == JobPhase :: InDoubt && mode == ValidationMode :: Live && lifecycle . spec_is_cancel_requested () } Err (EvidenceRefusal :: Limit) => { lifecycle . spec_phase () == JobPhase :: InDoubt && mode == ValidationMode :: Live && ! lifecycle . spec_is_cancel_requested () && ! recorded . spec_can_record () } Ok ((in_doubt_event , next)) => { lifecycle matches JobLifecycle :: InDoubt { in_doubt_event : ev , cancel_request , } && in_doubt_event == ev && (mode == ValidationMode :: Live ==> cancel_request is None && recorded . spec_can_record ()) && next @ == if recorded . spec_can_record () { recorded @ + 1 } else { recorded @ as int } } }
+crates/symbiote-kernel/src/path_text.rs <PathText:Clone>::clone
+  ensures out @ == self @
+crates/symbiote-kernel/src/path_text.rs PathText::as_str
+  ensures out @ == self @ , 1 <= vstd :: utf8 :: encode_utf8 (out @) . len () <= MAX_BYTES , spec_chars_safe_unicode_line (out @) , ! out @ . contains ('\u{fffd}') , ! is_ascii_whitespace (out @ [0]) , ! is_ascii_whitespace (out @ [out @ . len () - 1])
+crates/symbiote-kernel/src/path_text.rs PathText::try_from_trimmed
+  ensures match out { Ok (path) => { path @ == raw @ && 1 <= vstd :: utf8 :: encode_utf8 (raw @) . len () <= MAX_BYTES && spec_chars_safe_unicode_line (raw @) && ! raw @ . contains ('\u{fffd}') } Err (PathTextError :: ByteLen { actual , max }) => { actual == vstd :: utf8 :: encode_utf8 (raw @) . len () && max == MAX_BYTES && (actual == 0 || actual > MAX_BYTES) } Err (PathTextError :: UnsafeCharacter { byte_offset , ch }) => { 1 <= vstd :: utf8 :: encode_utf8 (raw @) . len () <= MAX_BYTES && (! spec_chars_safe_unicode_line (raw @) || raw @ . contains ('\u{fffd}')) && spec_first_disallowed_unicode_line_char (raw @ , '\u{fffd}' , byte_offset , ch) } }
+crates/symbiote-kernel/src/path_text.rs PathText::try_new
+  ensures match out { Ok (path) => { path @ =~= spec_trim_ascii_chars (raw @) && 1 <= vstd :: utf8 :: encode_utf8 (path @) . len () <= MAX_BYTES && spec_chars_safe_unicode_line (path @) && ! path @ . contains ('\u{fffd}') && ! is_ascii_whitespace (path @ [0]) && ! is_ascii_whitespace (path @ [path @ . len () - 1]) } Err (PathTextError :: ByteLen { actual , max }) => { actual == vstd :: utf8 :: encode_utf8 (spec_trim_ascii_chars (raw @)) . len () && max == MAX_BYTES && (actual == 0 || actual > MAX_BYTES) } Err (PathTextError :: UnsafeCharacter { byte_offset , ch }) => { 1 <= vstd :: utf8 :: encode_utf8 (spec_trim_ascii_chars (raw @)) . len () <= MAX_BYTES && spec_first_disallowed_unicode_line_char (spec_trim_ascii_chars (raw @) , '\u{fffd}' , byte_offset , ch ,) } }
+crates/symbiote-kernel/src/proofs.rs ContinuationArena::get
+  ensures * out == self . spec_entries () [slot . spec_index () as int] . 2
+crates/symbiote-kernel/src/proofs.rs ContinuationArena::new
+  ensures out . spec_entries () . len () == 0 , spec_nested (out . spec_entries ())
+crates/symbiote-kernel/src/proofs.rs ContinuationArena::other_nets
+  ensures forall | net : ScopeWorkflowOwner | # [trigger] out @ . contains (net) <==> self . spec_owns (net) && net != owner , forall | i : int , j : int | 0 <= i < j < out @ . len () ==> out @ [i] != out @ [j]
+crates/symbiote-kernel/src/proofs.rs ContinuationArena::outer_nets
+  ensures out @ == spec_outer_nets (self . spec_entries () , owner) , forall | i : int | 0 <= i < out @ . len () ==> self . spec_owns (# [trigger] out @ [i]) , owner is Continuation ==> out @ . len () > 0 && out @ . last () == ScopeWorkflowOwner :: Active , owner is Active ==> out @ . len () == 0
+crates/symbiote-kernel/src/proofs.rs ContinuationArena::push
+  ensures spec_nested (final (self) . spec_entries ()) , final (self) . spec_entries () == old (self) . spec_entries () . push ((revision , outer , value)) , final (self) . spec_entries () . len () == old (self) . spec_entries () . len () + 1 , final (self) . spec_contains (slot) , slot . spec_revision () == revision , slot . spec_index () == old (self) . spec_entries () . len () , forall | prev : ContinuationSlot | old (self) . spec_contains (prev) ==> (# [trigger] final (self) . spec_contains (prev) && final (self) . spec_entries () [prev . spec_index () as int] == old (self) . spec_entries () [prev . spec_index () as int])
+crates/symbiote-kernel/src/proofs.rs JobDoubt::enter_lifecycle
+  ensures final (self) . spec_current () == spec_doubt_step (old (self) . spec_current () , match lifecycle { JobLifecycle :: InDoubt { in_doubt_event , .. } => { DoubtStep :: Enter (in_doubt_event) } _ => DoubtStep :: Leave , } ,)
+crates/symbiote-kernel/src/proofs.rs JobDoubt::evidence
+  ensures out @ == (match self . spec_current () { Some ((_ , evidence)) => evidence , None => Seq :: empty () , })
+crates/symbiote-kernel/src/proofs.rs JobDoubt::evidence_count
+  ensures out @ == spec_evidence_count (self . spec_current ())
+crates/symbiote-kernel/src/proofs.rs JobDoubt::has_evidence
+  ensures out <==> (self . spec_current () matches Some ((_ , evidence)) && exists | i : int | 0 <= i < evidence . len () && spec_event_ids_match (# [trigger] evidence [i] , id))
+crates/symbiote-kernel/src/proofs.rs JobDoubt::none
+  ensures out . spec_current () == spec_doubt_after (Seq :: empty ())
+crates/symbiote-kernel/src/proofs.rs JobDoubt::record_evidence
+  ensures final (self) . spec_current () == spec_doubt_step (old (self) . spec_current () , DoubtStep :: Record (id))
+crates/symbiote-kernel/src/proofs.rs TransitionOutcome::next_phase
+  ensures out == self . next_lifecycle . spec_phase ()
+crates/symbiote-kernel/src/proofs.rs admission_delta_exact
+  ensures spec_valid_transition (lifecycle , has_retry_evidence , action) matches Some (res) ==> spec_admitted_weight (res . next_lifecycle . spec_phase ()) - spec_admitted_weight (lifecycle . spec_phase ()) == res . admission_delta as int
+crates/symbiote-kernel/src/proofs.rs assign_place_ports_greedy
+  ensures out matches Some (chosen) ==> spec_valid_place_assignment (ports @ , token_tags @ , chosen @) , (exists | a : Seq < usize > | spec_valid_place_assignment (ports @ , token_tags @ , a)) <==> out is Some , out matches Some (chosen) ==> forall | a : Seq < usize > | # [trigger] spec_valid_place_assignment (ports @ , token_tags @ , a) ==> spec_lex_le (chosen @ , a)
+crates/symbiote-kernel/src/proofs.rs cancel_ack_requires_matching_request
+  ensures spec_valid_transition (lifecycle , has_retry_evidence , LifecycleAction :: AcknowledgeCancel { cancel_event , ack_event , bounding_deadline } ,) matches Some (res) ==> (lifecycle matches JobLifecycle :: Running { cancel_request : Some (expected) } && spec_event_ids_match (cancel_event , expected) && res . next_lifecycle == JobLifecycle :: CancelObserved { cancel_event : expected , ack_event , bounding_deadline , })
+crates/symbiote-kernel/src/proofs.rs cancel_requested_forbids_retry
+  ensures spec_valid_transition (lifecycle , has_retry_evidence , LifecycleAction :: Retry) is None
+crates/symbiote-kernel/src/proofs.rs check_cancel_observed_deadline_expired
+  ensures out == spec_cancel_observed_deadline_expired (lifecycle , now)
+crates/symbiote-kernel/src/proofs.rs check_composite_entry_outcome
+  ensures out == spec_composite_entry_outcome_from_first (first_consumed_tag , default_outcome) , first_consumed_tag matches Some (tag) ==> out == tag , first_consumed_tag is None ==> out == default_outcome
+crates/symbiote-kernel/src/proofs.rs check_context_ownership
+  ensures out == spec_context_ownership_valid (existing_owner , requester)
+crates/symbiote-kernel/src/proofs.rs check_expansion_resolution
+  ensures out == spec_valid_expansion_resolution (state , structural_admissibility , highest_revision , action ,) , state . spec_is_resolved () ==> out is None , (action == ExpansionAction :: Admit && (! structural_admissibility . spec_is_admissible () || ! highest_revision . spec_has_next ())) ==> out is None , (action == ExpansionAction :: Reject && structural_admissibility . spec_is_admissible () && highest_revision . spec_has_next ()) ==> out is None , out matches Some (next) ==> (state == ExpansionState :: Pending && next . spec_is_resolved ())
+crates/symbiote-kernel/src/proofs.rs check_late_notification_allowed
+  ensures spec_valid_late_notification (phase , recorded_count) <==> out is Some , out matches Some (next) ==> (spec_accepts_late_notification_phase (phase) && next @ == recorded_count @ + 1 && next @ <= 64) , ! spec_accepts_late_notification_phase (phase) ==> out is None , ! recorded_count . spec_can_record () ==> out is None
+crates/symbiote-kernel/src/proofs.rs check_phase_transition
+  ensures out == spec_valid_transition (lifecycle , has_retry_evidence , action) , out matches Some (res) ==> (res . emits_data_tokens ==> action == LifecycleAction :: Succeed) , (lifecycle . spec_phase () == JobPhase :: CancelObserved && action == LifecycleAction :: Succeed) ==> out is None , (lifecycle . spec_phase () == JobPhase :: CancelObserved && action matches LifecycleAction :: MarkInDoubt (_)) ==> out is None , (action == LifecycleAction :: Retry && ! has_retry_evidence) ==> out is None , (action == LifecycleAction :: Retry && lifecycle . spec_is_cancel_requested ()) ==> out is None , out matches Some (res) ==> (res . next_lifecycle . spec_phase () == JobPhase :: Running ==> (lifecycle . spec_phase () == JobPhase :: Submitted || lifecycle . spec_phase () == JobPhase :: InDoubt || (lifecycle . spec_phase () == JobPhase :: Running && action matches LifecycleAction :: RequestCancel (_)))) , out matches Some (res) ==> (spec_admitted_weight (res . next_lifecycle . spec_phase ()) - spec_admitted_weight (lifecycle . spec_phase ()) == res . admission_delta as int)
+crates/symbiote-kernel/src/proofs.rs check_retry_evidence_allowed
+  ensures spec_valid_retry_evidence (lifecycle , recorded_count) <==> out is Some , out matches Some (next) ==> (lifecycle . spec_can_retry () && next @ == recorded_count @ + 1 && next @ <= 16) , ! lifecycle . spec_can_retry () ==> out is None , ! recorded_count . spec_can_record () ==> out is None
+crates/symbiote-kernel/src/proofs.rs check_revision_strictly_increasing
+  ensures out <==> proposed @ > current @
+crates/symbiote-kernel/src/proofs.rs check_same_session_tokens
+  ensures out == spec_same_session_tokens (first , candidate)
+crates/symbiote-kernel/src/proofs.rs check_scope_action
+  ensures out == spec_valid_scope_action (output_state , role , action) , (action == ScopeAction :: ExitComposite && role == ScopeRole :: Root) ==> out is None , (action == ScopeAction :: ExitComposite && role == ScopeRole :: Child) ==> out == Some (ScopeOutputState :: Returned) , (action != ScopeAction :: ExitComposite) ==> out == Some (output_state)
+crates/symbiote-kernel/src/proofs.rs check_session_admission_allowed
+  ensures out == spec_session_admission_allowed (global_steering , session_steering , session_status)
+crates/symbiote-kernel/src/proofs.rs check_session_late_notification_allowed
+  ensures spec_valid_session_late_notification (phase , job_count , session_count) <==> out is Some , out matches Some ((next_job , next_session)) ==> (spec_accepts_late_notification_phase (phase) && next_job @ == job_count @ + 1 && next_job @ <= 64 && next_session @ == session_count @ + 1 && next_session @ <= 512) , ! spec_accepts_late_notification_phase (phase) ==> out is None , ! job_count . spec_can_record () ==> out is None , ! session_count . spec_can_record () ==> out is None
+crates/symbiote-kernel/src/proofs.rs check_session_transition
+  ensures out == spec_session_transition (current , ready_to_complete , action) , out matches Some (next) ==> (! next . spec_is_active () && current . spec_is_active ()) , ! current . spec_is_active () ==> out is None , (action == SessionAction :: Complete && ! ready_to_complete) ==> out is None
+crates/symbiote-kernel/src/proofs.rs check_splice_admissibility
+  ensures out . spec_is_admissible () <==> (structural_admissibility . spec_is_admissible () && highest_revision . spec_has_next ())
+crates/symbiote-kernel/src/proofs.rs check_steering_guidance_queue_allowed
+  ensures out == spec_steering_guidance_queue_allowed (current_len) , out ==> current_len + 1 <= MAX_PENDING_STEERING_GUIDANCE
+crates/symbiote-kernel/src/proofs.rs check_steering_transition
+  ensures out == spec_steering_transition (current , action) , out matches Some (next) ==> next != current
+crates/symbiote-kernel/src/proofs.rs checked_provenance_join_len
+  ensures out matches Some (total) ==> (total as int == spec_sum (delta_lens @) && total <= KERNEL_MAX_CONTEXT_ITEMS) , out is None ==> spec_sum (delta_lens @) > KERNEL_MAX_CONTEXT_ITEMS
+crates/symbiote-kernel/src/proofs.rs child_exit_monotone_returned
+  ensures spec_valid_scope_action (output_state , ScopeRole :: Child , ScopeAction :: ExitComposite ,) == Some (ScopeOutputState :: Returned)
+crates/symbiote-kernel/src/proofs.rs composite_entry_outcome_first_tag_consistency
+  ensures spec_composite_entry_outcome_from_first (if consumed_tags . len () > 0 { Some (consumed_tags [0]) } else { None } , default_outcome ,) == spec_composite_entry_outcome (consumed_tags , default_outcome)
+crates/symbiote-kernel/src/proofs.rs composite_entry_outcome_rejects_forgery
+  ensures consumed_tags . len () > 0 ==> claimed_outcome != consumed_tags [0] , consumed_tags . len () == 0 ==> claimed_outcome != default_outcome
+crates/symbiote-kernel/src/proofs.rs composite_entry_outcome_uses_default_when_empty
+  ensures spec_composite_entry_outcome (Seq :: empty () , default_outcome) == default_outcome
+crates/symbiote-kernel/src/proofs.rs composite_entry_outcome_uses_first_and_ignores_trailing
+  ensures spec_composite_entry_outcome (left , default_outcome) == left [0] , spec_composite_entry_outcome (left , default_outcome) == spec_composite_entry_outcome (right , default_outcome)
+crates/symbiote-kernel/src/proofs.rs dag_lineage_join_deduplicates_shared_ancestor
+  ensures spec_dedup_contribution_len (shared + left_only + shared + right_only) == spec_dedup_contribution_len (shared + left_only + right_only)
+crates/symbiote-kernel/src/proofs.rs dedup_contributions_in_port_order
+  ensures out matches Some ((kept , total)) ==> (kept @ == spec_dedup_contribution_indices (entries @) && total as int == spec_dedup_contribution_len (entries @) && total <= KERNEL_MAX_CONTEXT_ITEMS && (forall | m : int | 0 <= m < kept @ . len () ==> (# [trigger] kept @ [m]) < entries @ . len ()) && (forall | a : int , b : int | 0 <= a < b < kept @ . len () ==> ((# [trigger] kept @ [a]) < (# [trigger] kept @ [b]) && entries @ [kept @ [a] as int] . 0 != entries @ [kept @ [b] as int] . 0)) && (forall | i : int | 0 <= i < entries @ . len () ==> exists | m : int | 0 <= m < kept @ . len () && entries @ [(# [trigger] kept @ [m]) as int] . 0 == (# [trigger] entries @ [i]) . 0)) , out is None ==> spec_dedup_contribution_len (entries @) > KERNEL_MAX_CONTEXT_ITEMS
+crates/symbiote-kernel/src/proofs.rs dependencies
+  ensures out @ == spec_dependencies (inputs @ , inputs @ . len () as int)
+crates/symbiote-kernel/src/proofs.rs dependency_source
+  ensures match out { DependencySource :: None => dependencies @ . len () == 0 , DependencySource :: One (context) => dependencies @ . len () > 0 && context == dependencies @ [0] . 1 && forall | i : int | 0 <= i < dependencies @ . len () ==> spec_same_source (# [trigger] dependencies @ [i] , dependencies @ [0]) , DependencySource :: Several => exists | i : int | 0 <= i < dependencies @ . len () && ! spec_same_source (# [trigger] dependencies @ [i] , dependencies @ [0]) , }
+crates/symbiote-kernel/src/proofs.rs event_ids_match
+  ensures out == spec_event_ids_match (a , b)
+crates/symbiote-kernel/src/proofs.rs exit_places
+  ensures out @ == spec_exit_places (nets @ , 0)
+crates/symbiote-kernel/src/proofs.rs exit_reservation
+  ensures out . 0 @ == spec_terminal_places (places @ , places @ . len () as int) , 1 <= places @ . len () <= 64 ==> out . 1 @ == places @ . len () , places @ . len () == 0 ==> out . 1 @ == 1 , places @ . len () > 64 ==> out . 1 @ == 64
+crates/symbiote-kernel/src/proofs.rs expansion_resolution_always_terminates
+  ensures spec_valid_expansion_resolution (state , structural_admissibility , highest_revision , action ,) matches Some (next) ==> (state == ExpansionState :: Pending && next . spec_is_resolved ())
+crates/symbiote-kernel/src/proofs.rs expansion_resolves_at_most_once
+  ensures spec_valid_expansion_resolution (state , structural_admissibility , highest_revision , action ,) is None
+crates/symbiote-kernel/src/proofs.rs expired_cancel_observed_terminates_as_timed_out
+  ensures spec_valid_transition (lifecycle , has_retry_evidence , LifecycleAction :: Fail (FailureKind :: TimedOut) ,) matches Some (res) && res . next_lifecycle . spec_phase () == JobPhase :: Failed && ! res . next_lifecycle . spec_is_open () && ! res . emits_data_tokens && res . admission_delta == - 1i8
+crates/symbiote-kernel/src/proofs.rs late_notification_requires_terminal_non_success
+  ensures ! spec_valid_late_notification (phase , recorded_count)
+crates/symbiote-kernel/src/proofs.rs late_notification_respects_per_job_bound
+  ensures ! spec_valid_late_notification (phase , recorded_count)
+crates/symbiote-kernel/src/proofs.rs late_notification_respects_session_bound
+  ensures ! spec_valid_session_late_notification (phase , job_count , session_count)
+crates/symbiote-kernel/src/proofs.rs lemma_a_doubt_has_room_or_evidence
+  ensures spec_evidence_count (spec_doubt_step (doubt , DoubtStep :: Enter (event))) == 0 , spec_evidence_count (doubt) >= 16 ==> (doubt matches Some ((_ , evidence)) && evidence . len () > 0)
+crates/symbiote-kernel/src/proofs.rs lemma_context_entries_bounded_by_events_plus_one
+  ensures pre_seed + spec_step_sum (context_deltas) <= context_deltas . len () + 1 , pre_seed + spec_step_sum (context_deltas) <= KERNEL_MAX_EVENTS + 1
+crates/symbiote-kernel/src/proofs.rs lemma_evidence_is_newer_than_its_doubt
+  ensures spec_doubt_began_at (steps , start , event) , evidence . len () == steps . len () - start - 1 , forall | i : int | 0 <= i < evidence . len () ==> steps [start + 1 + i] == DoubtStep :: Record (# [trigger] evidence [i])
+crates/symbiote-kernel/src/proofs.rs lemma_head_causal_monotonicity
+  ensures spec_join_head (parent , child) == child
+crates/symbiote-kernel/src/proofs.rs lemma_head_join_commutative
+  ensures spec_join_head (spec_join_head (base , a) , b) == spec_join_head (spec_join_head (base , b) , a)
+crates/symbiote-kernel/src/proofs.rs lemma_head_stamp_asymmetric
+  ensures ! spec_head_stamp_gt (b_depth , b_event , a_depth , a_event)
+crates/symbiote-kernel/src/proofs.rs lemma_head_stamp_irreflexive
+  ensures ! spec_head_stamp_gt (depth , event , depth , event)
+crates/symbiote-kernel/src/proofs.rs lemma_head_stamp_total
+  ensures spec_head_stamp_gt (a_depth , a_event , b_depth , b_event) || spec_head_stamp_gt (b_depth , b_event , a_depth , a_event)
+crates/symbiote-kernel/src/proofs.rs lemma_head_stamp_transitive
+  ensures spec_head_stamp_gt (a_depth , a_event , c_depth , c_event)
+crates/symbiote-kernel/src/proofs.rs lemma_in_doubt_jobs_bounded_by_events
+  ensures in_doubt_count <= KERNEL_MAX_EVENTS
+crates/symbiote-kernel/src/proofs.rs lemma_jobs_bounded_by_events
+  ensures spec_step_sum (job_deltas) <= job_deltas . len () , spec_step_sum (job_deltas) <= KERNEL_MAX_EVENTS
+crates/symbiote-kernel/src/proofs.rs lemma_scopes_bounded_by_events
+  ensures spec_step_sum (scope_deltas) <= scope_deltas . len () , spec_step_sum (scope_deltas) <= KERNEL_MAX_EVENTS
+crates/symbiote-kernel/src/proofs.rs lemma_session_isolation_admission
+  ensures ! spec_session_admission_allowed (CoordinatorSteeringState :: Running , paused_or_cancelled_steering , paused_or_cancelled_status ,) , spec_session_admission_allowed (CoordinatorSteeringState :: Running , CoordinatorSteeringState :: Running , SessionStatus :: Active ,)
+crates/symbiote-kernel/src/proofs.rs lemma_session_registry_advance_head_preserves_inv
+  ensures ({ let next_ctx = ctx_to_session . insert (new_ctx , sid) ; let next_head = if advance_head { new_ctx } else { sessions [sid] . 1 } ; let next_sessions = sessions . insert (sid , (sessions [sid] . 0 , next_head)) ; spec_session_registry_invariant (next_sessions , next_ctx) && next_ctx [new_ctx] == sid && next_ctx [next_sessions [sid] . 1] == sid && forall | other : nat | # [trigger] sessions . dom () . contains (other) && other != sid ==> next_sessions [other] == sessions [other] })
+crates/symbiote-kernel/src/proofs.rs lemma_session_registry_empty_valid
+  ensures spec_session_registry_invariant (Map :: < nat , (SessionStatus , nat) > :: empty () , Map :: < nat , nat > :: empty () ,)
+crates/symbiote-kernel/src/proofs.rs lemma_session_registry_start_preserves_inv
+  ensures ({ let next_sessions = sessions . insert (sid , (SessionStatus :: Active , initial_ctx)) ; let next_ctx = ctx_to_session . insert (initial_ctx , sid) ; spec_session_registry_invariant (next_sessions , next_ctx) && next_ctx [initial_ctx] == sid && forall | other : nat | # [trigger] sessions . dom () . contains (other) ==> next_sessions [other] == sessions [other] })
+crates/symbiote-kernel/src/proofs.rs lemma_session_registry_status_transition_preserves_inv
+  ensures ({ let next_sessions = sessions . insert (sid , (next_status , sessions [sid] . 1)) ; spec_session_registry_invariant (next_sessions , ctx_to_session) && forall | other : nat | # [trigger] sessions . dom () . contains (other) && other != sid ==> next_sessions [other] == sessions [other] })
+crates/symbiote-kernel/src/proofs.rs lemma_session_terminal_is_absorbing
+  ensures ! current . spec_is_active () ==> spec_session_transition (current , ready_to_complete , action) is None , ! ready_to_complete ==> spec_session_transition (current , ready_to_complete , SessionAction :: Complete) is None
+crates/symbiote-kernel/src/proofs.rs lemma_sessions_bounded_by_events
+  ensures spec_step_sum (session_deltas) <= session_deltas . len () , spec_step_sum (session_deltas) <= KERNEL_MAX_EVENTS
+crates/symbiote-kernel/src/proofs.rs lemma_steering_transition_strict_alternation
+  ensures match spec_steering_transition (current , action) { Some (next) => next != current && next . spec_allows_admissions () != current . spec_allows_admissions () , None => true , } , ! CoordinatorSteeringState :: Paused . spec_allows_admissions ()
+crates/symbiote-kernel/src/proofs.rs observed_cancel_forbids_in_doubt
+  ensures spec_valid_transition (JobLifecycle :: CancelObserved { cancel_event , ack_event , bounding_deadline } , has_retry_evidence , LifecycleAction :: MarkInDoubt (in_doubt_event) ,) is None
+crates/symbiote-kernel/src/proofs.rs observed_cancel_forbids_success
+  ensures spec_valid_transition (JobLifecycle :: CancelObserved { cancel_event , ack_event , bounding_deadline } , has_retry_evidence , LifecycleAction :: Succeed ,) is None
+crates/symbiote-kernel/src/proofs.rs only_succeed_emits_data_tokens
+  ensures spec_valid_transition (lifecycle , has_retry_evidence , action) matches Some (res) ==> (res . emits_data_tokens ==> (action == LifecycleAction :: Succeed && res . next_lifecycle . spec_phase () == JobPhase :: Succeeded))
+crates/symbiote-kernel/src/proofs.rs pending_expansion_has_unique_valid_action
+  ensures (spec_valid_expansion_resolution (ExpansionState :: Pending , structural_admissibility , highest_revision , ExpansionAction :: Admit ,) == Some (ExpansionState :: Admitted) && highest_revision . spec_has_next () && spec_valid_expansion_resolution (ExpansionState :: Pending , structural_admissibility , highest_revision , ExpansionAction :: Reject ,) is None) || (spec_valid_expansion_resolution (ExpansionState :: Pending , structural_admissibility , highest_revision , ExpansionAction :: Reject ,) == Some (ExpansionState :: Rejected) && spec_valid_expansion_resolution (ExpansionState :: Pending , structural_admissibility , highest_revision , ExpansionAction :: Admit ,) is None)
+crates/symbiote-kernel/src/proofs.rs reject_composite_entry_preserves_output_state
+  ensures spec_valid_scope_action (output_state , role , ScopeAction :: RejectCompositeEntry) == Some (output_state)
+crates/symbiote-kernel/src/proofs.rs retry_evidence_forbids_cancel_requested
+  ensures ! spec_valid_retry_evidence (lifecycle , recorded_count)
+crates/symbiote-kernel/src/proofs.rs retry_evidence_requires_in_doubt
+  ensures ! spec_valid_retry_evidence (lifecycle , recorded_count)
+crates/symbiote-kernel/src/proofs.rs retry_evidence_respects_per_job_bound
+  ensures ! spec_valid_retry_evidence (lifecycle , recorded_count)
+crates/symbiote-kernel/src/proofs.rs retry_is_final
+  ensures (spec_valid_transition (lifecycle , evidence , LifecycleAction :: Retry) is Some) <==> lifecycle . spec_can_retry () && evidence , spec_valid_transition (lifecycle , evidence , LifecycleAction :: Retry) matches Some (result) ==> (result . next_lifecycle == JobLifecycle :: Retried && ! result . emits_data_tokens && spec_valid_transition (result . next_lifecycle , true , next) is None && spec_valid_transition (result . next_lifecycle , false , next) is None) , matches ! (lifecycle . spec_phase () , JobPhase :: Succeeded | JobPhase :: Cancelled | JobPhase :: Retried) ==> spec_valid_transition (lifecycle , evidence , LifecycleAction :: Retry) is None
+crates/symbiote-kernel/src/proofs.rs retry_requires_accepted_evidence
+  ensures spec_valid_transition (lifecycle , false , LifecycleAction :: Retry) is None
+crates/symbiote-kernel/src/proofs.rs returned_output_preserves_remaining_work
+  ensures spec_valid_scope_action (output_state , role , action) == Some (output_state)
+crates/symbiote-kernel/src/proofs.rs revision_exhaustion_uniquely_rejects_pending_expansion
+  ensures ! (proposed @ > highest_revision @) , spec_valid_expansion_resolution (ExpansionState :: Pending , structural_admissibility , highest_revision , ExpansionAction :: Admit ,) is None , spec_valid_expansion_resolution (ExpansionState :: Pending , structural_admissibility , highest_revision , ExpansionAction :: Reject ,) == Some (ExpansionState :: Rejected)
+crates/symbiote-kernel/src/proofs.rs revision_strictly_increasing
+  ensures third @ > first @ , first @ != second @ , second @ != third @ , first @ != third @
+crates/symbiote-kernel/src/proofs.rs root_scope_forbids_exit_composite
+  ensures spec_valid_scope_action (output_state , ScopeRole :: Root , ScopeAction :: ExitComposite) is None
+crates/symbiote-kernel/src/proofs.rs running_requires_submitted_or_in_doubt
+  ensures spec_valid_transition (lifecycle , has_retry_evidence , action) matches Some (res) ==> (res . next_lifecycle . spec_phase () == JobPhase :: Running ==> (lifecycle . spec_phase () == JobPhase :: Submitted || lifecycle . spec_phase () == JobPhase :: InDoubt || (lifecycle . spec_phase () == JobPhase :: Running && action matches LifecycleAction :: RequestCancel (_))))
+crates/symbiote-kernel/src/proofs.rs should_advance_session_head
+  ensures out == spec_head_stamp_gt (cand_depth , cand_event , cur_depth , cur_event)
+crates/symbiote-kernel/src/revisions.rs AdmittedRevision::id
+  ensures out == self . spec_id ()
+crates/symbiote-kernel/src/revisions.rs AdmittedRevision::splice
+  ensures out == self . spec_splice ()
+crates/symbiote-kernel/src/revisions.rs SessionRevision::advance
+  ensures out is Some <==> proposed @ > self . spec_newest () @ , out matches Some (next) ==> next . spec_id () == proposed && next . spec_splice () == splice
+crates/symbiote-kernel/src/revisions.rs SessionRevision::cite
+  ensures out @ == self . spec_cite (causes @)
+crates/symbiote-kernel/src/revisions.rs SessionRevision::newest
+  ensures out == self . spec_newest ()
+crates/symbiote-kernel/src/revisions.rs splice_causes
+  ensures out @ == session . spec_cite (seq ! [source , changed_by]) + readers @
+crates/symbiote-kernel/src/safe_line.rs first_disallowed_unicode_line_char
+  ensures match out { None => spec_chars_safe_unicode_line (text @) && ! text @ . contains (excluded) , Some ((offset , ch)) => spec_first_disallowed_unicode_line_char (text @ , excluded , offset , ch) , }
+crates/symbiote-kernel/src/safe_line.rs is_safe_unicode_line
+  ensures out <==> spec_chars_safe_unicode_line (s @)
+crates/symbiote-kernel/src/safe_line.rs is_safe_unicode_line_bytes
+  ensures out <==> spec_bytes_safe_unicode_line (bytes @)
+crates/symbiote-kernel/src/safe_line.rs lemma_safe_unicode_line_concat
+  ensures spec_chars_safe_unicode_line (lhs + rhs) <==> (spec_chars_safe_unicode_line (lhs) && spec_chars_safe_unicode_line (rhs))
+crates/symbiote-kernel/src/safe_line.rs lemma_safe_unicode_scalar_accepts_printable_ascii_and_letters
+  ensures (0x0020 <= cp && cp <= 0x007E) ==> spec_is_safe_unicode_scalar (cp) , spec_is_safe_unicode_scalar (0x00DF) , spec_is_safe_unicode_scalar (0x00E9) , spec_is_safe_unicode_scalar (0x00F6) , spec_is_safe_unicode_scalar (0x00FC) , spec_is_safe_unicode_scalar (0x03A9) , spec_is_safe_unicode_scalar (0x0414) , spec_is_safe_unicode_scalar (0x05D0) , spec_is_safe_unicode_scalar (0x0639) , spec_is_safe_unicode_scalar (0x65E5) , spec_is_safe_unicode_scalar (0xD55C) , spec_is_safe_unicode_scalar (0x1_F600)
+crates/symbiote-kernel/src/safe_line.rs lemma_safe_unicode_scalar_rejects_unsafe_classes
+  ensures cp <= 0x001F ==> ! spec_is_safe_unicode_scalar (cp) , cp == 0x007F ==> ! spec_is_safe_unicode_scalar (cp) , (0x0080 <= cp && cp <= 0x009F) ==> ! spec_is_safe_unicode_scalar (cp) , cp == 0x0085 ==> ! spec_is_safe_unicode_scalar (cp) , cp == 0x2028 ==> ! spec_is_safe_unicode_scalar (cp) , cp == 0x2029 ==> ! spec_is_safe_unicode_scalar (cp) , cp == 0x061C ==> ! spec_is_safe_unicode_scalar (cp) , cp == 0x200E ==> ! spec_is_safe_unicode_scalar (cp) , cp == 0x200F ==> ! spec_is_safe_unicode_scalar (cp) , (0x202A <= cp && cp <= 0x202E) ==> ! spec_is_safe_unicode_scalar (cp) , (0x2066 <= cp && cp <= 0x2069) ==> ! spec_is_safe_unicode_scalar (cp)
+crates/symbiote-petri/src/dense.rs DensePlaces::entry
+  ensures out == self . spec_ids () [0]
+crates/symbiote-petri/src/dense.rs DensePlaces::exit
+  ensures out == self . spec_ids () . last () , out @ != self . spec_ids () [0] @
+crates/symbiote-petri/src/dense.rs DensePlaces::with_interior
+  ensures out . spec_ids () . len () == (if interior + 2 <= 4096 { interior + 2 } else { 4096 }) , forall | a : int , b : int | 0 <= a < b < out . spec_ids () . len () ==> (# [trigger] out . spec_ids () [a]) @ < (# [trigger] out . spec_ids () [b]) @
+crates/symbiote-petri/src/dense.rs dense_transition_ids
+  ensures out @ . len () == (if count <= 4096 { count } else { 4096 }) , forall | a : int , b : int | 0 <= a < b < out @ . len () ==> (# [trigger] out @ [a]) @ < (# [trigger] out @ [b]) @
+crates/symbiote-petri/src/id.rs ExitOutputFanout::as_u8
+  ensures out == self @ , 1 <= out && out <= 64
+crates/symbiote-petri/src/id.rs ExitOutputFanout::as_usize
+  ensures out as u8 == self @ , 1 <= out && out <= 64
+crates/symbiote-petri/src/id.rs ExitOutputFanout::saturating_from_usize
+  ensures raw == 0 ==> out @ == 1 , 1 <= raw && raw <= 64 ==> out @ == raw , raw > 64 ==> out @ == 64
+crates/symbiote-petri/src/id.rs GuardTag::as_u16
+  ensures out == self @ , 1 <= out && out <= 1024
+crates/symbiote-petri/src/id.rs GuardTag::try_from_u16
+  ensures (1 <= raw && raw <= 1024) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-petri/src/id.rs PlaceId::as_u16
+  ensures out == self @ , 1 <= out && out <= 4096
+crates/symbiote-petri/src/id.rs PlaceId::try_from_u16
+  ensures (1 <= raw && raw <= 4096) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-petri/src/id.rs TransitionId::as_u16
+  ensures out == self @ , 1 <= out && out <= 4096
+crates/symbiote-petri/src/id.rs TransitionId::try_from_u16
+  ensures (1 <= raw && raw <= 4096) <==> out is Some , out matches Some (id) ==> id @ == raw
+crates/symbiote-petri/src/net.rs Transition::is_atomic
+  ensures out == self . spec_is_atomic () , out <==> ! self . spec_is_composite ()
+crates/symbiote-petri/src/net.rs Transition::is_composite
+  ensures out == self . spec_is_composite () , out <==> ! self . spec_is_atomic ()
+crates/symbiote-petri/src/net.rs TransitionOutputs::as_slice
+  ensures out @ == self @ , out @ . len () <= MAX_OUTPUT_PLACES
+crates/symbiote-petri/src/net.rs TransitionOutputs::empty
+  ensures out @ . len () == 0
+crates/symbiote-petri/src/net.rs TransitionOutputs::is_empty
+  ensures out <==> self @ . len () == 0
+crates/symbiote-petri/src/net.rs TransitionOutputs::len
+  ensures out as nat == self @ . len () , out <= MAX_OUTPUT_PLACES
+crates/symbiote-petri/src/net.rs TransitionOutputs::map_places
+  ensures out @ . len () == self @ . len () , out @ . len () <= MAX_OUTPUT_PLACES
+crates/symbiote-petri/src/net.rs TransitionOutputs::singleton
+  ensures out @ . len () == 1 , out @ [0] == place
+crates/symbiote-petri/src/net.rs TransitionOutputs::try_new
+  ensures places @ . len () <= MAX_OUTPUT_PLACES <==> out is Ok , out matches Ok (bounded) ==> bounded @ == places @ , out matches Err (err) ==> err == (TransitionError :: TooManyOutputs { count : places @ . len () as usize , max : MAX_OUTPUT_PLACES , })
+crates/symbiote-petri/src/net.rs TransitionOutputs::try_push
+  ensures self @ . len () < MAX_OUTPUT_PLACES <==> out is Ok , out matches Ok (next) ==> next @ == self @ . push (place) , out matches Err (err) ==> err == (TransitionError :: TooManyOutputs { count : (self @ . len () + 1) as usize , max : MAX_OUTPUT_PLACES , })
+crates/symbiote-petri/src/net.rs TransitionOutputs::try_rewrite_exit
+  ensures out is Ok <==> spec_rewritten_len (self @ , child_exit , effective_exit_weight as nat) <= MAX_OUTPUT_PLACES , out matches Err (total) ==> total > MAX_OUTPUT_PLACES && total as int == if spec_rewritten_len (self @ , child_exit , effective_exit_weight as nat ,) > usize :: MAX as nat { usize :: MAX as int } else { spec_rewritten_len (self @ , child_exit , effective_exit_weight as nat) as int } , out matches Ok (rewritten) ==> rewritten @ . len () == spec_rewritten_len (self @ , child_exit , target_outputs @ . len ()) && rewritten @ . len () <= MAX_OUTPUT_PLACES && spec_matches_rewrite (self @ , child_exit , target_outputs @ , map_non_exit , rewritten @ ,)
+crates/symbiote-petri/src/port.rs InputPort::is_control
+  ensures out <==> self . spec_kind () == PortKind :: Control
+crates/symbiote-petri/src/port.rs InputPort::is_dependency
+  ensures out <==> self . spec_kind () == PortKind :: Dependency
+crates/symbiote-petri/src/proofs.rs allocate_fresh_place_ids
+  ensures out @ . len () <= count , out @ . len () == (if spec_fresh_count_in_range (existing_raw @ , 1 , 4096) <= count as nat { spec_fresh_count_in_range (existing_raw @ , 1 , 4096) } else { count as nat }) , existing_raw @ . len () + count <= 4096 ==> out @ . len () == count , forall | a : int , b : int | 0 <= a < b < out @ . len () ==> (# [trigger] out @ [a]) @ < (# [trigger] out @ [b]) @ , forall | k : int , e : int | 0 <= k < out @ . len () && 0 <= e < existing_raw @ . len () ==> (# [trigger] out @ [k]) @ != (# [trigger] existing_raw @ [e])
+crates/symbiote-petri/src/proofs.rs allocate_fresh_transition_ids
+  ensures out @ . len () <= count , out @ . len () == (if spec_fresh_count_in_range (existing_raw @ , 1 , 4096) <= count as nat { spec_fresh_count_in_range (existing_raw @ , 1 , 4096) } else { count as nat }) , existing_raw @ . len () + count <= 4096 ==> out @ . len () == count , forall | a : int , b : int | 0 <= a < b < out @ . len () ==> (# [trigger] out @ [a]) @ < (# [trigger] out @ [b]) @ , forall | k : int , e : int | 0 <= k < out @ . len () && 0 <= e < existing_raw @ . len () ==> (# [trigger] out @ [k]) @ != (# [trigger] existing_raw @ [e])
+crates/symbiote-petri/src/proofs.rs allocate_fresh_u16_ids
+  ensures out @ . len () == (if spec_fresh_count_in_range (existing @ , 1 , max_id as int) <= count as nat { spec_fresh_count_in_range (existing @ , 1 , max_id as int) } else { count as nat }) , out @ . len () <= count , existing @ . len () + count <= max_id as int ==> out @ . len () == count , spec_fresh_ids (out @ , existing @ , max_id)
+crates/symbiote-petri/src/proofs.rs check_rewritten_output_count
+  ensures out matches Ok (count) ==> (count as nat == spec_rewritten_output_count (child_outputs @ , child_exit , exit_weight as nat) && count <= MAX_OUTPUT_PLACES) , out matches Err (overflow) ==> (overflow > MAX_OUTPUT_PLACES && spec_rewritten_output_count (child_outputs @ , child_exit , exit_weight as nat) > MAX_OUTPUT_PLACES && (spec_rewritten_output_count (child_outputs @ , child_exit , exit_weight as nat) <= usize :: MAX as nat ==> overflow as nat == spec_rewritten_output_count (child_outputs @ , child_exit , exit_weight as nat ,)) && (spec_rewritten_output_count (child_outputs @ , child_exit , exit_weight as nat) > usize :: MAX as nat ==> overflow == usize :: MAX))
+crates/symbiote-petri/src/proofs.rs conflict_select_unique
+  ensures arcs [i] . 0 == arcs [j] . 0
+crates/symbiote-petri/src/proofs.rs conflicts_resolved_at_most_one_transition_matches_token
+  ensures arcs [i] . 0 == arcs [j] . 0
+crates/symbiote-petri/src/proofs.rs count_place_occurrences
+  ensures out as nat == spec_count_in_seq (places @ , target)
+crates/symbiote-petri/src/proofs.rs distinct_guards_disjoint_on_token
+  ensures g1 == g2
+crates/symbiote-petri/src/proofs.rs find_conflict_arc_pair
+  ensures out . is_none () <==> spec_arcs_conflict_resolved (arcs @) , out matches Some ((i , j)) ==> (i < arcs @ . len () && j < arcs @ . len () && i < j && spec_pair_has_conflict (arcs @ [i as int] , arcs @ [j as int]))
+crates/symbiote-petri/src/proofs.rs fire_count_preservation
+  ensures spec_marking_count (spec_fire_marking (m , inputs , outputs) , p) == spec_marking_count (m , p) - spec_count_in_seq (inputs , p) + spec_count_in_seq (outputs , p)
+crates/symbiote-petri/src/proofs.rs fire_disjoint_commutes
+  ensures spec_enabled (spec_fire_marking (m , in_a , out_a) , in_b) , spec_enabled (spec_fire_marking (m , in_b , out_b) , in_a) , spec_fire_marking (spec_fire_marking (m , in_a , out_a) , in_b , out_b) =~= spec_fire_marking (spec_fire_marking (m , in_b , out_b) , in_a , out_a)
+crates/symbiote-petri/src/proofs.rs lemma_count_concat
+  ensures spec_count_in_seq (a + b , target) == spec_count_in_seq (a , target) + spec_count_in_seq (b , target)
+crates/symbiote-petri/src/proofs.rs lemma_count_pos_implies_exists
+  ensures 0 <= idx < places . len () , places [idx] == target
+crates/symbiote-petri/src/proofs.rs lemma_disjoint_counts_exclusive
+  ensures spec_count_in_seq (inputs_a , p) == 0 || spec_count_in_seq (inputs_b , p) == 0
+crates/symbiote-petri/src/proofs.rs lemma_remap_places_preserves_output_cap
+  ensures spec_remap_places (child_outputs , place_map) . len () == child_outputs . len () , spec_remap_places (child_outputs , place_map) . len () <= MAX_OUTPUT_PLACES
+crates/symbiote-petri/src/proofs.rs lemma_substitute_child_outputs_count
+  ensures spec_count_in_seq (spec_substitute_child_outputs (child_outputs , child_exit , target_outputs , place_map) , term ,) == spec_count_in_seq (child_outputs , child_exit) * spec_count_in_seq (target_outputs , term)
+crates/symbiote-petri/src/proofs.rs lemma_substitute_child_outputs_len_eq_rewritten_count
+  ensures spec_substitute_child_outputs (child_outputs , child_exit , target_outputs , place_map) . len () == spec_rewritten_output_count (child_outputs , child_exit , target_outputs . len () ,)
+crates/symbiote-petri/src/proofs.rs remap_preserves_conflicts_resolved
+  ensures ({ let remapped = Seq :: new (child_arcs . len () , | k : int | spec_remap_arc (child_arcs [k] , trans_map , place_map) ,) ; spec_arcs_conflict_resolved (remapped) && (forall | e_idx : int , c_idx : int | 0 <= e_idx < existing_arcs . len () && 0 <= c_idx < remapped . len () ==> ((# [trigger] remapped [c_idx]) . 1 != (# [trigger] existing_arcs [e_idx]) . 1 && remapped [c_idx] . 0 != existing_arcs [e_idx] . 0)) })
+crates/symbiote-petri/src/proofs.rs remap_preserves_terminal_in_degree
+  ensures spec_count_in_seq (spec_remap_places (child_outputs , place_map) , place_map [term]) == spec_count_in_seq (child_outputs , term)
+crates/symbiote-petri/src/proofs.rs splice_isolated_preserves_sibling_isolation
+  ensures ({ let remapped_1 = Seq :: new (child1_arcs . len () , | k : int | spec_remap_arc (child1_arcs [k] , trans_map_1 , place_map_1) ,) ; let remapped_2 = Seq :: new (child2_arcs . len () , | k : int | spec_remap_arc (child2_arcs [k] , trans_map_2 , place_map_2) ,) ; let combined = parent_arcs + remapped_1 + remapped_2 ; spec_arcs_conflict_resolved (remapped_1) && spec_arcs_conflict_resolved (remapped_2) && spec_arcs_conflict_resolved (combined) && (forall | i : int , j : int | 0 <= i < remapped_1 . len () && 0 <= j < remapped_2 . len () ==> ((# [trigger] remapped_1 [i]) . 1 != (# [trigger] remapped_2 [j]) . 1 && remapped_1 [i] . 0 != remapped_2 [j] . 0)) && spec_marking_count (spec_fire_marking (m , c1_fire_in , c1_fire_out) , other_place) == spec_marking_count (m , other_place) })
+crates/symbiote-petri/src/proofs.rs splice_preserves_conflicts_resolved
+  ensures ({ let remapped = Seq :: new (child_arcs . len () , | k : int | spec_remap_arc (child_arcs [k] , trans_map , place_map) ,) ; let combined = parent_arcs + remapped ; (forall | p_idx : int , c_idx : int | 0 <= p_idx < parent_arcs . len () && 0 <= c_idx < remapped . len () ==> ((# [trigger] remapped [c_idx]) . 1 != (# [trigger] parent_arcs [p_idx]) . 1 && remapped [c_idx] . 0 != parent_arcs [p_idx] . 0)) && spec_arcs_conflict_resolved (combined) })
+crates/symbiote-petri/src/proofs.rs splice_preserves_terminal_in_degree
+  ensures ({ let rewired_parent_outputs = other_parent_outputs + Seq :: empty () . push (spliced_entry) ; let substituted_child_outputs = spec_substitute_child_outputs (child_outputs , child_exit , target_outputs , place_map) ; let spliced_outputs = rewired_parent_outputs + substituted_child_outputs ; spec_count_in_seq (spliced_outputs , term) == spec_count_in_seq (other_parent_outputs , term) + spec_count_in_seq (child_outputs , child_exit) * spec_count_in_seq (target_outputs , term) }) , ({ let rewired_parent_outputs = other_parent_outputs + Seq :: empty () . push (spliced_entry) ; let substituted_child_outputs = spec_substitute_child_outputs (child_outputs , child_exit , target_outputs , place_map) ; let spliced_outputs = rewired_parent_outputs + substituted_child_outputs ; (spec_count_in_seq (spliced_outputs , term) == 1) <==> (spec_count_in_seq (target_outputs , term) == 0 || spec_count_in_seq (child_outputs , child_exit) == 1) }) , (spec_count_in_seq (target_outputs , term) == 1 && spec_count_in_seq (child_outputs , child_exit) >= 1) ==> (spec_count_in_seq ((other_parent_outputs + target_outputs) + spec_substitute_child_outputs (child_outputs , child_exit , target_outputs , place_map ,) , term ,) >= 2)
+crates/symbiote-petri/src/proofs.rs used_ids
+  ensures used @ . len () == max_id as int + 1 , forall | id : int | 0 <= id <= max_id ==> ((# [trigger] used @ [id]) <==> (exists | i : int | 0 <= i < existing @ . len () && (# [trigger] existing @ [i]) as int == id))
+crates/symbiote-petri/src/siblings.rs SiblingUsage::allocate_isolated_places
+  ensures out is Ok <==> owner_places @ . len () + self . spec_logical_places () + (child_places @ . len () - 1) <= MAX_PLACES , out matches Err (total) ==> total > MAX_PLACES , out matches Ok ((ids , endpoints)) ==> ids @ . len () == child_places @ . len () && (forall | a : int , b : int | 0 <= a < b < ids @ . len () ==> (# [trigger] ids @ [a]) @ < (# [trigger] ids @ [b]) @) && (forall | k : int , e : int | 0 <= k < ids @ . len () && 0 <= e < owner_places @ . len () ==> (# [trigger] ids @ [k]) @ != (# [trigger] owner_places @ [e]) @) && (forall | k : int , e : int | 0 <= k < ids @ . len () && 0 <= e < self . spec_places () . len () ==> (# [trigger] ids @ [k]) @ != (# [trigger] self . spec_places () [e])) && endpoints . spec_entry () @ != endpoints . spec_exit () @ && exists | i : int , j : int | 0 <= i < child_places @ . len () && 0 <= j < child_places @ . len () && (# [trigger] child_places @ [i]) @ == child_endpoints . spec_entry () @ && (# [trigger] child_places @ [j]) @ == child_endpoints . spec_exit () @ && endpoints . spec_entry () @ == ids @ [i] @ && endpoints . spec_exit () @ == ids @ [j] @
+crates/symbiote-petri/src/siblings.rs SiblingUsage::allocate_places
+  ensures out is Ok <==> owner_places @ . len () + self . spec_logical_places () + child_places <= MAX_PLACES , out matches Err (total) ==> total > MAX_PLACES , out matches Ok (ids) ==> ids @ . len () == child_places + (if child_exit is Isolated { 1int } else { 0int }) , out matches Ok (ids) ==> forall | a : int , b : int | 0 <= a < b < ids @ . len () ==> (# [trigger] ids @ [a]) @ < (# [trigger] ids @ [b]) @ , out matches Ok (ids) ==> forall | k : int , e : int | 0 <= k < ids @ . len () && 0 <= e < owner_places @ . len () ==> (# [trigger] ids @ [k]) @ != (# [trigger] owner_places @ [e]) @ , out matches Ok (ids) ==> forall | k : int , e : int | 0 <= k < ids @ . len () && 0 <= e < self . spec_places () . len () ==> (# [trigger] ids @ [k]) @ != (# [trigger] self . spec_places () [e])
+crates/symbiote-petri/src/siblings.rs SiblingUsage::allocate_transitions
+  ensures out is Ok <==> owner_transitions @ . len () + self . spec_transitions () . len () + child_transitions <= MAX_TRANSITIONS , out matches Err (total) ==> total > MAX_TRANSITIONS , out matches Ok (ids) ==> ids @ . len () == child_transitions , out matches Ok (ids) ==> forall | a : int , b : int | 0 <= a < b < ids @ . len () ==> (# [trigger] ids @ [a]) @ < (# [trigger] ids @ [b]) @ , out matches Ok (ids) ==> forall | k : int , e : int | 0 <= k < ids @ . len () && 0 <= e < owner_transitions @ . len () ==> (# [trigger] ids @ [k]) @ != (# [trigger] owner_transitions @ [e]) @ , out matches Ok (ids) ==> forall | k : int , e : int | 0 <= k < ids @ . len () && 0 <= e < self . spec_transitions () . len () ==> (# [trigger] ids @ [k]) @ != (# [trigger] self . spec_transitions () [e])
+crates/symbiote-petri/src/siblings.rs SiblingUsage::empty
+  ensures out . spec_places () . len () == 0 , out . spec_transitions () . len () == 0 , out . spec_siblings () == 0
+crates/symbiote-petri/src/siblings.rs SiblingUsage::with_sibling
+  ensures out . spec_places () =~= self . spec_places () . push (entry @ as u16) . push (exit @ as u16) + Seq :: new (interior @ . len () , | i : int | interior @ [i] @ as u16) , out . spec_transitions () =~= self . spec_transitions () + Seq :: new (transitions @ . len () , | i : int | transitions @ [i] @ as u16) , out . spec_siblings () == self . spec_siblings () + 1
+crates/symbiote-scheduler/src/domain.rs AdmissionCount::as_u32
+  ensures out == self @ , out <= 2_147_483_647
+crates/symbiote-scheduler/src/domain.rs AdmissionCount::as_usize
+  ensures out == self @ , out <= 2_147_483_647
+crates/symbiote-scheduler/src/domain.rs AdmissionCount::try_from_usize
+  ensures (raw <= 2_147_483_647) <==> out is Some , out matches Some (count) ==> count @ == raw
+crates/symbiote-scheduler/src/domain.rs AvailableCapacity::as_u16
+  ensures out == self @ , out <= 1024
+crates/symbiote-scheduler/src/domain.rs AvailableCapacity::as_usize
+  ensures out == self @ , out <= 1024
+crates/symbiote-scheduler/src/domain.rs AvailableCapacity::remaining
+  ensures out @ == (if admitted @ >= capacity @ { 0int } else { capacity @ - admitted @ }) , out @ <= capacity @ , out @ <= 1024
+crates/symbiote-scheduler/src/domain.rs AvailableCapacity::try_from_usize
+  ensures (raw <= 1024) <==> out is Some , out matches Some (avail) ==> avail @ == raw
+crates/symbiote-scheduler/src/domain.rs BlockedCounts::from_proven_non_empty
+  ensures out . spec_admitted () == admitted , out . spec_queued () == queued
+crates/symbiote-scheduler/src/domain.rs Capacity::as_u16
+  ensures out == self @ , 1 <= out && out <= 1024
+crates/symbiote-scheduler/src/domain.rs Capacity::as_usize
+  ensures out == self @ , 1 <= out && out <= 1024
+crates/symbiote-scheduler/src/domain.rs Capacity::try_from_u16
+  ensures (1 <= raw && raw <= 1024) <==> out is Some , out matches Some (cap) ==> cap @ == raw
+crates/symbiote-scheduler/src/domain.rs Capacity::try_from_usize
+  ensures (1 <= raw && raw <= 1024) <==> out is Some , out matches Some (cap) ==> cap @ == raw
+crates/symbiote-scheduler/src/domain.rs CreatedJobCount::as_u32
+  ensures out == self @ , out <= 2_147_483_647
+crates/symbiote-scheduler/src/domain.rs CreatedJobCount::as_usize
+  ensures out == self @ , out <= 2_147_483_647
+crates/symbiote-scheduler/src/domain.rs CreatedJobCount::try_from_usize
+  ensures (raw <= 2_147_483_647) <==> out is Some , out matches Some (count) ==> count @ == raw
+crates/symbiote-scheduler/src/proofs.rs EligibleQueueCounts::all_eligible
+  ensures out . spec_total () == total , out . spec_eligible () == total
+crates/symbiote-scheduler/src/proofs.rs EligibleQueueCounts::eligible
+  ensures out == self . spec_eligible () , out @ <= self . spec_total () @
+crates/symbiote-scheduler/src/proofs.rs EligibleQueueCounts::total
+  ensures out == self . spec_total () , self . spec_eligible () @ <= out @
+crates/symbiote-scheduler/src/proofs.rs EligibleQueueCounts::try_new
+  ensures (eligible @ <= total @) <==> out is Some , out matches Some (counts) ==> (counts . spec_total () == total && counts . spec_eligible () == eligible)
+crates/symbiote-scheduler/src/proofs.rs SelectedDisposition::batch_len
+  ensures out == self . spec_batch_len () , 1 <= out && out <= 1024 , out <= self . spec_counts () . spec_queued () @
+crates/symbiote-scheduler/src/proofs.rs SelectedDisposition::counts
+  ensures out == self . spec_counts () , self . spec_batch_len () <= out . spec_queued () @
+crates/symbiote-scheduler/src/proofs.rs blocked_disposition_guarantees_non_empty_counts
+  ensures crate :: domain :: BlockedCounts :: spec_non_empty (admitted , created)
+crates/symbiote-scheduler/src/proofs.rs classify_disposition
+  ensures out == spec_classify_disposition (created_queue , available_capacity @ as int , admitted @ as int , unmatched_tokens , ready_work ,) , (created_queue == CreatedQueueState :: NonEmpty && available_capacity @ > 0) <==> (out == DispositionKind :: Selected) , (! (created_queue == CreatedQueueState :: NonEmpty && available_capacity @ > 0) && (created_queue == CreatedQueueState :: NonEmpty || admitted @ > 0)) <==> (out == DispositionKind :: Blocked) , (created_queue == CreatedQueueState :: Empty && admitted @ == 0 && unmatched_tokens == UnmatchedTokenState :: Present && ready_work == ReadyWorkState :: None) <==> (out == DispositionKind :: Stuck) , (created_queue == CreatedQueueState :: Empty && admitted @ == 0 && (unmatched_tokens == UnmatchedTokenState :: None || ready_work == ReadyWorkState :: Available)) <==> (out == DispositionKind :: Waiting)
+crates/symbiote-scheduler/src/proofs.rs compare_tie_break
+  ensures out == spec_tie_break_lt (lhs , rhs)
+crates/symbiote-scheduler/src/proofs.rs disposition_priority_exact
+  ensures (created_queue == CreatedQueueState :: NonEmpty && available_capacity > 0) ==> (spec_classify_disposition (created_queue , available_capacity , admitted , unmatched_tokens , ready_work ,) == DispositionKind :: Selected) , (! (created_queue == CreatedQueueState :: NonEmpty && available_capacity > 0) && (created_queue == CreatedQueueState :: NonEmpty || admitted > 0)) ==> (spec_classify_disposition (created_queue , available_capacity , admitted , unmatched_tokens , ready_work ,) == DispositionKind :: Blocked) , (created_queue == CreatedQueueState :: Empty && admitted == 0 && unmatched_tokens == UnmatchedTokenState :: Present && ready_work == ReadyWorkState :: None) ==> (spec_classify_disposition (created_queue , available_capacity , admitted , unmatched_tokens , ready_work ,) == DispositionKind :: Stuck) , (created_queue == CreatedQueueState :: Empty && admitted == 0 && (unmatched_tokens == UnmatchedTokenState :: None || ready_work == ReadyWorkState :: Available)) ==> (spec_classify_disposition (created_queue , available_capacity , admitted , unmatched_tokens , ready_work ,) == DispositionKind :: Waiting)
+crates/symbiote-scheduler/src/proofs.rs job_order_is_tie_break_order
+  ensures spec_job_precedes (rank_order , lhs , rhs) == spec_tie_break_lt (lhs_key , rhs_key)
+crates/symbiote-scheduler/src/proofs.rs lemma_eligible_disposition_agrees_when_all_eligible
+  ensures ({ let created_queue = if created @ > 0 { CreatedQueueState :: NonEmpty } else { CreatedQueueState :: Empty } ; let avail = spec_remaining_capacity (capacity @ as int , admitted @ as int) ; let kind = spec_classify_disposition (created_queue , avail , admitted @ as int , unmatched_tokens , ready_work ,) ; (created @ > 0 && avail > 0) <==> (kind == DispositionKind :: Selected) })
+crates/symbiote-scheduler/src/proofs.rs plan_disposition_action_with_eligible
+  ensures ({ let total_created = queue . spec_total () ; let eligible_created = queue . spec_eligible () ; let eligible_queue = if eligible_created @ > 0 { CreatedQueueState :: NonEmpty } else { CreatedQueueState :: Empty } ; let avail = spec_remaining_capacity (capacity @ as int , admitted @ as int) ; let base_kind = spec_classify_disposition (eligible_queue , avail , admitted @ as int , unmatched_tokens , ready_work ,) ; match out { PlannedDisposition :: Selected (selected) => (base_kind == DispositionKind :: Selected && selected . spec_batch_len () == spec_selected_count (capacity @ as int , admitted @ as int , eligible_created @ as int ,) && 1 <= selected . spec_batch_len () && selected . spec_batch_len () <= 1024 && selected . spec_batch_len () <= eligible_created @ && selected . spec_batch_len () <= total_created @ && selected . spec_counts () . spec_admitted () == admitted && selected . spec_counts () . spec_queued () == total_created && BlockedCounts :: spec_non_empty (admitted , total_created)) , PlannedDisposition :: Blocked (counts) => (base_kind != DispositionKind :: Selected && (total_created @ > 0 || admitted @ > 0) && counts . spec_admitted () == admitted && counts . spec_queued () == total_created && BlockedCounts :: spec_non_empty (admitted , total_created)) , PlannedDisposition :: Stuck => (base_kind == DispositionKind :: Stuck && total_created @ == 0 && eligible_created @ == 0 && admitted @ == 0 && unmatched_tokens == UnmatchedTokenState :: Present && ready_work == ReadyWorkState :: None) , PlannedDisposition :: Waiting => (base_kind == DispositionKind :: Waiting && total_created @ == 0 && eligible_created @ == 0 && admitted @ == 0) , } })
+crates/symbiote-scheduler/src/proofs.rs remaining_capacity
+  ensures out == spec_remaining_capacity (capacity @ as int , admitted @ as int) , admitted @ <= capacity @ ==> out == capacity @ - admitted @ , admitted @ >= capacity @ ==> out == 0 , out <= capacity @ , out <= 1024
+crates/symbiote-scheduler/src/proofs.rs remaining_capacity_exact
+  ensures admitted <= cap ==> spec_remaining_capacity (cap , admitted) == cap - admitted , admitted >= cap ==> spec_remaining_capacity (cap , admitted) == 0 , 0 <= spec_remaining_capacity (cap , admitted) && spec_remaining_capacity (cap , admitted) <= cap
+crates/symbiote-scheduler/src/proofs.rs selected_batch_limit
+  ensures out . is_some () <==> (created @ > 0 && spec_remaining_capacity (capacity @ as int , admitted @ as int) > 0) , out matches Some (limit) ==> (limit @ == spec_selected_count (capacity @ as int , admitted @ as int , created @ as int ,) && 1 <= limit @ && limit @ <= 1024 && limit @ <= created @)
+crates/symbiote-scheduler/src/proofs.rs selected_count
+  ensures out == spec_selected_count (capacity @ as int , admitted @ as int , created @ as int ,) , out <= spec_remaining_capacity (capacity @ as int , admitted @ as int) , out <= created @ , out <= capacity @ , out <= 1024 , admitted @ <= capacity @ ==> out + admitted @ <= capacity @
+crates/symbiote-scheduler/src/proofs.rs selected_count_preserves_capacity_bound
+  ensures spec_selected_count (cap , admitted , created) <= spec_remaining_capacity (cap , admitted) , spec_selected_count (cap , admitted , created) <= created , admitted <= cap ==> spec_selected_count (cap , admitted , created) + admitted <= cap , admitted >= cap ==> spec_selected_count (cap , admitted , created) == 0
+crates/symbiote-scheduler/src/proofs.rs tie_break_asymmetric
+  ensures ! spec_tie_break_lt (rhs , lhs)
+crates/symbiote-scheduler/src/proofs.rs tie_break_irreflexive
+  ensures ! spec_tie_break_lt (key , key)
+crates/symbiote-scheduler/src/proofs.rs tie_break_total
+  ensures spec_tie_break_lt (lhs , rhs) || spec_tie_break_lt (rhs , lhs)
+crates/symbiote-scheduler/src/proofs.rs tie_break_transitive
+  ensures spec_tie_break_lt (first , third)
+crates/symbiote-scheduler/src/proofs.rs waiting_without_ready_work_implies_drained_scopes
+  ensures created_jobs == 0 , admitted_jobs == 0 , unmatched_tokens == 0 , created_jobs + admitted_jobs + ready_atomic + ready_composite_entries + ready_composite_exits + pending_expansions + unmatched_tokens == 0
