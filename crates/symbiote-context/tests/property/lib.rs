@@ -1079,16 +1079,33 @@ mod effective_input_and_bounds {
                 Err(ContextError::ByteLimitExceeded)
             );
             prop_assert!(Context::try_singleton(PropSyntheticBytes(1)).is_ok());
+            prop_assert_eq!(
+                BoundedSlices::try_new(vec![core::slice::from_ref(&over)]).map(|_| ()),
+                Err(ContextError::ByteLimitExceeded)
+            );
             prop_assert_eq!(Context::try_new(vec![over]), Err(ContextError::ByteLimitExceeded));
+            let too_many = [1u8; MAX_CONTEXT_ITEMS + 1];
+            prop_assert_eq!(
+                BoundedSlices::try_new(vec![too_many.as_slice()]).map(|_| ()),
+                Err(ContextError::LimitExceeded)
+            );
             prop_assert_eq!(
                 Context::try_new(vec![PropSyntheticBytes(1); MAX_CONTEXT_ITEMS + 1]),
                 Err(ContextError::LimitExceeded)
             );
             prop_assert!(Context::try_new(vec![PropSyntheticBytes(1)]).is_ok());
 
-            let slice_ref = items.as_slice();
-            let bounded = BoundedSlices::try_new(vec![slice_ref]);
-            prop_assert!(bounded.is_ok());
+            let sized: Vec<_> =
+                items.iter().map(|size| PropSyntheticBytes(usize::from(*size))).collect();
+            let (first, second) = sized.split_at(sized.len() / 2);
+            let joined = BoundedSlices::try_new(vec![first, second])
+                .map(|slices| slices.to_context())
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            prop_assert_eq!(joined.items(), sized.as_slice());
+            prop_assert_eq!(
+                joined.total_payload_bytes(),
+                items.iter().copied().map(usize::from).sum::<usize>()
+            );
 
             let ctx = Context::try_new(items.clone());
             prop_assert!(ctx.is_ok());
