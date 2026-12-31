@@ -417,14 +417,21 @@ fn checks_do_not_pass_for_another_checkout() {
 }
 
 /// Every build and verification job in `.github/workflows/ci.yml` must wait for the
-/// `merge-conflict` gate so conflicting pull requests fail immediately.
+/// fast pre-build `merge-conflict` and `preflight` gates so conflicting or unnormalized
+/// pull requests fail immediately before heavy runners start.
 #[test]
 fn ci_workflow_jobs_need_merge_conflict_gate() -> Result<(), String> {
     use std::path::Path;
 
     use yaml_rust2::{Yaml, YamlLoader};
 
-    const GATE_JOB: &str = "merge-conflict";
+    const MERGE_CONFLICT_JOB: &str = "merge-conflict";
+    const PREFLIGHT_JOB: &str = "preflight";
+    const FAST_GATE_JOBS: &[&str] = &[MERGE_CONFLICT_JOB, PREFLIGHT_JOB];
+    const REQUIRED_DOWNSTREAM_JOBS: &[&str] = &["ci", "deny", "coverage"];
+    const EXPECTED_CI_IF: &str = "always() && !cancelled()";
+    const EXPECTED_CI_FAIL_FAST_IF: &str = "needs.preflight.result != 'success' || (needs.merge-conflict.result != 'success' && !(github.event_name == 'workflow_dispatch' && needs.merge-conflict.result == 'skipped'))";
+    const EXPECTED_SKIP_ON_PREFLIGHT_IF: &str = "always() && !cancelled() && needs.preflight.result == 'success' && (needs.merge-conflict.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.merge-conflict.result == 'skipped'))";
 
     let ci_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -446,10 +453,16 @@ fn ci_workflow_jobs_need_merge_conflict_gate() -> Result<(), String> {
         .next()
         .and_then(|(key, _)| key.as_str())
         .ok_or_else(|| format!("empty `jobs` mapping in `{}`", ci_path.display()))?;
-    assert_eq!(first_job, GATE_JOB, "expected `{GATE_JOB}` to be the first job in ci.yml");
+    assert_eq!(
+        first_job, MERGE_CONFLICT_JOB,
+        "expected `{MERGE_CONFLICT_JOB}` to be the first job in ci.yml"
+    );
 
     let needs_key = Yaml::String("needs".to_owned());
-    let mut other_jobs: usize = 0;
+    let if_key = Yaml::String("if".to_owned());
+    let steps_key = Yaml::String("steps".to_owned());
+    let mut seen_gates = Vec::new();
+    let mut seen_downstream = Vec::new();
     for (job_key, job_val) in jobs {
         let Some(job_id) = job_key.as_str() else {
             return Err("ci.yml contains a non-string job key".to_owned());
@@ -457,23 +470,207 @@ fn ci_workflow_jobs_need_merge_conflict_gate() -> Result<(), String> {
         let Yaml::Hash(job_map) = job_val else {
             return Err(format!("ci.yml job `{job_id}` must be a YAML mapping"));
         };
-        if job_id == GATE_JOB {
+        if FAST_GATE_JOBS.contains(&job_id) {
             assert!(
                 job_map.get(&needs_key).is_none(),
-                "ci.yml gate job `{GATE_JOB}` must not depend on other jobs"
+                "ci.yml gate job `{job_id}` must not depend on other jobs"
             );
+            seen_gates.push(job_id);
             continue;
         }
-        other_jobs += 1;
-        let needs_gate = match job_map.get(&needs_key) {
-            Some(Yaml::String(dep)) => dep == GATE_JOB,
-            Some(Yaml::Array(deps)) => deps.iter().any(|dep| dep.as_str() == Some(GATE_JOB)),
-            _ => false,
-        };
-        assert!(needs_gate, "ci.yml job `{job_id}` must list `{GATE_JOB}` in `needs`");
+        seen_downstream.push(job_id);
+        for &gate_job in FAST_GATE_JOBS {
+            let needs_gate = match job_map.get(&needs_key) {
+                Some(Yaml::String(dep)) => dep == gate_job,
+                Some(Yaml::Array(deps)) => deps.iter().any(|dep| dep.as_str() == Some(gate_job)),
+                _ => false,
+            };
+            assert!(needs_gate, "ci.yml job `{job_id}` must list `{gate_job}` in `needs`");
+        }
+        let cond = job_map.get(&if_key).and_then(Yaml::as_str).unwrap_or("");
+        if job_id == "ci" {
+            // `ci` is a required branch-rule check: it runs a 1-second fail-closed first step
+            // when preflight or merge-conflict fails so GitHub marks it red instead of skipped.
+            assert_eq!(
+                cond, EXPECTED_CI_IF,
+                "ci.yml job `ci` must run on pre-build gate failure to fail closed"
+            );
+            let first_step_if = job_map
+                .get(&steps_key)
+                .and_then(Yaml::as_vec)
+                .and_then(|steps| steps.first())
+                .and_then(Yaml::as_hash)
+                .and_then(|step| step.get(&if_key))
+                .and_then(Yaml::as_str)
+                .unwrap_or("");
+            assert_eq!(
+                first_step_if, EXPECTED_CI_FAIL_FAST_IF,
+                "ci.yml job `ci` first step must fail closed when preflight or merge-conflict fails"
+            );
+        } else {
+            assert_eq!(
+                cond, EXPECTED_SKIP_ON_PREFLIGHT_IF,
+                "ci.yml job `{job_id}` must skip when preflight fails and allow workflow_dispatch merge-conflict skip"
+            );
+        }
     }
-    assert!(other_jobs > 0, "expected ci.yml to define jobs after `{GATE_JOB}`");
+    assert_eq!(seen_gates, FAST_GATE_JOBS, "expected ci.yml to declare both fast gate jobs");
+    for &required_job in REQUIRED_DOWNSTREAM_JOBS {
+        assert!(
+            seen_downstream.contains(&required_job),
+            "expected ci.yml to declare downstream job `{required_job}`"
+        );
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn extract_ci_preflight_script() -> Result<String, String> {
+    use std::path::Path;
+
+    use yaml_rust2::{Yaml, YamlLoader};
+
+    let ci_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())?
+        .join(".github/workflows/ci.yml");
+    let content = std::fs::read_to_string(&ci_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", ci_path.display()))?;
+    let docs = YamlLoader::load_from_str(&content)
+        .map_err(|err| format!("failed to parse `{}`: {err}", ci_path.display()))?;
+    let [Yaml::Hash(root)] = docs.as_slice() else {
+        return Err("expected single YAML mapping in ci.yml".to_owned());
+    };
+    root.get(&Yaml::String("jobs".to_owned()))
+        .and_then(Yaml::as_hash)
+        .and_then(|jobs| jobs.get(&Yaml::String("preflight".to_owned())))
+        .and_then(Yaml::as_hash)
+        .and_then(|job| job.get(&Yaml::String("steps".to_owned())))
+        .and_then(Yaml::as_vec)
+        .and_then(|steps| {
+            steps.iter().find_map(|step| {
+                step.as_hash()
+                    .and_then(|map| map.get(&Yaml::String("run".to_owned())))
+                    .and_then(Yaml::as_str)
+            })
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| "missing `run` step in ci.yml `preflight` job".to_owned())
+}
+
+#[cfg(unix)]
+fn clear_caller_git_env(cmd: &mut Command) {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
+/// Planted-defect canary executing the exact `preflight` bash script from
+/// `.github/workflows/ci.yml` against valid and invalid commits.
+#[cfg(unix)]
+#[test]
+fn ci_preflight_script_rejects_bad_commits_and_accepts_valid_commits() -> Result<(), String> {
+    use std::fs;
+
+    let script = extract_ci_preflight_script()?;
+    let dir =
+        std::env::temp_dir().join(format!("symbiote-preflight-canary-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    fs::create_dir_all(&dir).map_err(|err| format!("mkdir failed: {err}"))?;
+
+    let git = |args: &[&str]| -> Result<String, String> {
+        let mut cmd = Command::new("git");
+        clear_caller_git_env(&mut cmd);
+        let out = cmd
+            .current_dir(&dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .map_err(|err| format!("git {args:?} failed: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {args:?} exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+
+    git(&["init", "-q"])?;
+    git(&["commit", "--allow-empty", "-qm", "Baseline"])?;
+    let base_sha = git(&["rev-parse", "HEAD"])?;
+
+    let run_preflight = |msg: &str| -> Result<(bool, String), String> {
+        git(&["reset", "--hard", "-q", &base_sha])?;
+        git(&["commit", "--allow-empty", "--cleanup=verbatim", "-qm", msg])?;
+        let mut cmd = Command::new("/bin/bash");
+        clear_caller_git_env(&mut cmd);
+        let out = cmd
+            .current_dir(&dir)
+            .env("LC_ALL", "C")
+            .env("PREFLIGHT_BASE_SHA", &base_sha)
+            .args([
+                "--noprofile",
+                "--norc",
+                "-o",
+                "errexit",
+                "-o",
+                "errtrace",
+                "-o",
+                "nounset",
+                "-o",
+                "pipefail",
+                "-c",
+                &script,
+            ])
+            .output()
+            .map_err(|err| format!("bash preflight failed to spawn: {err}"))?;
+        Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
+    };
+
+    let result = (|| -> Result<(), String> {
+        let (ok, stderr) =
+            run_preflight("Add valid atomic change\n\nTask: T-EFF-CI-XTASK-FAST-GATES\n")?;
+        assert!(ok, "preflight rejected valid commit: {stderr}");
+        for bad_msg in [
+            "[WIP] draft\n\nTask: T-ONE\n",
+            "fixup! Add valid change\n\nTask: T-ONE\n",
+            "fixup!Add valid change\n\nTask: T-ONE\n",
+            "Update parser\n\nTask: T-ONE\n",
+            "Add valid change\n\nTask: bogus value with spaces\n",
+            "\x0bAdd valid change\n\nTask: T-ONE\n",
+            "Add valid change\n\nTask: \x0bT-ONE\n",
+            "\u{00a0}Add valid change\n\nTask: T-ONE\n",
+            "Add valid change\n\u{00a0}\nTask: T-ONE\n",
+            "Add valid change\n",
+        ] {
+            let (passed, stderr) = run_preflight(bad_msg)?;
+            assert!(
+                !passed,
+                "preflight must reject invalid commit message: {bad_msg:?} (stderr={stderr})"
+            );
+        }
+        Ok(())
+    })();
+    drop(fs::remove_dir_all(&dir));
+    result
 }
 
 /// Counts the checkouts in the CI workflow, and those that name the head commit of the PR.
