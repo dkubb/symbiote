@@ -23,6 +23,10 @@ rules, models, and crates.
   `cargo xtask ci` with `fetch-depth: 0`) validates every non-merge commit:
   closed `atomic-changes` verb subject, zero `[WIP]` prefixes, and a
   `Task: <TASK-ID>` trailer matching `plan.yaml` or `docs/plan-archive.yaml`.
+  `cargo xtask commit-msg --candidate <RANGE>` adds strict pre-push admission
+  checks (72-byte line wrap, no trailing period, no `and`/`or` compound
+  subjects, valid `- <Verb> <reason>.` action lines, strictly monotonic UTC
+  committer timestamps, and canonical merge subjects with `Task:` trailers).
 - Reconcile `plan.yaml` (`git_head_revision`, `git_prerequisites`, `evidence`)
   against final atomic commits before `cargo xtask merge-pr`.
 - `docs/plan-archive.yaml` is strictly a machine-validated task-ID manifest,

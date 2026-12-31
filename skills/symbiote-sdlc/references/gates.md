@@ -36,26 +36,44 @@ Symbiote gate bindings:
   `planned (T-ADAPTER-CI-ARTIFACT-INGEST-S3-AND-PRUNE)` and
   `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
   Branch names follow `dkubb/${verb}/${slug}` using the 9 closed
-  `atomic-changes` verbs. `cargo xtask merge-pr <PR> [--base <BRANCH>]`
-  enforces minimal-DAG topology (`parent_1 == origin/<base>` when `HEAD` is a
-  merge commit, zero redundant merges, and blocking speculative merge-queue
-  chains `[Q1, F2]` until `Q1 == origin/<base>`, with stacked target-base
-  merge rejection and `HEAD` merge preparation
-  `planned (T-HARDEN-GIT-GATES-AND-WORKTREE-GC)`), ancestor-gated CI (never
-  accept `cancelled` CI as passed on its own, and block merging on any failing
-  or still-running ancestor build), and exact-SHA fast-forward push before
-  deleting the remote branch. Immediately before the push,
+  `atomic-changes` verbs. `cargo xtask commit-msg --candidate <RANGE>`
+  enforces strict candidate-range admission (72-byte wrap, closed 9-verb
+  subjects without `and`/`or` or trailing periods, valid `- <Verb> <reason>.`
+  action lines, strictly monotonic UTC timestamps, and canonical merge subjects
+  with `Task:` trailers). `cargo xtask wt-gc` inspects (and with `--apply`
+  safely cleans) merged worktrees and reclaimable `target/` footprints behind
+  live-process, reflog, bare-repo, and index cleanliness guards;
+  `cargo xtask wt-add` creates isolated Copy-on-Write worktrees.
+  `cargo xtask merge-pr <PR> [--base <BRANCH>]` enforces minimal-DAG topology
+  (`parent_1 == origin/<base>` with exact 2 parents when `HEAD` is a merge
+  commit, zero redundant merges, no direct/indirect target-base foxtrots, no
+  stacked or buried target-base merges below `HEAD`, no shallow clones, and
+  blocking speculative merge-queue chains `[Q1, F2]` until `Q1 == origin/<base>`
+  while permitting interior multi-parent prerequisite/sibling DAG joins),
+  non-destructive `cargo xtask merge-pr --prepare` integration candidate
+  creation (`<TARGET> <FEATURE> <BRANCH> --task <ID>`, validating `plan.yaml`
+  and optional `docs/plan-archive.yaml` from the candidate Git tree with
+  monotonic UTC timestamps), paginated ancestor-gated CI (requiring complete distinct
+  check-run IDs against `total_count`, rejecting failing or non-empty-pending
+  combined commit status, never accepting `cancelled` CI on its own, and
+  blocking merging on any failing or still-running ancestor build), exact-SHA
+  fast-forward push, and fork-safe post-merge branch/worktree cleanup reporting
+  before deleting the remote branch. Immediately before the push,
   `cargo xtask merge-pr` confirms that the remote's fetch and push URLs match
-  (blocking `pushurl` and `pushInsteadOf` diversion), reads `refs/heads/<base>`
-  and `refs/pull/<PR>/head` in one `git ls-remote` call, and pushes the exact
-  verified `<SHA>^{commit}` via `git push --atomic` with `--force-with-lease`
-  bound to both `refs/heads/<base>` and the same-repository PR head ref (with
-  credential-redacted error output). For cross-repository fork PRs, Git cannot
-  lease the fork ref on the base remote, so only `refs/heads/<base>` is leased
-  at push time and a brief TOCTOU window remains on `refs/pull/<PR>/head`. Keep
-  at most one target-base merge at `HEAD` (replace it on base movement rather
-  than stacking merge-on-merge). Merges pulling other prerequisite or sibling
-  branches into the feature branch remain valid DAG joins.
+  (blocking `pushurl` and `pushInsteadOf` diversion), refreshes `gh pr view`
+  (binding repository URL, identity, readiness, and non-shrinking passing
+  `CheckRun` names), reads `refs/heads/<base>` and `refs/pull/<PR>/head` in one
+  `git ls-remote` call, and pushes the exact verified `<SHA>^{commit}` via an
+  ephemeral 128-bit verified remote alias (`git push --atomic` with
+  `--force-with-lease` bound to both `refs/heads/<base>` and the
+  same-repository PR head ref, with credential-redacted error output), followed
+  by a scoped `--no-tags` fetch of only `refs/heads/<base>`. For
+  cross-repository fork PRs, Git cannot lease the fork ref on the base remote,
+  so only `refs/heads/<base>` is leased at push time and a brief TOCTOU window
+  remains on `refs/pull/<PR>/head`. Keep at most one target-base merge at
+  `HEAD` (replace it on base movement rather than stacking merge-on-merge).
+  Merges pulling other prerequisite or sibling branches into the feature branch
+  remain valid DAG joins.
 - **Clause-complete closure**: before marking any `publishable` task
   `completed` in `plan.yaml`, verify every contract clause is delivered (with
   reachable `git_head_revision` OIDs, host platform, and executed `ci`,
