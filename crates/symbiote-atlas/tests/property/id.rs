@@ -45,7 +45,7 @@ mod pattern_version {
 
     proptest! {
         #[test]
-        fn try_from_u16_matches_positive_u16_range(raw in any::<u16>()) {
+        fn try_from_u16_matches_positive_u16_range(raw in prop_oneof![Just(0u16), any::<u16>()]) {
             let expected = PatternVersion::try_from_u16(raw);
             prop_assert_eq!(expected.is_some(), raw >= 1);
             let raw_str = alloc::format!("{raw}");
