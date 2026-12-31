@@ -1157,3 +1157,49 @@ fn gate_trial_resume_keeps_each_message_and_runs_all_gates_after_work() -> Resul
     assert_eq!(inspect_session_status(opts.state_dir.as_ref().ok_or("state")?)?.jobs.len(), 5);
     Ok(())
 }
+
+fn gates_that_read_a_file_of_the_worktree() -> Result<Vec<&'static str>, Box<dyn Error>> {
+    let root = OwnedTempDir::new("bare-relative-gate")?;
+    let worktree = root.path().join("worktree");
+    fs::create_dir_all(worktree.join("scripts"))?;
+    for script in ["check.sh", "scripts/check.sh"] {
+        fs::write(worktree.join(script), "#!/bin/sh\nexit 1\n")?;
+    }
+    let plan = root.path().join("plan.yaml");
+    fs::write(
+        &plan,
+        format!(
+            "tasks:\n- id: T-A\n  title: Build\n  status: pending\n  git_worktree_path: {}\n",
+            worktree.display()
+        ),
+    )?;
+    let mut accepted = Vec::new();
+    for gate in ["sh ./scripts/check.sh", "sh scripts/check.sh", "sh check.sh"] {
+        let opts = parse_run_plan(&[
+            "run-plan",
+            plan.to_str().ok_or("utf8")?,
+            "--gate-cmd",
+            gate,
+            "--dry-run",
+        ])?;
+        match run_dummy_gate_plan(&opts) {
+            Ok(_) => accepted.push(gate),
+            Err(AppError::InvalidConfig { field: "gate_cmd", .. }) => {}
+            Err(other) => return Err(other.into()),
+        }
+    }
+    Ok(accepted)
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-42`).
+/// Known flaw: `T-BUG-WORKER-CAN-CHANGE-ITS-GATE`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(
+    expected = "a worker can change these gates: [\"sh scripts/check.sh\", \"sh check.sh\"]"
+)]
+fn rejects_a_gate_script_named_without_a_leading_dot() {
+    let checked = gates_that_read_a_file_of_the_worktree();
+    assert!(checked.is_ok(), "setup failed: {checked:?}");
+    let accepted = checked.unwrap_or_default();
+    assert!(accepted.is_empty(), "a worker can change these gates: {accepted:?}");
+}
