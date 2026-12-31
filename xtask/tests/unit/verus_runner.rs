@@ -497,16 +497,35 @@ fn enforces_symbiote_plan_verus_obligation_floor_at_342() {
     );
 }
 
-fn repo_root_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map_or_else(PathBuf::new, std::path::Path::to_path_buf)
+#[test]
+fn enforces_xtask_verus_obligation_floor_at_885() {
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "xtask",
+            "verus",
+            "verification results:: 885 verified, 0 errors\n",
+        ),
+        Ok((885, 885))
+    );
+    assert!(
+        super::check_verus_obligation_floor(
+            "xtask",
+            "verus",
+            "verification results:: 884 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("884 < floor 885"))
+    );
+}
+
+fn repo_root_dir() -> Result<PathBuf, String> {
+    crate::resolve_repo_root()
 }
 
 #[test]
 fn verus_obligation_floors_cover_every_discovered_workspace_package_and_xtask() -> Result<(), String>
 {
-    let repo_root = repo_root_dir();
+    let repo_root = repo_root_dir()?;
 
     let mut expected_pkgs: Vec<String> =
         super::discover_verus_packages(&repo_root)?.into_iter().map(|p| p.name).collect();
@@ -527,7 +546,7 @@ fn verus_obligation_floors_cover_every_discovered_workspace_package_and_xtask() 
 #[test]
 fn core_helper_ensures_manifest_matches_repo_and_detects_deletion_or_weakening()
 -> Result<(), String> {
-    let repo_root = repo_root_dir();
+    let repo_root = repo_root_dir()?;
 
     // Live repo verification across all 5 core crates.
     assert_eq!(super::verify_core_helper_ensures_manifest(&repo_root), Ok(()));

@@ -231,11 +231,8 @@ proptest! {
     fn verify_ensures_discovery_version_validation_and_runner_work_end_to_end(
         ver in "0\\.2026\\.12\\.0[1-9]\\.abcdef0",
     ) {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(real_repo) = manifest_dir.parent() else {
-            return Err(TestCaseError::fail("missing repo root"));
-        };
-        prop_assert!(verify_core_helper_ensures_manifest(real_repo).is_ok());
+        let real_repo = crate::resolve_repo_root().map_err(TestCaseError::fail)?;
+        prop_assert!(verify_core_helper_ensures_manifest(&real_repo).is_ok());
 
         let dir = PropTempDir::new("e2e").map_err(TestCaseError::fail)?;
         let repo = dir.path.join("repo");
@@ -523,12 +520,32 @@ proptest! {
                 .is_err()
             );
 
-            // Passing floor for `symbiote-sim` (>= 154) but failing floor for `xtask` (< 841)
+            // Pin exact `xtask` floor witnesses (884 rejects, 885 accepts) independently
+            // so lowering `xtask`'s floor fails this test immediately.
+            prop_assert_eq!(
+                check_verus_obligation_floor(
+                    "xtask",
+                    "verus",
+                    "verification results:: 885 verified, 0 errors\n",
+                ),
+                Ok((885, 885))
+            );
+            prop_assert!(
+                check_verus_obligation_floor(
+                    "xtask",
+                    "verus",
+                    "verification results:: 884 verified, 0 errors\n",
+                )
+                .as_ref()
+                .is_err_and(|m| m.contains("884 < floor 885"))
+            );
+
+            // Passing floor for `symbiote-sim` (>= 154) but failing floor for `xtask` (884 < 885)
             // covers `check_verus_obligation_floor` error inside `run_verus_command` AND
             // `run_verus_for_manifest` error propagation inside `run_verus_with`.
             write_exec(
                 &fake_verus,
-                "#!/bin/sh\nprintf 'verification results:: 200 verified, 0 errors\\n'\n",
+                "#!/bin/sh\nprintf 'verification results:: 884 verified, 0 errors\\n'\n",
             )
             .map_err(TestCaseError::fail)?;
             prop_assert!(
@@ -540,13 +557,14 @@ proptest! {
                     fake_cargo.as_os_str(),
                     Some(repo.join("target").as_os_str()),
                 )
-                .is_err()
+                .as_ref()
+                .is_err_and(|m| m.contains("884 < floor 885"))
             );
 
-            // Passing floor for both `symbiote-sim` (>= 154) and `xtask` (>= 841) succeeds!
+            // Exact floor boundary for `xtask` (885 >= 885) and `symbiote-sim` (>= 154) succeeds.
             write_exec(
                 &fake_verus,
-                "#!/bin/sh\nprintf 'verification results:: 2000 verified, 0 errors\\n'\n",
+                "#!/bin/sh\nprintf 'verification results:: 885 verified, 0 errors\\n'\n",
             )
             .map_err(TestCaseError::fail)?;
             prop_assert!(
