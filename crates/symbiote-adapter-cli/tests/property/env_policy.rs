@@ -99,28 +99,52 @@ mod child_env_policy {
         proptest! {
             #[test]
             fn canonicalizes_order_and_rejects_oversized_raw_inputs(
+                stem in "CUSTOM_[0-9]{1,8}",
+                suffix in "[0-9]{1,4}",
                 extra_profiles in 1usize..=4,
                 extra_ops in 1usize..=4,
                 extra_secs in 1usize..=4,
             ) {
+                let longer = format!("{stem}_{suffix}");
+                let higher = format!("ZZ_{suffix}");
+                let names = [&longer, &stem, &higher, &stem];
+                let ops = names
+                    .map(|name| OperationalEnvVarName::try_new(name.as_str()))
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let secs = names
+                    .map(|name| SecretEnvVarName::try_new(name.as_str()))
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let p1 = ChildEnvPolicy::try_new(
                     vec![
                         OperationalEnvProfile::CodexConfig,
                         OperationalEnvProfile::NetworkProxy,
                     ],
-                    vec![],
-                    vec![],
+                    ops.clone(),
+                    secs.clone(),
                 );
                 let p2 = ChildEnvPolicy::try_new(
                     vec![
                         OperationalEnvProfile::NetworkProxy,
                         OperationalEnvProfile::CodexConfig,
                     ],
-                    vec![],
-                    vec![],
+                    ops.into_iter().rev().collect(),
+                    secs.into_iter().rev().collect(),
                 );
-                prop_assert!(p1.is_ok());
-                prop_assert_eq!(p1, p2);
+                prop_assert_eq!(&p1, &p2);
+                let p1 = p1.map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let expected = [stem.as_str(), longer.as_str(), higher.as_str()];
+                prop_assert_eq!(
+                    p1.operational_vars().iter().map(OperationalEnvVarName::as_str).collect::<Vec<_>>(),
+                    expected
+                );
+                prop_assert_eq!(
+                    p1.secret_vars().iter().map(SecretEnvVarName::as_str).collect::<Vec<_>>(),
+                    expected
+                );
 
                 prop_assert_eq!(
                     ChildEnvPolicy::try_new(
