@@ -423,6 +423,24 @@ proptest! {
         prop_assert!(run(&tmp, &["--invalid".to_owned()]).is_err());
         let mut sys = SystemCanaryRunner;
         prop_assert!(sys.run("sh", &["-c", "echo $P"], &tmp, &[("P", "v")]).is_ok_and(|o| o.success()));
+        #[cfg(unix)]
+        {
+            let env_out = sys.run("env", &[], &tmp, &[]).map_err(TestCaseError::fail)?;
+            prop_assert!(env_out.success());
+            prop_assert!(
+                !env_out.stdout.lines().any(|line| line.starts_with("CARGO_TARGET_DIR="))
+            );
+            let explicit_out = sys
+                .run(
+                    "sh",
+                    &["-c", "printf %s \"$CARGO_TARGET_DIR\""],
+                    &tmp,
+                    &[("CARGO_TARGET_DIR", "/isolated/target")],
+                )
+                .map_err(TestCaseError::fail)?;
+            prop_assert!(explicit_out.success());
+            prop_assert_eq!(explicit_out.stdout, "/isolated/target");
+        }
         prop_assert!(sys.run("/nonexistent-symbiote-canary-prop", &[], &tmp, &[]).is_err());
 
         let wj = watch_json_for(SAMPLE_COMMIT, w);

@@ -446,8 +446,7 @@ fn parses_defaults_valid_flags_and_rejects_invalid_arguments() -> Result<(), Str
 #[test]
 fn defect_specs_match_real_repository_anchors_and_inject_seed_gated_defects() -> Result<(), String>
 {
-    let repo_root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("xtask manifest missing parent")?;
+    let repo_root = crate::resolve_repo_root()?;
     for &target in DstCanaryTarget::members() {
         let spec = defect_spec(target);
         let real_path = repo_root.join(spec.relative_path);
@@ -627,6 +626,23 @@ fn scripted_end_to_end_run_covers_all_three_tracks_and_dry_run() -> Result<(), S
     )?;
     assert!(out.success());
     assert_eq!(out.stdout.trim(), "ok");
+    #[cfg(unix)]
+    {
+        let env_out = sys_runner.run("env", &[], tmp.path(), &[])?;
+        assert!(env_out.success());
+        assert!(
+            !env_out.stdout.lines().any(|line| line.starts_with("CARGO_TARGET_DIR=")),
+            "SystemCanaryRunner must strip inherited CARGO_TARGET_DIR"
+        );
+        let explicit_out = sys_runner.run(
+            "sh",
+            &["-c", "printf %s \"$CARGO_TARGET_DIR\""],
+            tmp.path(),
+            &[("CARGO_TARGET_DIR", "/isolated/target")],
+        )?;
+        assert!(explicit_out.success());
+        assert_eq!(explicit_out.stdout, "/isolated/target");
+    }
     assert!(
         sys_runner.run("/nonexistent-symbiote-canary-program-xyz", &[], tmp.path(), &[]).is_err()
     );
@@ -769,7 +785,8 @@ fn scripted_error_paths_always_clean_up_disposable_worktree() -> Result<(), Stri
 
 #[test]
 fn dst_canary_is_never_wired_into_xtask_ci() -> Result<(), String> {
-    let main_src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+    let repo_root = crate::resolve_repo_root()?;
+    let main_src = fs::read_to_string(repo_root.join("xtask/src/main.rs"))
         .map_err(|err| format!("failed to read xtask/src/main.rs: {err}"))?;
     let (_, ci_arm) = main_src
         .split_once("TaskCommand::Ci =>")
