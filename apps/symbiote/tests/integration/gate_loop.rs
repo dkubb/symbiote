@@ -1203,3 +1203,59 @@ fn rejects_a_gate_script_named_without_a_leading_dot() {
     let accepted = checked.unwrap_or_default();
     assert!(accepted.is_empty(), "a worker can change these gates: {accepted:?}");
 }
+
+/// Uses a directory called `name` in each place where `run-plan` takes a path.
+/// Returns the places that refuse it.
+fn places_that_refuse_a_directory(name: &str) -> Result<Vec<&'static str>, Box<dyn Error>> {
+    let root = OwnedTempDir::new("directory-name")?;
+    let named = root.path().join(name);
+    fs::create_dir_all(&named)?;
+    let task = "tasks:\n- id: T-A\n  title: Build\n  status: pending\n";
+    // The worker may write next to its plan, so the gate file must be somewhere else.
+    let work = root.path().join("work");
+    fs::create_dir_all(&work)?;
+    let plain_plan = work.join("plan.yaml");
+    fs::write(&plain_plan, task)?;
+    let plan_in_named = named.join("plan.yaml");
+    fs::write(&plan_in_named, task)?;
+    let plan_of_named = work.join("worktree-plan.yaml");
+    fs::write(&plan_of_named, format!("{task}  git_worktree_path: {}\n", named.display()))?;
+    let gates = named.join("gates.json");
+    let gate = r#"{"format_version":1,"gates":[{"program":"cargo","args":["test"]}]}"#;
+    fs::write(&gates, gate)?;
+    let state = named.join("state");
+
+    let plain = plain_plan.to_str().ok_or("utf8")?;
+    let cases = [
+        ("plan", vec![plan_in_named.to_str().ok_or("utf8")?, "--dry-run"]),
+        ("worktree", vec![plan_of_named.to_str().ok_or("utf8")?, "--dry-run"]),
+        ("state directory", vec![plain, "--state-dir", state.to_str().ok_or("utf8")?]),
+        ("gate file", vec![plain, "--gate-spec", gates.to_str().ok_or("utf8")?, "--dry-run"]),
+    ];
+    let mut refused = Vec::new();
+    for (place, args) in cases {
+        let words: Vec<&str> = core::iter::once("run-plan").chain(args).collect();
+        // A dry run takes no state directory, so there it is enough to read the options.
+        let accepted = parse_run_plan(&words)
+            .is_ok_and(|opts| opts.state_dir.is_some() || run_dummy_gate_plan(&opts).is_ok());
+        if !accepted {
+            refused.push(place);
+        }
+    }
+    Ok(refused)
+}
+
+/// Bound to `spec/features/plan.feature` (`@PLAN-01`).
+/// Known flaw: `T-BUG-PATHS-REFUSE-NON-ASCII-LETTERS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(
+    expected = "refused `Müller`: [\"plan\", \"worktree\", \"state directory\", \"gate file\"]"
+)]
+fn accepts_directories_with_letters_of_every_language() {
+    let plain = places_that_refuse_a_directory("Mueller");
+    assert!(plain.as_ref().is_ok_and(Vec::is_empty), "setup failed: {plain:?}");
+    let checked = places_that_refuse_a_directory("Müller");
+    assert!(checked.is_ok(), "setup failed: {checked:?}");
+    let refused = checked.unwrap_or_default();
+    assert!(refused.is_empty(), "refused `Müller`: {refused:?}");
+}
