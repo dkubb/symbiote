@@ -519,6 +519,27 @@ fn enforces_symbiote_plan_verus_obligation_floor_at_341() {
 }
 
 #[test]
+fn enforces_symbiote_provider_contract_verus_obligation_floor_at_45() {
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-provider-contract",
+            "verus",
+            "verification results:: 45 verified, 0 errors\n",
+        ),
+        Ok((45, 45))
+    );
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-provider-contract",
+            "verus",
+            "verification results:: 44 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("44 < floor 45"))
+    );
+}
+
+#[test]
 fn enforces_xtask_verus_obligation_floor_at_1030() {
     assert_eq!(
         super::check_verus_obligation_floor(
