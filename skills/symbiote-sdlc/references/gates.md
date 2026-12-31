@@ -27,11 +27,13 @@ Symbiote gate bindings:
   `cargo xtask verify`.
 - **CI staging, telemetry & exact-SHA promotion**: `.github/workflows/ci.yml`
   runs on `pull_request` and `workflow_dispatch` (no duplicate `push` run on
-  `main`). Exporting Zstd-compressed nextest JUnit + `xtask` step-timing
-  bundles from CI into S3 (`by-commit/` + `by-tree/` alias) with fail-closed
-  GitHub artifact pruning and automated slow-test/hotspot detection is
-  `planned (T-CI-STRUCTURED-TEST-AND-STEP-TIMING-ARTIFACTS)`,
-  `planned (T-ADAPTER-CI-ARTIFACT-INGEST-S3-AND-PRUNE)`, and
+  `main`). Each CI gate job (`ci`, `coverage`, `deny`) exports a Zstd-compressed
+  telemetry bundle (`ci-telemetry-<job>`) containing `ci-step-timings.json`,
+  nextest JUnit XML reports, and coverage summaries when
+  `SYMBIOTE_CI_TELEMETRY_DIR` is set. Ingesting those bundles into S3
+  (`by-commit/` + `by-tree/` alias) with fail-closed GitHub artifact pruning
+  and automated slow-test/hotspot detection remains
+  `planned (T-ADAPTER-CI-ARTIFACT-INGEST-S3-AND-PRUNE)` and
   `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
   Branch names follow `dkubb/${verb}/${slug}` using the 9 closed
   `atomic-changes` verbs. `cargo xtask merge-pr <PR> [--base <BRANCH>]`
