@@ -2,7 +2,7 @@ use std::fs;
 
 use super::*;
 
-mod common;
+pub(super) mod common;
 use common::{TempDir, sample_verin_lockfile, setup_composition_root_fixture};
 
 mod architecture;
@@ -405,6 +405,17 @@ fn write_synthetic_architecture_doc(
     dir.write("docs/architecture.md", &arch_md)
 }
 
+pub(super) fn build_synthetic_repository(label: &str) -> Result<TempDir, String> {
+    let dir = TempDir::new(label)?;
+    let real_repo = crate::resolve_repo_root()?;
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    write_synthetic_docs_and_provenance(&dir, &real_repo, rev)?;
+    let layout = collect_synthetic_workspace_layout()?;
+    write_synthetic_workspace_crates(&dir, &layout, rev)?;
+    write_synthetic_architecture_doc(&dir, &layout)?;
+    Ok(dir)
+}
+
 #[test]
 fn run_all_passes_on_synthetic_repository_and_fails_on_empty_dir() -> Result<(), String> {
     let empty = TempDir::new("run-all-empty")?;
@@ -415,13 +426,7 @@ fn run_all_passes_on_synthetic_repository_and_fails_on_empty_dir() -> Result<(),
     // `check_glossary_forbidden_synonyms` fails on that same directory.
     assert_eq!(run_all(&empty.path, Some(RatchetVerifyCheck::NoPersonalPaths)), Ok(()));
 
-    let dir = TempDir::new("run-all-synthetic")?;
-    let real_repo = crate::resolve_repo_root()?;
-    let rev = "0123456789abcdef0123456789abcdef01234567";
-    write_synthetic_docs_and_provenance(&dir, &real_repo, rev)?;
-    let layout = collect_synthetic_workspace_layout()?;
-    write_synthetic_workspace_crates(&dir, &layout, rev)?;
-    write_synthetic_architecture_doc(&dir, &layout)?;
+    let dir = build_synthetic_repository("run-all-synthetic")?;
 
     run_all(&dir.path, None)?;
     let member_names: Vec<&str> =

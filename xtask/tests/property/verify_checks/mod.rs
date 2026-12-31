@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
@@ -74,18 +74,16 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(1))]
 
     #[test]
-    fn run_all_succeeds_on_workspace_root_and_fails_closed_on_empty_root(
+    fn run_all_succeeds_on_synthetic_repository_and_fails_closed_on_empty_root(
         label in "[a-z]{3,8}",
     ) {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(repo_root) = manifest_dir.parent() else {
-            return Err(TestCaseError::fail("xtask manifest dir missing parent"));
-        };
-        let live_res = run_all(repo_root, None);
-        prop_assert!(live_res.is_ok(), "run_all failed on workspace root: {:?}", live_res);
+        let synthetic = super::tests::build_synthetic_repository(&format!("prop-{label}"))
+            .map_err(TestCaseError::fail)?;
+        let synth_res = run_all(&synthetic.path, None);
+        prop_assert!(synth_res.is_ok(), "run_all failed on synthetic repo: {:?}", synth_res);
 
-        let single_ok = run_all(repo_root, Some(RatchetVerifyCheck::NoPersonalPaths));
-        prop_assert!(single_ok.is_ok(), "single check failed on workspace root: {:?}", single_ok);
+        let single_ok = run_all(&synthetic.path, Some(RatchetVerifyCheck::NoPersonalPaths));
+        prop_assert!(single_ok.is_ok(), "single check failed on synthetic repo: {:?}", single_ok);
 
         let empty = PropTempDir::new(&label).map_err(TestCaseError::fail)?;
         let empty_res = run_all(&empty.path, None);

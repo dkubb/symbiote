@@ -8,8 +8,8 @@ use super::check_no_personal_paths;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
 
-pub(super) struct TempDir {
-    pub(super) path: PathBuf,
+pub(in super::super) struct TempDir {
+    pub(in super::super) path: PathBuf,
 }
 
 impl TempDir {
