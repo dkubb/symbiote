@@ -386,6 +386,47 @@ fn docs_fails_on_real_markdown_lint_error_with_empty_and_open_input() -> Result<
     Ok(())
 }
 
+static CLI_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MAX_CLI_TEMP_ATTEMPTS: usize = 64;
+
+struct OwnedTempDir {
+    path: std::path::PathBuf,
+}
+
+impl OwnedTempDir {
+    fn new(label: &str) -> Result<Self, String> {
+        Self::new_in(&std::env::temp_dir(), label)
+    }
+
+    fn new_in(base: &std::path::Path, label: &str) -> Result<Self, String> {
+        let base = std::fs::canonicalize(base).map_err(|err| {
+            format!("failed to canonicalize temp base `{}`: {err}", base.display())
+        })?;
+        let pid = std::process::id();
+        for _ in 0..MAX_CLI_TEMP_ATTEMPTS {
+            let id = CLI_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = base.join(format!("symbiote-xtask-cli-{label}-{pid}-{id}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(format!("failed to create temp dir `{}`: {err}", path.display()));
+                }
+            }
+        }
+        Err(format!(
+            "failed to create exclusive temp dir under `{}` after {MAX_CLI_TEMP_ATTEMPTS} attempts",
+            base.display()
+        ))
+    }
+}
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.path));
+    }
+}
+
 /// Runs the built `xtask` as `cargo xtask` does in another checkout that shares the build
 /// directory. That checkout breaks the rule against Python.
 fn check_other_checkout() -> std::io::Result<std::process::Output> {
@@ -416,20 +457,241 @@ fn checks_do_not_pass_for_another_checkout() {
     );
 }
 
+fn check_absent_marker(path: &std::path::Path, err: &std::io::Error) -> Result<(), String> {
+    if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
+        Ok(())
+    } else {
+        Err(format!("cannot inspect checkout marker `{}`: {err}", path.display()))
+    }
+}
+
+fn has_checkout_root_markers(dir: &std::path::Path) -> Result<bool, String> {
+    let git_path = dir.join(".git");
+    match std::fs::symlink_metadata(&git_path) {
+        Ok(_) => return Ok(true),
+        Err(err) => check_absent_marker(&git_path, &err)?,
+    }
+    let manifest_path = dir.join("xtask/Cargo.toml");
+    match std::fs::metadata(&manifest_path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(err) => {
+            check_absent_marker(&manifest_path, &err)?;
+            Ok(false)
+        }
+    }
+}
+
+fn any_ancestor_has_checkout_root_markers<'a>(
+    ancestors: impl Iterator<Item = &'a std::path::Path>,
+) -> Result<bool, String> {
+    for ancestor in ancestors {
+        if has_checkout_root_markers(ancestor)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn verify_manifest_dir_in(
+    compiled_dir: &std::path::Path,
+    runtime_dir: Option<&std::path::Path>,
+    current_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let compiled = std::fs::canonicalize(compiled_dir).map_err(|err| {
+        format!(
+            "cannot canonicalize compiled manifest directory `{}`: {err}",
+            compiled_dir.display()
+        )
+    })?;
+    let compiled_root = compiled
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())?;
+    if let Some(runtime_raw) = runtime_dir {
+        let runtime = std::fs::canonicalize(runtime_raw).map_err(|err| {
+            format!(
+                "cannot canonicalize runtime CARGO_MANIFEST_DIR `{}`: {err}",
+                runtime_raw.display()
+            )
+        })?;
+        if runtime != compiled {
+            return Err(format!(
+                "test binary was built for manifest `{}`, not `{}`. Use a separate CARGO_TARGET_DIR per checkout or force a rebuild with `cargo clean --manifest-path xtask/Cargo.toml -p xtask`.",
+                compiled.display(),
+                runtime.display(),
+            ));
+        }
+    }
+    let current_dir = current_dir.ok_or_else(|| {
+        "current directory is unavailable. Change into the target checkout before running tests."
+            .to_owned()
+    })?;
+    let canonical_dir = std::fs::canonicalize(current_dir).map_err(|err| {
+        format!("cannot canonicalize current directory `{}`: {err}", current_dir.display())
+    })?;
+    if canonical_dir != compiled_root {
+        if has_checkout_root_markers(&canonical_dir)? {
+            return Err(format!(
+                "test binary was built for checkout `{}` (manifest `{}`), and current directory `{}` is another checkout root. Change into the target checkout before running tests, use a separate CARGO_TARGET_DIR per checkout, or force a rebuild with `cargo clean --manifest-path xtask/Cargo.toml -p xtask`.",
+                compiled_root.display(),
+                compiled.display(),
+                current_dir.display(),
+            ));
+        }
+        let marked_compiled_root = if has_checkout_root_markers(&compiled_root)? {
+            Some(compiled_root.as_path())
+        } else {
+            None
+        };
+        let inside_other_checkout = any_ancestor_has_checkout_root_markers(
+            canonical_dir
+                .ancestors()
+                .take_while(|ancestor| marked_compiled_root != Some(*ancestor))
+                .skip(1),
+        )?;
+        if inside_other_checkout {
+            return Err(format!(
+                "test binary was built for checkout `{}` (manifest `{}`), and current directory `{}` is inside another checkout rather than at its root. Change into the target checkout before running tests, use a separate CARGO_TARGET_DIR per checkout, or force a rebuild with `cargo clean --manifest-path xtask/Cargo.toml -p xtask`.",
+                compiled_root.display(),
+                compiled.display(),
+                current_dir.display(),
+            ));
+        }
+        let inside_compiled =
+            marked_compiled_root.is_some_and(|root| canonical_dir.starts_with(root));
+        if runtime_dir.is_none() && !inside_compiled {
+            return Err(format!(
+                "test binary was built for checkout `{}` (manifest `{}`), and CARGO_MANIFEST_DIR is unset while current directory `{}` is outside any checkout. Change into the target checkout before running tests, use a separate CARGO_TARGET_DIR per checkout, or force a rebuild with `cargo clean --manifest-path xtask/Cargo.toml -p xtask`.",
+                compiled_root.display(),
+                compiled.display(),
+                current_dir.display(),
+            ));
+        }
+    }
+    Ok(compiled)
+}
+
+fn live_repo_root() -> Result<std::path::PathBuf, String> {
+    let runtime = std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    let compiled = verify_manifest_dir_in(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        runtime.as_deref(),
+        cwd.as_deref(),
+    )?;
+    compiled
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())
+}
+
+#[test]
+fn cli_bin_manifest_dir_guard_refuses_mismatched_runtime_and_other_or_nested_checkout()
+-> Result<(), String> {
+    let temp = OwnedTempDir::new("cli-manifest-guard")?;
+    let fixture_root = temp.path.join("target");
+    let compiled_root = fixture_root.join("checkout-a");
+    let compiled_manifest = compiled_root.join("xtask");
+    let compiled_subdir = compiled_root.join("crates");
+    let nested_root = compiled_root.join(".worktrees/b");
+    let nested_subdir = nested_root.join("crates");
+    let other_dir = fixture_root.join("checkout-b");
+    let other_manifest = other_dir.join("xtask");
+    let other_subdir = other_dir.join("crates");
+    for dir in
+        [&compiled_manifest, &compiled_subdir, &nested_subdir, &other_manifest, &other_subdir]
+    {
+        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
+    for (file, body) in [
+        (compiled_root.join(".git"), "gitdir: /tmp/fake-a\n"),
+        (nested_root.join(".git"), "gitdir: ../../../.git/worktrees/b\n"),
+        (other_dir.join(".git"), "gitdir: /tmp/fake-b\n"),
+        (compiled_subdir.join("xtask"), "not a dir\n"),
+    ] {
+        std::fs::write(file, body).map_err(|err| err.to_string())?;
+    }
+
+    let canonical_manifest =
+        std::fs::canonicalize(&compiled_manifest).map_err(|err| err.to_string())?;
+    let fs_root = canonical_manifest.ancestors().last().ok_or("no filesystem root")?;
+    for cwd in [&compiled_root, &compiled_subdir] {
+        for rt in [Some(compiled_manifest.as_path()), None] {
+            assert_eq!(
+                verify_manifest_dir_in(&compiled_manifest, rt, Some(cwd)),
+                Ok(canonical_manifest.clone())
+            );
+        }
+    }
+    if !has_checkout_root_markers(fs_root)? {
+        assert_eq!(
+            verify_manifest_dir_in(&compiled_manifest, Some(&compiled_manifest), Some(fs_root)),
+            Ok(canonical_manifest.clone())
+        );
+        let err = verify_manifest_dir_in(&compiled_manifest, None, Some(fs_root))
+            .err()
+            .ok_or("expected unset outside checkout to refuse")?;
+        assert!(
+            err.contains("CARGO_MANIFEST_DIR is unset") && err.contains("outside any checkout")
+        );
+    }
+
+    let mismatch = verify_manifest_dir_in(&compiled_manifest, Some(&other_manifest), None)
+        .err()
+        .ok_or("expected mismatched runtime manifest to refuse")?;
+    assert!(
+        mismatch.contains("CARGO_TARGET_DIR")
+            && mismatch.contains("cargo clean --manifest-path xtask/Cargo.toml -p xtask")
+    );
+
+    for (bad_cwd, expected) in [
+        (&other_dir, "another checkout root"),
+        (&nested_root, "another checkout root"),
+        (&other_subdir, "inside another checkout rather than at its root"),
+        (&nested_subdir, "inside another checkout rather than at its root"),
+    ] {
+        for rt in [Some(compiled_manifest.as_path()), None] {
+            let err = verify_manifest_dir_in(&compiled_manifest, rt, Some(bad_cwd))
+                .err()
+                .ok_or("expected foreign or nested checkout to refuse")?;
+            assert!(err.contains(expected), "unexpected error: {err}");
+        }
+    }
+    let missing_dir = fixture_root.join("missing-cwd");
+    for (rt, cwd) in [
+        (Some(compiled_manifest.as_path()), None),
+        (Some(compiled_manifest.as_path()), Some(missing_dir.as_path())),
+        (None, None),
+    ] {
+        assert!(verify_manifest_dir_in(&compiled_manifest, rt, cwd).is_err());
+    }
+
+    #[cfg(unix)]
+    {
+        let broken_subdir = compiled_root.join("broken/sub");
+        std::fs::create_dir_all(compiled_root.join("broken/xtask"))
+            .map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&broken_subdir).map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink("Cargo.toml", compiled_root.join("broken/xtask/Cargo.toml"))
+            .map_err(|err| err.to_string())?;
+        let marker_err = verify_manifest_dir_in(&compiled_manifest, None, Some(&broken_subdir))
+            .err()
+            .ok_or("expected marker I/O error to refuse fail-closed")?;
+        assert!(marker_err.contains("cannot inspect checkout marker"));
+    }
+
+    Ok(())
+}
+
 /// Every build and verification job in `.github/workflows/ci.yml` must wait for the
 /// `merge-conflict` gate so conflicting pull requests fail immediately.
 #[test]
 fn ci_workflow_jobs_need_merge_conflict_gate() -> Result<(), String> {
-    use std::path::Path;
-
     use yaml_rust2::{Yaml, YamlLoader};
 
     const GATE_JOB: &str = "merge-conflict";
 
-    let ci_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())?
-        .join(".github/workflows/ci.yml");
+    let ci_path = live_repo_root()?.join(".github/workflows/ci.yml");
     let content = std::fs::read_to_string(&ci_path)
         .map_err(|err| format!("failed to read `{}`: {err}", ci_path.display()))?;
     let docs = YamlLoader::load_from_str(&content)
@@ -478,7 +740,7 @@ fn ci_workflow_jobs_need_merge_conflict_gate() -> Result<(), String> {
 
 /// Counts the checkouts in the CI workflow, and those that name the head commit of the PR.
 fn checkouts_in_ci() -> std::io::Result<(usize, usize)> {
-    let ci = concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows/ci.yml");
+    let ci = live_repo_root().map_err(std::io::Error::other)?.join(".github/workflows/ci.yml");
     let text = std::fs::read_to_string(ci)?;
     let steps: Vec<&str> =
         text.split("- name:").filter(|step| step.contains("uses: actions/checkout@")).collect();
