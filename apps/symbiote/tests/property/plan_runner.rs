@@ -112,6 +112,17 @@ mod execute_plan_with_ports {
 
         #[cfg(feature = "sim")]
         #[test]
+        fn warns_only_after_the_gate_exhausts_stop_attempts(polls in 620usize..=680) {
+            use super::super::tests::execute_plan_with_ports::check_gate_notice;
+            use symbiote::OutputFormat::{Json, Text};
+            let dir = PropPlanDir::new()?;
+            check_gate_notice(&dir.0, 3, Text)?;
+            check_gate_notice(&dir.0, polls, Text)?;
+            check_gate_notice(&dir.0, polls, Json)?;
+        }
+
+        #[cfg(feature = "sim")]
+        #[test]
         fn reports_idle_expansions_without_a_task_warning(seconds in 2u16..=59) {
             super::super::tests::execute_plan_with_ports::check_silent_expansion(seconds)?;
         }

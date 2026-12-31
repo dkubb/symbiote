@@ -2,14 +2,13 @@
 
 use serde_json::{Value, json};
 use symbiote_adapter_cli::{
-    CliFailureDiagnostic, ContainmentTier, ExitCode, ProcessExit, UnconfirmedStop,
-    WorkerProgressTelemetry,
+    CliFailureDiagnostic, ContainmentTier, ExitCode, ProcessExit, WorkerProgressTelemetry,
 };
 use symbiote_adapter_llm::{CostMicros, TokenUsage};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{Fact, FailureKind, JobId, RevisionId, ScopeInstanceId, SessionId};
 use symbiote_petri::TransitionId;
-use symbiote_plan::{BoundTask, CompiledPlan, TaskBinding, TaskId};
+use symbiote_plan::{BoundTask, CompiledPlan, PlanStepKind, TaskAttempt, TaskBinding, TaskId};
 use symbiote_runtime::ReportDropCause;
 use symbiote_runtime::{CoordinatorSteeringState, SteeringGuidance};
 
@@ -17,6 +16,7 @@ use crate::cli::TaskTimeout;
 use crate::format::CliOutputFormatVersion;
 use crate::session::{BudgetStopResumability, HaltKind};
 
+use super::gate_worker::StopNotice;
 use super::routing::compiled_binding_for_job;
 use super::types::InDoubtJobList;
 
@@ -146,7 +146,7 @@ pub(super) fn format_plan_fact_progress_ndjson(
     compiled: &CompiledPlan,
     failure_diagnostic: Option<&CliFailureDiagnostic>,
     timeout: Option<TaskTimeout>,
-    stop_unconfirmed_ms: Option<u64>,
+    stop_wait: Option<(&str, u64)>,
 ) -> String {
     let mut payload = plan_fact_progress_json(accepted, compiled, failure_diagnostic, timeout);
     if let (Fact::JobSucceeded { job, .. }, Some(diagnostic), Some(limit)) =
@@ -155,9 +155,9 @@ pub(super) fn format_plan_fact_progress_ndjson(
         payload["failure_class"] = diagnostic.class().as_str().into();
         payload["diagnostic"] = super::gate_worker::timeout_notice(*job, limit).into();
     }
-    if let Some(ms) = stop_unconfirmed_ms {
+    if let Some((name, ms)) = stop_wait {
         payload["stop_unconfirmed_ms"] = ms.into();
-        payload["stop_note"] = format!("Worker stop was unconfirmed for {ms} ms.").into();
+        payload["stop_note"] = format!("{name} stop was unconfirmed for {ms} ms.").into();
     }
     payload.to_string()
 }
@@ -504,8 +504,8 @@ pub(super) fn format_in_doubt_halted_ndjson(jobs: &InDoubtJobList) -> String {
     .to_string()
 }
 
-fn try_number(task: &BoundTask) -> u8 {
-    task.attempt().map_or(1, |attempt| attempt.try_number().as_u8())
+fn try_number(attempt: Option<TaskAttempt>) -> u8 {
+    attempt.map_or(1, |attempt| attempt.try_number().as_u8())
 }
 
 pub(super) fn format_task_soft_limit_ndjson(
@@ -518,7 +518,7 @@ pub(super) fn format_task_soft_limit_ndjson(
         "event": "task_soft_limit",
         "job_id": job.as_u64(),
         "task_id": task.task_id().as_str(),
-        "try_number": try_number(task),
+        "try_number": try_number(task.attempt()),
         "soft_limit": timeout.soft_limit().to_string(),
         "hard_limit": timeout.to_string(),
     })
@@ -526,40 +526,57 @@ pub(super) fn format_task_soft_limit_ndjson(
 }
 
 pub(super) fn format_worker_stop_unconfirmed(
-    snapshot: &WorkerProgressTelemetry,
-    stop: &UnconfirmedStop<'_>,
-    task: Option<&BoundTask>,
+    notice: &StopNotice<'_>,
+    binding: Option<&TaskBinding>,
     deadline: Option<symbiote_runtime::EpochMillis>,
-    timeout: TaskTimeout,
     waited_ms: u64,
     polls_left: usize,
 ) -> (String, String) {
-    let task_id = task.map(BoundTask::task_id).map(TaskId::as_str);
-    let attempt = task.map_or(1, try_number);
-    let job = snapshot.job_id.as_u64();
-    let event = json!({
+    let task_id = binding.and_then(TaskBinding::task_id).map(TaskId::as_str);
+    let attempt = try_number(binding.and_then(TaskBinding::attempt));
+    let job = notice.job.as_u64();
+    let timeout = notice.timeout;
+    let mut event = json!({
         "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
         "event": "worker_stop_unconfirmed",
         "job_id": job, "task_id": task_id, "try_number": attempt,
-        "reason": stop.reason.class().as_str(), "diagnostic": stop.reason.summary(),
-        "last_error": stop.last_error,
-        "exited_on_own": stop.answer_held, "answer_held": stop.answer_held,
-        "elapsed_ms": snapshot.elapsed_ms, "stop_unconfirmed_ms": waited_ms,
+        "reason": notice.reason.as_str(), "diagnostic": notice.diagnostic,
+        "last_error": notice.last_error,
+        "exited_on_own": notice.answer_held, "answer_held": notice.answer_held,
+        "elapsed_ms": notice.elapsed_ms, "stop_unconfirmed_ms": waited_ms,
         "deadline_epoch_ms": deadline.map(symbiote_runtime::EpochMillis::as_millis),
         "hard_limit": timeout.to_string(), "remaining_blocked_polls": polls_left,
     });
-    let held = if stop.answer_held {
+    let (subject, limit) = match binding.map(TaskBinding::kind) {
+        Some(kind @ (PlanStepKind::Gate | PlanStepKind::GateTrial)) => {
+            event["step_kind"] = kind.as_str().into();
+            ("gate", "gate")
+        }
+        _ => ("worker", "task"),
+    };
+    let held = if notice.answer_held {
         "The worker exited on its own. Its answer is held back. "
     } else {
         ""
     };
+    let advice = if notice.can_confirm {
+        format!(
+            "Waiting for confirmation with {polls_left} polls left ({limit} limit {timeout}). \
+             Check the process group and signal permissions."
+        )
+    } else {
+        format!(
+            "Waiting cannot confirm it, and the run goes on for up to {polls_left} polls. \
+             Interrupt the run, check for processes that still run, and settle the job with \
+             sym reconcile if the run has a state directory."
+        )
+    };
     let line = format!(
-        "Task {}, job {job}, try {attempt}. {}. {held}sym cannot confirm that all worker \
-         processes stopped ({}). Waiting for confirmation with {polls_left} polls left \
-         (task limit {timeout}). Check the process group and signal permissions.",
+        "Task {}, job {job}, try {attempt}. {}. {held}sym cannot confirm that all {subject} \
+         processes stopped ({}). {advice}",
         task_id.unwrap_or("unknown"),
-        stop.reason.summary(),
-        stop.last_error,
+        notice.diagnostic,
+        notice.last_error,
     );
     (event.to_string(), line)
 }
