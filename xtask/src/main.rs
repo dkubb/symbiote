@@ -371,13 +371,13 @@ fn dispatch_with(
         TaskCommand::Preferences => (handlers.preferences)(repo_root, extra_args),
         TaskCommand::Ci => {
             (handlers.fmt_check)(repo_root)?;
+            (handlers.commit_msg)(repo_root, &[])?;
+            (handlers.docs)(repo_root)?;
+            (handlers.verify)(repo_root, &[])?;
             (handlers.lint)(repo_root)?;
             (handlers.isolated_check)(repo_root)?;
             (handlers.test)(repo_root)?;
-            (handlers.docs)(repo_root)?;
             (handlers.doc_build)(repo_root)?;
-            (handlers.verify)(repo_root, &[])?;
-            (handlers.commit_msg)(repo_root, &[])?;
             (handlers.verus)(repo_root)
         }
     }

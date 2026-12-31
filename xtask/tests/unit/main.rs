@@ -2248,13 +2248,13 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
     // Verify every `?` short-circuit inside `TaskCommand::Ci`.
     let ci_fail_variants = [
         super::CommandHandlers { fmt_check: fail_path, ..ok_handlers },
+        super::CommandHandlers { commit_msg: fail_args, ..ok_handlers },
+        super::CommandHandlers { docs: fail_path, ..ok_handlers },
+        super::CommandHandlers { verify: fail_args, ..ok_handlers },
         super::CommandHandlers { lint: fail_path, ..ok_handlers },
         super::CommandHandlers { isolated_check: fail_path, ..ok_handlers },
         super::CommandHandlers { test: fail_path, ..ok_handlers },
-        super::CommandHandlers { docs: fail_path, ..ok_handlers },
         super::CommandHandlers { doc_build: fail_path, ..ok_handlers },
-        super::CommandHandlers { verify: fail_args, ..ok_handlers },
-        super::CommandHandlers { commit_msg: fail_args, ..ok_handlers },
         super::CommandHandlers { verus: fail_path, ..ok_handlers },
     ];
     for handlers in ci_fail_variants {
@@ -2263,6 +2263,93 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
 
     assert_eq!(super::run_verify_tail(Path::new("."), ok_path), Ok(()));
     assert!(super::run_verify_tail(Path::new("."), fail_path).is_err());
+}
+
+#[test]
+fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
+    thread_local! {
+        static CI_ORDER: std::cell::RefCell<Vec<&'static str>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+    fn record_step(name: &'static str) {
+        CI_ORDER.with(|steps| steps.borrow_mut().push(name));
+    }
+    let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
+    let ok_args: fn(&Path, &[String]) -> Result<(), String> = |_, _| Ok(());
+    let ok_rti: fn(&Path, bool, &[String]) -> Result<(), String> = |_, _, _| Ok(());
+    let recording_handlers = super::CommandHandlers {
+        gate: ok_args,
+        check: ok_path,
+        commit_msg: |_, _| {
+            record_step("commit_msg");
+            Ok(())
+        },
+        fmt_check: |_| {
+            record_step("fmt_check");
+            Ok(())
+        },
+        docs: |_| {
+            record_step("docs");
+            Ok(())
+        },
+        verify: |_, _| {
+            record_step("verify");
+            Ok(())
+        },
+        lint: |_| {
+            record_step("lint");
+            Ok(())
+        },
+        isolated_check: |_| {
+            record_step("isolated_check");
+            Ok(())
+        },
+        test: |_| {
+            record_step("test");
+            Ok(())
+        },
+        doc_build: |_| {
+            record_step("doc_build");
+            Ok(())
+        },
+        verus: |_| {
+            record_step("verus");
+            Ok(())
+        },
+        coverage: ok_args,
+        dst: ok_args,
+        dst_canary: ok_args,
+        dst_cov: ok_args,
+        dst_mutants: ok_args,
+        deny: ok_path,
+        rti: ok_rti,
+        primitive_audit: ok_args,
+        merge_pr: ok_args,
+        try_reparent: ok_args,
+        preferences: ok_args,
+    };
+    CI_ORDER.with(|steps| steps.borrow_mut().clear());
+    assert_eq!(
+        super::dispatch_with(TaskCommand::Ci, Path::new("."), &[], &recording_handlers),
+        Ok(())
+    );
+    CI_ORDER.with(|steps| {
+        assert_eq!(
+            steps.borrow().as_slice(),
+            &[
+                "fmt_check",
+                "commit_msg",
+                "docs",
+                "verify",
+                "lint",
+                "isolated_check",
+                "test",
+                "doc_build",
+                "verus",
+            ]
+        );
+    });
 }
 
 #[test]

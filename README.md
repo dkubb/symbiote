@@ -202,9 +202,9 @@ organized into tiered verification commands:
     - `cargo xtask preferences` — print the prose union of deterministic tool
         rules and residual preferences (optionally filtered by `--stratum`).
 - **PR and milestone gates:**
-    - `cargo xtask ci` — run `fmt-check`, `lint`, the isolated feature builds
-        from `check`, `test`, `docs`, `doc-build`, `verify`, `commit-msg`, and
-        `verus`.
+    - `cargo xtask ci` — run `fmt-check`, `commit-msg`, `docs`, `verify`,
+        `lint`, the isolated feature builds from `check`, `test`, `doc-build`,
+        and `verus`.
     - `cargo xtask verus` — run Verus formal verification across every
         Verus-enabled package listed in
         [docs/verification.md](docs/verification.md) with per-package
