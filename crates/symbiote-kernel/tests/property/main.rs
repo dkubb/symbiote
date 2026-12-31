@@ -3,5 +3,6 @@
 mod domain;
 mod proofs;
 mod protocol;
+mod safe_line;
 mod sha256;
 mod state;

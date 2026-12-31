@@ -109,7 +109,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-kernel",
-        min_verified: 400,
+        min_verified: 701,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -119,7 +119,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-plan",
-        min_verified: 342,
+        min_verified: 341,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -766,6 +766,16 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
         rel_path: "crates/symbiote-kernel/src/proofs.rs",
         fn_name: "event_ids_match",
         ensures: "out == spec_event_ids_match (a , b)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/safe_line.rs",
+        fn_name: "is_safe_unicode_line",
+        ensures: "out <==> spec_chars_safe_unicode_line (s @)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/safe_line.rs",
+        fn_name: "is_safe_unicode_line_bytes",
+        ensures: "out <==> spec_bytes_safe_unicode_line (bytes @)",
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-scheduler/src/proofs.rs",

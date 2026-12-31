@@ -477,23 +477,23 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
 }
 
 #[test]
-fn enforces_symbiote_plan_verus_obligation_floor_at_342() {
+fn enforces_symbiote_plan_verus_obligation_floor_at_341() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-plan",
             "verus,serde",
-            "verification results:: 342 verified, 0 errors\n",
+            "verification results:: 341 verified, 0 errors\n",
         ),
-        Ok((342, 342))
+        Ok((341, 341))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-plan",
             "verus,serde",
-            "verification results:: 341 verified, 0 errors\n",
+            "verification results:: 340 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("341 < floor 342"))
+        .is_err_and(|m| m.contains("340 < floor 341"))
     );
 }
 

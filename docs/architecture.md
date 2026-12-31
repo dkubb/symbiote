@@ -223,7 +223,8 @@ exceptions:
     `Dependency` ports only, supports scoped sub-net entry/exit, per-`Session`
     pause/guidance/cancellation isolation, and dynamic `splice` with open-job
     transport, enforces `ObservedNoSuccess` on cancellation races, and gates
-    retries behind `RetrySafetyEvidence`.
+    retries behind `RetrySafetyEvidence`. Also holds the shared proven rule for
+    safe single-line Unicode text (`is_safe_unicode_line`).
 - **`symbiote-scheduler`:** Pure read-only capacity planner over
     `ExecutionView`. Computes replay-independent `admission_count`, filters
     paused or inactive `Session`s via `submittable_created_jobs`, ranks

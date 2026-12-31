@@ -3,6 +3,9 @@
 //! This Tier 1b crate defines bounded domain identifiers, closed lifecycle sets,
 //! sealed retry safety evidence, Verus-verified transition laws, witnessed
 //! command admission, and replay-derived execution views.
+//!
+//! It also holds the shared proven rule for safe single-line Unicode text
+//! ([`is_safe_unicode_line`]).
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +15,7 @@ mod job_rules;
 mod proofs;
 mod protocol;
 mod revisions;
+mod safe_line;
 mod sha256;
 mod state;
 
@@ -41,6 +45,11 @@ pub use crate::proofs::{
 pub use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
     ScopeRollup, SessionRecord, UnmatchedDataToken,
+};
+pub use crate::safe_line::{is_safe_unicode_line, is_safe_unicode_line_bytes};
+#[cfg(verus_keep_ghost)]
+pub use crate::safe_line::{
+    spec_bytes_safe_unicode_line, spec_chars_safe_unicode_line, spec_is_safe_unicode_scalar,
 };
 pub use crate::sha256::{sha256, sha256_hex};
 pub use crate::state::{ExecutionState, ExecutionView};
