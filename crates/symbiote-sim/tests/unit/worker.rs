@@ -30,6 +30,58 @@ fn dispatched(job: u64, cap: u16, tr: u16) -> DispatchedJob<String> {
     }
 }
 
+pub(super) fn check_interruption(seed: u64, raw_job: u64) {
+    let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+    let input = dispatched(raw_job, 1, 1);
+    let job = input.job_id;
+    for running in [false, true] {
+        worker.dispatch(input.clone()).expect("dispatch");
+        if running {
+            assert_eq!(worker.step_delivery(), 1);
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+        }
+
+        worker.send_cancel(job, CancelSignal::Interrupted);
+
+        assert_eq!(worker.poll_report(), Some(WorkerReport::InDoubt { job }));
+        assert_eq!(worker.step_delivery(), 0);
+        assert_eq!(worker.poll_report(), None);
+        assert_eq!(worker.observed_cancel_races(), 0);
+        assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+        worker.send_cancel(job, CancelSignal::Interrupted);
+        assert_eq!(worker.poll_report(), None);
+    }
+
+    let profile = FaultProfile { in_doubt_pct: Percent::HUNDRED, ..FaultProfile::clean() };
+    let mut doubtful = SimWorker::new(SimSeed(seed), profile);
+    doubtful.dispatch(input.clone()).expect("dispatch");
+    assert_eq!(doubtful.step_delivery(), 1);
+    doubtful.send_cancel(job, CancelSignal::Interrupted);
+    assert_eq!(doubtful.poll_report(), Some(WorkerReport::InDoubt { job }));
+    assert_eq!(doubtful.step_delivery(), 0);
+    assert_eq!(doubtful.poll_report(), None);
+
+    let mut cancelling = SimWorker::new(SimSeed(seed), FaultProfile::clean())
+        .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+    let cancel_event = EventId::try_new(1, 1).expect("request");
+    cancelling.dispatch(input).expect("dispatch");
+    cancelling.send_cancel(job, CancelSignal::Requested(cancel_event));
+    cancelling.send_cancel(job, CancelSignal::Interrupted);
+    assert_eq!(cancelling.step_delivery(), 1);
+    assert_eq!(cancelling.poll_report(), Some(WorkerReport::Started { job }));
+    assert_eq!(cancelling.step_delivery(), 3);
+    assert_eq!(
+        cancelling.poll_report(),
+        Some(WorkerReport::CancelAcknowledged { job, cancel_event })
+    );
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-58`).
+#[test]
+fn interruption_leaves_a_dispatched_or_running_job_in_doubt() {
+    check_interruption(1, 1);
+}
+
 mod capability_behavior {
     use super::*;
 

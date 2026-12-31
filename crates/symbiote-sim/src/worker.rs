@@ -739,6 +739,17 @@ impl WorkerPort<String> for SimWorker {
     }
 
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        if signal == CancelSignal::Interrupted {
+            if !self.cancel_tokens.contains_key(&job)
+                && let Some(index) = self.in_flight.iter().position(|entry| entry.job.job_id == job)
+            {
+                let entry = self.in_flight.remove(index);
+                if matches!(entry.phase, InFlightPhase::Dispatched | InFlightPhase::Running) {
+                    self.ready_reports.push_back(WorkerReport::InDoubt { job });
+                }
+            }
+            return;
+        }
         if let CancelSignal::Requested(cancel_event) = signal {
             let _ = self.cancel_tokens.insert(job, cancel_event);
         }

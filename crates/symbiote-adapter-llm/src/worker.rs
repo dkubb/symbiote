@@ -577,7 +577,7 @@ fn is_expired(
 #[derive(Debug)]
 struct UnconfirmedHttpStop {
     handle: LastStop<BoxedSpawnedHttpRequest>,
-    reason: FailureKind,
+    reason: HttpStopReason,
 }
 
 impl UnconfirmedHttpStop {
@@ -591,19 +591,19 @@ impl UnconfirmedHttpStop {
         clock: &dyn ClockPort,
     ) -> Self {
         let reason = if is_expired(deadline, deadline_epoch_ms, clock) {
-            FailureKind::TimedOut
+            HttpStopReason::TimedOut
         } else {
-            map_transport_error(error)
+            HttpStopReason::PollFailure(map_transport_error(error))
         };
         Self { handle, reason }
     }
 
-    fn poll_confirmed(&mut self, job_id: JobId) -> Option<WorkerReport<String>> {
+    fn poll_confirmed(&mut self, job_id: JobId) -> Option<CompletedHttpJob> {
         let handle = self.handle.as_mut()?;
         match handle.poll_stop_status_after_cancel_exhaustion() {
             HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
                 self.handle.drop_stopped();
-                Some(WorkerReport::Failed { job: job_id, reason: self.reason })
+                Some(self.reason.into_confirmed_completion(job_id))
             }
             HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => None,
         }
@@ -689,9 +689,8 @@ impl HttpReportLatch {
 /// `streamGenerateContent` endpoint via [`GeminiWorkerPort`]).
 ///
 /// Defers HTTP execution until [`WorkerPort::poll_report`] drains the queued
-/// `Started` report so pre-execution [`WorkerPort::send_cancel`] calls emit
-/// `CancelAcknowledged` (for [`CancelSignal::Requested`]) and
-/// `Failed(Cancelled)` without sending any HTTP request.
+/// `Started` report. A stop before execution prevents the HTTP request.
+/// An interruption reports `InDoubt` without retry evidence.
 #[derive(Debug)]
 pub struct OpenResponsesWorkerPort<T, C = SystemClock, P = OpenResponsesConfig> {
     config: P,
@@ -911,16 +910,17 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
     }
 
     fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
-        let mut confirmed: Option<(JobId, WorkerReport<String>)> = None;
+        let mut confirmed = None;
         for (&job_id, stop) in &mut self.unconfirmed_stops {
-            if let Some(report) = stop.poll_confirmed(job_id) {
-                confirmed = Some((job_id, report));
+            if let Some(done) = stop.poll_confirmed(job_id) {
+                confirmed = Some((job_id, done));
                 break;
             }
         }
-        let (job_id, report) = confirmed?;
+        let (job_id, done) = confirmed?;
         drop(self.unconfirmed_stops.remove(&job_id));
-        Some(report)
+        self.reports.extend(done.follow_up);
+        Some(done.report)
     }
 
     fn dispatch_impl(&mut self, job: &DispatchedJob<String>)
@@ -942,6 +942,9 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
     where
         P: NativeProviderConfig,
     {
+        if let Some(stop) = self.unconfirmed_stops.get_mut(&job) {
+            stop.reason.merge_cancel(signal);
+        }
         for entry in &mut self.pending {
             if entry.job_id == job {
                 entry.cancel_state = PendingCancelState::Cancelled(match entry.cancel_state {
@@ -965,18 +968,9 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
 
         let entry = self.pending.pop_front()?;
         if let PendingCancelState::Cancelled(signal) = entry.cancel_state {
-            return match signal {
-                CancelSignal::Requested(cancel_event) => {
-                    self.reports.push_back(WorkerReport::Failed {
-                        job: entry.job_id,
-                        reason: FailureKind::Cancelled,
-                    });
-                    Some(WorkerReport::CancelAcknowledged { job: entry.job_id, cancel_event })
-                }
-                CancelSignal::FenceRetired => {
-                    Some(WorkerReport::Failed { job: entry.job_id, reason: FailureKind::Cancelled })
-                }
-            };
+            let done = HttpStopReason::Cancelled(signal).into_confirmed_completion(entry.job_id);
+            self.reports.extend(done.follow_up);
+            return Some(done.report);
         }
 
         self.execute_job(entry.job_id, entry.deadline_epoch_ms, entry.request)
@@ -1331,6 +1325,11 @@ impl HttpStopReason {
 
     const fn into_confirmed_completion(self, job_id: JobId) -> CompletedHttpJob {
         match self {
+            Self::Cancelled(CancelSignal::Interrupted) => CompletedHttpJob {
+                report: WorkerReport::InDoubt { job: job_id },
+                follow_up: None,
+                accounting: None,
+            },
             Self::Cancelled(CancelSignal::Requested(cancel_event)) => CompletedHttpJob {
                 report: WorkerReport::CancelAcknowledged { job: job_id, cancel_event },
                 follow_up: Some(WorkerReport::Failed {
@@ -1358,9 +1357,8 @@ impl HttpStopReason {
     }
 
     const fn merge_cancel(&mut self, signal: CancelSignal) {
-        match self {
-            Self::Cancelled(held) => *held = held.merge(signal),
-            Self::TimedOut | Self::PollFailure(_) => {}
+        if let Self::Cancelled(held) = self {
+            *held = held.merge(signal);
         }
     }
 }
@@ -1606,9 +1604,10 @@ enum InFlightHttpJob<H> {
 /// blocking, returning `None` while all active exchanges remain in flight so
 /// `Coordinator` can admit parallel work up to `Capacity(N)` or report
 /// `TickOutcome::Blocked`. [`WorkerPort::send_cancel`] cancels the active
-/// handle via [`SpawnedHttpRequest::cancel`]; when cancellation succeeds it
-/// removes the job and emits `CancelAcknowledged` followed by
-/// `Failed(Cancelled)`, and when cancellation fails it keeps the job tracked
+/// handle via [`SpawnedHttpRequest::cancel`]. A complete response
+/// counts after an interruption, also one that reports an error. Without one the
+/// worker reports `InDoubt` without evidence. A requested cancellation can yield
+/// `CancelAcknowledged` followed by `Failed(Cancelled)`. A failed stop keeps the job tracked
 /// in flight without fabricating cancellation reports and retries
 /// [`SpawnedHttpRequest::cancel`] up to a bounded retry ceiling on subsequent
 /// [`WorkerPort::poll_report`] calls. If cancellation still cannot be confirmed
@@ -1863,18 +1862,14 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        let InFlightHttpJob::Exchange(live) = in_flight_job else {
-            return;
-        };
-        let (effective_signal, response) = match live.state {
-            LiveExchangeState::Stopping {
-                reason: HttpStopReason::PollFailure(_) | HttpStopReason::TimedOut,
-                ..
-            } => return,
-            LiveExchangeState::UnconfirmedStop { ref mut reason } => {
-                reason.merge_cancel(signal);
+        let live = match in_flight_job {
+            InFlightHttpJob::Exchange(live) => live,
+            InFlightHttpJob::UnconfirmedInitStop(stop) => {
+                stop.reason.merge_cancel(signal);
                 return;
             }
+        };
+        let (effective_signal, response) = match live.state {
             LiveExchangeState::Stopping {
                 reason: HttpStopReason::Cancelled(ref mut held),
                 ref mut attempts_remaining,
@@ -1892,6 +1887,11 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
                     return;
                 };
                 (merged, response)
+            }
+            LiveExchangeState::Stopping { ref mut reason, .. }
+            | LiveExchangeState::UnconfirmedStop { ref mut reason } => {
+                reason.merge_cancel(signal);
+                return;
             }
             LiveExchangeState::Running => {
                 let Ok(response) = LiveExchange::cancel_and_take_response(&mut live.handle) else {
@@ -1935,9 +1935,7 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
                 InFlightHttpJob::Exchange(live) => {
                     live.poll_step(job_id, &self.clock, &self.config)
                 }
-                InFlightHttpJob::UnconfirmedInitStop(stop) => stop
-                    .poll_confirmed(job_id)
-                    .map(|report| CompletedHttpJob { report, follow_up: None, accounting: None }),
+                InFlightHttpJob::UnconfirmedInitStop(stop) => stop.poll_confirmed(job_id),
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));

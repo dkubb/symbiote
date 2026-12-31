@@ -16,6 +16,15 @@ mod open_responses_worker_port {
 
     proptest! {
         #[test]
+        fn reports_interrupted_exchanges_in_doubt_after_confirmation(
+            job in 1u64..=1000, retries in 0usize..=4,
+        ) {
+            super::super::tests::concurrent_open_responses_worker_port::check_interruption(
+                JobId::try_from_u64(job).expect("job"), retries,
+            );
+        }
+
+        #[test]
         fn valid_outcomes_succeed_and_invalid_outcomes_fail_validation(
             raw_outcome in any::<u16>(),
         ) {
@@ -1049,14 +1058,14 @@ mod full_worker_contracts {
                         None,
                         &clock,
                     );
-                    prop_assert_eq!(stop1.poll_confirmed(job_id), None);
-                    prop_assert_eq!(stop1.poll_confirmed(job_id), None);
+                    prop_assert_eq!(stop1.poll_confirmed(job_id).map(|done| done.report), None);
+                    prop_assert_eq!(stop1.poll_confirmed(job_id).map(|done| done.report), None);
                     prop_assert_eq!(
-                        stop1.poll_confirmed(job_id),
+                        stop1.poll_confirmed(job_id).map(|done| done.report),
                         Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut })
                     );
                     // Polling again after drop_stopped hits handle.as_mut()? None branch!
-                    prop_assert_eq!(stop1.poll_confirmed(job_id), None);
+                    prop_assert_eq!(stop1.poll_confirmed(job_id).map(|done| done.report), None);
 
                     if let Some(resp) = http_resp(200, &open_responses_ok_json(outcome, false, false)) {
                         let mut sh2 = ScriptedHandle::new();
@@ -1070,7 +1079,7 @@ mod full_worker_contracts {
                             &clock,
                         );
                         prop_assert_eq!(
-                            stop2.poll_confirmed(job_id),
+                            stop2.poll_confirmed(job_id).map(|done| done.report),
                             Some(WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError })
                         );
 
@@ -1228,6 +1237,7 @@ mod full_worker_contracts {
                     assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j5 }));
                     assert_eq!(port.poll_report(), None);
                     assert_eq!(port.job_ownership(j5), WorkerJobOwnership::Owned);
+                    port.send_cancel(j5, CancelSignal::FenceRetired);
                     assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
                     assert_eq!(port.poll_report(), None);
                     assert_eq!(port.poll_report(), Some(WorkerReport::Failed { job: j5, reason: FailureKind::CapabilityError }));
@@ -1462,7 +1472,7 @@ mod full_worker_contracts {
                     h12.polls.push_back(Err(TransportError::IoFailed("pf".to_owned())));
                     h12.cancels.push_back(Err(TransportError::IoFailed("c1".to_owned())));
                     h12.cancels.push_back(Err(TransportError::IoFailed("c2".to_owned())));
-                    h12.stop_statuses.push_back(HttpStopStatus::ConfirmedWithResponse(ok_or));
+                    h12.stop_statuses.push_back(HttpStopStatus::ConfirmedWithResponse(ok_or.clone()));
                     sp.steps.push_back(SpawnStep::Live(h12));
 
                     // H13: Stopping -> poll_stopping exhausts 16 attempts -> UnconfirmedStop -> poll_unconfirmed_stop ConfirmedStopped!
@@ -1475,6 +1485,10 @@ mod full_worker_contracts {
                     }
                     h13.exhausted_statuses.push_back(HttpStopStatus::ConfirmedStopped);
                     sp.steps.push_back(SpawnStep::Live(h13));
+
+                    let mut interrupted = ScriptedHandle::new();
+                    interrupted.stop_statuses.push_back(HttpStopStatus::ConfirmedWithResponse(ok_or));
+                    sp.steps.push_back(SpawnStep::Live(interrupted));
 
                     let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
                         or_cfg,
@@ -1601,6 +1615,7 @@ mod full_worker_contracts {
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j9 }));
                     let _ = clock.advance_millis(2_000);
                     prop_assert_eq!(port.poll_report(), None);
+                    port.send_cancel(j9, CancelSignal::Interrupted);
                     port.send_cancel(j9, CancelSignal::FenceRetired);
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Failed { job: j9, reason: FailureKind::TimedOut }));
 
@@ -1622,6 +1637,7 @@ mod full_worker_contracts {
                     prop_assert_eq!(port.dispatch(make_job(j12, None)), Ok(()));
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j12 }));
                     prop_assert_eq!(port.poll_report(), None);
+                    port.send_cancel(j12, CancelSignal::Interrupted);
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Failed { job: j12, reason: FailureKind::CapabilityError }));
 
                     // H13: Stopping exhausts 16 poll_stopping attempts -> UnconfirmedStop -> ConfirmedStopped with Requested follow-up!
@@ -1637,6 +1653,13 @@ mod full_worker_contracts {
                         Some(WorkerReport::CancelAcknowledged { job: j13, cancel_event: ev1 })
                     );
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Failed { job: j13, reason: FailureKind::Cancelled }));
+                    prop_assert_eq!(port.poll_report(), None);
+
+                    let job = JobId::const_new::<14>();
+                    prop_assert_eq!(port.dispatch(make_job(job, None)), Ok(()));
+                    prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+                    port.send_cancel(job, CancelSignal::Interrupted);
+                    prop_assert!(matches!(port.poll_report(), Some(WorkerReport::Succeeded { job: id, .. }) if id == job), "completed response");
                     prop_assert_eq!(port.poll_report(), None);
 
                     // Bad endpoint URL on ConcurrentOpenResponsesWorkerPort (into_request Err)!

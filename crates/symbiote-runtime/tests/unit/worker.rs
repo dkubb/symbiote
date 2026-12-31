@@ -2566,6 +2566,15 @@ mod cancel_signal_and_held_jobs {
 
         assert_eq!(CancelSignal::FenceRetired.cancel_event(), None);
         assert_eq!(CancelSignal::Requested(ev1).cancel_event(), Some(ev1));
+        let interrupted = CancelSignal::Interrupted;
+        assert_eq!(interrupted.cancel_event(), None);
+        for weaker in [CancelSignal::FenceRetired, interrupted] {
+            assert_eq!(weaker.merge(interrupted), interrupted);
+            assert_eq!(interrupted.merge(weaker), interrupted);
+        }
+        let request = CancelSignal::Requested(ev1);
+        assert_eq!(request.merge(interrupted), request);
+        assert_eq!(interrupted.merge(request), request);
 
         assert_eq!(
             CancelSignal::FenceRetired.merge(CancelSignal::FenceRetired),

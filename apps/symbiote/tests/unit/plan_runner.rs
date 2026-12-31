@@ -9441,6 +9441,9 @@ mod worktree_provenance {
     }
 }
 
+#[path = "../support/gate_stop.rs"]
+pub(super) mod gate_stop;
+
 mod streaming_telemetry_and_interrupt {
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;

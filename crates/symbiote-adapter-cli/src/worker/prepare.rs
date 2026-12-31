@@ -107,11 +107,12 @@ impl FirstAsk {
     }
 }
 
-/// Provider wire format and outcome validation policy for translating process output.
+/// Provider wire format and policies for interpreting a stopped process.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AnswerFormat {
     pub(super) provider: CliProviderKind,
     pub(super) rule: AnswerRule,
+    pub(super) mode: crate::CliExecutionMode,
 }
 
 pub(super) enum PreparedCliJob {

@@ -43,6 +43,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then acknowledge-first moves the Job to CancelObserved, refuses the stale success report, consumes its EventId, and admits Job cancellation with zero data Tokens
       And success-first admits Job success with the output Token and refuses the late cancel acknowledgement report
 
+    @SIM-58 @DST
+    Scenario: An interrupted simulated Job stays in doubt
+      Given a dispatched or running simulated Job without a cancellation request
+      When the worker receives an interruption
+      Then the worker reports the Job in doubt and does not enter a cancellation race
+
   Rule: Mid-flight Coordinator crashes recover seamlessly from persisted EventLog snapshots
 
     @SIM-05 @DST

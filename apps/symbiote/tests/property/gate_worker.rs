@@ -47,7 +47,7 @@ impl SpawnedProcess for PropGateHandle {
 
     fn poll_stop_status(&mut self) -> symbiote_adapter_cli::ProcessStopStatus {
         if self.killed {
-            super::tests::gate_stop::confirmed()
+            super::super::tests::gate_stop::confirmed()
         } else {
             symbiote_adapter_cli::ProcessStopStatus::StillRunning
         }
@@ -225,6 +225,11 @@ proptest! {
     #[test]
     fn reports_a_trial_result_only_for_an_exit_code(nonzero in 1u8..=255) {
         super::tests::check_trial_exit(nonzero);
+    }
+
+    #[test]
+    fn interrupted_gate_keeps_output_without_starting_a_following_command(nonzero in 1u8..=255) {
+        super::tests::check_interrupted_gate(nonzero);
     }
 
     #[test]

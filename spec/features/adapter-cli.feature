@@ -258,3 +258,18 @@ Feature: Local CLI provider adapter for agy and codex
       Then single-line plain steering guidance renders verbatim without quoting for both providers
       And multiline or control-bearing steering guidance renders losslessly quoted on one line without raw NUL bytes for both providers
       And steering guidance lists containing a raw NUL byte stay distinct from literal backslash-zero, plain quoted-prefix, and multiline lookalike entries
+
+  Rule: An interruption stops a program without cancelling its Job
+
+    @ACLI-28
+    Scenario: Only a confirmed stop of a read-only worker supplies retry evidence
+      Given a CLI worker receives an interruption without a cancellation request
+      When the stop is unconfirmed
+      Then the worker keeps the handle and reports no result
+      When the stop is confirmed
+      Then a complete valid answer counts, including a final answer of not done
+      And otherwise the worker reports the Job in doubt without a failure or cancellation acknowledgement
+      And only for a read-only program it immediately follows that report with retry evidence for the Job
+      And this includes a read-only Job refused before the program started
+      But a failure sym observed before the signal, a reached deadline or a cancellation request still applies
+      And a failure first discovered while stopping the program leaves the Job in doubt

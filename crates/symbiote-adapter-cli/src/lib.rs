@@ -108,13 +108,14 @@ pub use crate::runner::{
     LivenessTimeoutSecs, MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES,
     MAX_LIVENESS_TIMEOUT_SECS, MAX_POSIX_PID, MAX_POST_EXIT_GROUP_REAP_RETRIES,
     MAX_PROCESS_OUTPUT_BYTES, ManagedChildPort, NonZeroExitCode, NulFreeChar, NulFreeHere,
-    NulFreeLeft, NulFreeRight, NulFreeStrPredicate, OsManagedChild, OsProcessControl, PosixPid,
-    PosixPidError, PostExitGroupReapRetries, PostExitGroupReapState, PostExitGroupReapStep,
-    ProcStatPgid, ProcStatusZombieProbe, ProcessControlPort, ProcessError, ProcessExit,
-    ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
-    ProgramNameError, SessionEscapeStatus, SharedProcessRunner, SpawnedProcess, StaticCommandArg,
-    StdProcessRunner, StdSpawnedProcess, StdinDeliveryState, TerminationProofBasis,
-    ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir, ZeroExitCodeError,
+    NulFreeLeft, NulFreeRight, NulFreeStrPredicate, OsManagedChild, OsProcessControl,
+    POST_EXIT_STREAM_DRAIN_GRACE_MS, PosixPid, PosixPidError, PostExitGroupReapRetries,
+    PostExitGroupReapState, PostExitGroupReapStep, ProcStatPgid, ProcStatusZombieProbe,
+    ProcessControlPort, ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
+    ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError, SessionEscapeStatus,
+    SharedProcessRunner, SpawnedProcess, StaticCommandArg, StdProcessRunner, StdSpawnedProcess,
+    StdinDeliveryState, TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner,
+    WorkingDir, ZeroExitCodeError,
 };
 #[cfg(unix)]
 pub use crate::runner::{ProbeHelperError, probe_helper_exit_code, probe_helper_stdout};
@@ -122,6 +123,6 @@ pub use crate::unwinding::without_unwinding;
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
     CliFailureSummaryError, CliWorkerPort, ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,
-    OrderedCliWorkerPort, OrderedConcurrentCliWorkerPort, SingleLineSummary,
-    SingleLineSummaryError, UnconfirmedStop, WorkerProgressTelemetry,
+    MAX_STOPPING_KILL_ATTEMPTS, OrderedCliWorkerPort, OrderedConcurrentCliWorkerPort,
+    SingleLineSummary, SingleLineSummaryError, UnconfirmedStop, WorkerProgressTelemetry,
 };

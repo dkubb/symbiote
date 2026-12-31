@@ -3009,6 +3009,7 @@ impl WorkerPort<String> for QueuedCancelRetainingWorker {
                         .push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
                     Some(WorkerReport::CancelAcknowledged { job, cancel_event })
                 }
+                symbiote_runtime::CancelSignal::Interrupted => Some(WorkerReport::InDoubt { job }),
                 symbiote_runtime::CancelSignal::FenceRetired => {
                     Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
                 }

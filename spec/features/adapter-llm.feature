@@ -182,3 +182,13 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       When Coordinator requests cancellation on the held Gemini Job while both Jobs are Running
       Then the concurrent Gemini WorkerPort cancels the held HTTP handle directly without spawning external CLI binaries and emits correlated cancel acknowledgement for the requested CancelSignal and cancelled failure reports in monotonic per-job sequence order
       And Coordinator transitions the cancelled Job to Cancelled while the concurrent sibling Gemini Job finishes as Succeeded with recorded token usage
+
+  Rule: An interruption stops the exchange without cancelling the Job
+
+    @ALLM-19
+    Scenario: A confirmed stop preserves an HTTP result or failure
+      Given an interrupted HTTP exchange
+      When the stop is confirmed
+      Then a failure sym observed before the signal or a reached deadline still applies
+      And otherwise a complete response counts, also one that reports an error
+      But a missing response or a transport failure first discovered while stopping the exchange leaves the Job in doubt
