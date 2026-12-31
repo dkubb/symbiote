@@ -168,13 +168,16 @@ checkout's root. Have a person review the change.
     `cargo llvm-cov nextest --workspace --all-targets --branch --no-report`
     under the pinned nightly toolchain (`nightly-2026-12-09`) with default
     workspace features and gates all four axes (regions, functions, lines,
-    branches); `.github/workflows/ci.yml` enforces both
-    `cargo xtask coverage --fixed` (excluding external `binary(=property)`
+    branches); `.github/workflows/ci.yml` runs
+    `cargo xtask coverage --suite both` to enforce both
+    `--fixed` (excluding external `binary(=property)`
     targets and legacy `proptests::` modules) and
-    `cargo xtask coverage --property` (running only external
+    `--property` (running only external
     `binary(=property)` targets and legacy `proptests::` modules with
     `PROPTEST_RNG_SEED=0` and committed iteration counts) independently at
-    100.00% on all four axes across the workspace and standalone `xtask`.
+    100.00% on all four axes across the workspace and standalone `xtask`,
+    reusing compiled instrumented artifacts between suites via
+    `cargo llvm-cov clean --profraw-only`.
     Workspace coverage includes the `symbiote-atlas` routing modules because
     `symbiote-sim` enables the feature. `cargo xtask check`, `cargo xtask lint`,
     `cargo xtask test`, and `cargo xtask verus` also exercise `symbiote-atlas`
