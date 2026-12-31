@@ -39,11 +39,11 @@ use symbiote_babl_runner::babl_f::{
 };
 use symbiote_babl_runner::types::{OutputFormat, PollIntervalMs, SeedCount};
 use symbiote_babl_runner::watch::{
-    GitRefName, SignalLogPath, SignalLogRecord, WatchCycleLimit, WatchExplorationMode,
-    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
-    WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchReport, WatchScratchDir,
-    WatchStopReason, WatchWindowBudgetMs, execute_watch_with_ports, load_signal_log,
-    watch_artifacts_dir,
+    GitRefName, SignalLogPath, SignalLogRecord, WATCH_PRODUCER_ID, WatchCycleLimit,
+    WatchExplorationMode, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
+    WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchReport,
+    WatchScratchDir, WatchStopReason, WatchWindowBudgetMs, execute_watch_with_ports,
+    load_signal_log, watch_artifacts_dir,
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::ArtifactDigest;
@@ -57,6 +57,8 @@ const COMMITS: usize = 4;
 const RUNS: usize = 5;
 /// The specified limit, not taken from the watch.
 const MOST_BROKEN_SWEEPS: u8 = 3;
+/// The specified inclusive upper bound for starting a DST seed window, not taken from the watch.
+const MAX_ELIGIBLE_SEED_CURSOR: u64 = 1_000_000_000;
 /// The time limit of one command, in seconds.
 const LIMIT_SECS: u16 = 300;
 
@@ -87,6 +89,8 @@ pub(crate) struct WatchLoopReport {
     rulings: usize,
     /// Proposals recorded via `sym babl-f propose --record` between watch runs.
     proposals: usize,
+    /// Cycles where a commit had exhausted its seed-window space while `max_passes >= 2`.
+    exhausted: usize,
 }
 
 /// Whether `seed` fails on `commit`.
@@ -203,6 +207,8 @@ struct Repo<'a> {
     broken_sweeps: BTreeMap<usize, u8>,
     told_passes: Vec<Told>,
     git_failed: bool,
+    /// Whether random runner, git, and preemption faults are enabled.
+    faults_enabled: bool,
     /// The first broken rule.
     broken: Option<&'static str>,
 }
@@ -245,20 +251,25 @@ impl Repo<'_> {
         if self.tries(commit) >= MOST_BROKEN_SWEEPS {
             return plan;
         }
+        let passes = self.options.max_passes.as_u8();
         let is_first = !self.is_continuous() || !self.known.verified.contains(&commit);
+        let has_dst = passes >= 2 && self.known.next_seed(commit) <= MAX_ELIGIBLE_SEED_CURSOR;
         let windows = self.known.windows.get(&commit).map_or(0, Vec::len);
-        let is_due = |every: Option<WatchProbeCadence>| {
-            every
-                .map_or(is_first, |every| (windows + 1).is_multiple_of(usize::from(every.as_u16())))
+        let is_due = |every: Option<WatchProbeCadence>, initial_allowed: bool| {
+            every.map_or(is_first && initial_allowed, |every| {
+                has_dst && (windows + 1).is_multiple_of(usize::from(every.as_u16()))
+            })
         };
         if is_first {
             plan.push_back(WatchPassKind::StaticVerify);
         }
-        plan.push_back(WatchPassKind::DstSweep);
-        if is_due(self.options.cov_probe_every) {
+        if has_dst {
+            plan.push_back(WatchPassKind::DstSweep);
+        }
+        if is_due(self.options.cov_probe_every, passes >= 3) {
             plan.push_back(WatchPassKind::DstCovProbe);
         }
-        if is_due(self.options.mutants_probe_every) {
+        if is_due(self.options.mutants_probe_every, passes == 4) {
             plan.push_back(WatchPassKind::DstMutantsProbe);
         }
         plan
@@ -318,6 +329,13 @@ impl Repo<'_> {
         self.cycle_from = None;
         // A single pass leaves a commit alone that is done.
         let is_done = !self.is_continuous() && self.done == Some(self.head);
+        if !is_done
+            && self.tries(self.head) < MOST_BROKEN_SWEEPS
+            && self.options.max_passes.as_u8() >= 2
+            && self.known.next_seed(self.head) > MAX_ELIGIBLE_SEED_CURSOR
+        {
+            self.report.exhausted += 1;
+        }
         self.planned = if is_done { VecDeque::new() } else { self.plan(self.head) };
     }
 
@@ -391,11 +409,11 @@ impl Repo<'_> {
                 // Before the first command of a cycle there is nothing to ask.
                 let is_early = !self.planned.is_empty() && self.cycle_from.is_none();
                 self.must(!is_early, "watch_left_a_commit_out");
-                if self.rng.chance_percent(2) {
+                if self.faults_enabled && self.rng.chance_percent(2) {
                     self.git_failed = true;
                     return Err(ProcessError::IoFailed("no git".to_owned()));
                 }
-                if self.rng.chance_percent(12) {
+                if self.faults_enabled && self.rng.chance_percent(12) {
                     self.head = self.rng.next_usize_below(COMMITS);
                 }
                 self.tell_head();
@@ -405,7 +423,7 @@ impl Repo<'_> {
                 let path = PathBuf::from(word(3));
                 let commit = (0..COMMITS).find(|commit| oid(*commit) == word(4));
                 self.must(word(2) == "--detach" && commit.is_some(), "watch_worktree_of_no_commit");
-                if self.rng.chance_percent(3) {
+                if self.faults_enabled && self.rng.chance_percent(3) {
                     self.git_failed = true;
                     let exit = ProcessExit::Exited(ExitCode::from(128));
                     return Ok(ProcessOutput::new(exit, String::new(), "no".to_owned()));
@@ -445,7 +463,7 @@ impl Repo<'_> {
                 self.seeds
             )
         };
-        if self.rng.chance_percent(25) {
+        if self.faults_enabled && self.rng.chance_percent(25) {
             // Some failures may be known, but not that each track finished this window.
             if self.rng.chance_percent(30) {
                 lines.push_str(&receipt(end));
@@ -486,10 +504,11 @@ impl Repo<'_> {
         let commit = commit.unwrap_or(0);
         let start = self.known.next_seed(commit);
         let kind = self.check_command(commit, spec.args.as_slice(), limit_ms);
-        let trouble = self.rng.next_usize_below(100);
+        let trouble = if self.faults_enabled { self.rng.next_usize_below(100) } else { 99 };
         let left = limit_ms.unwrap_or(0);
-        let work = 1 + self.rng.next_usize_below(400) as u64;
-        let is_late = (5..10).contains(&trouble) || (work >= left && trouble >= 5);
+        let work = if self.faults_enabled { 1 + self.rng.next_usize_below(400) as u64 } else { 1 };
+        let is_late =
+            self.faults_enabled && ((5..10).contains(&trouble) || (work >= left && trouble >= 5));
         let took_ms = if is_late { left } else { work.min(left) };
         let _ = self.clock.advance_millis(took_ms);
 
@@ -583,12 +602,18 @@ fn options(rng: &mut SimRng, places: &Places) -> Option<WatchOptions> {
         NonZeroU32::MIN.saturating_add(more)
     };
     let (cycles, seeds, budget) = (number(8), number(24), number(800).saturating_add(200));
-    let mut cadence = || {
+    let mut cadence = || -> Option<WatchProbeCadence> {
         let windows = NonZeroU16::try_from(number(3)).ok()?;
         WatchProbeCadence::try_new(windows).ok()
     };
-    let (cov_probe_every, mutants_probe_every) = (cadence(), cadence());
+    let (cov_cadence, mutants_cadence) = (cadence()?, cadence()?);
     let is_continuous = rng.chance_percent(80);
+    let max_passes = match rng.next_usize_below(10) {
+        0 => WatchMaxPasses::const_new::<1>(),
+        1..=2 => WatchMaxPasses::const_new::<2>(),
+        3..=4 => WatchMaxPasses::const_new::<3>(),
+        _ => WatchMaxPasses::const_new::<4>(),
+    };
     let budget = WatchWindowBudgetMs::try_new(budget).ok()?;
     let max_window_budget_ms = rng.chance_percent(30).then_some(budget);
     let mode = if is_continuous {
@@ -604,11 +629,11 @@ fn options(rng: &mut SimRng, places: &Places) -> Option<WatchOptions> {
         poll_ms: PollIntervalMs::const_new::<1000>(),
         pass_budget_secs: WatchPassBudgetSecs::const_new::<LIMIT_SECS>(),
         dst_seeds: SeedCount::try_new(seeds).ok()?,
-        max_passes: WatchMaxPasses::const_new::<4>(),
+        max_passes,
         cycle_limit: WatchCycleLimit::Bounded(WatchMaxCycles::try_new(cycles).ok()?),
         exploration_mode: mode,
-        cov_probe_every: cov_probe_every.filter(|_| rng.chance_percent(50)),
-        mutants_probe_every,
+        cov_probe_every: rng.chance_percent(50).then_some(cov_cadence),
+        mutants_probe_every: rng.chance_percent(50).then_some(mutants_cadence),
         max_window_budget_ms,
         format: OutputFormat::Json,
     })
@@ -989,6 +1014,54 @@ fn interleave_babl_f_records(
     Ok(())
 }
 
+/// Seed the watch signal log with valid `FormatVersion` 2 completed-window records so
+/// subsequent runs start near or beyond `MAX_ELIGIBLE_SEED_CURSOR`.
+fn seed_prior_windows(
+    places: &Places,
+    entries: &[(usize, u64, u32)],
+) -> Result<(Known, Vec<SignalLogRecord>), SimError> {
+    if let Some(parent) = places.log.parent() {
+        fs::create_dir_all(parent).map_err(|_| fail("watch_fixture"))?;
+    }
+    let mut known = Known::default();
+    let mut content = String::new();
+    for (idx, &(commit, start_seed, seeds)) in entries.iter().enumerate() {
+        let seq = idx + 1;
+        let commit_oid = oid(commit);
+        let short_oid = &commit_oid[..12];
+        let next_seed = start_seed + u64::from(seeds);
+        let record = serde_json::json!({
+            "format_version": 2,
+            "event_id": { "producer": WATCH_PRODUCER_ID, "seq": seq },
+            "event": {
+                "format_version": 1,
+                "source": "dst_sweep",
+                "stratum": "L2",
+                "status": "observed",
+                "commit_oid": commit_oid,
+                "affected_crates": [],
+                "linked_tags": [],
+                "causal_parents": [],
+                "body": {
+                    "kind": "observation",
+                    "summary": format!("sym watch dst_sweep passed on commit {short_oid}"),
+                    "target_layer": "evaluation",
+                },
+            },
+            "seed_window": {
+                "start_seed": start_seed,
+                "seed_count": seeds,
+                "next_seed": next_seed,
+            },
+        });
+        let _ = writeln!(content, "{record}");
+        known.windows.entry(commit).or_default().push(Window { start: start_seed, seeds });
+    }
+    fs::write(&places.log, content).map_err(|_| fail("watch_fixture"))?;
+    let (records, _) = load_signal_log(&places.log).map_err(|_| fail("watch_fixture"))?;
+    Ok((known, records))
+}
+
 /// Run the watch several times over one repository.
 pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimError> {
     let mut rng = SimRng::from_u64(seed ^ 0x3a7c_4100);
@@ -1000,9 +1073,12 @@ pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimErro
     let clock = Arc::new(ManualClock::new());
     let wait = ManualDrainWait::new(Arc::clone(&clock));
     let ids = ManualTempIdPort::new(places.dir.path(), NonZeroU32::MIN);
-    let mut known = Known::default();
-    let mut head = 0;
-    let mut before: Vec<SignalLogRecord> = Vec::new();
+    let (mut known, mut before, mut head) = if seed.is_multiple_of(4) {
+        let (known, before) = seed_prior_windows(&places, &[(1, MAX_ELIGIBLE_SEED_CURSOR - 1, 1)])?;
+        (known, before, 1)
+    } else {
+        (Known::default(), Vec::new(), 0)
+    };
     let mut non_watch_lines = 0_usize;
     for _ in 0..RUNS {
         let options = options(&mut rng, &places).ok_or_else(|| fail("watch_fixture"))?;
@@ -1031,6 +1107,7 @@ pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimErro
             broken_sweeps: BTreeMap::new(),
             told_passes: Vec::new(),
             git_failed: false,
+            faults_enabled: true,
             broken: None,
         };
         // The disk is not part of this track, and a sync takes long.
@@ -1092,7 +1169,7 @@ pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimErro
 /// Bound to `spec/features/sim.feature` (`@SIM-45`).
 #[test]
 fn watch_keeps_each_failure_and_seed_position_over_many_runs() {
-    let mut total = [0_usize; 14];
+    let mut total = [0_usize; 15];
     for seed in 1..=40 {
         let ran = run_watch_loop_chaos(seed);
         assert!(ran.is_ok(), "watch loop seed {seed}: {ran:?}");
@@ -1112,9 +1189,173 @@ fn watch_keeps_each_failure_and_seed_position_over_many_runs() {
             ran.split,
             ran.rulings,
             ran.proposals,
+            ran.exhausted,
         ]) {
             *sum += count;
         }
     }
     assert!(total.iter().all(|count| *count > 0), "{total:?}");
+}
+
+fn run_deterministic_watch(
+    prior: &[(usize, u64, u32)],
+    max_passes: WatchMaxPasses,
+    exploration_mode: WatchExplorationMode,
+    cycle_limit: WatchCycleLimit,
+    cov_probe_every: Option<WatchProbeCadence>,
+    mutants_probe_every: Option<WatchProbeCadence>,
+) -> Result<(WatchReport, WatchLoopReport, Known), SimError> {
+    let dir = Scratch::new().ok_or_else(|| fail("watch_fixture"))?;
+    let (log, worktrees) = (dir.path().join("log/signals.jsonl"), dir.path().join("scratch"));
+    let places = Places { dir, log, worktrees };
+    let (known, before) = seed_prior_windows(&places, prior)?;
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let options = WatchOptions {
+        git_ref: GitRefName::try_new("main".to_owned()).map_err(|_| fail("watch_fixture"))?,
+        repo_path: WatchRepoPath::try_new(".".to_owned()).map_err(|_| fail("watch_fixture"))?,
+        scratch_dir: Some(
+            WatchScratchDir::try_new(text(&places.worktrees)).map_err(|_| fail("watch_fixture"))?,
+        ),
+        signal_log_path: Some(
+            SignalLogPath::try_new(text(&places.log)).map_err(|_| fail("watch_fixture"))?,
+        ),
+        poll_ms: PollIntervalMs::const_new::<1000>(),
+        pass_budget_secs: WatchPassBudgetSecs::const_new::<LIMIT_SECS>(),
+        dst_seeds: SeedCount::const_new::<1>(),
+        max_passes,
+        cycle_limit,
+        exploration_mode,
+        cov_probe_every,
+        mutants_probe_every,
+        max_window_budget_ms: None,
+        format: OutputFormat::Json,
+    };
+    let clock = Arc::new(ManualClock::new());
+    let wait = ManualDrainWait::new(Arc::clone(&clock));
+    let ids = ManualTempIdPort::new(places.dir.path(), NonZeroU32::MIN);
+    let interrupt = AtomicBool::new(false);
+    let mut rng = SimRng::from_u64(0x5eed_cafe);
+    let mut loop_report = WatchLoopReport::default();
+    let mut repo = Repo {
+        rng: &mut rng,
+        report: &mut loop_report,
+        clock: Arc::clone(&clock),
+        interrupt: &interrupt,
+        log: &places.log,
+        options: &options,
+        planned: VecDeque::new(),
+        cycle_from: None,
+        is_cut: false,
+        done: None,
+        cycles: 0,
+        overtaken: 0,
+        seeds: options.dst_seeds.as_u32(),
+        head: 1,
+        told: None,
+        known,
+        worktrees: BTreeMap::new(),
+        moments: Vec::new(),
+        pending: None,
+        broken_sweeps: BTreeMap::new(),
+        told_passes: Vec::new(),
+        git_failed: false,
+        faults_enabled: false,
+        broken: None,
+    };
+    let ended = with_sync(Rc::new(|_| Ok(())), || {
+        execute_watch_with_ports(&options, &mut repo, &clock, &ids, &wait, &interrupt)
+    })
+    .map_err(|_| fail("watch_run_end"))?;
+    repo.settle();
+    if let Some(rule) = repo.broken {
+        return Err(fail(rule));
+    }
+    let Repo { known: end, moments, told_passes, cycles, overtaken, done, .. } = repo;
+    let (_, last_signals) = check_log(&places, &before, 0, &end, &moments)?;
+    let effects = moments.iter().filter_map(|moment| moment.effect.as_ref());
+    let expected = Expected {
+        told_passes: &told_passes,
+        is_interrupted: false,
+        is_continuous: exploration_mode.is_continuous(),
+        cycles,
+        overtaken,
+        done,
+        last_signals: &last_signals,
+        signals: effects.map(Effect::signals).sum(),
+    };
+    check_report(&ended, &expected)?;
+    Ok((ended, loop_report, end))
+}
+
+/// Bound to `spec/features/watch.feature` (`@WATCH-07`).
+#[test]
+fn watch_skips_periodic_probes_after_seed_cursor_exhausts() {
+    let every_1 = Some(WatchProbeCadence::const_new::<1>());
+
+    // Cursor starts at 1,000,000,000 (inclusive upper bound): cycle 1 executes DST + periodic
+    // probes and advances cursor to 1,000,000,001, then cycles 2 and 3 skip DST and probes.
+    let crossed = run_deterministic_watch(
+        &[(1, MAX_ELIGIBLE_SEED_CURSOR - 1, 1)],
+        WatchMaxPasses::const_new::<2>(),
+        WatchExplorationMode::Continuous,
+        WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<3>()),
+        every_1,
+        every_1,
+    );
+    assert!(crossed.is_ok(), "cursor boundary crossing failed: {crossed:?}");
+    if let Ok((report, loop_report, known)) = crossed {
+        let kinds: Vec<WatchPassKind> = report.passes.iter().map(|pass| pass.pass).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                WatchPassKind::StaticVerify,
+                WatchPassKind::DstSweep,
+                WatchPassKind::DstCovProbe,
+                WatchPassKind::DstMutantsProbe,
+            ]
+        );
+        assert_eq!(report.cycles_executed, 3);
+        assert_eq!(loop_report.exhausted, 2);
+        assert_eq!(known.next_seed(1), MAX_ELIGIBLE_SEED_CURSOR + 1);
+    }
+
+    // Already exhausted (1,000,000,001) with periodic cadences: only StaticVerify runs.
+    let exhausted_periodic = run_deterministic_watch(
+        &[(1, MAX_ELIGIBLE_SEED_CURSOR, 1)],
+        WatchMaxPasses::const_new::<4>(),
+        WatchExplorationMode::SinglePass,
+        WatchCycleLimit::Once,
+        every_1,
+        every_1,
+    );
+    assert!(exhausted_periodic.is_ok(), "exhausted periodic failed: {exhausted_periodic:?}");
+    if let Ok((report, loop_report, _)) = exhausted_periodic {
+        let kinds: Vec<WatchPassKind> = report.passes.iter().map(|pass| pass.pass).collect();
+        assert_eq!(kinds, vec![WatchPassKind::StaticVerify]);
+        assert_eq!(loop_report.exhausted, 1);
+    }
+
+    // Already exhausted (1,000,000,001) without periodic cadences under max_passes = 4:
+    // budget-selected probes still run in the initial cycle without DstSweep.
+    let exhausted_budget = run_deterministic_watch(
+        &[(1, MAX_ELIGIBLE_SEED_CURSOR, 1)],
+        WatchMaxPasses::const_new::<4>(),
+        WatchExplorationMode::SinglePass,
+        WatchCycleLimit::Once,
+        None,
+        None,
+    );
+    assert!(exhausted_budget.is_ok(), "exhausted budget failed: {exhausted_budget:?}");
+    if let Ok((report, loop_report, _)) = exhausted_budget {
+        let kinds: Vec<WatchPassKind> = report.passes.iter().map(|pass| pass.pass).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                WatchPassKind::StaticVerify,
+                WatchPassKind::DstCovProbe,
+                WatchPassKind::DstMutantsProbe,
+            ]
+        );
+        assert_eq!(loop_report.exhausted, 1);
+    }
 }

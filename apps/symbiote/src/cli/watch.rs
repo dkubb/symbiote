@@ -37,16 +37,16 @@ pub(super) struct ClapWatchArgs {
     /// Bounded DST seed count passed to cargo xtask dst --profile bounded (1..=100000).
     #[arg(long = "dst-seeds", value_parser = parse_seed_count_value)]
     pub(super) dst_seeds: Option<SeedCount>,
-    /// Maximum verification passes per commit (1..=4: verify, dst, dst-cov, dst-mutants).
+    /// Initial verification pass budget per commit (1..=4: verify, dst, dst-cov, dst-mutants). Periodic probes can exceed this budget when --max-passes is at least 2 and a DST pass is scheduled, and each configured periodic cadence (--cov-probe-every or --mutants-probe-every) replaces its corresponding initial budget selection independently.
     #[arg(long = "max-passes", value_parser = parse_watch_max_passes_clap)]
     pub(super) max_passes: Option<WatchMaxPasses>,
     /// Enable continuous idle state-space exploration across non-overlapping seed windows.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(super) continuous: bool,
-    /// Periodic dst-cov plateau probe cadence in exploration windows (1..=10000).
+    /// Periodic dst-cov plateau probe cadence in DST seed windows (1..=10000), due when the scheduled window (`completed_windows.saturating_add(1)`) is divisible by the cadence. Replaces the initial budget selection for dst-cov independently of --mutants-probe-every, runs only in cycles that schedule a DST pass (skipped for --max-passes 1 or when seed windows are exhausted), and retries of a harness-failed or timed-out sweep can repeat due probes without advancing the cursor.
     #[arg(long = "cov-probe-every", value_parser = parse_watch_probe_cadence_clap)]
     pub(super) cov_probe_every: Option<WatchProbeCadence>,
-    /// Periodic diff-scoped dst-mutants probe cadence in exploration windows (1..=10000).
+    /// Periodic diff-scoped dst-mutants probe cadence in DST seed windows (1..=10000), due when the scheduled window (`completed_windows.saturating_add(1)`) is divisible by the cadence. Replaces the initial budget selection for dst-mutants independently of --cov-probe-every, runs only in cycles that schedule a DST pass (skipped for --max-passes 1 or when seed windows are exhausted), and retries of a harness-failed or timed-out sweep can repeat due probes without advancing the cursor.
     #[arg(long = "mutants-probe-every", value_parser = parse_watch_probe_cadence_clap)]
     pub(super) mutants_probe_every: Option<WatchProbeCadence>,
     /// Maximum total wall-clock budget in milliseconds per exploration cycle (1..=86400000).
