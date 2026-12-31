@@ -542,11 +542,39 @@ pub(super) fn check_rti_evidence(name: &str) {
     assert!(rti_fallback(&output(2, failed), true).is_err());
     let unexplained = r#"{"status":"passed","scope":[],"skipped":[{"path":"src/lib.rs"}]}"#;
     assert!(rti_fallback(&output(0, unexplained), false).is_err());
-    for body in [
-        r#"{"status":"passed","scope":[],"foundation_checks":["cargo check"]}"#,
-        r#"{"status":"passed","scope":[],"skipped":[{"path":"xtask/src/main.rs","reason":"non-workspace Cargo package"}]}"#,
-    ] {
-        assert_eq!(rti_fallback(&output(0, body), false), Ok(RtiVerdict::NoFunctions));
+    let foundation = r#"{"status":"passed","scope":[],"foundation_checks":["cargo check"]}"#;
+    assert_eq!(rti_fallback(&output(0, foundation), false), Ok(RtiVerdict::NoFunctions));
+}
+
+pub(super) fn check_skipped_rti(name: &str) {
+    use super::{RtiVerdict, rti_fallback};
+    use serde_json::{Value, json};
+
+    let complete: Value = serde_json::from_str(COMPLETE).unwrap();
+    for scope in [json!([]), complete["scope"].clone()] {
+        for foundation in [json!([]), json!(["cargo check"])] {
+            let mut report = complete.clone();
+            report["scope"] = scope.clone();
+            report["foundation_checks"] = foundation.clone();
+            for path in [format!("xtask/src/{name}.rs"), "xtask/Cargo.toml".to_owned()] {
+                report["skipped"] = json!([{"path": path, "reason": "standalone package"}]);
+                assert_eq!(
+                    rti_fallback(&output(0, &report.to_string()), false),
+                    Ok(RtiVerdict::Incomplete)
+                );
+            }
+        }
+    }
+    let mut report = complete;
+    report["skipped"] = json!([{"path": format!("{name}.txt"), "reason": "not Rust"}]);
+    assert_eq!(rti_fallback(&output(0, &report.to_string()), false), Ok(RtiVerdict::Passed));
+    report["skipped"][0]["path"] = json!("xtask/src/main.rs");
+    for (section, field) in [("coverage", "passed"), ("mutants", "closed")] {
+        let mut failed = report.clone();
+        failed[section][0][field] = json!(false);
+        assert!(rti_fallback(&output(0, &failed.to_string()), false).is_err());
+        failed[section] = json!([]);
+        assert!(rti_fallback(&output(0, &failed.to_string()), false).is_err());
     }
 }
 

@@ -321,12 +321,11 @@ fn rti_evidence(report: &serde_json::Value, fast: bool) -> Result<RtiVerdict, &'
         return Ok(RtiVerdict::Fallback("RTI skipped Rust changes"));
     }
     if scope.is_empty() {
-        // RTI deliberately skips standalone packages and can verify declarations
-        // through foundation checks alone. Neither runs per-function checks.
+        // Foundation checks alone can verify declarations.
         if report["foundation_checks"].as_array().is_some_and(|rows| !rows.is_empty())
             || (skipped_rust && skipped.iter().all(|row| row["reason"].is_string()))
         {
-            return Ok(RtiVerdict::NoFunctions);
+            return Ok(if skipped_rust { RtiVerdict::Incomplete } else { RtiVerdict::NoFunctions });
         }
         return Err("RTI selected no work");
     }
@@ -360,7 +359,7 @@ fn rti_evidence(report: &serde_json::Value, fast: bool) -> Result<RtiVerdict, &'
             return Err("incomplete RTI coverage or mutation results");
         }
     }
-    Ok(RtiVerdict::Passed)
+    Ok(if skipped_rust { RtiVerdict::Incomplete } else { RtiVerdict::Passed })
 }
 
 type CheckRunner<'a> =

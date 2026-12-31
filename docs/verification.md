@@ -96,9 +96,16 @@ All levels reject added Rust uses of `unsafe`, `allow`, `ignore`,
     changes. For Rust it runs Clippy and nextest on changed packages, including
     standalone `xtask`, Verus for changes to proofs or proof-bearing types,
     then diff-scoped RTI with coverage and mutation. If RTI reports
-    `incomplete` and exits with code 2, the gate checks changed source files
-    for full coverage in the fixed and property suites separately. It then
-    runs `cargo mutants --in-diff` on the changed packages. RTI failures
+    `incomplete` with exit code 2 or passes with a skipped Rust file or
+    `Cargo.toml`, the gate checks changed source files for full coverage in
+    the fixed and property suites separately, enabling `routing` for changed
+    packages that declare it. Files with only declarations, derives or
+    expression macros need no data. Function bodies, closures, item macro
+    calls, `verin` attributes and parse errors require data. Proof-only files
+    use `#![cfg(verus_keep_ghost)]` to skip this requirement. The gate names
+    files missing required data, such as files that build only for another
+    platform or with a feature the gate leaves off. It then runs
+    `cargo mutants --in-diff` on the changed packages. RTI failures
     (exit 1) and superseded runs still fail the gate.
 
 The fallback refuses changes with more than 100 mutations. Split such changes.
@@ -166,16 +173,10 @@ checkout's root. Have a person review the change.
     `binary(=property)` targets and legacy `proptests::` modules with
     `PROPTEST_RNG_SEED=0` and committed iteration counts) independently at
     100.00% on all four axes across the workspace and standalone `xtask`.
-    Because `symbiote-atlas`'s `routing` feature is non-default,
-    `crates/symbiote-atlas/src/action.rs`,
-    `crates/symbiote-atlas/src/routing.rs`, and
-    `crates/symbiote-atlas/src/sdlc.rs` are excluded from the default-feature
-    `cargo xtask coverage` report (decision tracked in
-    `T-Q-UNWIRED-ROUTING-AND-GEMINI`; exclusion persists until a follow-up
-    implementation wires `routing` into default production builds or prunes
-    it); `cargo xtask check`,
-    `cargo xtask lint`, `cargo xtask test`, and `cargo xtask verus` all
-    exercise `symbiote-atlas` with `routing` enabled. `cargo xtask dst-cov`
+    Workspace coverage includes the `symbiote-atlas` routing modules because
+    `symbiote-sim` enables the feature. `cargo xtask check`, `cargo xtask lint`,
+    `cargo xtask test`, and `cargo xtask verus` also exercise `symbiote-atlas`
+    with `routing` enabled. `cargo xtask dst-cov`
     runs `symbiote-sim` `sim_scenarios` via `cargo llvm-cov nextest`.
 - **Opt-in DST mutation audit:** `cargo xtask dst-mutants` runs
     `cargo mutants --in-diff` (supporting `--base <REV>`, repeatable

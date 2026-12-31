@@ -268,6 +268,7 @@ proptest! {
     #[test]
     fn refuses_incomplete_proof_and_function_evidence(name in "other_[a-z]{1,12}") {
         super::test_support::check_rti_evidence(&name);
+        super::test_support::check_skipped_rti(&name);
         super::test_support::check_proof_and_test_reports(&format!("xtask/src/{name}.rs"))
             .map_err(TestCaseError::fail)?;
     }
@@ -328,6 +329,7 @@ proptest! {
     fn stops_before_mutation_when_inputs_are_unavailable(name in "pkg_[a-z]{1,12}") {
         super::judge_cases::check_coverage_inputs(&name).map_err(TestCaseError::fail)?;
         super::judge_cases::check_patch_and_copy(&name).map_err(TestCaseError::fail)?;
+        super::judge_cases::check_unmeasured(&name).map_err(TestCaseError::fail)?;
     }
 
     #[test]

@@ -1,18 +1,20 @@
 //! Exercise both suites through the publishable gate with real Git diffs and
 //! small, controlled llvm-cov and cargo-mutants reports.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 use crate::domain::GateKind;
-use crate::gate::test_support::{changes, output, read_log, repository};
+use crate::gate::test_support::{COMPLETE, changes, output, read_log, repository};
 use crate::gate::{Level, diff, execute, invoke, judge, parse};
 use crate::tests::TestTempDir;
 
 const INCOMPLETE: &str = r#"{"status":"incomplete","error":"watcher stopped"}"#;
 const SOURCE: &str = "crates/a/src/lib.rs";
+const OTHER_SOURCE: &str = "crates/b/src/lib.rs";
 const TOOL: &str = "xtask/src/main.rs";
 
 fn file(path: &str, covered: u64) -> Value {
@@ -23,7 +25,7 @@ fn file(path: &str, covered: u64) -> Value {
 }
 
 fn report() -> String {
-    json!({"data":[{"files":[file("other.rs",0),file(SOURCE,1),file(TOOL,1)],"functions":[]}]})
+    json!({"data":[{"files":[file("other.rs",0),file(SOURCE,1),file(OTHER_SOURCE,1),file(TOOL,1)],"functions":[]}]})
         .to_string()
 }
 
@@ -194,28 +196,48 @@ pub(in crate::gate) fn check_routing(name: &str) -> Result<(), String> {
     }
     dir.write("xtask/Cargo.toml", "[package]\nname='xtask'")?;
     dir.write(TOOL, &format!("fn {name}() {{}}\n"))?;
-    dir.write("crates/a/Cargo.toml", "[package]\nname='alpha'\n[[test]]\nname='property'")?;
+    dir.write(
+        "crates/a/Cargo.toml",
+        "[package]\nname='alpha'\n[features]\nrouting=[]\n[[test]]\nname='property'",
+    )?;
     dir.write(SOURCE, "#[ignore]\nfn old() {}\nfn new() {}\n")?;
+    dir.write("crates/b/Cargo.toml", "[package]\nname='beta'\n[features]\nrouting=[]")?;
+    dir.write(OTHER_SOURCE, "fn other() {}")?;
     fs::remove_dir_all(root.join("apps/b")).unwrap();
     let change = diff::inspect(root, &parse(&[])?)?;
+    let mut skipped: Value = serde_json::from_str(COMPLETE).unwrap();
+    skipped["skipped"] = json!([{"path": TOOL, "reason": "standalone package"}]);
+    let skipped = skipped.to_string();
     let mut stages = Vec::new();
     let lines = execute(root, &change, Level::Publishable, &mut |_, program, args, envs| {
         if program == "rti" {
-            return Ok(output(2, INCOMPLETE));
+            return Ok(output(0, &skipped));
         }
         if args[0] == "llvm-cov" {
             stages.push(args[1].to_owned());
             assert_eq!(envs[0].0, "RUSTUP_TOOLCHAIN");
             if args[1] == "nextest" {
                 let standalone = args.contains(&"xtask/Cargo.toml");
-                assert_eq!(args.contains(&"alpha"), !standalone);
+                let features: Vec<_> = args.windows(2).filter(|w| w[0] == "--features").collect();
+                if standalone {
+                    assert_eq!(features, [] as [&[&str]; 0]);
+                } else {
+                    assert!(args.windows(2).any(|w| w == ["-p", "alpha"]));
+                    assert!(args.windows(2).any(|w| w == ["-p", "beta"]));
+                    assert_eq!(
+                        features,
+                        [["--features", "alpha/routing"], ["--features", "beta/routing"]]
+                    );
+                }
                 assert!(args.contains(&"--branch"));
-                let filter = args.last().unwrap();
+                let filter = args.windows(2).find(|w| w[0] == "-E").unwrap()[1];
                 assert_eq!(filter.contains("binary(=property)"), !standalone);
                 assert_eq!(
                     envs.contains(&("PROPTEST_RNG_SEED".into(), "0".into())),
                     !filter.starts_with("not")
                 );
+            } else {
+                assert!(!args.contains(&"--features"));
             }
             assert!(!args.contains(&"--summary-only"));
             return Ok(output(0, &report()));
@@ -223,6 +245,7 @@ pub(in crate::gate) fn check_routing(name: &str) -> Result<(), String> {
         if args[0] == "mutants" {
             assert!(args.contains(&"--list"));
             assert!(args.contains(&"--all-features"));
+            assert!(!args.contains(&"--features"));
             assert!(!args.contains(&"--timeout"), "a fixed limit also ends the baseline");
             assert!(args.windows(2).any(|w| w == ["--minimum-test-timeout", "180"]));
             assert!(args.windows(2).any(|w| w == ["--timeout-multiplier", "3"]));
@@ -325,16 +348,64 @@ pub(in crate::gate) fn check_gaps(line: u64) -> Result<(), String> {
 
 /// One measured file does not vouch for another changed file.
 #[test]
-#[should_panic(expected = "more.rs was not measured")]
-fn asks_for_coverage_of_each_changed_file() {
-    let dir = repository().unwrap();
-    dir.write(SOURCE, "#[ignore]\nfn old() {}\nfn new() {}\n").unwrap();
-    dir.write("crates/a/src/more.rs", "fn more() {}\n").unwrap();
-    let change = diff::inspect(&dir.path, &parse(&[]).unwrap()).unwrap();
+fn asks_for_coverage_of_each_changed_file() -> Result<(), String> {
+    check_unmeasured("more")
+}
+
+pub(in crate::gate) fn check_unmeasured(name: &str) -> Result<(), String> {
+    let dir = repository()?;
+    dir.write(SOURCE, "#[ignore]\nfn old() {}\nfn new() {}\n")?;
+    let decl = "crates/a/src/declarations.rs";
+    dir.write(
+        decl,
+        "mod core; use core::A; struct B; trait T { fn required(); }
+        #[derive(thiserror::Error)] enum Error { Failure }
+        macro_rules! generate { () => { fn generated() {} }; }
+        const _: () = assert!(true);
+        const _: &str = stringify!(fn ignored() {});
+        const _: () = { assert!(true); };",
+    )?;
+    let proofs = "crates/a/src/proofs.rs";
+    dir.write(proofs, "#![cfg(verus_keep_ghost)]\nverin::verus! { proof fn lemma() {} }")?;
+    let missing = [
+        ("bare_cfg.rs", "#![cfg]\nverus! { proof fn lemma() {} }"),
+        ("bracket_cfg.rs", "#![cfg[verus_keep_ghost]]\nverus! { proof fn lemma() {} }"),
+        ("closure.rs", "const F: fn() = || {};"),
+        ("compound_cfg.rs", "#![cfg(all(verus_keep_ghost))]\nverus! { proof fn lemma() {} }"),
+        ("default.rs", "trait T { fn body() {} fn required(); }"),
+        ("foreign_macro.rs", "extern \"C\" { declare!(); }"),
+        ("impl.rs", "impl A { fn body() {} }"),
+        ("impl_macro.rs", "impl A { generate!(); }"),
+        ("include.rs", "include!(\"generated.rs\");"),
+        ("invalid.rs", "fn invalid;"),
+        ("macro_call.rs", "generate!();"),
+        ("macro_rules_call.rs", "macro_rules!();"),
+        ("more.rs", &format!("#[cfg(target_os = \"none\")] mod other {{ fn {name}() {{}} }}")),
+        ("nested_cfg.rs", "mod m { #![cfg(verus_keep_ghost)] fn body() {} }"),
+        ("other_cfg.rs", "#![cfg(other)]\nverus! { proof fn lemma() {} }"),
+        ("other_inner.rs", "#![doc = \"verus_keep_ghost\"]\nfn body() {}"),
+        ("outer_cfg.rs", "#[cfg(verus_keep_ghost)] fn body() {}"),
+        ("trait_macro.rs", "trait T { generate!(); }"),
+        ("trait_signature.rs", "trait T { fn required(_: [u8; { fn helper() {} 1 }]); }"),
+        ("verin.rs", "#[verin::domain] struct B(u8);"),
+        ("verin_cfg_attr.rs", "#[cfg_attr(unix, verin::domain)] struct B(u8);"),
+        ("verin_imported.rs", "use verin::domain; #[domain] struct B(u8);"),
+        ("verin_raw.rs", "#[r#verin::domain] struct B(u8);"),
+        ("verin_renamed.rs", "use verin as v; #[v::domain] struct B(u8);"),
+        ("verus_closure.rs", "verus! { pub const F: fn() = || {}; }"),
+        ("verus_proof.rs", "verin::verus! { proof fn lemma() {} }"),
+    ];
+    for (file, source) in missing {
+        dir.write(&format!("crates/a/src/{file}"), source)?;
+    }
+    let change = diff::inspect(&dir.path, &parse(&[])?)?;
 
     let error = execute(&dir.path, &change, Level::Publishable, &mut |_, program, args, _| {
         if program == "rti" {
             return Ok(output(2, INCOMPLETE));
+        }
+        if args == ["verus"] {
+            return Ok(output(0, "verus floor: alpha"));
         }
         if args[0] == "mutants" {
             return Err("coverage passed".into());
@@ -343,7 +414,16 @@ fn asks_for_coverage_of_each_changed_file() {
     })
     .unwrap_err();
 
-    assert!(error.contains("no llvm-cov data"), "more.rs was not measured: {error}");
+    let locations = missing.map(|(file, _)| format!("crates/a/src/{file}:1"));
+    assert_eq!(read_log(&error), format!("no llvm-cov data for {}", locations.join(", ")));
+
+    let empty = br#"{"data":[]}"#;
+    assert_eq!(judge::check_coverage(&dir.path, &BTreeSet::from([decl, proofs]), empty), Ok(()));
+    assert_eq!(
+        judge::check_coverage(&dir.path, &BTreeSet::from([decl, "gone.rs"]), empty),
+        Err("no llvm-cov data for gone.rs:1".into())
+    );
+    Ok(())
 }
 
 pub(in crate::gate) fn check_mutations(line: u64) -> Result<(), String> {

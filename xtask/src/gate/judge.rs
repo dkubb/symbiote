@@ -7,9 +7,11 @@ pub(super) use mutants::judge_cases;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
+use syn::visit::Visit;
 
 use super::{Changes, CheckRunner, checked, failure, package_dir, rust_path};
 use crate::coverage::{self, CoverageSuite, LlvmCovFileDto};
@@ -20,6 +22,7 @@ struct Scope<'a> {
     xtask: bool,
     files: BTreeSet<&'a str>,
     packages: Vec<String>,
+    features: Vec<String>,
     property_binary: bool,
 }
 
@@ -43,16 +46,20 @@ fn scopes<'a>(root: &Path, changes: &'a Changes) -> Result<Vec<Scope<'a>>, Strin
             continue;
         }
         let mut packages = Vec::new();
+        let mut features = Vec::new();
         let mut property_binary = false;
         for dir in dirs {
             let manifest = root.join(dir).join("Cargo.toml");
             let table = verify_checks::read_manifest_table(&manifest)?;
             let name = runner::table_package_name(&table)
                 .ok_or_else(|| format!("missing package name in {}", manifest.display()))?;
+            if runner::table_has_feature(&table, "routing") {
+                features.push(format!("{name}/routing"));
+            }
             packages.extend(["-p".to_owned(), name]);
             property_binary |= coverage::table_declares_property_test_binary(&table);
         }
-        scopes.push(Scope { xtask, files, packages, property_binary });
+        scopes.push(Scope { xtask, files, packages, features, property_binary });
     }
     Ok(scopes)
 }
@@ -78,6 +85,7 @@ pub(super) fn run(
                 suite,
                 scope.xtask,
                 &scope.packages,
+                &scope.features,
                 scope.property_binary,
             ) {
                 let args: Vec<_> = spec.args.iter().map(|s| s.to_string_lossy()).collect();
@@ -139,10 +147,70 @@ fn gap_lines(functions: &[Function], path: &str) -> BTreeSet<u64> {
     best.into_values().flatten().collect()
 }
 
+fn needs_coverage(path: &Path) -> bool {
+    #[derive(Default)]
+    struct RuntimeCode(bool);
+
+    impl<'ast> Visit<'ast> for RuntimeCode {
+        fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {
+            self.0 = true;
+        }
+
+        fn visit_impl_item_fn(&mut self, _: &'ast syn::ImplItemFn) {
+            self.0 = true;
+        }
+
+        fn visit_trait_item_fn(&mut self, method: &'ast syn::TraitItemFn) {
+            self.0 |= method.default.is_some();
+            syn::visit::visit_trait_item_fn(self, method);
+        }
+
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
+            self.0 = true;
+        }
+
+        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+            self.0 |= !item.mac.path.is_ident("macro_rules") || item.ident.is_none();
+        }
+
+        fn visit_impl_item_macro(&mut self, _: &'ast syn::ImplItemMacro) {
+            self.0 = true;
+        }
+
+        fn visit_trait_item_macro(&mut self, _: &'ast syn::TraitItemMacro) {
+            self.0 = true;
+        }
+
+        fn visit_foreign_item_macro(&mut self, _: &'ast syn::ForeignItemMacro) {
+            self.0 = true;
+        }
+    }
+
+    let Ok(source) = fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(file) = syn::parse_file(&source) else {
+        return true;
+    };
+    if file.attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr.meta.require_list().is_ok_and(|list| {
+                matches!(list.delimiter, syn::MacroDelimiter::Paren(_))
+                    && list.parse_args::<syn::Ident>().is_ok_and(|flag| flag == "verus_keep_ghost")
+            })
+    }) {
+        return false;
+    }
+    let mut code = RuntimeCode::default();
+    code.visit_file(&file);
+    code.0 || verify_checks::source_uses_verin_macros(&source).unwrap_or(true)
+}
+
 fn check_coverage(root: &Path, files: &BTreeSet<&str>, json: &[u8]) -> Result<(), String> {
     let report: Report =
         serde_json::from_slice(json).map_err(|err| format!("invalid llvm-cov report: {err}"))?;
-    let mut measured = false;
+    let mut unmeasured = files.clone();
+    let mut errors = Vec::new();
     for data in report.data {
         for file in data.files {
             let path = Path::new(&file.filename);
@@ -150,25 +218,24 @@ fn check_coverage(root: &Path, files: &BTreeSet<&str>, json: &[u8]) -> Result<()
             if !files.contains(relative.as_ref()) {
                 continue;
             }
-            measured = true;
+            unmeasured.remove(relative.as_ref());
             let [regions, functions, lines, branches] = file.misses();
-            if file.misses() != [0; 4] {
+            if [regions, functions, lines, branches] != [0; 4] {
                 let locations = gap_lines(&data.functions, &file.filename)
                     .into_iter()
                     .map(|line| format!("{relative}:{line}"))
                     .collect::<Vec<_>>();
-                return Err(format!(
+                errors.push(format!(
                     "uncovered {} (regions={regions}, functions={functions}, lines={lines}, branches={branches})",
                     locations.join(", ")
                 ));
             }
         }
     }
-    if !measured {
-        return Err(format!(
-            "no llvm-cov data for {}:1",
-            files.first().copied().unwrap_or_default()
-        ));
+    unmeasured.retain(|path| needs_coverage(&root.join(path)));
+    if !unmeasured.is_empty() {
+        let locations: Vec<_> = unmeasured.iter().map(|path| format!("{path}:1")).collect();
+        errors.push(format!("no llvm-cov data for {}", locations.join(", ")));
     }
-    Ok(())
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
