@@ -294,8 +294,7 @@ fn read_pipe(reader: &mut dyn Read, buffer: &Weak<Mutex<Vec<u8>>>, marker: EndMa
 }
 
 fn output_tail(bytes: &[u8]) -> String {
-    let bytes = &bytes[bytes.len().saturating_sub(OUTPUT_TAIL_BYTES)..];
-    let text = String::from_utf8_lossy(bytes);
+    let text = crate::merge_pr::redact_urls_in_text(&String::from_utf8_lossy(bytes));
     text[text.ceil_char_boundary(text.len().saturating_sub(OUTPUT_TAIL_BYTES))..].to_owned()
 }
 
@@ -429,8 +428,11 @@ impl NullStdinCommand {
         if self.args.is_empty() {
             program.into_owned()
         } else {
-            let args: Vec<String> =
-                self.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            let args: Vec<String> = self
+                .args
+                .iter()
+                .map(|arg| crate::merge_pr::redact_remote_url(&arg.to_string_lossy()))
+                .collect();
             format!("{program} {}", args.join(" "))
         }
     }

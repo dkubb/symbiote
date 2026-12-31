@@ -15,14 +15,23 @@ struct MovingHead {
 impl CommandRunner for MovingHead {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
         match (program, args) {
-            ("gh", ["api", BASE_STATUS_API]) => self.head = OTHER_SHA,
-            ("git", ["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"]) => {
+            ("gh", ["api", "--hostname", "github.com", BASE_STATUS_API]) => self.head = OTHER_SHA,
+            (
+                "git",
+                [
+                    "ls-remote",
+                    "origin",
+                    "refs/heads/main",
+                    "refs/pull/12/head",
+                    "refs/heads/dkubb/add/feature",
+                ],
+            ) => {
                 return Ok(ok_out(&format!(
-                    "{BASE_SHA}\trefs/heads/main\n{}\trefs/pull/12/head\n",
-                    self.head
+                    "{BASE_SHA}\trefs/heads/main\n{}\trefs/pull/12/head\n{}\trefs/heads/dkubb/add/feature\n",
+                    self.head, self.head
                 )));
             }
-            ("git", ["push", ..]) => self.pushed = true,
+            ("git", args) if args.contains(&"push") => self.pushed = true,
             _ => {}
         }
         self.script.run(program, args, cwd)
@@ -45,10 +54,18 @@ fn refuses_to_push_a_head_replaced_during_ancestor_checks() -> Result<(), String
     let view = ["pr", "view", "12", "--json", super::super::PR_VIEW_JSON_FIELDS];
     let mut steps = merge_ff_prefix(&pr, &view);
     let tail: Vec<super::MockStep<'_>> = vec![
-        ("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")),
-        ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
-        ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(PASSING_CHECK_RUNS_JSON)),
-        ("gh", &["api", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)),
+        (
+            "git",
+            &["--no-replace-objects", "rev-list", "--merges", "--parents", RANGE_BASE_HEAD],
+            ok_out(""),
+        ),
+        ("git", &["--no-replace-objects", "rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
+        (
+            "gh",
+            &["api", "--hostname", "github.com", BASE_CHECK_RUNS_API],
+            ok_out(PASSING_CHECK_RUNS_JSON),
+        ),
+        ("gh", &["api", "--hostname", "github.com", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)),
     ];
     steps.extend(tail);
     let mut runner = MovingHead { script: MockRunner::new(steps), head: HEAD_SHA, pushed: false };
@@ -81,8 +98,8 @@ fn arguments_of_push() -> Vec<String> {
             args: &[&str],
             cwd: &Path,
         ) -> Result<CommandOutput, String> {
-            if let ("git", ["push", rest @ ..]) = (program, args) {
-                self.1 = rest.iter().map(|&arg| arg.to_owned()).collect();
+            if program == "git" && args.contains(&"push") {
+                self.1 = args.iter().map(|&arg| arg.to_owned()).collect();
                 return Err("recorded".to_owned());
             }
             let output = self.0.run(program, args, cwd);
@@ -104,25 +121,555 @@ fn arguments_of_push() -> Vec<String> {
     let pr = valid_pr_json(12, "main", "dkubb/add/feature", HEAD_SHA, "");
     let view = ["pr", "view", "12", "--json", super::super::PR_VIEW_JSON_FIELDS];
     let mut steps = merge_ff_prefix(&pr, &view);
-    steps.push(("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")));
-    steps.push(("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)));
-    steps.push(("gh", &["api", BASE_CHECK_RUNS_API], ok_out(PASSING_CHECK_RUNS_JSON)));
-    steps.push(("gh", &["api", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)));
+    steps.push((
+        "git",
+        &["--no-replace-objects", "rev-list", "--merges", "--parents", RANGE_BASE_HEAD],
+        ok_out(""),
+    ));
+    steps.push(("git", &["--no-replace-objects", "rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)));
+    steps.push((
+        "gh",
+        &["api", "--hostname", "github.com", BASE_CHECK_RUNS_API],
+        ok_out(PASSING_CHECK_RUNS_JSON),
+    ));
+    steps.push((
+        "gh",
+        &["api", "--hostname", "github.com", BASE_STATUS_API],
+        ok_out(PASSING_STATUS_JSON),
+    ));
     let script = MovingHead { script: MockRunner::new(steps), head: HEAD_SHA, pushed: false };
     let mut runner = RecordPush(script, Vec::new());
     drop(run_with_runner(Path::new("."), &s(&["12"]), &mut runner));
     runner.1
 }
 
-/// The base can still move between the last check and the push. Git accepts the push if the new
-/// base is a commit of the PR, unless the push names the base that was checked.
-///
-/// Known flaw: `T-BUG-MERGE-PR-PUSH-IS-NOT-BOUND`. Remove `should_panic` with the fix.
+/// The push binds both the verified base commit and (for same-repository PRs)
+/// the verified PR branch commit atomically using `--force-with-lease` and
+/// `<SHA>^{commit}` source refspecs.
 #[test]
-#[should_panic(expected = "the push does not name the base that was checked")]
 fn the_push_names_the_base_that_was_checked() {
     let push = arguments_of_push();
     assert!(!push.is_empty(), "setup: no push");
-    let lease = format!("--force-with-lease=refs/heads/main:{BASE_SHA}");
-    assert!(push.contains(&lease), "the push does not name the base that was checked: {push:?}");
+    assert!(push.iter().any(|arg| arg == "--porcelain"), "expected --porcelain in {push:?}");
+    assert!(push.iter().any(|arg| arg == "--atomic"), "expected --atomic in {push:?}");
+    assert!(
+        push.iter().any(|arg| arg == "--no-follow-tags"),
+        "expected --no-follow-tags in {push:?}"
+    );
+    let base_lease = format!("--force-with-lease=refs/heads/main:{BASE_SHA}");
+    let head_lease = format!("--force-with-lease=refs/heads/dkubb/add/feature:{HEAD_SHA}");
+    let base_refspec = format!("{HEAD_SHA}^{{commit}}:refs/heads/main");
+    let head_refspec = format!("{HEAD_SHA}^{{commit}}:refs/heads/dkubb/add/feature");
+    assert!(
+        push.contains(&base_lease),
+        "the push does not name the base that was checked: {push:?}"
+    );
+    assert!(
+        push.contains(&head_lease),
+        "the push does not name the PR branch that was checked: {push:?}"
+    );
+    assert!(push.contains(&base_refspec), "expected peel-to-commit base refspec: {push:?}");
+    assert!(push.contains(&head_refspec), "expected peel-to-commit PR branch refspec: {push:?}");
+    assert!(push.iter().any(|arg| arg == "origin"), "expected remote `origin` in {push:?}");
+}
+
+mod real_git_cases {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::super::super::pre_push_gate::verify_remote_refs_before_push;
+    use super::super::super::{SystemCommandRunner, verify_fast_forward_ancestry};
+    use super::super::{CommandOutput, CommandRunner, verify_remote_matches_gh_repo};
+    use crate::domain::{FullGitSha, GateKind, GitBranchName, GitRemoteName, PullRequestNumber};
+    use crate::runner::NullStdinCommand;
+
+    /// Real subprocess runner isolated from the developer's global and system
+    /// Git configuration (`push.gpgSign`, `url.*.pushInsteadOf`, etc.).
+    struct IsolatedGitRunner;
+
+    impl CommandRunner for IsolatedGitRunner {
+        fn run(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+        ) -> Result<CommandOutput, String> {
+            self.run_with_timeout(program, args, cwd, GateKind::LocalHelper.timeout().as_duration())
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            timeout: Duration,
+        ) -> Result<CommandOutput, String> {
+            let output = NullStdinCommand::new(program, GateKind::LocalHelper)
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_GRAFT_FILE", "/dev/null")
+                .run_output_with_timeout(&format!("failed to spawn `{program}`"), timeout)?;
+            Ok(CommandOutput {
+                status_code: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        }
+    }
+
+    static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Result<Self, String> {
+            let seq = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("symbiote-merge-pr-{label}-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&path)
+                .map_err(|err| format!("failed to create temp dir `{}`: {err}", path.display()))?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+        let output = NullStdinCommand::new("git", GateKind::LocalHelper)
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Symbiote Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Symbiote Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_AUTHOR_DATE", "2026-12-30T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-30T00:00:00Z")
+            .run_output(&format!("failed to spawn git {args:?}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "`git {}` in `{}` failed: {}",
+                args.join(" "),
+                cwd.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn write_and_commit(
+        repo: &Path,
+        file: &str,
+        contents: &str,
+        message: &str,
+    ) -> Result<FullGitSha, String> {
+        fs::write(repo.join(file), contents)
+            .map_err(|err| format!("failed to write `{file}`: {err}"))?;
+        drop(run_git(repo, &["add", file])?);
+        drop(run_git(repo, &["commit", "-m", message])?);
+        let raw_sha = run_git(repo, &["rev-parse", "HEAD"])?;
+        FullGitSha::try_new(raw_sha).map_err(|err| err.to_string())
+    }
+
+    struct RealGitFixture {
+        root: TempDir,
+        bare: PathBuf,
+        clone: PathBuf,
+        base_sha: FullGitSha,
+        mid_sha: FullGitSha,
+        head_sha: FullGitSha,
+        other_sha: FullGitSha,
+    }
+
+    impl RealGitFixture {
+        fn new(label: &str) -> Result<Self, String> {
+            let root = TempDir::new(label)?;
+            let bare = root.path().join("remote.git");
+            let clone = root.path().join("clone");
+            fs::create_dir_all(&bare).map_err(|err| err.to_string())?;
+            fs::create_dir_all(&clone).map_err(|err| err.to_string())?;
+
+            drop(run_git(&bare, &["init", "--bare", "--initial-branch=main"])?);
+            drop(run_git(&bare, &["config", "receive.denyNonFastForwards", "true"])?);
+            drop(run_git(&clone, &["init", "--initial-branch=main"])?);
+            drop(run_git(&clone, &["remote", "add", "origin", &bare.to_string_lossy()])?);
+
+            let base_sha = write_and_commit(&clone, "base.txt", "base\n", "base commit")?;
+            drop(run_git(&clone, &["push", "origin", "refs/heads/main:refs/heads/main"])?);
+
+            drop(run_git(&clone, &["checkout", "-b", "dkubb/add/feature"])?);
+            let mid_sha = write_and_commit(&clone, "mid.txt", "mid\n", "mid commit")?;
+            let head_sha = write_and_commit(&clone, "head.txt", "head\n", "head commit")?;
+            drop(run_git(
+                &clone,
+                &["push", "origin", "refs/heads/dkubb/add/feature:refs/heads/dkubb/add/feature"],
+            )?);
+            drop(run_git(&bare, &["update-ref", "refs/pull/12/head", head_sha.as_str()])?);
+
+            drop(run_git(&clone, &["checkout", "-b", "other-work", base_sha.as_str()])?);
+            let other_sha = write_and_commit(&clone, "other.txt", "other\n", "other commit")?;
+            drop(run_git(
+                &clone,
+                &["push", "origin", "refs/heads/other-work:refs/heads/other-work"],
+            )?);
+            drop(run_git(&clone, &["checkout", "main"])?);
+
+            Ok(Self { root, bare, clone, base_sha, mid_sha, head_sha, other_sha })
+        }
+    }
+
+    #[test]
+    fn real_git_case_1_base_lease_rejects_base_moved_to_pr_interior_commit() -> Result<(), String> {
+        let fx = RealGitFixture::new("case1")?;
+        let remote = GitRemoteName::try_new("origin".to_owned()).map_err(|e| e.to_string())?;
+        let base_br = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+        let head_br =
+            GitBranchName::try_new("dkubb/add/feature".to_owned()).map_err(|e| e.to_string())?;
+        let pr = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
+        let mut runner = IsolatedGitRunner;
+
+        // Pass ls-remote while remote main is still at base_sha.
+        let verified = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+        )?;
+
+        // Race A: remote main advances to mid_sha (already an ancestor of head_sha!).
+        drop(run_git(&fx.bare, &["update-ref", "refs/heads/main", fx.mid_sha.as_str()])?);
+
+        // Even though mid_sha -> head_sha is a fast-forward, the lease rejects it as stale.
+        let err = verified
+            .push(&mut runner)
+            .err()
+            .ok_or("push must be rejected when base moved to an interior PR commit")?;
+        assert!(err.contains("stale"), "expected stale lease rejection, got: {err}");
+        assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.mid_sha.as_str());
+
+        // Race B: remote main advances all the way to head_sha after ls-remote; Git exits 0 with
+        // `[up to date]`, which `--porcelain` verification refuses instead of claiming a fast-forward.
+        drop(run_git(&fx.bare, &["update-ref", "refs/heads/main", fx.base_sha.as_str()])?);
+        let verified_for_noop = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+        )?;
+        drop(run_git(&fx.bare, &["update-ref", "refs/heads/main", fx.head_sha.as_str()])?);
+        let noop_err = verified_for_noop
+            .push(&mut runner)
+            .err()
+            .ok_or("up-to-date race must be rejected via --porcelain verification")?;
+        assert!(
+            noop_err.contains("did not fast-forward"),
+            "expected porcelain fast-forward error, got: {noop_err}"
+        );
+
+        // Graft defense: neither `git replace --graft` nor `.git/info/grafts` may fool ancestry checks
+        // via the production `SystemCommandRunner`, even without server-side `receive.denyNonFastForwards`.
+        drop(run_git(&fx.bare, &["config", "receive.denyNonFastForwards", "false"])?);
+        drop(run_git(
+            &fx.clone,
+            &["replace", "--graft", fx.other_sha.as_str(), fx.mid_sha.as_str()],
+        )?);
+        let mut prod_runner = SystemCommandRunner::new(GateKind::LocalHelper);
+        let replace_err = verify_fast_forward_ancestry(
+            &mut prod_runner,
+            &fx.clone,
+            pr,
+            &remote,
+            &base_br,
+            &fx.mid_sha,
+            &fx.other_sha,
+        )
+        .err()
+        .ok_or("git replace --graft must not fool fast-forward ancestry check")?;
+        assert!(replace_err.contains("not a fast-forward descendant"), "unexpected: {replace_err}");
+
+        fs::write(fx.clone.join(".git/info/grafts"), format!("{} {}\n", fx.other_sha, fx.mid_sha))
+            .map_err(|err| format!("failed to write .git/info/grafts: {err}"))?;
+        let graft_file_err = verify_fast_forward_ancestry(
+            &mut prod_runner,
+            &fx.clone,
+            pr,
+            &remote,
+            &base_br,
+            &fx.mid_sha,
+            &fx.other_sha,
+        )
+        .err()
+        .ok_or(".git/info/grafts must not fool fast-forward ancestry check")?;
+        assert!(
+            graft_file_err.contains("not a fast-forward descendant"),
+            "unexpected: {graft_file_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn real_git_case_2_peeled_commit_refspec_ignores_40_hex_local_branch_spoof()
+    -> Result<(), String> {
+        let fx = RealGitFixture::new("case2")?;
+        let remote = GitRemoteName::try_new("origin".to_owned()).map_err(|e| e.to_string())?;
+        let base_br = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+        let head_br =
+            GitBranchName::try_new("dkubb/add/feature".to_owned()).map_err(|e| e.to_string())?;
+        let pr = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
+        let mut runner = IsolatedGitRunner;
+
+        // Create a local branch literally named with the 40-hex head SHA pointing at an unchecked commit,
+        // plus an annotated local tag with `push.followTags=true` to prove `--no-follow-tags` blocks it.
+        drop(run_git(&fx.clone, &["branch", fx.head_sha.as_str(), fx.other_sha.as_str()])?);
+        drop(run_git(&fx.clone, &["config", "push.followTags", "true"])?);
+        drop(run_git(
+            &fx.clone,
+            &["tag", "-a", "v-unchecked", "-m", "unchecked tag", fx.head_sha.as_str()],
+        )?);
+
+        let verified = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+        )?;
+        verified.push(&mut runner)?;
+
+        assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.head_sha.as_str());
+        assert_eq!(
+            run_git(&fx.bare, &["rev-parse", "refs/heads/dkubb/add/feature"])?,
+            fx.head_sha.as_str()
+        );
+        assert!(
+            run_git(&fx.bare, &["rev-parse", "--verify", "refs/tags/v-unchecked"]).is_err(),
+            "unchecked annotated tag must not be published when push.followTags=true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn real_git_case_3_remote_url_and_pushurl_mismatches_are_refused() -> Result<(), String> {
+        let root = TempDir::new("case3")?;
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+        drop(run_git(&repo, &["init", "--initial-branch=main"])?);
+        drop(run_git(
+            &repo,
+            &["remote", "add", "origin", "https://github.com/dkubb/symbiote.git"],
+        )?);
+        drop(run_git(&repo, &["remote", "add", "other", "https://github.com/other/symbiote.git"])?);
+
+        let origin = GitRemoteName::try_new("origin".to_owned()).map_err(|e| e.to_string())?;
+        let other = GitRemoteName::try_new("other".to_owned()).map_err(|e| e.to_string())?;
+        let mut runner = IsolatedGitRunner;
+
+        verify_remote_matches_gh_repo(&mut runner, &repo, &origin, "dkubb/symbiote")?;
+
+        let wrong_repo_err =
+            verify_remote_matches_gh_repo(&mut runner, &repo, &other, "dkubb/symbiote")
+                .err()
+                .ok_or("remote pointing to another repository must be refused")?;
+        assert!(wrong_repo_err.contains("does not match GitHub repository"));
+
+        drop(run_git(
+            &repo,
+            &["remote", "set-url", "--push", "origin", "https://github.com/other/symbiote.git"],
+        )?);
+        let pushurl_err =
+            verify_remote_matches_gh_repo(&mut runner, &repo, &origin, "dkubb/symbiote")
+                .err()
+                .ok_or("mismatched remote pushurl must be refused")?;
+        assert!(pushurl_err.contains("differs from push URL"));
+
+        // `url.<evil>.pushInsteadOf` without an explicit matching `pushurl` makes
+        // `remote get-url --push` diverge from `remote get-url` and fails closed.
+        drop(run_git(&repo, &["remote", "set-url", "--delete", "--push", "origin", ".*"])?);
+        drop(run_git(
+            &repo,
+            &["config", "url.https://evil.example/.pushInsteadOf", "https://github.com/"],
+        )?);
+        let push_instead_of_err =
+            verify_remote_matches_gh_repo(&mut runner, &repo, &origin, "dkubb/symbiote")
+                .err()
+                .ok_or("url.*.pushInsteadOf divergence must be refused")?;
+        assert!(
+            push_instead_of_err.contains("differs from push URL"),
+            "unexpected: {push_instead_of_err}"
+        );
+
+        // When an explicit matching `pushurl` IS configured, Git suppresses `pushInsteadOf`
+        // for `origin`, so both `get-url` and `push origin` resolve to the verified GitHub URL.
+        drop(run_git(
+            &repo,
+            &["remote", "set-url", "--push", "origin", "https://github.com/dkubb/symbiote.git"],
+        )?);
+        verify_remote_matches_gh_repo(&mut runner, &repo, &origin, "dkubb/symbiote")?;
+        Ok(())
+    }
+
+    #[test]
+    fn real_git_case_5_explicit_matching_pushurl_ignores_pushinsteadof_on_live_push()
+    -> Result<(), String> {
+        let fx = RealGitFixture::new("case5")?;
+        let evil_bare = fx.root.path().join("evil.git");
+        fs::create_dir_all(&evil_bare).map_err(|err| err.to_string())?;
+        drop(run_git(&evil_bare, &["init", "--bare", "--initial-branch=main"])?);
+
+        let bare_target = fx.bare.to_string_lossy().into_owned();
+        let evil_target = evil_bare.to_string_lossy().into_owned();
+        let remote = GitRemoteName::try_new("origin".to_owned()).map_err(|e| e.to_string())?;
+        let base_br = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+        let head_br =
+            GitBranchName::try_new("dkubb/add/feature".to_owned()).map_err(|e| e.to_string())?;
+        let pr = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
+        let mut runner = IsolatedGitRunner;
+
+        // With explicit matching `remote.origin.pushurl == remote.origin.url` and an active
+        // `url.<evil>.pushInsteadOf = <good>`, pushing via remote name `origin` suppresses
+        // `pushInsteadOf` (whereas passing a raw URL would have redirected to `evil_bare`).
+        drop(run_git(
+            &fx.clone,
+            &["config", &format!("url.{evil_target}.pushInsteadOf"), &bare_target],
+        )?);
+        drop(run_git(&fx.clone, &["remote", "set-url", "--push", "origin", &bare_target])?);
+        let verified = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+        )?;
+        verified.push(&mut runner)?;
+        assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.head_sha.as_str());
+        assert!(
+            run_git(&evil_bare, &["rev-parse", "--verify", "refs/heads/main"]).is_err(),
+            "evil bare repo must remain untouched when pushing through verified remote name"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn real_git_case_4_suffix_ref_atomic_pr_branch_lease_and_fork_behavior() -> Result<(), String> {
+        let fx = RealGitFixture::new("case4")?;
+        let remote = GitRemoteName::try_new("origin".to_owned()).map_err(|e| e.to_string())?;
+        let base_br = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+        let head_br =
+            GitBranchName::try_new("dkubb/add/feature".to_owned()).map_err(|e| e.to_string())?;
+        let pr = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
+        let mut runner = IsolatedGitRunner;
+
+        // Add ASCII, UTF-8, and C1-UTF-8 (U+0085) suffix-matching branches that `git ls-remote`
+        // returns alongside `refs/heads/main`.
+        drop(run_git(
+            &fx.bare,
+            &["update-ref", "refs/heads/topic/refs/heads/main", fx.other_sha.as_str()],
+        )?);
+        drop(run_git(
+            &fx.bare,
+            &["update-ref", "refs/heads/é/refs/heads/main", fx.other_sha.as_str()],
+        )?);
+        drop(run_git(
+            &fx.bare,
+            &["update-ref", "refs/heads/x\u{0085}/refs/heads/main", fx.other_sha.as_str()],
+        )?);
+
+        // 1. Atomic PR-branch lease: if PR branch moves after ls-remote, push fails atomically leaving main untouched.
+        let verified_before_pr_move = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+        )?;
+        drop(run_git(
+            &fx.bare,
+            &["update-ref", "refs/heads/dkubb/add/feature", fx.other_sha.as_str()],
+        )?);
+        let stale_err = verified_before_pr_move
+            .push(&mut runner)
+            .err()
+            .ok_or("moved PR branch must abort atomic push")?;
+        assert!(
+            stale_err.contains("stale"),
+            "expected stale PR branch rejection, got: {stale_err}"
+        );
+        assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.base_sha.as_str());
+
+        // 2. Restore PR branch: ls-remote skips all suffix refs and atomic push lands cleanly under denyNonFastForwards.
+        drop(run_git(
+            &fx.bare,
+            &["update-ref", "refs/heads/dkubb/add/feature", fx.head_sha.as_str()],
+        )?);
+        let verified_ok = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+        )?;
+        verified_ok.push(&mut runner)?;
+        assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.head_sha.as_str());
+
+        // 3. Fork PR (is_cross_repository = true): base-only lease succeeds without any PR branch on origin.
+        drop(run_git(&fx.bare, &["update-ref", "refs/heads/main", fx.base_sha.as_str()])?);
+        drop(run_git(&fx.bare, &["update-ref", "-d", "refs/heads/dkubb/add/feature"])?);
+        let verified_fork = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &base_br,
+            &head_br,
+            true,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+        )?;
+        verified_fork.push(&mut runner)?;
+        assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.head_sha.as_str());
+        assert!(
+            run_git(&fx.bare, &["rev-parse", "--verify", "refs/heads/dkubb/add/feature"]).is_err()
+        );
+        Ok(())
+    }
 }

@@ -576,3 +576,25 @@ fn captures_large_output_from_reopened_pipes() -> Result<(), String> {
 fn stops_reading_on_io_error_or_after_capture_is_dropped() {
     super::timeout_support::check_reader_errors(b'x');
 }
+
+#[test]
+fn output_tail_redacts_urls_before_truncating_large_buffers() {
+    let mut raw =
+        "stdout https://x-access-token:ghp_stdout111@github.com/dkubb/symbiote.git?tok=q1\n"
+            .repeat(1024);
+    raw.push_str("1234567890123456789012345");
+    // Verify the raw 64 KiB cut lands inside the userinfo (after `https://`, before the secret),
+    // so truncating before redacting would leak `ghp_stdout111`.
+    let raw_cut = &raw[raw.len() - super::OUTPUT_TAIL_BYTES..];
+    assert!(
+        raw_cut.starts_with("ccess-token:ghp_stdout111@"),
+        "expected raw 64 KiB cut inside userinfo after `://`, got: {:?}",
+        &raw_cut[..32]
+    );
+    let tail = super::output_tail(raw.as_bytes());
+    assert!(tail.len() <= super::OUTPUT_TAIL_BYTES);
+    assert!(tail.contains("https://<redacted>@github.com/dkubb/symbiote.git"));
+    assert!(!tail.contains("ghp_stdout111"), "output_tail leaked secret across 64 KiB boundary");
+    assert!(!tail.contains("tok=q1"), "output_tail leaked query secret across 64 KiB boundary");
+    assert!(tail.ends_with("1234567890123456789012345"));
+}

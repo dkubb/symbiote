@@ -14,14 +14,34 @@ fn is_accepted_with(feature_checks: &str) -> bool {
     let commits = format!("{HEAD_SHA}\n{FEATURE_SHA}\n");
     let mut steps = merge_ff_prefix(&pr, &view);
     let tail: Vec<MockStep<'_>> = vec![
-        ("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out(&parents)),
-        ("git", &["merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA], err_out(1, "", "")),
-        ("git", &["merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA], err_out(1, "", "")),
-        ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(&commits)),
-        ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(PASSING_CHECK_RUNS_JSON)),
-        ("gh", &["api", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)),
-        ("gh", &["api", FEATURE_CHECK_RUNS_API], ok_out(feature_checks)),
-        ("gh", &["api", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "git",
+            &["--no-replace-objects", "rev-list", "--merges", "--parents", RANGE_BASE_HEAD],
+            ok_out(&parents),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
+            err_out(1, "", ""),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA],
+            err_out(1, "", ""),
+        ),
+        ("git", &["--no-replace-objects", "rev-list", RANGE_BASE_HEAD], ok_out(&commits)),
+        (
+            "gh",
+            &["api", "--hostname", "github.com", BASE_CHECK_RUNS_API],
+            ok_out(PASSING_CHECK_RUNS_JSON),
+        ),
+        ("gh", &["api", "--hostname", "github.com", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)),
+        (
+            "gh",
+            &["api", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
+            ok_out(feature_checks),
+        ),
+        ("gh", &["api", "--hostname", "github.com", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
     ];
     steps.extend(tail);
     run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut MockRunner::new(steps)).is_ok()

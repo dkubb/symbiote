@@ -11,11 +11,13 @@ use crate::domain::{
 
 use super::{
     CommandOutput, CommandRunner, MergePrArgs, MergePrOutcome, ObservedPrePushRefs,
-    PullRequestSnapshot, StatusCheck, SystemCommandRunner, encode_branch_path_segment,
-    evaluate_pr_readiness, format_outcome, parse_args, parse_commit_sha_lines, parse_fetched_sha,
+    PullRequestSnapshot, StatusCheck, SystemCommandRunner, build_bound_push_args,
+    encode_branch_path_segment, evaluate_pr_readiness, format_outcome, parse_args,
+    parse_commit_sha_lines, parse_fetched_sha, parse_github_repo_slug_from_url,
     parse_merge_parents_lines, parse_pr_snapshot, parse_pre_push_ls_remote, parse_repo_nwo,
-    parse_required_checks_from_branch_rules, run, run_and_print, run_checked, run_with_runner,
-    validate_ancestor_commit_checks,
+    parse_required_checks_from_branch_rules, redact_remote_url, redact_urls_in_text, run,
+    run_and_print, run_checked, run_with_runner, validate_ancestor_commit_checks,
+    verify_pr_url_matches_repo, verify_remote_matches_gh_repo,
 };
 
 #[derive(Clone)]
@@ -71,8 +73,19 @@ fn exit_out(code: i32, stdout: &str, stderr: &str) -> ScriptStep {
 }
 
 fn pr_json(number: u32, base: &str, head: &str, head_sha: &str, check_name: &str) -> String {
+    pr_json_with_cross_repo(number, base, head, head_sha, check_name, false)
+}
+
+fn pr_json_with_cross_repo(
+    number: u32,
+    base: &str,
+    head: &str,
+    head_sha: &str,
+    check_name: &str,
+    is_cross_repository: bool,
+) -> String {
     format!(
-        "{{\"number\":{number},\"url\":\"https://github.com/org/repo/pull/{number}\",\"state\":\"OPEN\",\"isDraft\":false,\"baseRefName\":\"{base}\",\"headRefName\":\"{head}\",\"headRefOid\":\"{head_sha}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"statusCheckRollup\":[{{\"__typename\":\"CheckRun\",\"name\":\"{check_name}\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}},{{\"__typename\":\"StatusContext\",\"context\":\"ci/lint\",\"state\":\"SUCCESS\"}}]}}"
+        "{{\"number\":{number},\"url\":\"https://github.com/org/repo/pull/{number}\",\"state\":\"OPEN\",\"isDraft\":false,\"isCrossRepository\":{is_cross_repository},\"baseRefName\":\"{base}\",\"headRefName\":\"{head}\",\"headRefOid\":\"{head_sha}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"statusCheckRollup\":[{{\"__typename\":\"CheckRun\",\"name\":\"{check_name}\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}},{{\"__typename\":\"StatusContext\",\"context\":\"ci/lint\",\"state\":\"SUCCESS\"}}]}}"
     )
 }
 
@@ -221,41 +234,188 @@ proptest! {
         prop_assert_eq!(parse_commit_sha_lines(&commits_raw).map(|v| v.len()), Ok(2));
         prop_assert!(parse_commit_sha_lines("not-a-sha\n").is_err());
 
+        // GitHub remote URL slug parsing, redaction, and verification.
+        prop_assert_eq!(
+            redact_remote_url("https://x-access-token:ghp_secret@github.com/org/repo.git"),
+            "https://<redacted>@github.com/org/repo.git"
+        );
+        prop_assert_eq!(
+            redact_remote_url("https://user:abc/ghp_secret@github.com/org/repo.git?tok=secret2#frag"),
+            "https://<redacted>@github.com/org/repo.git"
+        );
+        prop_assert_eq!(
+            redact_remote_url("https://github.com/org/repo.git?private_token=ghp_secret"),
+            "https://github.com/org/repo.git"
+        );
+        prop_assert_eq!(
+            redact_remote_url(
+                "https://github.com/org/repo.git?contact=dev@example.org&token=marker"
+            ),
+            "https://<redacted>"
+        );
+        prop_assert_eq!(
+            redact_remote_url("https://user:ghp_secret?x@github.com/org/repo.git"),
+            "https://<redacted>"
+        );
+        prop_assert_eq!(
+            redact_remote_url("https://user:ghp_secret#x@github.com/org/repo.git"),
+            "https://<redacted>"
+        );
+        prop_assert_eq!(
+            redact_remote_url(
+                "https://user:ghp_secret@github.com/org/repo.git?contact=dev@example.org&token=marker"
+            ),
+            "https://<redacted>@github.com/org/repo.git"
+        );
+        prop_assert_eq!(
+            redact_remote_url("https://github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        prop_assert_eq!(
+            redact_remote_url("remote.origin.url=https://user:ghp_secret@github.com/org/repo.git?tok=x"),
+            "remote.origin.url=https://<redacted>@github.com/org/repo.git"
+        );
+        prop_assert_eq!(
+            redact_urls_in_text(
+                "fatal: could not read Password for 'https://github_pat_secret@github.com': disabled"
+            ),
+            "fatal: could not read Password for 'https://<redacted>@github.com': disabled"
+        );
+        prop_assert_eq!(
+            redact_remote_url("git@github.com:org/repo.git"),
+            "git@github.com:org/repo.git"
+        );
+        let fine_grained_pat_url = format!(
+            "https://github_pat_{}@github.com/org/repo.git",
+            "A".repeat(82)
+        );
+        for good_url in [
+            "https://github.com/org/repo.git",
+            "https://github.com/org/repo",
+            "https://github.com/org/repo/",
+            "http://github.com/Org/Repo.git",
+            "git@github.com:org/repo.git",
+            "ssh://git@github.com/org/repo.git",
+            "ssh://git@github.com:22/org/repo.git",
+            "ssh://git@ssh.github.com:443/org/repo.git",
+            "https://x-access-token@github.com/org/repo.git",
+            "https://x-access-token:ghp_secret123@github.com/org/repo.git",
+            fine_grained_pat_url.as_str(),
+        ] {
+            prop_assert_eq!(parse_github_repo_slug_from_url(good_url), Ok("org/repo".to_owned()));
+        }
+        for bad_url in [
+            "/tmp/local.git",
+            "https://gitlab.com/org/repo.git",
+            "https://user:ghp_secret123@gitlab.com/org/repo.git",
+            "https://user:abc/ghp_secret123@github.com/org/repo.git",
+            "https://evil.example:443?@github.com/org/repo.git",
+            "https://evil.example:443#@github.com/org/repo.git",
+            "https://ssh.github.com:443/org/repo.git",
+            "ssh://git@ssh.github.com:22/org/repo.git",
+            "git@gitlab.com:org/repo.git",
+            "https://github.com/org/.git",
+            "https://github.com/org/repo/extra.git",
+            "git://github.com/org/repo.git",
+        ] {
+            let err = parse_github_repo_slug_from_url(bad_url);
+            prop_assert!(err.is_err());
+            prop_assert!(err.is_err_and(|m| !m.contains("ghp_secret123")));
+        }
+        let origin_remote = GitRemoteName::try_new("origin".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let mut r_ok = ScriptedRunner::from_results(vec![
+            ok_out("https://github.com/org/repo.git\r\n"),
+            ok_out("https://github.com/org/repo.git\n"),
+        ]);
+        prop_assert!(verify_remote_matches_gh_repo(&mut r_ok, Path::new("."), &origin_remote, "org/repo").is_ok());
+        for bad_seq in [
+            vec![ok_out(""), ok_out("https://github.com/org/repo.git\n")],
+            vec![ok_out(" \n"), ok_out("https://github.com/org/repo.git\n")],
+            vec![ok_out("https://github.com/org/repo.git\r\r\n"), ok_out("https://github.com/org/repo.git\n")],
+            vec![
+                ok_out("https://github.com/org/repo.git\n \n"),
+                ok_out("https://github.com/org/repo.git\n"),
+            ],
+            vec![
+                ok_out("https://github.com/org/repo.git\nhttps://github.com/org/repo2.git\n"),
+                ok_out("https://github.com/org/repo.git\n"),
+            ],
+            vec![ok_out("https://github.com/org/repo.git\n"), ok_out("")],
+            vec![ok_out("https://github.com/org/repo.git\n"), ok_out(" \n")],
+            vec![
+                ok_out("https://github.com/org/repo.git\n"),
+                ok_out("https://github.com/org/repo.git\n \n"),
+            ],
+            vec![
+                ok_out("https://user:ghp_secret123@github.com/org/repo.git\n"),
+                ok_out("https://user:ghp_other456@github.com/other/repo.git\n"),
+            ],
+            vec![
+                ok_out("https://github.com/other/repo.git\n"),
+                ok_out("https://github.com/other/repo.git\n"),
+            ],
+            vec![ok_out("/local/bare.git\n"), ok_out("/local/bare.git\n")],
+            vec![exit_out(1, "", "no remote")],
+            vec![ok_out("https://github.com/org/repo.git\n"), exit_out(1, "", "no push")],
+        ] {
+            let mut r_bad = ScriptedRunner::from_results(bad_seq);
+            let res =
+                verify_remote_matches_gh_repo(&mut r_bad, Path::new("."), &origin_remote, "org/repo");
+            prop_assert!(res.is_err());
+            prop_assert!(res.is_err_and(|m| !m.contains("ghp_secret123") && !m.contains("ghp_other456")));
+        }
+
         let pr_ref = format!("refs/pull/{pr}/head");
-        let ls_normal = format!("{sha_a}\trefs/heads/main\r\n{sha_b}\t{pr_ref}\n");
-        let ls_reversed = format!("{sha_b}\t{pr_ref}\n{sha_a}\trefs/heads/main\n");
-        let expected_both = ObservedPrePushRefs {
-            base_sha: parse_fetched_sha(&sha_a, "refs/heads/main").ok(),
-            pr_head_sha: parse_fetched_sha(&sha_b, &pr_ref).ok(),
+        let branch_ref = "refs/heads/feat/x";
+        let long_valid_ref = format!("refs/heads/{}/refs/heads/main", "a".repeat(4300));
+        let ls_normal = format!(
+            "{sha_a}\trefs/heads/main\r\n{sha_b}\t{pr_ref}\n{sha_c}\t{branch_ref}\n{sha_a}\trefs/heads/topic/refs/heads/main\n{sha_a}\trefs/heads/é/refs/heads/main\n{sha_a}\trefs/heads/x\u{0085}/refs/heads/main\n{sha_a}\t{long_valid_ref}\n{sha_b}\trefs/tags/v1^{{}}\n"
+        );
+        let ls_reversed = format!(
+            "{sha_c}\t{branch_ref}\n{sha_b}\t{pr_ref}\n{sha_a}\trefs/heads/main\n"
+        );
+        let expected_all = ObservedPrePushRefs {
+            base: parse_fetched_sha(&sha_a, "refs/heads/main").ok(),
+            pr_head: parse_fetched_sha(&sha_b, &pr_ref).ok(),
+            pr_branch: parse_fetched_sha(&sha_c, branch_ref).ok(),
         };
         prop_assert_eq!(
-            parse_pre_push_ls_remote(&ls_normal, "refs/heads/main", &pr_ref),
-            Ok(expected_both.clone())
+            parse_pre_push_ls_remote(&ls_normal, "refs/heads/main", &pr_ref, Some(branch_ref)),
+            Ok(expected_all.clone())
         );
         prop_assert_eq!(
-            parse_pre_push_ls_remote(&ls_reversed, "refs/heads/main", &pr_ref),
-            Ok(expected_both)
+            parse_pre_push_ls_remote(&ls_reversed, "refs/heads/main", &pr_ref, Some(branch_ref)),
+            Ok(expected_all)
         );
         prop_assert_eq!(
-            parse_pre_push_ls_remote("", "refs/heads/main", &pr_ref),
-            Ok(ObservedPrePushRefs { base_sha: None, pr_head_sha: None })
+            parse_pre_push_ls_remote("", "refs/heads/main", &pr_ref, None),
+            Ok(ObservedPrePushRefs { base: None, pr_head: None, pr_branch: None })
         );
         prop_assert_eq!(
             parse_pre_push_ls_remote(
-                &format!("{sha_a}\trefs/heads/main\n"),
+                &format!("{sha_a}\trefs/heads/main\n{sha_b}\trefs/heads/other\n"),
                 "refs/heads/main",
                 &pr_ref,
+                None,
             ),
             Ok(ObservedPrePushRefs {
-                base_sha: parse_fetched_sha(&sha_a, "refs/heads/main").ok(),
-                pr_head_sha: None,
+                base: parse_fetched_sha(&sha_a, "refs/heads/main").ok(),
+                pr_head: None,
+                pr_branch: None,
             })
         );
         prop_assert_eq!(
-            parse_pre_push_ls_remote(&format!("{sha_b}\t{pr_ref}\n"), "refs/heads/main", &pr_ref),
+            parse_pre_push_ls_remote(
+                &format!("{sha_b}\t{pr_ref}\n"),
+                "refs/heads/main",
+                &pr_ref,
+                Some(branch_ref),
+            ),
             Ok(ObservedPrePushRefs {
-                base_sha: None,
-                pr_head_sha: parse_fetched_sha(&sha_b, &pr_ref).ok(),
+                base: None,
+                pr_head: parse_fetched_sha(&sha_b, &pr_ref).ok(),
+                pr_branch: None,
             })
         );
         for bad_ls in [
@@ -271,13 +431,35 @@ proptest! {
             format!("{sha_a}\trefs/heads/main \n"),
             format!("{sha_a}\trefs/heads/main  \r\n"),
             format!("{sha_a}\trefs/heads/main\textra\n"),
+            format!("{sha_a}\t@\n"),
+            format!("{sha_a}\t/refs/heads/main\n"),
+            format!("{sha_a}\trefs/heads/main/\n"),
+            format!("{sha_a}\trefs/heads/main.\n"),
+            format!("{sha_a}\trefs/heads//main\n"),
+            format!("{sha_a}\trefs/heads/invalid..branch/refs/heads/main\n"),
+            format!("{sha_a}\trefs/heads/a@{{0}}\n"),
+            format!("{sha_a}\trefs/heads/a\x07b\n"),
+            format!("{sha_a}\trefs/heads/a~1\n"),
+            format!("{sha_a}\trefs/heads/a^1\n"),
+            format!("{sha_a}\trefs/heads/a:b\n"),
+            format!("{sha_a}\trefs/heads/a?b\n"),
+            format!("{sha_a}\trefs/heads/a*b\n"),
+            format!("{sha_a}\trefs/heads/a[b\n"),
+            format!("{sha_a}\trefs/heads/a\\b\n"),
+            format!("{sha_a}\trefs/heads/.hidden\n"),
+            format!("{sha_a}\trefs/heads/main.lock\n"),
             "bad\trefs/heads/main\n".to_owned(),
             format!("{sha_a}\trefs/heads/main\nbad\t{pr_ref}\n"),
             format!("{sha_a}\trefs/heads/main\n{sha_c}\trefs/heads/main\n"),
             format!("{sha_b}\t{pr_ref}\n{sha_c}\t{pr_ref}\n"),
-            format!("{sha_a}\trefs/heads/main-other\n"),
+            format!("{sha_b}\t{branch_ref}\n{sha_c}\t{branch_ref}\n"),
         ] {
-            let res = parse_pre_push_ls_remote(&bad_ls, "refs/heads/main", &pr_ref);
+            let res = parse_pre_push_ls_remote(
+                &bad_ls,
+                "refs/heads/main",
+                &pr_ref,
+                Some(branch_ref),
+            );
             prop_assert!(res.is_err());
         }
     }
@@ -305,6 +487,7 @@ proptest! {
             url: format!("https://github.com/org/repo/pull/{pr}"),
             state: PrState::Open,
             is_draft: false,
+            is_cross_repository: false,
             base_ref_name: main_br.clone(),
             head_ref_name: dev_br.clone(),
             head_ref_oid: new_sha.clone(),
@@ -324,6 +507,12 @@ proptest! {
             ],
         };
         let req: BTreeSet<String> = ["ci".to_owned(), "lint".to_owned()].into_iter().collect();
+        prop_assert!(verify_pr_url_matches_repo(&base_snap, "org/repo").is_ok());
+        prop_assert!(verify_pr_url_matches_repo(&base_snap, "ORG/REPO").is_ok());
+        prop_assert!(verify_pr_url_matches_repo(&base_snap, "other/repo").is_err());
+        let mut wrong_host_snap = base_snap.clone();
+        wrong_host_snap.url = format!("https://example.com/org/repo/pull/{pr}");
+        prop_assert!(verify_pr_url_matches_repo(&wrong_host_snap, "org/repo").is_err());
         prop_assert_eq!(evaluate_pr_readiness(&base_snap, Some(&main_br), &req), Ok(2));
 
         let mut no_review_snap = base_snap.clone();
@@ -341,6 +530,12 @@ proptest! {
         let mut s = base_snap.clone();
         s.is_draft = true;
         prop_assert!(evaluate_pr_readiness(&s, None, &req).is_err());
+
+        let mut s = base_snap.clone();
+        s.head_ref_name = main_br.clone();
+        prop_assert!(evaluate_pr_readiness(&s, None, &req).is_err());
+        s.is_cross_repository = true;
+        prop_assert_eq!(evaluate_pr_readiness(&s, None, &req), Ok(2));
 
         let mut s = base_snap.clone();
         s.mergeable = PrMergeableState::Conflicting;
@@ -487,7 +682,23 @@ proptest! {
         prop_assert!(validate_ancestor_commit_checks(&old_sha, "bad", ok_status, None).is_err());
         prop_assert!(validate_ancestor_commit_checks(&old_sha, ok_runs, "bad", None).is_err());
 
-        // `format_outcome` across all 3 display states.
+        // `build_bound_push_args` and `format_outcome` across same-repo, fork, and all 3 display states.
+        let expected_base_lease = format!("--force-with-lease=refs/heads/main:{old_sha}");
+        let expected_head_lease = format!("--force-with-lease=refs/heads/dev:{new_sha}");
+        let same_repo_args =
+            build_bound_push_args(remote.as_str(), &main_br, &old_sha, &dev_br, &new_sha, false);
+        prop_assert!(same_repo_args.iter().any(|a| a == "--porcelain"));
+        prop_assert!(same_repo_args.iter().any(|a| a == "--atomic"));
+        prop_assert!(same_repo_args.iter().any(|a| a == "--no-follow-tags"));
+        prop_assert!(same_repo_args.contains(&expected_base_lease));
+        prop_assert!(same_repo_args.contains(&expected_head_lease));
+        let fork_args =
+            build_bound_push_args(remote.as_str(), &main_br, &old_sha, &dev_br, &new_sha, true);
+        prop_assert!(fork_args.iter().any(|a| a == "--porcelain"));
+        prop_assert!(fork_args.iter().any(|a| a == "--no-follow-tags"));
+        prop_assert!(!fork_args.iter().any(|a| a == "--atomic"));
+        prop_assert!(fork_args.contains(&expected_base_lease));
+
         let mut outcome = MergePrOutcome {
             pr_number: pr_num,
             pr_url: base_snap.url,
@@ -498,10 +709,14 @@ proptest! {
             new_head_sha: new_sha,
             passed_checks: 2,
             required_checks: 1,
+            is_cross_repository: false,
             dry_run: true,
             local_branch_fast_forwarded: false,
         };
         prop_assert!(format_outcome(&outcome).contains("dry-run"));
+        outcome.is_cross_repository = true;
+        prop_assert!(!format_outcome(&outcome).contains("--atomic"));
+        outcome.is_cross_repository = false;
         outcome.dry_run = false;
         prop_assert!(format_outcome(&outcome).contains("left local checkout unchanged"));
         outcome.local_branch_fast_forwarded = true;
@@ -566,10 +781,13 @@ proptest! {
         prop_assert!(sys.run("/nonexistent/binary-for-merge-pr", &[], cwd).is_err());
 
         // Helper building the common prefix up through `rev-parse FETCH_HEAD` (head) + is-ancestor.
+        let remote_url = "https://github.com/org/repo.git\n";
         let base_steps = |pr_body: String, fetched_head: &str, is_anc_code: i32| -> Vec<ScriptStep> {
             vec![
                 ok_out(pr_body),
                 ok_out("org/repo\n"),
+                ok_out(remote_url),      // git remote get-url --all
+                ok_out(remote_url),      // git remote get-url --push --all
                 ok_out(rules_resp),
                 ok_out(""),              // git fetch base
                 ok_out(&old_sha),        // rev-parse FETCH_HEAD (base)
@@ -629,23 +847,45 @@ proptest! {
         let dry_res = run_and_print(cwd, &[pr_arg.clone(), "--dry-run".to_owned()], &mut r);
         prop_assert!(dry_res.is_ok());
 
-        // 8. Pre-push ref check fails closed when remote base or PR head is missing or moved.
+        // 8. Pre-push ref check fails closed when remote base, PR head, or same-repo PR branch is missing or moved.
         let pr_ref = format!("refs/pull/{pr}/head");
+        let pr_branch_ref = "refs/heads/feat/work";
         let base_pr_label = format!("PR #{pr} base");
         let head_pr_label = format!("PR #{pr} head");
+        let branch_pr_label = format!("PR #{pr} branch");
         let retry_hint = format!(
             "When its checks pass, run `cargo xtask merge-pr {pr} --base main --remote origin` again."
         );
         for (ls_out, expected_needles) in [
-            (format!("{head_sha}\t{pr_ref}\n"), ["no ref", base_pr_label.as_str()]),
             (
-                format!("{other_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n"),
+                format!("{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"),
+                ["no ref", base_pr_label.as_str()],
+            ),
+            (
+                format!(
+                    "{other_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
+                ),
                 ["before you push.", base_pr_label.as_str()],
             ),
-            (format!("{old_sha}\trefs/heads/main\n"), ["no ref", head_pr_label.as_str()]),
             (
-                format!("{old_sha}\trefs/heads/main\n{other_sha}\t{pr_ref}\n"),
+                format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_branch_ref}\n"),
+                ["no ref", head_pr_label.as_str()],
+            ),
+            (
+                format!(
+                    "{old_sha}\trefs/heads/main\n{other_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
+                ),
                 [retry_hint.as_str(), "has a new head"],
+            ),
+            (
+                format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n"),
+                ["no ref", branch_pr_label.as_str()],
+            ),
+            (
+                format!(
+                    "{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{other_sha}\t{pr_branch_ref}\n"
+                ),
+                [retry_hint.as_str(), branch_pr_label.as_str()],
             ),
         ] {
             let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
@@ -658,6 +898,27 @@ proptest! {
             let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
             prop_assert!(res.is_err_and(|m| expected_needles.iter().all(|n| m.contains(n))));
         }
+
+        // 8b. Cross-repository (fork) live push succeeds without requiring refs/heads/<head_branch>.
+        let porcelain_ff = format!(
+            "To origin\n \t{head_sha}^{{commit}}:refs/heads/main\t{}..{}\nDone\n",
+            &old_sha[..7],
+            &head_sha[..7]
+        );
+        let fork_pr_resp = pr_json_with_cross_repo(pr, "main", "feat/work", &head_sha, "ci", true);
+        let mut fork_steps = base_steps(fork_pr_resp, &head_sha, 0);
+        fork_steps.push(ok_out(""));
+        fork_steps.push(ok_out(format!("{head_sha}\n")));
+        fork_steps.push(ok_out(empty_runs));
+        fork_steps.push(ok_out(empty_status));
+        fork_steps.push(ok_out(format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n")));
+        fork_steps.push(ok_out(&porcelain_ff)); // git push (base-only lease)
+        fork_steps.push(ok_out("")); // git fetch --prune
+        fork_steps.push(exit_out(1, "", "")); // detached HEAD
+        let mut r_fork = ScriptedRunner::from_results(fork_steps);
+        let fork_out = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r_fork)
+            .map_err(TestCaseError::fail)?;
+        prop_assert!(fork_out.is_cross_repository);
 
         // 9. Live push succeeds across all 4 local-sync outcomes (with both ref orderings):
         //    (a) detached HEAD -> local_branch_fast_forwarded = false
@@ -678,13 +939,17 @@ proptest! {
             steps.push(ok_out(format!("{head_sha}\n"))); // rev-list
             steps.push(ok_out(empty_runs));
             steps.push(ok_out(empty_status));
-            let ls_both = if idx % 2 == 0 {
-                format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n")
+            let ls_all = if idx % 2 == 0 {
+                format!(
+                    "{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
+                )
             } else {
-                format!("{head_sha}\t{pr_ref}\n{old_sha}\trefs/heads/main\n")
+                format!(
+                    "{head_sha}\t{pr_branch_ref}\n{head_sha}\t{pr_ref}\n{old_sha}\trefs/heads/main\n"
+                )
             };
-            steps.push(ok_out(ls_both)); // ls-remote unchanged
-            steps.push(ok_out("")); // git push
+            steps.push(ok_out(ls_all)); // ls-remote unchanged
+            steps.push(ok_out(&porcelain_ff)); // git push
             steps.push(ok_out("")); // git fetch --prune
             steps.push(branch_resp); // symbolic-ref
             if let Some(porcelain) = status_resp {
@@ -704,24 +969,28 @@ proptest! {
         let full_live_steps: Vec<ScriptStep> = vec![
             ok_out(pr_resp.clone()),                          // 0: gh pr view
             ok_out("org/repo\n"),                             // 1: gh repo view
-            ok_out(rules_resp),                               // 2: gh api rules
-            ok_out(""),                                       // 3: git fetch base
-            ok_out(&old_sha),                                 // 4: rev-parse base
-            ok_out(""),                                       // 5: git fetch pr
-            ok_out(&head_sha),                                // 6: rev-parse head
-            exit_out(0, "", ""),                              // 7: is-ancestor base..head
-            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 8: rev-list --merges
-            exit_out(1, "", ""),                              // 9: is-ancestor p0..p1
-            exit_out(1, "", ""),                              // 10: is-ancestor p1..p0
-            ok_out(format!("{head_sha}\n")),                  // 11: rev-list range
-            ok_out(empty_runs),                               // 12: ancestor check-runs
-            ok_out(empty_status),                             // 13: ancestor status
-            ok_out(format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n")), // 14: ls-remote
-            ok_out(""),                                       // 15: git push
-            ok_out(""),                                       // 16: git fetch --prune
-            ok_out("main\n"),                                 // 17: symbolic-ref
-            ok_out(""),                                       // 18: git status --porcelain
-            ok_out(""),                                       // 19: git merge --ff-only
+            ok_out(remote_url),                               // 2: git remote get-url --all
+            ok_out(remote_url),                               // 3: git remote get-url --push --all
+            ok_out(rules_resp),                               // 4: gh api rules
+            ok_out(""),                                       // 5: git fetch base
+            ok_out(&old_sha),                                 // 6: rev-parse base
+            ok_out(""),                                       // 7: git fetch pr
+            ok_out(&head_sha),                                // 8: rev-parse head
+            exit_out(0, "", ""),                              // 9: is-ancestor base..head
+            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 10: rev-list --merges
+            exit_out(1, "", ""),                              // 11: is-ancestor p0..p1
+            exit_out(1, "", ""),                              // 12: is-ancestor p1..p0
+            ok_out(format!("{head_sha}\n")),                  // 13: rev-list range
+            ok_out(empty_runs),                               // 14: ancestor check-runs
+            ok_out(empty_status),                             // 15: ancestor status
+            ok_out(format!(
+                "{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
+            )),                                               // 16: ls-remote
+            ok_out(&porcelain_ff),                            // 17: git push
+            ok_out(""),                                       // 18: git fetch --prune
+            ok_out("main\n"),                                 // 19: symbolic-ref
+            ok_out(""),                                       // 20: git status --porcelain
+            ok_out(""),                                       // 21: git merge --ff-only
         ];
 
         // Runner error at every step index fails closed.
@@ -737,16 +1006,32 @@ proptest! {
         for (idx, bad_payload) in [
             (0usize, "not-json".to_owned()),
             (1, "invalid-slug".to_owned()),
-            (2, "not-json".to_owned()),
-            (4, "not-a-sha".to_owned()),
+            (1, "other/repo\n".to_owned()),
+            (2, "https://github.com/other/repo.git\n".to_owned()),
+            (3, "https://github.com/other/repo.git\n".to_owned()),
+            (4, "not-json".to_owned()),
             (6, "not-a-sha".to_owned()),
             (8, "not-a-sha".to_owned()),
-            (11, "not-a-sha".to_owned()),
-            (12, "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}".to_owned()),
-            (14, "bad\trefs/heads/main\n".to_owned()),
+            (10, "not-a-sha".to_owned()),
+            (13, "not-a-sha".to_owned()),
+            (14, "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}".to_owned()),
+            (16, "bad\trefs/heads/main\n".to_owned()),
+            (17, format!("To origin\n=\t{head_sha}^{{commit}}:refs/heads/main\t[up to date]\nDone\n")),
         ] {
             let mut mutated = full_live_steps.clone();
             mutated[idx] = ok_out(bad_payload);
+            let mut r = ScriptedRunner::from_results(mutated);
+            let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
+            prop_assert!(res.is_err());
+        }
+
+        for push_err_step in [
+            exit_out(1, "", "rejected"),
+            exit_out(1, "!\tref\t[rejected] (stale info)", ""),
+            exit_out(1, "!\tref\t[rejected] (stale info)", "atomic push failed"),
+        ] {
+            let mut mutated = full_live_steps.clone();
+            mutated[17] = push_err_step;
             let mut r = ScriptedRunner::from_results(mutated);
             let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
             prop_assert!(res.is_err());
