@@ -76,10 +76,10 @@ pub(crate) struct VerusObligationFloor {
 /// Enforced as `verified >= floor` so parallel additions pass cleanly while
 /// proof deletions or regressions fail `cargo xtask verus` closed.
 pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
-    VerusObligationFloor { package: "symbiote", min_verified: 583, routing_min_verified: None },
+    VerusObligationFloor { package: "symbiote", min_verified: 593, routing_min_verified: None },
     VerusObligationFloor {
         package: "symbiote-adapter-cli",
-        min_verified: 706,
+        min_verified: 707,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -90,7 +90,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     VerusObligationFloor {
         package: "symbiote-atlas",
         min_verified: 59,
-        routing_min_verified: Some(223),
+        routing_min_verified: Some(233),
     },
     VerusObligationFloor {
         package: "symbiote-babl",
@@ -104,12 +104,12 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-context",
-        min_verified: 103,
+        min_verified: 108,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-event-log",
-        min_verified: 107,
+        min_verified: 130,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -119,7 +119,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-petri",
-        min_verified: 169,
+        min_verified: 201,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -129,7 +129,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-provider-contract",
-        min_verified: 24,
+        min_verified: 41,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -139,11 +139,11 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-scheduler",
-        min_verified: 167,
+        min_verified: 187,
         routing_min_verified: None,
     },
     VerusObligationFloor { package: "symbiote-sim", min_verified: 154, routing_min_verified: None },
-    VerusObligationFloor { package: "xtask", min_verified: 1030, routing_min_verified: None },
+    VerusObligationFloor { package: "xtask", min_verified: 1084, routing_min_verified: None },
 ];
 
 pub(crate) fn required_verus_obligation_floor(pkg: &str, features: &str) -> Result<usize, String> {
