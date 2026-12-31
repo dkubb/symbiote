@@ -9,7 +9,9 @@ use core::str::FromStr;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use symbiote_kernel::CapabilityId;
+use symbiote_kernel::{CapabilityId, is_safe_unicode_line_bytes};
+#[cfg(verus_keep_ghost)]
+use symbiote_kernel::{spec_bytes_safe_unicode_line, spec_chars_safe_unicode_line};
 use symbiote_petri::GuardTag;
 
 /// Maximum UTF-8 byte length permitted in a raw [`PlanYaml`] document (`1 MiB`).
@@ -155,7 +157,7 @@ verin::verus! {
     }
 
     /// Private Verus-verified carrier enforcing `1 <= self@.len() <= MAX_BYTES`
-    /// and `crate::proofs::spec_bytes_safe_unicode_line`.
+    /// and `symbiote_kernel::spec_bytes_safe_unicode_line`.
     #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct SafeUnicodeLineText<const MAX_BYTES: usize> {
         raw: String,
@@ -188,7 +190,7 @@ verin::verus! {
         closed spec fn inv(self) -> bool {
             1 <= vstd::utf8::encode_utf8(self.raw@).len()
                 && vstd::utf8::encode_utf8(self.raw@).len() <= MAX_BYTES
-                && crate::proofs::spec_bytes_safe_unicode_line(vstd::utf8::encode_utf8(self.raw@))
+                && spec_bytes_safe_unicode_line(vstd::utf8::encode_utf8(self.raw@))
         }
 
         pub(crate) closed spec fn spec_chars(&self) -> vstd::prelude::Seq<char> {
@@ -201,7 +203,7 @@ verin::verus! {
                     Ok(valid) => {
                         1 <= vstd::utf8::encode_utf8(raw@).len()
                             && vstd::utf8::encode_utf8(raw@).len() <= MAX_BYTES
-                            && crate::proofs::spec_chars_safe_unicode_line(raw@)
+                            && spec_chars_safe_unicode_line(raw@)
                             && valid@ == vstd::utf8::encode_utf8(raw@)
                             && valid.spec_chars() == raw@
                     }
@@ -213,7 +215,7 @@ verin::verus! {
                     Err(SafeUnicodeLineError::UnsafeCharacter) => {
                         1 <= vstd::utf8::encode_utf8(raw@).len()
                             && vstd::utf8::encode_utf8(raw@).len() <= MAX_BYTES
-                            && !crate::proofs::spec_chars_safe_unicode_line(raw@)
+                            && !spec_chars_safe_unicode_line(raw@)
                     }
                 },
         {
@@ -230,7 +232,7 @@ verin::verus! {
                 vstd::utf8::encode_utf8_valid_utf8(raw@);
                 vstd::utf8::encode_utf8_decode_utf8(raw@);
             }
-            if !crate::proofs::is_safe_unicode_line_bytes(bytes) {
+            if !is_safe_unicode_line_bytes(bytes) {
                 return Err(SafeUnicodeLineError::UnsafeCharacter);
             }
             Ok(Self { raw })
@@ -243,7 +245,7 @@ verin::verus! {
                 out@ == self.spec_chars(),
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= MAX_BYTES,
-                crate::proofs::spec_chars_safe_unicode_line(out@),
+                spec_chars_safe_unicode_line(out@),
         {
             proof {
                 vstd::prelude::use_type_invariant(self);
@@ -311,7 +313,7 @@ verin::verus! {
                 out@ == self.spec_chars(),
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= 256,
-                crate::proofs::spec_chars_safe_unicode_line(out@),
+                spec_chars_safe_unicode_line(out@),
         {
             self.0.as_str()
         }
@@ -341,7 +343,7 @@ verin::verus! {
                 out@ == self.spec_chars(),
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= 256,
-                crate::proofs::spec_chars_safe_unicode_line(out@),
+                spec_chars_safe_unicode_line(out@),
         {
             self.0.as_str()
         }
@@ -371,7 +373,7 @@ verin::verus! {
                 out@ == self.spec_chars(),
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= 1024,
-                crate::proofs::spec_chars_safe_unicode_line(out@),
+                spec_chars_safe_unicode_line(out@),
         {
             self.0.as_str()
         }
@@ -401,7 +403,7 @@ verin::verus! {
                 out@ == self.spec_chars(),
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= 256,
-                crate::proofs::spec_chars_safe_unicode_line(out@),
+                spec_chars_safe_unicode_line(out@),
         {
             self.0.as_str()
         }

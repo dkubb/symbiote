@@ -9,15 +9,16 @@ use core::str::FromStr;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, SpecBitOr, SpecShl, int, nat};
 
+use symbiote_kernel::is_safe_unicode_line;
+#[cfg(verus_keep_ghost)]
+use symbiote_kernel::{spec_chars_safe_unicode_line, spec_is_safe_unicode_scalar};
+
 use crate::domain::{
     MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanTask, PlanYaml,
     SafeUnicodeLineError, TaskAssignee, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle,
     TaskWorktreePath,
 };
 use crate::graph::{TaskGraph, TaskGraphError};
-use crate::proofs::is_safe_unicode_line;
-#[cfg(verus_keep_ghost)]
-use crate::proofs::{spec_chars_safe_unicode_line, spec_is_safe_unicode_scalar};
 
 /// Rejection returned when parsing a `dag-chart` [`PlanYaml`] fails syntax, schema, or DAG checks.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

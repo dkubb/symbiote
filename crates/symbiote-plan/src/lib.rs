@@ -43,6 +43,5 @@ pub use crate::proofs::{
     PLAN_LAST_GATE_CAP, PLAN_LAST_GATE_PASS_CAP, PLAN_LAST_TASK_CAP, PLAN_MAX_TASK_TRIES,
     PLAN_TRANSITION_LIFECYCLE_TICKS, PLAN_WORK_DONE_GUARD_RAW, WorkOutcomeDecision,
     classify_dependency_ports, classify_gate_transition_outcome, classify_work_transition_outcome,
-    gate_capability_raw, gate_pass_capability_raw, is_safe_unicode_line,
-    is_safe_unicode_line_bytes, is_topologically_ordered, task_capability_raw,
+    gate_capability_raw, gate_pass_capability_raw, is_topologically_ordered, task_capability_raw,
 };
