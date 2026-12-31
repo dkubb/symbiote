@@ -232,14 +232,14 @@ fn validate_commit_message(
     let short_sha = short_commit_sha(sha);
     let normalized = raw_message.replace("\r\n", "\n");
     let mut lines: Vec<&str> = normalized.lines().collect();
-    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+    while lines.last().is_some_and(|line| line.trim_ascii().is_empty()) {
         lines.pop();
     }
 
     let Some(&subject) = lines.first() else {
         return Err(format!("commit `{short_sha}` has an empty commit message"));
     };
-    let subject_trimmed = subject.trim();
+    let subject_trimmed = subject.trim_ascii();
     if subject_trimmed.is_empty() {
         return Err(format!("commit `{short_sha}` has an empty subject line"));
     }
@@ -263,7 +263,7 @@ fn validate_commit_message(
         ));
     }
 
-    let Some(last_blank_idx) = lines.iter().rposition(|line| line.trim().is_empty()) else {
+    let Some(last_blank_idx) = lines.iter().rposition(|line| line.trim_ascii().is_empty()) else {
         return Err(format!(
             "commit `{short_sha}` (`{subject_trimmed}`) is missing a required `Task: <ID>` trailer"
         ));
@@ -273,7 +273,7 @@ fn validate_commit_message(
     let mut parsed_trailers: Vec<(String, String)> = Vec::new();
     for &line in trailer_lines {
         if let Some(caps) = GIT_TRAILER_LINE_RE.captures(line) {
-            parsed_trailers.push((caps[1].to_owned(), caps[2].trim().to_owned()));
+            parsed_trailers.push((caps[1].to_owned(), caps[2].trim_ascii().to_owned()));
             continue;
         }
         if (line.starts_with(' ') || line.starts_with('\t'))
@@ -282,7 +282,7 @@ fn validate_commit_message(
             if !prev_val.is_empty() {
                 prev_val.push(' ');
             }
-            prev_val.push_str(line.trim());
+            prev_val.push_str(line.trim_ascii());
             continue;
         }
         return Err(format!(

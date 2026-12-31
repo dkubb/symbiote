@@ -158,6 +158,26 @@ fn rejects_missing_unknown_or_malformed_trailers_and_wip_or_non_atomic_subjects(
         ("blank subject line", "   \n\nTask: T-TASK-ONE\n", "empty subject line"),
         ("wip uppercase", "[WIP] checkpoint\n\nTask: T-TASK-ONE\n", "[WIP]"),
         ("wip lowercase", "[wip] checkpoint\n\nTask: T-TASK-ONE\n", "[WIP]"),
+        (
+            "leading non-breaking space in subject",
+            "\u{00a0}Add parser check\n\nTask: T-TASK-ONE\n",
+            "atomic-changes",
+        ),
+        (
+            "leading vertical tab in subject",
+            "\x0bAdd parser check\n\nTask: T-TASK-ONE\n",
+            "atomic-changes",
+        ),
+        (
+            "vertical tab in task value",
+            "Add parser check\n\nTask: \x0bT-TASK-ONE\n",
+            "invalid `Task:` trailer value",
+        ),
+        (
+            "non-breaking space separator before trailer",
+            "Add parser check\n\u{00a0}\nTask: T-TASK-ONE\n",
+            "missing a required `Task: <ID>`",
+        ),
         ("single word subject", "Add\n\nTask: T-TASK-ONE\n", "<Verb> <summary>"),
         ("non-atomic verb", "Update parser\n\nTask: T-TASK-ONE\n", "atomic-changes"),
         ("missing trailer block", "Add parser check\n", "missing a required `Task: <ID>`"),

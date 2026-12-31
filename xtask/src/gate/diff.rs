@@ -57,7 +57,8 @@ pub(super) fn check_commits(root: &Path, base: &FullGitSha) -> Result<(), String
     let unfinished: Vec<_> = log
         .lines()
         .filter(|line| {
-            let subject = line.split_once(' ').map_or("", |(_, subject)| subject.trim_start());
+            let subject =
+                line.split_once(' ').map_or("", |(_, subject)| subject.trim_ascii_start());
             crate::commit_msg::is_wip(subject)
                 || ["fixup!", "squash!", "amend!"].iter().any(|prefix| subject.starts_with(prefix))
         })
