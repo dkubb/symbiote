@@ -1734,23 +1734,30 @@ fn ci_fail_fast_binary_dry_run_probe_error_reports_without_claiming_cancel() -> 
     Ok(())
 }
 
-/// Counts the gate/build checkouts in the CI workflow (excluding the exact 3
-/// closed trusted base-branch cancellation watchers), and how many name the
-/// head commit of the PR.
-fn checkouts_in_ci() -> Result<(usize, usize), String> {
+fn ci_jobs() -> Result<yaml_rust2::yaml::Hash, String> {
     use yaml_rust2::{Yaml, YamlLoader};
 
     let ci = live_repo_root()?.join(".github/workflows/ci.yml");
     let text = std::fs::read_to_string(&ci).map_err(|err| format!("read ci.yml: {err}"))?;
     let docs = YamlLoader::load_from_str(&text).map_err(|err| format!("parse ci.yml: {err}"))?;
-    let Some(Yaml::Hash(jobs)) =
-        docs[0].as_hash().and_then(|r| r.get(&Yaml::String("jobs".to_owned())))
-    else {
-        return Err("missing `jobs` in ci.yml".to_owned());
-    };
+    docs.into_iter()
+        .next()
+        .and_then(Yaml::into_hash)
+        .and_then(|mut workflow| workflow.remove(&Yaml::String("jobs".to_owned())))
+        .and_then(Yaml::into_hash)
+        .filter(|jobs| !jobs.is_empty())
+        .ok_or_else(|| "ci.yml must define a non-empty `jobs` mapping".to_owned())
+}
+
+/// Counts the gate/build checkouts in the CI workflow (excluding the exact 3
+/// closed trusted base-branch cancellation watchers), and how many name the
+/// head commit of the PR.
+fn checkouts_in_ci() -> Result<(usize, usize), String> {
+    use yaml_rust2::Yaml;
+
     let mut all = 0usize;
     let mut named = 0usize;
-    for (job_key, job_val) in jobs {
+    for (job_key, job_val) in ci_jobs()? {
         let job_id = job_key.as_str().unwrap_or_default();
         if CLOSED_WATCHER_JOB_IDS.contains(&job_id) {
             continue;
@@ -1803,6 +1810,47 @@ fn ci_tests_the_head_commit_of_a_pull_request() {
         checkouts.is_ok_and(|(all, named)| all == named),
         "CI does not name the commit that it tests"
     );
+}
+
+#[test]
+fn ci_jobs_have_bounded_timeouts() -> Result<(), String> {
+    let jobs = ci_jobs()?;
+    let unbounded: Vec<_> = jobs
+        .iter()
+        .filter(|(_, job)| {
+            !job["timeout-minutes"].as_i64().is_some_and(|minutes| (1..=60).contains(&minutes))
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert!(unbounded.is_empty(), "jobs without `timeout-minutes` from 1 to 60: {unbounded:?}");
+    Ok(())
+}
+
+/// GitHub cancels a job at its limit, but a step at its limit fails. Only a
+/// failure starts the fail-fast watchers, and it leaves time to upload the
+/// telemetry.
+#[test]
+fn ci_gate_steps_end_before_their_job() -> Result<(), String> {
+    use yaml_rust2::Yaml;
+
+    let jobs = ci_jobs()?;
+    for id in ["ci", "deny", "coverage"] {
+        let job =
+            jobs.get(&Yaml::String(id.to_owned())).ok_or_else(|| format!("missing job `{id}`"))?;
+        let command = format!("cargo xtask {id}");
+        let step = job["steps"]
+            .as_vec()
+            .into_iter()
+            .flatten()
+            .find(|step| step["run"].as_str().is_some_and(|run| run.starts_with(&command)))
+            .ok_or_else(|| format!("job `{id}` must run `{command}`"))?;
+        let limits = (step["timeout-minutes"].as_i64(), job["timeout-minutes"].as_i64());
+        assert!(
+            matches!(limits, (Some(step), Some(job)) if 0 < step && step < job),
+            "`{command}` needs a shorter `timeout-minutes` than its job: {limits:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
