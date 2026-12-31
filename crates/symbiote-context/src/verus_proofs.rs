@@ -1,5 +1,7 @@
 //! Verus formal proofs and specification definitions for `symbiote-context`.
 
+#![cfg(verus_keep_ghost)]
+
 use vstd::prelude::*;
 
 use crate::{Context, ContextId, MAX_CONTEXT_ITEMS};

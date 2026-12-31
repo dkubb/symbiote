@@ -1,5 +1,7 @@
 //! Verus state-machine proofs for core `EventLog` laws.
 
+#![cfg(verus_keep_ghost)]
+
 use vstd::prelude::*;
 
 verus! {
