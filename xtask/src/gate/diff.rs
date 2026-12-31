@@ -60,7 +60,7 @@ pub(super) fn check_commits(root: &Path, base: &FullGitSha) -> Result<(), String
             let subject =
                 line.split_once(' ').map_or("", |(_, subject)| subject.trim_ascii_start());
             crate::commit_msg::is_wip(subject)
-                || ["fixup!", "squash!", "amend!"].iter().any(|prefix| subject.starts_with(prefix))
+                || crate::commit_msg::autosquash_prefix(subject).is_some()
         })
         .collect();
     if unfinished.is_empty() {

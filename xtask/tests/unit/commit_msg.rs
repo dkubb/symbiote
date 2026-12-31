@@ -159,6 +159,26 @@ fn rejects_missing_unknown_or_malformed_trailers_and_wip_or_non_atomic_subjects(
         ("wip uppercase", "[WIP] checkpoint\n\nTask: T-TASK-ONE\n", "[WIP]"),
         ("wip lowercase", "[wip] checkpoint\n\nTask: T-TASK-ONE\n", "[WIP]"),
         (
+            "fixup autosquash",
+            "fixup! Add parser check\n\nTask: T-TASK-ONE\n",
+            "autosquash `fixup!`",
+        ),
+        (
+            "squash autosquash",
+            "squash! Add parser check\n\nTask: T-TASK-ONE\n",
+            "autosquash `squash!`",
+        ),
+        (
+            "amend autosquash",
+            "amend! Add parser check\n\nTask: T-TASK-ONE\n",
+            "autosquash `amend!`",
+        ),
+        (
+            "fixup missing space is non-atomic verb",
+            "fixup!Add parser check\n\nTask: T-TASK-ONE\n",
+            "atomic-changes",
+        ),
+        (
             "leading non-breaking space in subject",
             "\u{00a0}Add parser check\n\nTask: T-TASK-ONE\n",
             "atomic-changes",

@@ -224,6 +224,15 @@ pub(crate) fn is_wip(subject: &str) -> bool {
     subject.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("[WIP]"))
 }
 
+pub(crate) fn autosquash_prefix(subject: &str) -> Option<&'static str> {
+    for (wire, label) in [("fixup! ", "fixup!"), ("squash! ", "squash!"), ("amend! ", "amend!")] {
+        if subject.starts_with(wire) {
+            return Some(label);
+        }
+    }
+    None
+}
+
 fn validate_commit_message(
     sha: &str,
     raw_message: &str,
@@ -246,6 +255,11 @@ fn validate_commit_message(
     if is_wip(subject_trimmed) {
         return Err(format!(
             "commit `{short_sha}` retains a `[WIP]` subject prefix (`{subject_trimmed}`); rewrite checkpoints into atomic commits before publishing"
+        ));
+    }
+    if let Some(prefix) = autosquash_prefix(subject_trimmed) {
+        return Err(format!(
+            "commit `{short_sha}` retains an autosquash `{prefix}` subject prefix (`{subject_trimmed}`); squash into target commits before publishing"
         ));
     }
 
