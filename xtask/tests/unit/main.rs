@@ -1569,7 +1569,7 @@ fn plans_each_workspace_test_and_doctest_once_with_optional_features() {
                 "--manifest-path",
                 "xtask/Cargo.toml",
                 "--config-file",
-                ".config/nextest.toml",
+                "xtask/.config/nextest.toml",
             ],
         ]
     );
@@ -1585,7 +1585,7 @@ fn plans_each_workspace_test_and_doctest_once_with_optional_features() {
                 "--manifest-path",
                 "xtask/Cargo.toml",
                 "--config-file",
-                ".config/nextest.toml",
+                "xtask/.config/nextest.toml",
             ],
         ]
     );
@@ -2212,32 +2212,41 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
     use std::process::ExitCode;
 
     let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
+    let ok_rec: fn(&Path, &mut super::ci_telemetry::CiTelemetryRecorder) -> Result<(), String> =
+        |_, _| Ok(());
     let ok_args: fn(&Path, &[String]) -> Result<(), String> = |_, _| Ok(());
+    let ok_cov: fn(
+        &Path,
+        &[String],
+        &mut super::ci_telemetry::CiTelemetryRecorder,
+    ) -> Result<(), String> = |_, _, _| Ok(());
     let ok_exit_args: fn(&Path, &[String]) -> Result<ExitCode, String> =
         |_, _| Ok(ExitCode::SUCCESS);
     let ok_rti: fn(&Path, bool, &[String]) -> Result<(), String> = |_, _, _| Ok(());
     let fail_path: fn(&Path) -> Result<(), String> = |_| Err("step failed".to_owned());
+    let fail_rec: fn(&Path, &mut super::ci_telemetry::CiTelemetryRecorder) -> Result<(), String> =
+        |_, _| Err("step failed".to_owned());
     let fail_args: fn(&Path, &[String]) -> Result<(), String> =
         |_, _| Err("step failed".to_owned());
 
     let ok_handlers = super::CommandHandlers {
         gate: ok_args,
         check: ok_path,
-        isolated_check: ok_path,
+        isolated_check: ok_rec,
         fmt_check: ok_path,
-        lint: ok_path,
-        test: ok_path,
+        lint: ok_rec,
+        test: ok_rec,
         docs: ok_path,
         doc_build: ok_path,
         verify: ok_args,
         commit_msg: ok_args,
-        verus: ok_path,
-        coverage: ok_args,
+        verus: ok_rec,
+        coverage: ok_cov,
         dst: ok_args,
         dst_canary: ok_args,
         dst_cov: ok_args,
         dst_mutants: ok_args,
-        deny: ok_path,
+        deny: ok_rec,
         rti: ok_rti,
         primitive_audit: ok_args,
         merge_pr: ok_args,
@@ -2268,11 +2277,11 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
         super::CommandHandlers { commit_msg: fail_args, ..ok_handlers },
         super::CommandHandlers { docs: fail_path, ..ok_handlers },
         super::CommandHandlers { verify: fail_args, ..ok_handlers },
-        super::CommandHandlers { lint: fail_path, ..ok_handlers },
-        super::CommandHandlers { isolated_check: fail_path, ..ok_handlers },
-        super::CommandHandlers { test: fail_path, ..ok_handlers },
+        super::CommandHandlers { lint: fail_rec, ..ok_handlers },
+        super::CommandHandlers { isolated_check: fail_rec, ..ok_handlers },
+        super::CommandHandlers { test: fail_rec, ..ok_handlers },
         super::CommandHandlers { doc_build: fail_path, ..ok_handlers },
-        super::CommandHandlers { verus: fail_path, ..ok_handlers },
+        super::CommandHandlers { verus: fail_rec, ..ok_handlers },
     ];
     for handlers in ci_fail_variants {
         assert!(super::dispatch_with(TaskCommand::Ci, Path::new("."), &[], &handlers).is_err());
@@ -2280,6 +2289,82 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
 
     assert_eq!(super::run_verify_tail(Path::new("."), ok_path), Ok(()));
     assert!(super::run_verify_tail(Path::new("."), fail_path).is_err());
+}
+
+#[test]
+fn dispatch_with_telemetry_exports_reports_and_propagates_start_errors() -> Result<(), String> {
+    use std::process::ExitCode;
+
+    let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
+    let ok_rec: fn(&Path, &mut super::ci_telemetry::CiTelemetryRecorder) -> Result<(), String> =
+        |_, _| Ok(());
+    let ok_args: fn(&Path, &[String]) -> Result<(), String> = |_, _| Ok(());
+    let ok_cov: fn(
+        &Path,
+        &[String],
+        &mut super::ci_telemetry::CiTelemetryRecorder,
+    ) -> Result<(), String> = |_, _, _| Ok(());
+    let ok_handlers = super::CommandHandlers {
+        gate: ok_args,
+        check: ok_path,
+        isolated_check: ok_rec,
+        fmt_check: ok_path,
+        lint: ok_rec,
+        test: ok_rec,
+        docs: ok_path,
+        doc_build: ok_path,
+        verify: ok_args,
+        commit_msg: ok_args,
+        verus: ok_rec,
+        coverage: ok_cov,
+        dst: ok_args,
+        dst_canary: ok_args,
+        dst_cov: ok_args,
+        dst_mutants: ok_args,
+        deny: ok_rec,
+        rti: |_, _, _| Ok(()),
+        primitive_audit: ok_args,
+        merge_pr: ok_args,
+        ci_fail_fast: |_, _| Ok(ExitCode::SUCCESS),
+        try_reparent: ok_args,
+        preferences: ok_args,
+    };
+
+    let missing_repo = Path::new("/nonexistent-symbiote-telemetry-repo");
+    let temp_dir = TestTempDir::new("dispatch-telemetry-err")?;
+    for cmd in [TaskCommand::Ci, TaskCommand::Coverage, TaskCommand::Deny] {
+        assert!(
+            super::dispatch_with_telemetry(
+                cmd,
+                missing_repo,
+                &[],
+                &ok_handlers,
+                Some(&temp_dir.path)
+            )
+            .is_err()
+        );
+    }
+
+    let live_root = super::resolve_repo_root()?;
+    for (cmd, name) in
+        [(TaskCommand::Ci, "ci"), (TaskCommand::Coverage, "coverage"), (TaskCommand::Deny, "deny")]
+    {
+        let out_dir = temp_dir.path.join(name);
+        assert_eq!(
+            super::dispatch_with_telemetry(cmd, &live_root, &[], &ok_handlers, Some(&out_dir)),
+            Ok(ExitCode::SUCCESS)
+        );
+        let written =
+            std::fs::read_to_string(out_dir.join(super::ci_telemetry::CI_STEP_TIMINGS_FILE_NAME))
+                .map_err(|err| format!("read timings: {err}"))?;
+        let parsed: super::ci_telemetry::CiStepTimingsReport =
+            serde_json::from_str(&written).map_err(|err| format!("parse timings: {err}"))?;
+        assert_eq!(parsed.format_version, 1);
+        assert_eq!(parsed.command, name);
+        assert_eq!(parsed.outcome, super::ci_telemetry::CiStepOutcome::Passed);
+        assert_eq!(parsed.exit_code, 0);
+    }
+    Ok(())
 }
 
 #[test]
@@ -2293,7 +2378,14 @@ fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
         CI_ORDER.with(|steps| steps.borrow_mut().push(name));
     }
     let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
+    let ok_rec: fn(&Path, &mut super::ci_telemetry::CiTelemetryRecorder) -> Result<(), String> =
+        |_, _| Ok(());
     let ok_args: fn(&Path, &[String]) -> Result<(), String> = |_, _| Ok(());
+    let ok_cov: fn(
+        &Path,
+        &[String],
+        &mut super::ci_telemetry::CiTelemetryRecorder,
+    ) -> Result<(), String> = |_, _, _| Ok(());
     let ok_rti: fn(&Path, bool, &[String]) -> Result<(), String> = |_, _, _| Ok(());
     let recording_handlers = super::CommandHandlers {
         gate: ok_args,
@@ -2314,15 +2406,15 @@ fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
             record_step("verify");
             Ok(())
         },
-        lint: |_| {
+        lint: |_, _| {
             record_step("lint");
             Ok(())
         },
-        isolated_check: |_| {
+        isolated_check: |_, _| {
             record_step("isolated_check");
             Ok(())
         },
-        test: |_| {
+        test: |_, _| {
             record_step("test");
             Ok(())
         },
@@ -2330,16 +2422,16 @@ fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
             record_step("doc_build");
             Ok(())
         },
-        verus: |_| {
+        verus: |_, _| {
             record_step("verus");
             Ok(())
         },
-        coverage: ok_args,
+        coverage: ok_cov,
         dst: ok_args,
         dst_canary: ok_args,
         dst_cov: ok_args,
         dst_mutants: ok_args,
-        deny: ok_path,
+        deny: ok_rec,
         rti: ok_rti,
         primitive_audit: ok_args,
         merge_pr: ok_args,

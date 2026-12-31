@@ -226,6 +226,56 @@ fn run_rti_fmt_check_lint_and_test_with_record_and_propagate_failures() -> Resul
 }
 
 #[test]
+fn run_test_with_telemetry_enforces_junit_profile_contracts() -> Result<(), String> {
+    let dir = RunnerTempDir::new("test-telemetry-junit")?;
+    dir.write("crates/alpha/Cargo.toml", "[package]\nname = \"alpha\"\n[features]\nserde = []\n")?;
+    dir.write("crates/alpha/src/lib.rs", "pub fn alpha() {}\n")?;
+
+    let telem_out = dir.path.join("telem-out");
+    let fixed_junit =
+        crate::ci_telemetry::nextest_junit_path(&dir.path, false, Some(OsStr::new("ci")));
+    fs::create_dir_all(&fixed_junit)
+        .map_err(|err| format!("failed to create junit blocker dir: {err}"))?;
+    let mut rec = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+        &dir.path,
+        "ci",
+        Some(&telem_out),
+        |_| Ok(("1".repeat(40), "2".repeat(40))),
+        crate::ci_telemetry::WorkflowMetadata::default,
+    )?;
+    assert!(
+        super::run_test_with_telemetry(
+            &dir.path,
+            &mut fail_on_call_runner(None),
+            &mut rec,
+            Some(OsStr::new("ci")),
+        )
+        .is_err()
+    );
+    drop(fs::remove_dir(&fixed_junit));
+    // Under `ci`, passing without producing `junit.xml` fails closed; under `default`, it succeeds.
+    assert!(
+        super::run_test_with_telemetry(
+            &dir.path,
+            &mut fail_on_call_runner(None),
+            &mut rec,
+            Some(OsStr::new("ci")),
+        )
+        .is_err()
+    );
+    assert_eq!(
+        super::run_test_with_telemetry(
+            &dir.path,
+            &mut fail_on_call_runner(None),
+            &mut rec,
+            Some(OsStr::new("default")),
+        ),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[test]
 fn discovery_helpers_cover_skip_parse_missing_name_and_io_error_paths() -> Result<(), String> {
     let dir = RunnerTempDir::new("discover-errors")?;
     // Empty workspace returns empty vectors cleanly.
@@ -445,6 +495,7 @@ fn removes_inherited_git_repository_locations_from_subprocesses() {
         "GIT_REFERENCE_BACKEND",
         "GIT_SHALLOW_FILE",
         "GIT_WORK_TREE",
+        crate::ci_telemetry::CI_TELEMETRY_DIR_ENV,
     ];
     assert_eq!(
         command.get_envs().collect::<BTreeMap<_, _>>(),

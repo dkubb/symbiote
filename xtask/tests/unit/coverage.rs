@@ -173,7 +173,7 @@ fn builds_standalone_xtask_coverage_command_specs_with_manifest_path() {
             OsString::from("--manifest-path"),
             OsString::from("xtask/Cargo.toml"),
             OsString::from("--config-file"),
-            OsString::from(".config/nextest.toml"),
+            OsString::from("xtask/.config/nextest.toml"),
             OsString::from("--all-targets"),
             OsString::from("--branch"),
             OsString::from("--no-report"),
@@ -1362,7 +1362,7 @@ esac
             "{log_ws_only}"
         );
         assert!(
-            log_ws_only.contains("--manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)"),
+            log_ws_only.contains("--manifest-path xtask/Cargo.toml --config-file xtask/.config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)"),
             "{log_ws_only}"
         );
 
@@ -1383,7 +1383,7 @@ esac
             "{log_xtask_only}"
         );
         assert!(
-            log_xtask_only.contains("--manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E binary(=property) | test(/(^|::)proptests::/)"),
+            log_xtask_only.contains("--manifest-path xtask/Cargo.toml --config-file xtask/.config/nextest.toml --all-targets --branch --no-report -E binary(=property) | test(/(^|::)proptests::/)"),
             "{log_xtask_only}"
         );
 
@@ -1690,11 +1690,11 @@ esac
                 "nightly-2026-12-10|0|llvm-cov nextest --workspace --all-targets --branch --no-report -E test(/(^|::)proptests::/)",
                 "nightly-2026-12-10||llvm-cov report --json --summary-only",
                 "nightly-2026-12-10||llvm-cov clean --manifest-path xtask/Cargo.toml",
-                "nightly-2026-12-10||llvm-cov nextest --manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)",
+                "nightly-2026-12-10||llvm-cov nextest --manifest-path xtask/Cargo.toml --config-file xtask/.config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)",
                 "nightly-2026-12-10||llvm-cov report --manifest-path xtask/Cargo.toml --json --summary-only",
                 "nightly-2026-12-10||metadata --no-deps --format-version 1 --manifest-path xtask/Cargo.toml",
                 "nightly-2026-12-10||llvm-cov clean --manifest-path xtask/Cargo.toml --profraw-only",
-                "nightly-2026-12-10|0|llvm-cov nextest --manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E test(/(^|::)proptests::/)",
+                "nightly-2026-12-10|0|llvm-cov nextest --manifest-path xtask/Cargo.toml --config-file xtask/.config/nextest.toml --all-targets --branch --no-report -E test(/(^|::)proptests::/)",
                 "nightly-2026-12-10||llvm-cov report --manifest-path xtask/Cargo.toml --json --summary-only",
             ]
         );
@@ -1810,6 +1810,166 @@ esac
             &mut blocked_out,
         );
         assert!(blocked_err.as_ref().is_err_and(|m| m.contains("failed to remove stale")));
+        Ok(())
+    }
+
+    #[test]
+    fn archives_coverage_summary_and_fails_closed_on_telemetry_errors() -> Result<(), String> {
+        let dir = TestTempDir::new("cov-telemetry")?;
+        let full_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+        let (repo_dir, cargo_path, log_path, json_path) = install_fake_cargo(&dir, &full_json)?;
+        // Pin `NEXTEST_PROFILE=default` so this test stays hermetic even when CI runs with `NEXTEST_PROFILE=ci`.
+        let mut envs = base_envs(&log_path, &json_path, "ok");
+        envs.push((OsString::from("NEXTEST_PROFILE"), OsString::from("default")));
+
+        let telem_dir = dir.path.join("cov-telemetry");
+        let mut ok_rec = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+            &repo_dir,
+            "coverage",
+            Some(&telem_dir),
+            |_| Ok(("1".repeat(40), "2".repeat(40))),
+            crate::ci_telemetry::WorkflowMetadata::default,
+        )?;
+        let mut telem_out = Vec::new();
+        super::super::run_with_cargo_and_telemetry(
+            &repo_dir,
+            &["--fixed".to_owned()],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &envs,
+            &mut telem_out,
+            &mut ok_rec,
+        )?;
+        assert!(telem_dir.join("coverage/workspace-fixed-summary.json").is_file());
+
+        // Block `prepare_junit_source` by turning `junit.xml` into a directory.
+        let junit_dir =
+            crate::ci_telemetry::nextest_junit_path(&repo_dir, false, Some(OsStr::new("ci")));
+        fs::create_dir_all(&junit_dir)
+            .map_err(|err| format!("failed to create junit blocker dir: {err}"))?;
+        let mut junit_envs = base_envs(&log_path, &json_path, "ok");
+        junit_envs.push((OsString::from("NEXTEST_PROFILE"), OsString::from("ci")));
+        let mut err_rec = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+            &repo_dir,
+            "coverage",
+            Some(&telem_dir),
+            |_| Ok(("1".repeat(40), "2".repeat(40))),
+            crate::ci_telemetry::WorkflowMetadata::default,
+        )?;
+        let mut err_out = Vec::new();
+        assert!(
+            super::super::run_with_cargo_and_telemetry(
+                &repo_dir,
+                &["--fixed".to_owned()],
+                Some(OsStr::new("nightly-2026-12-10")),
+                cargo_path.as_os_str(),
+                &junit_envs,
+                &mut err_out,
+                &mut err_rec,
+            )
+            .is_err()
+        );
+        drop(fs::remove_dir_all(&junit_dir));
+
+        // Passing under `NEXTEST_PROFILE=ci` without writing `junit.xml` fails closed after printing report.
+        let mut missing_junit_rec = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+            &repo_dir,
+            "coverage",
+            Some(&telem_dir),
+            |_| Ok(("1".repeat(40), "2".repeat(40))),
+            crate::ci_telemetry::WorkflowMetadata::default,
+        )?;
+        let mut missing_junit_out = Vec::new();
+        let missing_junit_outcome = super::super::run_with_cargo_and_telemetry(
+            &repo_dir,
+            &["--fixed".to_owned()],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &junit_envs,
+            &mut missing_junit_out,
+            &mut missing_junit_rec,
+        );
+        assert!(missing_junit_outcome.as_ref().is_err_and(|m| m.contains("nextest JUnit XML")));
+        assert!(String::from_utf8_lossy(&missing_junit_out).contains("WORKSPACE COVERAGE SUMMARY"));
+
+        // Block `archive_coverage_summary` by placing a file at `<telem_dir>/coverage`.
+        let cov_block_dir = dir.path.join("cov-telemetry-blocked");
+        let mut cov_err_rec = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+            &repo_dir,
+            "coverage",
+            Some(&cov_block_dir),
+            |_| Ok(("1".repeat(40), "2".repeat(40))),
+            crate::ci_telemetry::WorkflowMetadata::default,
+        )?;
+        fs::write(cov_block_dir.join("coverage"), b"not-a-dir")
+            .map_err(|err| format!("failed to write coverage dir blocker: {err}"))?;
+        let mut cov_err_out = Vec::new();
+        let cov_archive_outcome = super::super::run_with_cargo_and_telemetry(
+            &repo_dir,
+            &["--fixed".to_owned()],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &envs,
+            &mut cov_err_out,
+            &mut cov_err_rec,
+        );
+        assert!(
+            cov_archive_outcome
+                .as_ref()
+                .is_err_and(|m| m.contains("failed to create CI telemetry directory"))
+        );
+        assert!(String::from_utf8_lossy(&cov_err_out).contains("WORKSPACE COVERAGE SUMMARY"));
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_gate_failure_takes_precedence_over_telemetry_archive_errors() -> Result<(), String>
+    {
+        let dir = TestTempDir::new("cov-gate-over-telem")?;
+        let full_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+        let miss_json = sample_json((100, 99, 1), (20, 20), (80, 80), (12, 12, 0));
+        let (repo_dir, cargo_path, log_path, json_path) = install_fake_cargo(&dir, &miss_json)?;
+        let xtask_pass_json = dir.write_file("xtask_pass.json", &full_json)?;
+        fs::create_dir_all(repo_dir.join("xtask")).map_err(|err| format!("mkdir xtask: {err}"))?;
+        fs::write(repo_dir.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
+            .map_err(|err| format!("write xtask Cargo.toml: {err}"))?;
+
+        let cov_block_dir = dir.path.join("cov-blocked");
+        let mut rec = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+            &repo_dir,
+            "coverage",
+            Some(&cov_block_dir),
+            |_| Ok(("1".repeat(40), "2".repeat(40))),
+            crate::ci_telemetry::WorkflowMetadata::default,
+        )?;
+        fs::write(cov_block_dir.join("coverage"), b"not-a-dir")
+            .map_err(|err| format!("write coverage blocker: {err}"))?;
+        // Workspace misses coverage (Ok(Err(gate))) while xtask passes coverage and fails
+        // telemetry archival (outer Err): workspace coverage failure must still win.
+        let mut envs = base_envs(&log_path, &json_path, "ok");
+        clear_target_override_envs(&mut envs);
+        envs.push((
+            OsString::from("FAKE_CARGO_XTASK_JSON_FILE"),
+            xtask_pass_json.as_os_str().to_os_string(),
+        ));
+        envs.push((OsString::from("NEXTEST_PROFILE"), OsString::from("ci")));
+        let mut out = Vec::new();
+        let res = super::super::run_with_cargo_and_telemetry(
+            &repo_dir,
+            &["--fixed".to_owned()],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &envs,
+            &mut out,
+            &mut rec,
+        );
+        assert!(
+            res.as_ref().is_err_and(|m| m.contains("workspace coverage gate failed")),
+            "expected workspace coverage gate error to take precedence over telemetry errors, got: {res:?}"
+        );
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains("WORKSPACE COVERAGE SUMMARY"));
+        assert!(rendered.contains("XTASK COVERAGE SUMMARY"));
         Ok(())
     }
 }

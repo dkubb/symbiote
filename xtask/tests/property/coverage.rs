@@ -609,7 +609,7 @@ proptest! {
             );
             let asym_ok = fs::read_to_string(&args_log).is_ok_and(|s| {
                 s.contains("--workspace --all-targets --branch --no-report -E not (binary(=property) | test(/(^|::)proptests::/))")
-                    && s.contains("--manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)")
+                    && s.contains("--manifest-path xtask/Cargo.toml --config-file xtask/.config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)")
             });
             prop_assert!(asym_ok);
 
@@ -669,6 +669,78 @@ proptest! {
             prop_assert!(
                 run_with_cargo(&tmp, &[], None, script.as_os_str(), &[], &mut buf).is_err()
             );
+
+            // Enabled telemetry error paths in `run_target_suites`: junit prepare failure,
+            // missing required junit under `ci`, & coverage summary archive failure.
+            prop_assert!(fs::write(tmp.join("Cargo.toml"), "[workspace]\nmembers = []\n").is_ok());
+            let junit_block =
+                crate::ci_telemetry::nextest_junit_path(&tmp, false, Some(OsStr::new("ci")));
+            prop_assert!(fs::create_dir_all(&junit_block).is_ok());
+            if let Ok(mut rec) = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+                &tmp,
+                "coverage",
+                Some(&tmp.join("telem-a")),
+                |_| Ok(("1".repeat(40), "2".repeat(40))),
+                crate::ci_telemetry::WorkflowMetadata::default,
+            ) {
+                prop_assert!(
+                    super::run_with_cargo_and_telemetry(
+                        &tmp,
+                        &["--fixed".to_owned()],
+                        None,
+                        script.as_os_str(),
+                        &[(OsString::from("NEXTEST_PROFILE"), OsString::from("ci"))],
+                        &mut buf,
+                        &mut rec,
+                    )
+                    .is_err()
+                );
+            }
+            drop(fs::remove_dir_all(&junit_block));
+            if let Ok(mut rec) = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+                &tmp,
+                "coverage",
+                Some(&tmp.join("telem-missing-junit")),
+                |_| Ok(("1".repeat(40), "2".repeat(40))),
+                crate::ci_telemetry::WorkflowMetadata::default,
+            ) {
+                prop_assert!(
+                    super::run_with_cargo_and_telemetry(
+                        &tmp,
+                        &["--fixed".to_owned()],
+                        None,
+                        script.as_os_str(),
+                        &[(OsString::from("NEXTEST_PROFILE"), OsString::from("ci"))],
+                        &mut buf,
+                        &mut rec,
+                    )
+                    .is_err()
+                );
+            }
+            let telem_b = tmp.join("telem-b");
+            if let Ok(mut rec) = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+                &tmp,
+                "coverage",
+                Some(&telem_b),
+                |_| Ok(("1".repeat(40), "2".repeat(40))),
+                crate::ci_telemetry::WorkflowMetadata::default,
+            ) {
+                drop(fs::write(telem_b.join("coverage"), b"not-a-dir"));
+                let summary_err = super::run_with_cargo_and_telemetry(
+                    &tmp,
+                    &["--fixed".to_owned()],
+                    None,
+                    script.as_os_str(),
+                    &[(OsString::from("NEXTEST_PROFILE"), OsString::from("default"))],
+                    &mut buf,
+                    &mut rec,
+                );
+                prop_assert!(
+                    summary_err
+                        .as_ref()
+                        .is_err_and(|m| m.contains("failed to create CI telemetry directory"))
+                );
+            }
         }
 
         drop(fs::remove_dir_all(&tmp));

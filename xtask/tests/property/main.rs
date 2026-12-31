@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use proptest::prelude::*;
 
 use super::{
-    CommandHandlers, TaskCommand, VerifySelection, dispatch, dispatch_with,
-    format_verify_pass_message, is_valid_xtask_command, parse_verify_args, print_usage,
-    resolve_repo_root, resolve_repo_root_from, resolve_repo_root_in, run_cli, run_verify,
-    run_verify_tail,
+    CommandHandlers, TaskCommand, VerifySelection, ci_telemetry, dispatch, dispatch_with,
+    dispatch_with_telemetry, format_verify_pass_message, is_valid_xtask_command, parse_verify_args,
+    print_usage, resolve_repo_root, resolve_repo_root_from, resolve_repo_root_in, run_cli,
+    run_verify, run_verify_tail,
 };
 
 static CI_STEP_FAIL_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -23,7 +23,22 @@ fn step_ok_or_fail(_repo: &Path) -> Result<(), String> {
     }
 }
 
+fn step_rec_ok_or_fail(
+    repo: &Path,
+    _rec: &mut ci_telemetry::CiTelemetryRecorder,
+) -> Result<(), String> {
+    step_ok_or_fail(repo)
+}
+
 fn step_args_ok_or_fail(repo: &Path, _args: &[String]) -> Result<(), String> {
+    step_ok_or_fail(repo)
+}
+
+fn step_cov_ok_or_fail(
+    repo: &Path,
+    _args: &[String],
+    _rec: &mut ci_telemetry::CiTelemetryRecorder,
+) -> Result<(), String> {
     step_ok_or_fail(repo)
 }
 
@@ -38,21 +53,21 @@ fn step_rti_ok(repo: &Path, _all: bool, _args: &[String]) -> Result<(), String> 
 const STUB_HANDLERS: CommandHandlers = CommandHandlers {
     gate: step_args_ok_or_fail,
     check: step_ok_or_fail,
-    isolated_check: step_ok_or_fail,
+    isolated_check: step_rec_ok_or_fail,
     fmt_check: step_ok_or_fail,
-    lint: step_ok_or_fail,
-    test: step_ok_or_fail,
+    lint: step_rec_ok_or_fail,
+    test: step_rec_ok_or_fail,
     docs: step_ok_or_fail,
     doc_build: step_ok_or_fail,
     verify: step_args_ok_or_fail,
     commit_msg: step_args_ok_or_fail,
-    verus: step_ok_or_fail,
-    coverage: step_args_ok_or_fail,
+    verus: step_rec_ok_or_fail,
+    coverage: step_cov_ok_or_fail,
     dst: step_args_ok_or_fail,
     dst_canary: step_args_ok_or_fail,
     dst_cov: step_args_ok_or_fail,
     dst_mutants: step_args_ok_or_fail,
-    deny: step_ok_or_fail,
+    deny: step_rec_ok_or_fail,
     rti: step_rti_ok,
     primitive_audit: step_args_ok_or_fail,
     merge_pr: step_args_ok_or_fail,
@@ -193,6 +208,33 @@ proptest! {
         CI_STEP_FAIL_AT.store(fail_step, Ordering::Release);
         CI_STEP_CALLS.store(0, Ordering::Release);
         prop_assert!(dispatch_with(TaskCommand::Ci, repo, &[], &STUB_HANDLERS).is_err());
+
+        // Telemetry-enabled dispatch_with_telemetry propagates start errors on non-git dir
+        // and succeeds in live repo for Ci, Coverage, and Deny.
+        let telem_tmp = std::env::temp_dir().join(format!(
+            "xtask-main-prop-telem-{}-{}",
+            std::process::id(),
+            fail_step
+        ));
+        drop(std::fs::remove_dir_all(&telem_tmp));
+        let non_git = telem_tmp.join("non-git");
+        drop(std::fs::create_dir_all(&non_git));
+        for cmd in [TaskCommand::Ci, TaskCommand::Coverage, TaskCommand::Deny] {
+            CI_STEP_FAIL_AT.store(usize::MAX, Ordering::Release);
+            CI_STEP_CALLS.store(0, Ordering::Release);
+            prop_assert!(
+                dispatch_with_telemetry(cmd, &non_git, &[], &STUB_HANDLERS, Some(&telem_tmp))
+                    .is_err()
+            );
+            if let Ok(ref live_root) = root_ok {
+                let out_dir = telem_tmp.join(cmd.as_str());
+                prop_assert!(
+                    dispatch_with_telemetry(cmd, live_root, &[], &STUB_HANDLERS, Some(&out_dir))
+                        .is_ok()
+                );
+            }
+        }
+        drop(std::fs::remove_dir_all(&telem_tmp));
 
         // Live dispatch wrapper on invalid extra arg (fast error without spawning external tools)
         prop_assert!(

@@ -164,7 +164,7 @@ fn limits_clippy_and_nextest_to_changed_packages_with_xtask_separate() -> Result
             "cargo clippy --locked -p alpha --all-targets --features alpha/serde -- -D warnings",
             "cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings",
             "cargo nextest run --locked -p alpha --all-targets --features alpha/serde",
-            "cargo nextest run --locked --manifest-path xtask/Cargo.toml --config-file .config/nextest.toml",
+            "cargo nextest run --locked --manifest-path xtask/Cargo.toml --config-file xtask/.config/nextest.toml",
             "xtask verus",
         ]
     );

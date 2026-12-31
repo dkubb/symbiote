@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod ci_fail_fast;
+mod ci_telemetry;
 mod commit_msg;
 mod coverage;
 mod domain;
@@ -628,21 +629,21 @@ fn resolve_repo_root_from(manifest_dir: &Path) -> Result<PathBuf, String> {
 struct CommandHandlers {
     gate: fn(&Path, &[String]) -> Result<(), String>,
     check: fn(&Path) -> Result<(), String>,
-    isolated_check: fn(&Path) -> Result<(), String>,
+    isolated_check: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
     fmt_check: fn(&Path) -> Result<(), String>,
-    lint: fn(&Path) -> Result<(), String>,
-    test: fn(&Path) -> Result<(), String>,
+    lint: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
+    test: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
     docs: fn(&Path) -> Result<(), String>,
     doc_build: fn(&Path) -> Result<(), String>,
     verify: fn(&Path, &[String]) -> Result<(), String>,
     commit_msg: fn(&Path, &[String]) -> Result<(), String>,
-    verus: fn(&Path) -> Result<(), String>,
-    coverage: fn(&Path, &[String]) -> Result<(), String>,
+    verus: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
+    coverage: fn(&Path, &[String], &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
     dst: fn(&Path, &[String]) -> Result<(), String>,
     dst_canary: fn(&Path, &[String]) -> Result<(), String>,
     dst_cov: fn(&Path, &[String]) -> Result<(), String>,
     dst_mutants: fn(&Path, &[String]) -> Result<(), String>,
-    deny: fn(&Path) -> Result<(), String>,
+    deny: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
     rti: fn(&Path, bool, &[String]) -> Result<(), String>,
     primitive_audit: fn(&Path, &[String]) -> Result<(), String>,
     merge_pr: fn(&Path, &[String]) -> Result<(), String>,
@@ -654,21 +655,21 @@ struct CommandHandlers {
 const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
     gate: gate::run,
     check: runner::run_check,
-    isolated_check: runner::run_isolated_check,
+    isolated_check: runner::run_isolated_check_recorded,
     fmt_check: runner::run_fmt_check,
-    lint: runner::run_lint,
-    test: runner::run_test,
+    lint: runner::run_lint_recorded,
+    test: runner::run_test_recorded,
     docs: runner::run_docs,
     doc_build: runner::run_doc_build,
     verify: run_verify,
     commit_msg: commit_msg::run,
-    verus: verus_runner::run_verus,
-    coverage: coverage::run,
+    verus: verus_runner::run_verus_recorded,
+    coverage: coverage::run_recorded,
     dst: dst::run,
     dst_canary: dst_canary::run,
     dst_cov: dst_cov::run_dst_coverage,
     dst_mutants: dst_mutants::run,
-    deny: runner::run_deny,
+    deny: runner::run_deny_recorded,
     rti: runner::run_rti,
     primitive_audit: primitive_audit::run,
     merge_pr: merge_pr::run,
@@ -678,7 +679,14 @@ const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
 };
 
 fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result<ExitCode, String> {
-    dispatch_with(cmd, repo_root, extra_args, &LIVE_COMMAND_HANDLERS)
+    let telemetry_dir = ci_telemetry::telemetry_dir_from_env();
+    dispatch_with_telemetry(
+        cmd,
+        repo_root,
+        extra_args,
+        &LIVE_COMMAND_HANDLERS,
+        telemetry_dir.as_deref(),
+    )
 }
 
 fn reject_unexpected_args(cmd: TaskCommand, extra_args: &[String]) -> Result<(), String> {
@@ -693,11 +701,22 @@ fn reject_unexpected_args(cmd: TaskCommand, extra_args: &[String]) -> Result<(),
     Ok(())
 }
 
+#[cfg(test)]
 fn dispatch_with(
     cmd: TaskCommand,
     repo_root: &Path,
     extra_args: &[String],
     handlers: &CommandHandlers,
+) -> Result<ExitCode, String> {
+    dispatch_with_telemetry(cmd, repo_root, extra_args, handlers, None)
+}
+
+fn dispatch_with_telemetry(
+    cmd: TaskCommand,
+    repo_root: &Path,
+    extra_args: &[String],
+    handlers: &CommandHandlers,
+    telemetry_dir: Option<&Path>,
 ) -> Result<ExitCode, String> {
     if !cmd.accepts_extra_args() {
         reject_unexpected_args(cmd, extra_args)?;
@@ -706,19 +725,35 @@ fn dispatch_with(
         TaskCommand::Gate => (handlers.gate)(repo_root, extra_args),
         TaskCommand::Check => (handlers.check)(repo_root),
         TaskCommand::FmtCheck => (handlers.fmt_check)(repo_root),
-        TaskCommand::Lint => (handlers.lint)(repo_root),
-        TaskCommand::Test => (handlers.test)(repo_root),
+        TaskCommand::Lint => {
+            (handlers.lint)(repo_root, &mut ci_telemetry::CiTelemetryRecorder::disabled())
+        }
+        TaskCommand::Test => {
+            (handlers.test)(repo_root, &mut ci_telemetry::CiTelemetryRecorder::disabled())
+        }
         TaskCommand::Docs => (handlers.docs)(repo_root),
         TaskCommand::DocBuild => (handlers.doc_build)(repo_root),
         TaskCommand::Verify => (handlers.verify)(repo_root, extra_args),
         TaskCommand::CommitMsg => (handlers.commit_msg)(repo_root, extra_args),
-        TaskCommand::Verus => (handlers.verus)(repo_root),
-        TaskCommand::Coverage => (handlers.coverage)(repo_root, extra_args),
+        TaskCommand::Verus => {
+            (handlers.verus)(repo_root, &mut ci_telemetry::CiTelemetryRecorder::disabled())
+        }
+        TaskCommand::Coverage => {
+            let mut recorder =
+                ci_telemetry::CiTelemetryRecorder::start(repo_root, "coverage", telemetry_dir)?;
+            let res = (handlers.coverage)(repo_root, extra_args, &mut recorder);
+            recorder.finish(res)
+        }
         TaskCommand::Dst => (handlers.dst)(repo_root, extra_args),
         TaskCommand::DstCanary => (handlers.dst_canary)(repo_root, extra_args),
         TaskCommand::DstCov => (handlers.dst_cov)(repo_root, extra_args),
         TaskCommand::DstMutants => (handlers.dst_mutants)(repo_root, extra_args),
-        TaskCommand::Deny => (handlers.deny)(repo_root),
+        TaskCommand::Deny => {
+            let mut recorder =
+                ci_telemetry::CiTelemetryRecorder::start(repo_root, "deny", telemetry_dir)?;
+            let res = (handlers.deny)(repo_root, &mut recorder);
+            recorder.finish(res)
+        }
         TaskCommand::Rti => (handlers.rti)(repo_root, false, extra_args),
         TaskCommand::RtiAll => (handlers.rti)(repo_root, true, extra_args),
         TaskCommand::PrimitiveAudit => (handlers.primitive_audit)(repo_root, extra_args),
@@ -727,15 +762,27 @@ fn dispatch_with(
         TaskCommand::TryReparent => (handlers.try_reparent)(repo_root, extra_args),
         TaskCommand::Preferences => (handlers.preferences)(repo_root, extra_args),
         TaskCommand::Ci => {
-            (handlers.fmt_check)(repo_root)?;
-            (handlers.commit_msg)(repo_root, &[])?;
-            (handlers.docs)(repo_root)?;
-            (handlers.verify)(repo_root, &[])?;
-            (handlers.lint)(repo_root)?;
-            (handlers.isolated_check)(repo_root)?;
-            (handlers.test)(repo_root)?;
-            (handlers.doc_build)(repo_root)?;
-            (handlers.verus)(repo_root)
+            let mut recorder =
+                ci_telemetry::CiTelemetryRecorder::start(repo_root, "ci", telemetry_dir)?;
+            let res = (|| {
+                recorder
+                    .record_step("fmt-check", None, None, |_| (handlers.fmt_check)(repo_root))?;
+                recorder.record_step("commit-msg", None, None, |_| {
+                    (handlers.commit_msg)(repo_root, &[])
+                })?;
+                recorder.record_step("docs", None, None, |_| (handlers.docs)(repo_root))?;
+                recorder
+                    .record_step("verify", None, None, |_| (handlers.verify)(repo_root, &[]))?;
+                recorder.record_step("lint", None, None, |rec| (handlers.lint)(repo_root, rec))?;
+                recorder.record_step("isolated-check", None, None, |rec| {
+                    (handlers.isolated_check)(repo_root, rec)
+                })?;
+                recorder.record_step("test", None, None, |rec| (handlers.test)(repo_root, rec))?;
+                recorder
+                    .record_step("doc-build", None, None, |_| (handlers.doc_build)(repo_root))?;
+                recorder.record_step("verus", None, None, |rec| (handlers.verus)(repo_root, rec))
+            })();
+            recorder.finish(res)
         }
     };
     unit_res?;

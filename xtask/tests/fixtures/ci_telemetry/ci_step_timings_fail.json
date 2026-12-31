@@ -1,0 +1,33 @@
+{
+  "artifacts": [
+    "coverage/workspace-fixed-summary.json",
+    "junit/coverage-workspace-fixed.xml"
+  ],
+  "command": "coverage",
+  "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "exit_code": 1,
+  "format_version": 1,
+  "outcome": "failed",
+  "steps": [
+    {
+      "duration_ms": 9450,
+      "error": "workspace coverage gate failed: branches: 1 missed (99/100)",
+      "name": "coverage:workspace:fixed",
+      "outcome": "failed",
+      "parent": "coverage"
+    }
+  ],
+  "total_duration_ms": 9450,
+  "tree_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "workflow": {
+    "event_name": "pull_request",
+    "job": "coverage",
+    "ref_name": "dkubb/add/ci-test-step-timing-artifacts",
+    "repository": "dkubb/symbiote",
+    "run_attempt": "2",
+    "run_id": "123456789",
+    "runner_arch": "X64",
+    "runner_os": "Linux",
+    "workflow": "CI"
+  }
+}

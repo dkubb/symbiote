@@ -250,6 +250,46 @@ proptest! {
         prop_assert!(run_fmt_check_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
         prop_assert!(run_lint_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
         prop_assert!(run_test_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
+        let telem_out = tmp.join("telem-out");
+        let fixed_junit =
+            crate::ci_telemetry::nextest_junit_path(&repo, false, Some(std::ffi::OsStr::new("ci")));
+        prop_assert!(fs::create_dir_all(&fixed_junit).is_ok());
+        if let Ok(mut rec) = crate::ci_telemetry::CiTelemetryRecorder::start_with(
+            &repo,
+            "ci",
+            Some(&telem_out),
+            |_| Ok(("1".repeat(40), "2".repeat(40))),
+            crate::ci_telemetry::WorkflowMetadata::default,
+        ) {
+            prop_assert!(
+                super::run_test_with_telemetry(
+                    &repo,
+                    &mut |_, _, _, _, _| Ok(()),
+                    &mut rec,
+                    Some(std::ffi::OsStr::new("ci")),
+                )
+                .is_err()
+            );
+            drop(fs::remove_dir(&fixed_junit));
+            prop_assert!(
+                super::run_test_with_telemetry(
+                    &repo,
+                    &mut |_, _, _, _, _| Ok(()),
+                    &mut rec,
+                    Some(std::ffi::OsStr::new("ci")),
+                )
+                .is_err()
+            );
+            prop_assert!(
+                super::run_test_with_telemetry(
+                    &repo,
+                    &mut |_, _, _, _, _| Ok(()),
+                    &mut rec,
+                    Some(std::ffi::OsStr::new("default")),
+                )
+                .is_ok()
+            );
+        }
         prop_assert!(run_deny_with(&repo, |_, _, _, _, _| Ok(())).is_ok());
 
         for stop in 0..=4 {

@@ -12,6 +12,7 @@ use proc_macro2::{Delimiter, Spacing, TokenTree};
 use regex_lite::Regex;
 use yaml_rust2::YamlLoader;
 
+use crate::ci_telemetry::CiTelemetryRecorder;
 use crate::domain::GateKind;
 use crate::runner::{
     NullStdinCommand, discover_package_dirs, parse_manifest_table, table_has_feature,
@@ -809,19 +810,29 @@ pub(crate) fn verify_core_helper_ensures_manifest(repo_root: &Path) -> Result<()
     verify_exported_helper_ensures(repo_root, CORE_HELPER_ENSURES_MANIFEST)
 }
 
+#[cfg(test)]
 pub(crate) fn run_verus(repo_root: &Path) -> Result<(), String> {
+    run_verus_recorded(repo_root, &mut CiTelemetryRecorder::disabled())
+}
+
+pub(crate) fn run_verus_recorded(
+    repo_root: &Path,
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
     let verus_override = parse_verus_bin_dir_override(env::var("VERUS_BIN_DIR").ok());
     let cargo_target_dir = env::var_os("CARGO_TARGET_DIR");
-    run_verus_with(
+    run_verus_with_telemetry(
         repo_root,
         CORE_HELPER_ENSURES_MANIFEST,
         verus_override.as_deref(),
         "cargo-verus",
         OsStr::new("cargo"),
         cargo_target_dir.as_deref(),
+        telemetry,
     )
 }
 
+#[cfg(test)]
 fn run_verus_with(
     repo_root: &Path,
     expected_helpers: &[ExportedHelperEnsures],
@@ -829,6 +840,26 @@ fn run_verus_with(
     fallback_program: &str,
     cargo_program: &OsStr,
     cargo_target_dir: Option<&OsStr>,
+) -> Result<(), String> {
+    run_verus_with_telemetry(
+        repo_root,
+        expected_helpers,
+        verus_bin_dir_override,
+        fallback_program,
+        cargo_program,
+        cargo_target_dir,
+        &mut CiTelemetryRecorder::disabled(),
+    )
+}
+
+fn run_verus_with_telemetry(
+    repo_root: &Path,
+    expected_helpers: &[ExportedHelperEnsures],
+    verus_bin_dir_override: Option<&Path>,
+    fallback_program: &str,
+    cargo_program: &OsStr,
+    cargo_target_dir: Option<&OsStr>,
+    telemetry: &mut CiTelemetryRecorder,
 ) -> Result<(), String> {
     verify_exported_helper_ensures(repo_root, expected_helpers)?;
     let packages = discover_verus_packages(repo_root)?;
@@ -857,7 +888,10 @@ fn run_verus_with(
             cargo_target_dir,
         )?;
         for features in plan_verus_feature_sets(&pkg) {
-            run_verus_for_features(repo_root, &program, &envs, &pkg.name, features)?;
+            let step_name = format!("verus:{}:{features}", pkg.name);
+            telemetry.record_step(step_name, Some("verus"), Some(&pkg.name), |_| {
+                run_verus_for_features(repo_root, &program, &envs, &pkg.name, features)
+            })?;
         }
     }
     if xtask_verus_enabled {
@@ -868,7 +902,9 @@ fn run_verus_with(
             cargo_program,
             cargo_target_dir,
         )?;
-        run_verus_for_manifest(repo_root, &program, &envs, "xtask/Cargo.toml", "xtask", "verus")?;
+        telemetry.record_step("verus:xtask:verus", Some("verus"), Some("xtask"), |_| {
+            run_verus_for_manifest(repo_root, &program, &envs, "xtask/Cargo.toml", "xtask", "verus")
+        })?;
     }
     Ok(())
 }

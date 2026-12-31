@@ -13,7 +13,28 @@ leak-timeout = "500ms"
 [profile.ci]
 retries = 0
 fail-fast = true
-slow-timeout = { period = "90s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 8 }
 leak-timeout = "1s"
 status-level = "pass"
 final-status-level = "slow"
+
+[profile.ci.junit]
+path = "junit.xml"
+report-name = "symbiote-ci"
+store-success-output = false
+store-failure-output = true
+
+# Tighter per-suite slow thresholds distinguishing simulation/DST suites from
+# unit and property tests (first matching override wins; standalone `xtask`
+# uses `xtask/.config/nextest.toml`).
+[[profile.ci.overrides]]
+filter = 'package(symbiote-sim) | binary(app_dst) | binary(sim_scenarios)'
+slow-timeout = { period = "60s", terminate-after = 8 }
+
+[[profile.ci.overrides]]
+filter = 'binary(unit) | test(/(^|::)tests::/)'
+slow-timeout = { period = "10s", terminate-after = 45 }
+
+[[profile.ci.overrides]]
+filter = 'binary(property) | test(/(^|::)proptests::/)'
+slow-timeout = { period = "30s", terminate-after = 15 }

@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::ci_telemetry::{
+    CiTelemetryRecorder, combine_primary_and_telemetry, is_junit_enabled_profile,
+    nextest_junit_path,
+};
 use crate::domain::GateKind;
 pub use crate::domain::{
     AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageSuite,
@@ -245,7 +249,7 @@ fn build_xtask_command_specs_with(
         OsString::from("--manifest-path"),
         OsString::from("xtask/Cargo.toml"),
         OsString::from("--config-file"),
-        OsString::from(".config/nextest.toml"),
+        OsString::from("xtask/.config/nextest.toml"),
         OsString::from("--all-targets"),
         OsString::from("--branch"),
         OsString::from("--no-report"),
@@ -364,16 +368,26 @@ fn run_command_stdout(repo_root: &Path, spec: &CommandSpec) -> Result<String, St
 /// zero instrumented items (including zero branches), any axis exceeds
 /// [`WORKSPACE_COVERAGE_FLOOR`] in `--floor` mode, or any axis has missed
 /// coverage in strict mode.
+#[cfg(test)]
 pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    run_recorded(repo_root, extra_args, &mut CiTelemetryRecorder::disabled())
+}
+
+pub(crate) fn run_recorded(
+    repo_root: &Path,
+    extra_args: &[String],
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
     let env_override = env::var_os(COVERAGE_TOOLCHAIN_ENV);
     let mut stdout = std::io::stdout();
-    run_with_cargo(
+    run_with_cargo_and_telemetry(
         repo_root,
         extra_args,
         env_override.as_deref(),
         OsStr::new("cargo"),
         &[],
         &mut stdout,
+        telemetry,
     )
 }
 
@@ -479,73 +493,99 @@ fn run_target_suites(
     xtask: bool,
     has_property_binary: bool,
     out: &mut dyn std::io::Write,
+    telemetry: &mut CiTelemetryRecorder,
 ) -> Result<Result<(), String>, String> {
-    let (scope_label, title, write_err_label) = if xtask {
-        ("xtask", "XTASK COVERAGE SUMMARY", "failed to write xtask coverage report")
+    let (scope_label, title, write_err_label, crate_name) = if xtask {
+        ("xtask", "XTASK COVERAGE SUMMARY", "failed to write xtask coverage report", Some("xtask"))
     } else {
-        ("workspace", "WORKSPACE COVERAGE SUMMARY", "failed to write coverage report")
+        ("workspace", "WORKSPACE COVERAGE SUMMARY", "failed to write coverage report", None)
     };
 
     for (idx, &suite) in config.suite.suites().iter().enumerate() {
-        // Perform a full clean before the first suite so stale artifacts cannot
-        // skew totals; clear only `.profraw` and this workspace's merged
-        // `.profdata` before subsequent suites in `--suite both` so compiled
-        // instrumented binaries are reused without allowing `llvm-cov report`
-        // to fall back to the previous suite's `.profdata`.
-        let clean_mode =
-            if idx == 0 { CoverageCleanMode::Full } else { CoverageCleanMode::ProfrawOnly };
-        if clean_mode == CoverageCleanMode::ProfrawOnly {
-            let profdata_path = resolve_target_profdata_path(
-                repo_root,
-                cargo_program,
-                toolchain.as_str(),
-                extra_envs,
-                xtask,
-            )?;
-            remove_stale_profdata_file(&profdata_path)?;
-        }
-        let (clean_spec, test_spec, report_spec) = if xtask {
-            build_xtask_command_specs_with(
-                cargo_program,
-                toolchain.as_str(),
-                suite,
-                clean_mode,
-                has_property_binary,
-                extra_envs,
-            )
-        } else {
-            build_command_specs_with(
-                cargo_program,
-                toolchain.as_str(),
-                suite,
-                clean_mode,
-                has_property_binary,
-                extra_envs,
-            )
-        };
-        run_command_spec(repo_root, &clean_spec)?;
-        run_command_spec(repo_root, &test_spec)?;
+        let step_name = format!("coverage:{scope_label}:{}", suite.as_str());
+        let junit_slug = format!("coverage-{scope_label}-{}", suite.as_str());
+        let nextest_profile = lookup_env_override(extra_envs, "NEXTEST_PROFILE");
+        let junit_path = nextest_junit_path(repo_root, xtask, nextest_profile.as_deref());
+        let junit_expected = is_junit_enabled_profile(nextest_profile.as_deref());
+        let mut gate_failure: Option<String> = None;
+        let step_result = telemetry.record_step(step_name, Some("coverage"), crate_name, |rec| {
+            // Perform a full clean before the first suite so stale artifacts cannot
+            // skew totals; clear only `.profraw` and this workspace's merged
+            // `.profdata` before subsequent suites in `--suite both` so compiled
+            // instrumented binaries are reused without allowing `llvm-cov report`
+            // to fall back to the previous suite's `.profdata`.
+            let clean_mode =
+                if idx == 0 { CoverageCleanMode::Full } else { CoverageCleanMode::ProfrawOnly };
+            if clean_mode == CoverageCleanMode::ProfrawOnly {
+                let profdata_path = resolve_target_profdata_path(
+                    repo_root,
+                    cargo_program,
+                    toolchain.as_str(),
+                    extra_envs,
+                    xtask,
+                )?;
+                remove_stale_profdata_file(&profdata_path)?;
+            }
+            let (clean_spec, test_spec, report_spec) = if xtask {
+                build_xtask_command_specs_with(
+                    cargo_program,
+                    toolchain.as_str(),
+                    suite,
+                    clean_mode,
+                    has_property_binary,
+                    extra_envs,
+                )
+            } else {
+                build_command_specs_with(
+                    cargo_program,
+                    toolchain.as_str(),
+                    suite,
+                    clean_mode,
+                    has_property_binary,
+                    extra_envs,
+                )
+            };
+            run_command_spec(repo_root, &clean_spec)?;
+            rec.prepare_junit_source(&junit_path)?;
+            let test_result = run_command_spec(repo_root, &test_spec);
+            let require_junit = junit_expected && test_result.is_ok();
+            let junit_archive = rec.archive_junit_xml(&junit_path, &junit_slug, require_junit);
+            if test_result.is_err() {
+                return combine_primary_and_telemetry(test_result, junit_archive);
+            }
 
-        let json = run_command_stdout(repo_root, &report_spec)?;
-        let (totals, uncovered) = parse_llvm_cov_report(&json)?;
-        let (floor_name, floor, slack) =
-            if xtask { xtask_floor_for_suite(suite) } else { workspace_floor_for_suite(suite) };
-        let report_text = append_uncovered_files(
-            format_report_for(title, floor_name, totals, suite, config.mode, toolchain, floor),
-            &uncovered,
-        );
-        out.write_all(report_text.as_bytes()).map_err(|err| format!("{write_err_label}: {err}"))?;
-        // Stop remaining suites for this target on gate failure so subsequent
-        // suites never overwrite the failing suite's `.profraw` files.
-        if let Err(err) =
-            evaluate_gate_for(scope_label, floor_name, totals, config.mode, floor, slack)
-        {
-            return Ok(Err(err));
+            let json = run_command_stdout(repo_root, &report_spec)?;
+            let summary_archive = rec.archive_coverage_summary(scope_label, suite.as_str(), &json);
+            let (totals, uncovered) = parse_llvm_cov_report(&json)?;
+            let (floor_name, floor, slack) =
+                if xtask { xtask_floor_for_suite(suite) } else { workspace_floor_for_suite(suite) };
+            let report_text = append_uncovered_files(
+                format_report_for(title, floor_name, totals, suite, config.mode, toolchain, floor),
+                &uncovered,
+            );
+            out.write_all(report_text.as_bytes())
+                .map_err(|err| format!("{write_err_label}: {err}"))?;
+            // Stop remaining suites for this target on gate failure so subsequent
+            // suites never overwrite the failing suite's `.profraw` files, while
+            // ensuring telemetry archival failures never hide a real coverage miss.
+            let gate_result =
+                evaluate_gate_for(scope_label, floor_name, totals, config.mode, floor, slack);
+            if let Err(err) = &gate_result {
+                gate_failure = Some(err.clone());
+            }
+            combine_primary_and_telemetry(gate_result, junit_archive.and(summary_archive))
+        });
+        if let Err(err) = step_result {
+            if let Some(gate_err) = gate_failure {
+                return Ok(Err(gate_err));
+            }
+            return Err(err);
         }
     }
     Ok(Ok(()))
 }
 
+#[cfg(test)]
 fn run_with_cargo(
     repo_root: &Path,
     extra_args: &[String],
@@ -553,6 +593,26 @@ fn run_with_cargo(
     cargo_program: &OsStr,
     extra_envs: &[(OsString, OsString)],
     out: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    run_with_cargo_and_telemetry(
+        repo_root,
+        extra_args,
+        toolchain_override,
+        cargo_program,
+        extra_envs,
+        out,
+        &mut CiTelemetryRecorder::disabled(),
+    )
+}
+
+fn run_with_cargo_and_telemetry(
+    repo_root: &Path,
+    extra_args: &[String],
+    toolchain_override: Option<&OsStr>,
+    cargo_program: &OsStr,
+    extra_envs: &[(OsString, OsString)],
+    out: &mut dyn std::io::Write,
+    telemetry: &mut CiTelemetryRecorder,
 ) -> Result<(), String> {
     let config = parse_args(extra_args)?;
     let toolchain = resolve_coverage_toolchain(toolchain_override)?;
@@ -567,31 +627,36 @@ fn run_with_cargo(
         false,
         ws_has_property_binary,
         out,
+        telemetry,
     )?;
 
     let xtask_manifest = repo_root.join("xtask/Cargo.toml");
     // Skip standalone `xtask` cleanup when workspace already failed under a shared
     // target/build override so `xtask` never deletes the workspace's retained profiles.
-    let xtask_gate = if xtask_manifest.is_file()
+    let xtask_result = if xtask_manifest.is_file()
         && !(workspace_gate.is_err() && has_shared_target_override(extra_envs))
     {
-        let xtask_has_property_binary = manifest_declares_property_test_binary(&xtask_manifest)?;
-        run_target_suites(
-            repo_root,
-            config,
-            &toolchain,
-            cargo_program,
-            extra_envs,
-            true,
-            xtask_has_property_binary,
-            out,
-        )?
+        manifest_declares_property_test_binary(&xtask_manifest).and_then(
+            |xtask_has_property_binary| {
+                run_target_suites(
+                    repo_root,
+                    config,
+                    &toolchain,
+                    cargo_program,
+                    extra_envs,
+                    true,
+                    xtask_has_property_binary,
+                    out,
+                    telemetry,
+                )
+            },
+        )
     } else {
-        Ok(())
+        Ok(Ok(()))
     };
 
     workspace_gate?;
-    xtask_gate
+    xtask_result?
 }
 
 pub(crate) fn resolve_coverage_toolchain(

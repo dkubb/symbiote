@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::ci_telemetry::{
+    CI_TELEMETRY_DIR_ENV, CiTelemetryRecorder, combine_primary_and_telemetry,
+    is_junit_enabled_profile, nextest_junit_path,
+};
 use crate::coverage;
 use crate::domain::GateKind;
 
@@ -462,6 +466,8 @@ impl NullStdinCommand {
             "GIT_REFERENCE_BACKEND",
             "GIT_SHALLOW_FILE",
             "GIT_WORK_TREE",
+            // Prevent nested test or cargo subprocesses from writing into an outer CI telemetry dir.
+            CI_TELEMETRY_DIR_ENV,
         ] {
             command.env_remove(key);
         }
@@ -691,19 +697,38 @@ fn run_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), Stri
 /// `cargo xtask ci` runs only this part of `check`: `lint` already type-checks
 /// the default, unified, and `xtask` builds, and Clippy cannot reuse the
 /// workspace artifacts that `cargo check` produces.
+#[cfg(test)]
 pub(crate) fn run_isolated_check(repo_root: &Path) -> Result<(), String> {
-    run_isolated_check_with(repo_root, &mut run_status)
+    run_isolated_check_recorded(repo_root, &mut CiTelemetryRecorder::disabled())
+}
+
+pub(crate) fn run_isolated_check_recorded(
+    repo_root: &Path,
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
+    run_isolated_check_with_telemetry(repo_root, &mut run_status, telemetry)
 }
 
 fn run_isolated_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
+    run_isolated_check_with_telemetry(repo_root, runner, &mut CiTelemetryRecorder::disabled())
+}
+
+fn run_isolated_check_with_telemetry(
+    repo_root: &Path,
+    runner: StatusRunner<'_>,
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
     for (package, feature) in discover_isolated_lib_feature_checks(repo_root)? {
-        runner(
-            repo_root,
-            GateKind::Check,
-            "cargo",
-            &["check", "-p", &package, "--lib", "--no-default-features", "--features", feature],
-            &[],
-        )?;
+        let step_name = format!("isolated-check:{package}:{feature}");
+        telemetry.record_step(step_name, Some("isolated-check"), Some(&package), |_| {
+            runner(
+                repo_root,
+                GateKind::Check,
+                "cargo",
+                &["check", "-p", &package, "--lib", "--no-default-features", "--features", feature],
+                &[],
+            )
+        })?;
     }
     Ok(())
 }
@@ -866,15 +891,45 @@ pub(crate) fn plan_lint_invocations(unified_features: &[String]) -> Vec<Vec<Stri
     commands
 }
 
-pub(crate) fn run_lint(repo_root: &Path) -> Result<(), String> {
-    run_lint_with(repo_root, &mut run_status)
+fn classify_lint_invocation(args: &[String]) -> (&'static str, Option<&'static str>) {
+    if args.iter().any(|arg| arg == "xtask/Cargo.toml") {
+        ("lint:xtask", Some("xtask"))
+    } else if args.iter().any(|arg| arg == "--features") {
+        ("lint:workspace-unified", None)
+    } else {
+        ("lint:workspace", None)
+    }
 }
 
+#[cfg(test)]
+pub(crate) fn run_lint(repo_root: &Path) -> Result<(), String> {
+    run_lint_recorded(repo_root, &mut CiTelemetryRecorder::disabled())
+}
+
+pub(crate) fn run_lint_recorded(
+    repo_root: &Path,
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
+    run_lint_with_telemetry(repo_root, &mut run_status, telemetry)
+}
+
+#[cfg(test)]
 fn run_lint_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
+    run_lint_with_telemetry(repo_root, runner, &mut CiTelemetryRecorder::disabled())
+}
+
+fn run_lint_with_telemetry(
+    repo_root: &Path,
+    runner: StatusRunner<'_>,
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
     let unified_features = discover_unified_check_features(repo_root)?;
     for args in plan_lint_invocations(&unified_features) {
+        let (step_name, crate_name) = classify_lint_invocation(&args);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        runner(repo_root, GateKind::Lint, "cargo", &arg_refs, &[])?;
+        telemetry.record_step(step_name, Some("lint"), crate_name, |_| {
+            runner(repo_root, GateKind::Lint, "cargo", &arg_refs, &[])
+        })?;
     }
     Ok(())
 }
@@ -934,22 +989,93 @@ pub(crate) fn plan_test_invocations(
         "--manifest-path".to_owned(),
         "xtask/Cargo.toml".to_owned(),
         "--config-file".to_owned(),
-        ".config/nextest.toml".to_owned(),
+        "xtask/.config/nextest.toml".to_owned(),
     ]);
     commands
 }
 
-pub(crate) fn run_test(repo_root: &Path) -> Result<(), String> {
-    run_test_with(repo_root, &mut run_status)
+struct TestInvocationMeta {
+    step_name: String,
+    crate_name: Option<String>,
+    junit_source: Option<(bool, String)>,
 }
 
+fn classify_test_invocation(args: &[String]) -> TestInvocationMeta {
+    if args.first().map(String::as_str) == Some("test") {
+        return TestInvocationMeta {
+            step_name: "test:doctests".to_owned(),
+            crate_name: None,
+            junit_source: None,
+        };
+    }
+    if args.iter().any(|arg| arg == "xtask/Cargo.toml") {
+        return TestInvocationMeta {
+            step_name: "test:xtask".to_owned(),
+            crate_name: Some("xtask".to_owned()),
+            junit_source: Some((true, "test-xtask".to_owned())),
+        };
+    }
+    if let Some(pkg) = args.windows(2).find_map(|pair| (pair[0] == "-p").then_some(&pair[1])) {
+        return TestInvocationMeta {
+            step_name: format!("test:schemars:{pkg}"),
+            crate_name: Some(pkg.clone()),
+            junit_source: Some((false, format!("test-schemars-{pkg}"))),
+        };
+    }
+    TestInvocationMeta {
+        step_name: "test:workspace".to_owned(),
+        crate_name: None,
+        junit_source: Some((false, "test-workspace".to_owned())),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn run_test(repo_root: &Path) -> Result<(), String> {
+    run_test_recorded(repo_root, &mut CiTelemetryRecorder::disabled())
+}
+
+pub(crate) fn run_test_recorded(
+    repo_root: &Path,
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
+    let nextest_profile = env::var_os("NEXTEST_PROFILE");
+    run_test_with_telemetry(repo_root, &mut run_status, telemetry, nextest_profile.as_deref())
+}
+
+#[cfg(test)]
 fn run_test_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
+    run_test_with_telemetry(repo_root, runner, &mut CiTelemetryRecorder::disabled(), None)
+}
+
+fn run_test_with_telemetry(
+    repo_root: &Path,
+    runner: StatusRunner<'_>,
+    telemetry: &mut CiTelemetryRecorder,
+    nextest_profile: Option<&OsStr>,
+) -> Result<(), String> {
     let isolated_schemars = discover_isolated_schemars_test_packages(repo_root)?;
     let unified_features = discover_unified_check_features(repo_root)?;
     let has_libs = has_library_crates(repo_root);
+    let junit_expected = is_junit_enabled_profile(nextest_profile);
     for args in plan_test_invocations(&unified_features, &isolated_schemars, has_libs) {
+        let meta = classify_test_invocation(&args);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        runner(repo_root, GateKind::Test, "cargo", &arg_refs, &[])?;
+        telemetry.record_step(meta.step_name, Some("test"), meta.crate_name.as_deref(), |rec| {
+            let junit_target = meta.junit_source.as_ref().map(|(is_xtask, slug)| {
+                (nextest_junit_path(repo_root, *is_xtask, nextest_profile), slug.as_str())
+            });
+            if let Some((junit_path, _)) = &junit_target {
+                rec.prepare_junit_source(junit_path)?;
+            }
+            let run_result = runner(repo_root, GateKind::Test, "cargo", &arg_refs, &[]);
+            if let Some((junit_path, slug)) = &junit_target {
+                let require_present = junit_expected && run_result.is_ok();
+                let archive_result = rec.archive_junit_xml(junit_path, slug, require_present);
+                combine_primary_and_telemetry(run_result, archive_result)
+            } else {
+                run_result
+            }
+        })?;
     }
     Ok(())
 }
@@ -968,13 +1094,25 @@ pub(crate) fn run_doc_build(repo_root: &Path) -> Result<(), String> {
     )
 }
 
-const DENY_INVOCATIONS: &[&[&str]] = &[
-    &["deny", "check"],
-    &["deny", "--manifest-path", "xtask/Cargo.toml", "--config", ".cargo/deny.toml", "check"],
+const DENY_INVOCATIONS: &[(&str, Option<&str>, &[&str])] = &[
+    ("deny:workspace", None, &["deny", "check"]),
+    (
+        "deny:xtask",
+        Some("xtask"),
+        &["deny", "--manifest-path", "xtask/Cargo.toml", "--config", ".cargo/deny.toml", "check"],
+    ),
 ];
 
+#[cfg(test)]
 pub(crate) fn run_deny(repo_root: &Path) -> Result<(), String> {
-    run_deny_with_dyn(repo_root, &mut run_status)
+    run_deny_recorded(repo_root, &mut CiTelemetryRecorder::disabled())
+}
+
+pub(crate) fn run_deny_recorded(
+    repo_root: &Path,
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
+    run_deny_with_dyn(repo_root, &mut run_status, telemetry)
 }
 
 #[cfg(test)]
@@ -982,12 +1120,18 @@ pub(crate) fn run_deny_with<F>(repo_root: &Path, mut runner: F) -> Result<(), St
 where
     F: FnMut(&Path, GateKind, &str, &[&str], &[(&str, String)]) -> Result<(), String>,
 {
-    run_deny_with_dyn(repo_root, &mut runner)
+    run_deny_with_dyn(repo_root, &mut runner, &mut CiTelemetryRecorder::disabled())
 }
 
-fn run_deny_with_dyn(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
-    for args in DENY_INVOCATIONS {
-        runner(repo_root, GateKind::Deny, "cargo", args, &[])?;
+fn run_deny_with_dyn(
+    repo_root: &Path,
+    runner: StatusRunner<'_>,
+    telemetry: &mut CiTelemetryRecorder,
+) -> Result<(), String> {
+    for &(step_name, crate_name, args) in DENY_INVOCATIONS {
+        telemetry.record_step(step_name, Some("deny"), crate_name, |_| {
+            runner(repo_root, GateKind::Deny, "cargo", args, &[])
+        })?;
     }
     Ok(())
 }

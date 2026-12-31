@@ -1,0 +1,26 @@
+[profile.default]
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 5 }
+leak-timeout = "500ms"
+
+[profile.ci]
+retries = 0
+fail-fast = true
+slow-timeout = { period = "60s", terminate-after = 8 }
+leak-timeout = "1s"
+status-level = "pass"
+final-status-level = "slow"
+
+[profile.ci.junit]
+path = "junit.xml"
+report-name = "symbiote-xtask-ci"
+store-success-output = false
+store-failure-output = true
+
+[[profile.ci.overrides]]
+filter = 'test(/(^|::)tests::/)'
+slow-timeout = { period = "10s", terminate-after = 45 }
+
+[[profile.ci.overrides]]
+filter = 'test(/(^|::)proptests::/)'
+slow-timeout = { period = "30s", terminate-after = 15 }

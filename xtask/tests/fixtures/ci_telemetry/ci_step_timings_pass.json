@@ -1,0 +1,61 @@
+{
+  "artifacts": [
+    "junit/test-workspace.xml",
+    "junit/test-xtask.xml"
+  ],
+  "command": "ci",
+  "commit_sha": "1111111111111111111111111111111111111111",
+  "exit_code": 0,
+  "format_version": 1,
+  "outcome": "passed",
+  "steps": [
+    {
+      "duration_ms": 420,
+      "name": "fmt-check",
+      "outcome": "passed"
+    },
+    {
+      "duration_ms": 2100,
+      "name": "isolated-check",
+      "outcome": "passed"
+    },
+    {
+      "crate_name": "symbiote-petri",
+      "duration_ms": 2100,
+      "name": "isolated-check:symbiote-petri:serde",
+      "outcome": "passed",
+      "parent": "isolated-check"
+    },
+    {
+      "duration_ms": 15900,
+      "name": "test",
+      "outcome": "passed"
+    },
+    {
+      "duration_ms": 12400,
+      "name": "test:workspace",
+      "outcome": "passed",
+      "parent": "test"
+    },
+    {
+      "crate_name": "xtask",
+      "duration_ms": 3500,
+      "name": "test:xtask",
+      "outcome": "passed",
+      "parent": "test"
+    }
+  ],
+  "total_duration_ms": 18420,
+  "tree_hash": "2222222222222222222222222222222222222222",
+  "workflow": {
+    "event_name": "pull_request",
+    "job": "ci",
+    "ref_name": "main",
+    "repository": "dkubb/symbiote",
+    "run_attempt": "1",
+    "run_id": "987654321",
+    "runner_arch": "X64",
+    "runner_os": "Linux",
+    "workflow": "CI"
+  }
+}
