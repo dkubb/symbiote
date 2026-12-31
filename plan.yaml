@@ -2077,3 +2077,12 @@ tasks:
   git_branch: dkubb/fix/gate-forgets-unconfirmed-stop
   git_base_revision: fbb4e7da684a5dbf7205235e7bd1d46ec3832e3f
   git_head_revision: 9cd868dd03284653a8734da100c4f426d9091947
+- id: T-BUG-SIM-PROBE-FAILS-ON-VANISHED-PROCESS
+  title: Ignore the row of a vanished process in the simulator probe
+  description: 'Maturity: publishable. Existing promise: @SIM-57 says that rows of vanished processes do not change the verdict of the process-group probe in symbiote-sim. If an unrelated process ends while ps reads the table, Linux reports group -1 for it (do_task_stat), and ps of procps-ng prints the group with %u (pr_pgid in 3.3.17 and 4.0.4), so the usual row is 4294967295 1 X+. parse_ps_row rejected this row and accepted only -1, so the probe returned process_group_probe_malformed_output. The CI run of PR 271 failed in probes_deadline_live_dead_and_error_paths with this error, in code that the PR does not touch. Accept a well-formed Linux row with group 4294967295 whatever its number of threads, keep other groups above the maximum and 0 threads of any other group errors, and correct @SIM-57.'
+  status: completed
+  assignee: https://github.com/dkubb
+  evidence: Written by GPT Sol through sym run-plan with a hidden gate, two runs, each on the first try; texts and three test rows were then corrected by hand. The first version accepted -1 because the task said so; the reviews by Claude Opus found the row that ps really prints, which the sources of procps-ng and Linux confirm. The hidden test failed before and passes now. With the acceptance removed on purpose, or with -1 accepted too, a unit test and a property test fail. The log of the failed CI run does not show the row itself, and the race was not reproduced on Linux.
+  git_branch: dkubb/fix/sim-probe-vanished-process
+  git_base_revision: 732c6abb65f4a6b6ea88fb47033b6060cdd223f7
+  git_head_revision: 4149fc2b788571501650a640851e7656468848ee
