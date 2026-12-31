@@ -223,10 +223,13 @@ Process every DST failure in this exact five-step order, keeping triage and
         ([`recursive-ratchet.md`](recursive-ratchet.md) § 3). Never piggyback
         `plan.yaml` edits onto code commits and never commit an expected-fail
         repro test directly onto `main`.
-    - Record the violated existing feature/contract, track name, failing seed,
-        trial count, exact replay command, and normalized failure class in the
-        task contract. Never leak local scratch/worktree paths or ephemeral
-        hunter commit SHAs into `plan.yaml` or commit messages.
+    - Record `Severity: S0|S1|S2|S3`, `caught_at`, `shift_left_candidate`, the
+        violated existing feature/contract, track name, failing seed, trial
+        count, exact replay command, and normalized failure class in the task
+        contract, and log the catch (`severity`, `caught_at`,
+        `fixed_at: open (<T-BUG-ID>)`, `shift_left_candidate`) in the discovery
+        session's `Outputs` §5. Never leak local scratch/worktree paths or
+        ephemeral hunter commit SHAs into `plan.yaml` or commit messages.
 1. **Claim the task in its dedicated `dag-chart` worktree and fix it with
     `symbiote-sdlc` bug-to-class rules:** follow `surface-hardening`,
     [`../SKILL.md`](../SKILL.md) Process § 3, [`gates.md`](gates.md) § 6, and
@@ -244,7 +247,8 @@ Process every DST failure in this exact five-step order, keeping triage and
         verifying 100.00% 4-axis coverage (`cargo xtask coverage --fixed` and
         `--property`) and diff-scoped `cargo xtask rti` (0 survivors).
     - Queue an async `T-SWEEP-*` task via `dag-chart` (`<5 min` fast-disprove
-        `ast-grep` probe at `<fix-commit>~1`) and escalate `>= 2` clusters to
+        `ast-grep` probe at `<fix-commit>~1`), record `fixed_at` in the
+        `T-BUG-*` completion `evidence`, and escalate `>= 2` clusters to
         `T-ARCH-*` or `T-RATCHET-*` with `<fix-commit>~1` backtests.
 
 ## 5. Coverage Readings to Compare Each Round `[L2]`

@@ -437,6 +437,43 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` automated plan-triage checks validate that every
       `T-BUG-*` entry links to an existing `@TAG` scenario, invariant, or
       ratified contract and reject unproposed feature scope automatically.
+- **Four-signal defect-convergence tracking:** Compose portable `sdlc`
+    (`2026-12-v14`, `references/recursive-improvement.md` §1) with Symbiote's
+    local bindings so quality converges honestly instead of hiding failures:
+    1. **Frequency trending down (feature throttling):** Track newly discovered
+       confirmed bugs. Whenever bug discovery accelerates, de-emphasize Tier 6
+       new features and focus on debugging and stabilizing existing features
+       without expanding scope until discovery stabilizes and falls.
+    1. **Severity (`S0`–`S3`) trending down:** Record
+       `Severity: S0|S1|S2|S3` (using the portable `sdlc` `2026-12-v14` scale)
+       in every new `T-BUG-*` description in `plan.yaml`.
+    1. **Catch stage and fix stage trending left:** Track stages along
+       `post_merge` → `ci` → `pr_review` → `pre_push` → `pre_commit` →
+       `compile_or_proof` (`compile_or_proof` applies to `caught_at` only;
+       leftmost `fixed_at` is `pre_commit`). Record **every** confirmed defect
+       caught during a session (including pre-merge catches that never enter
+       `plan.yaml`) in `Outputs` §5 with `severity`, `caught_at`, `fixed_at`
+       (or `open (<T-BUG-ID>)` when deferred), and `shift_left_candidate`. When
+       filing a `T-BUG-*` entry in `plan.yaml`, record `Severity`, `caught_at`,
+       and `shift_left_candidate`; record `fixed_at` in its completion evidence
+       at closure. Use these fields during every session to bias toward fewer,
+       lower-severity, earlier-caught bugs while keeping telemetry structured
+       for future database ingestion.
+    1. **Verified check strength trending up:** Keep unit, property, and DST
+       coverage non-decreasing (100.00% 4-axis `--fixed` and seed-0
+       `--property` floors) and verify check strength with planted-defect
+       canaries and negative controls (`cargo xtask dst-canary` plus `xtask`
+       negative-control coverage and lint rejection tests).
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-DEFECT-CONVERGENCE-SIGNALS`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`,
+      `skills/symbiote-sdlc/references/dst-hunt-loop.md` §4) and
+      `cargo xtask dst-canary` plus `xtask` negative-control coverage and lint
+      tests (`active`).
+    - `Revisit when:` Symbiote persists structured defect-convergence telemetry
+      in a database and mechanically enforces `Severity: S0|S1|S2|S3` and
+      shift-left trend checks in `cargo xtask verify`.
 - **Prevention-first work prioritization:** Stabilize and harden existing
     functionality before extending the system with new features, prioritizing
     prevention and faster detection ahead of point-by-point fixes in this exact
