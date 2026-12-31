@@ -693,6 +693,16 @@ fn system_command_runner_executes_real_command_and_reports_spawn_errors() -> Res
     assert!(out.success());
     assert!(out.stdout.contains("git version"));
 
+    #[cfg(unix)]
+    {
+        let env_out = runner.run("env", &[], Path::new("."))?;
+        assert!(env_out.success());
+        assert!(
+            !env_out.stdout.lines().any(|line| line.starts_with("CARGO_TARGET_DIR=")),
+            "SystemCommandRunner must strip inherited CARGO_TARGET_DIR"
+        );
+    }
+
     let err = runner
         .run("symbiote-definitely-nonexistent-binary-xyz", &[], Path::new("."))
         .err()
