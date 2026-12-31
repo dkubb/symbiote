@@ -8,8 +8,9 @@ use std::rc::Rc;
 
 use symbiote_adapter_cli::{
     BoxedSpawnedProcess, ChildEnvPolicy, CliFailureClass, CliTimeoutSecs, CommandSpec,
-    CommandStdin, ConcurrentCliWorkerPort, LastStop, OrderedConcurrentCliWorkerPort, ProcessError,
-    ProcessFailure, ProcessSpawner, SpawnedProcess, TaskRoute, TaskRouteKey, WorkingDir,
+    CommandStdin, ConcurrentCliWorkerPort, LastStop, MAX_STOPPING_KILL_ATTEMPTS,
+    OrderedConcurrentCliWorkerPort, ProcessError, ProcessExit, ProcessFailure, ProcessOutput,
+    ProcessSpawner, SpawnedProcess, TaskRoute, TaskRouteKey, WorkingDir,
 };
 use symbiote_context::Context;
 use symbiote_kernel::{EpochMillis, FailureKind, JobId};
@@ -149,12 +150,11 @@ enum GateStopHandle<H> {
 }
 
 enum StopAttempts {
-    Remaining(u8),
+    Remaining(u16),
     Unconfirmed(&'static str),
 }
 
-// Match the CLI worker's bounded stop attempts.
-const GATE_STOP_ATTEMPTS: StopAttempts = StopAttempts::Remaining(16);
+const GATE_STOP_ATTEMPTS: StopAttempts = StopAttempts::Remaining(MAX_STOPPING_KILL_ATTEMPTS);
 
 pub(super) struct StopNotice<'a> {
     pub job: JobId,
@@ -171,10 +171,10 @@ pub(super) struct StopNotice<'a> {
 
 impl StopAttempts {
     /// Only a confirmed status ends the wait, even if the kill succeeded.
-    fn poll(self, handle: &mut impl SpawnedProcess) -> Option<Self> {
+    fn poll(self, handle: &mut impl SpawnedProcess) -> Result<Option<ProcessOutput>, Self> {
         let Self::Remaining(left) = self else {
-            return (!handle.poll_stop_status_after_kill_exhaustion().is_confirmed())
-                .then_some(self);
+            let status = handle.poll_stop_status_after_kill_exhaustion();
+            return if status.is_confirmed() { Ok(status.into_output()) } else { Err(self) };
         };
         // Never include text from the program or its handle in a notice.
         let error = match handle.kill() {
@@ -182,12 +182,13 @@ impl StopAttempts {
             Err(ProcessError::IoFailed(_)) => "process stop I/O failed",
             Err(_) => "process stop failed",
         };
-        if handle.poll_stop_status().is_confirmed() {
-            None
+        let status = handle.poll_stop_status();
+        if status.is_confirmed() {
+            Ok(status.into_output())
         } else if left == 1 {
-            Some(Self::Unconfirmed(error))
+            Err(Self::Unconfirmed(error))
         } else {
-            Some(Self::Remaining(left - 1))
+            Err(Self::Remaining(left - 1))
         }
     }
 }
@@ -198,18 +199,16 @@ impl<H: SpawnedProcess> GateStopHandle<H> {
         matches!(self, Self::FailedStart(stop) if stop.as_ref().is_none())
     }
 
-    fn poll(&mut self, attempts: StopAttempts) -> Option<StopAttempts> {
+    fn poll(&mut self, attempts: StopAttempts) -> Result<Option<ProcessOutput>, StopAttempts> {
         match self {
             Self::Started(handle) => attempts.poll(handle),
             Self::FailedStart(stop) => {
                 let Some(handle) = stop.as_mut() else {
-                    return Some(StopAttempts::Unconfirmed("no stop handle"));
+                    return Err(StopAttempts::Unconfirmed("no stop handle"));
                 };
-                let pending = attempts.poll(handle);
-                if pending.is_none() {
-                    stop.drop_stopped();
-                }
-                pending
+                let output = attempts.poll(handle)?;
+                stop.drop_stopped();
+                Ok(output)
             }
         }
     }
@@ -396,27 +395,44 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         reason: GateStopReason,
         attempts: StopAttempts,
     ) {
-        if let Some(attempts) = handle.poll(attempts) {
-            drop(
-                self.gate_jobs
-                    .insert(job, ActiveGateJob::Stopping { command, handle, reason, attempts }),
-            );
-            return;
-        }
+        let output = match handle.poll(attempts) {
+            Ok(output) => output,
+            Err(attempts) => {
+                drop(
+                    self.gate_jobs
+                        .insert(job, ActiveGateJob::Stopping { command, handle, reason, attempts }),
+                );
+                return;
+            }
+        };
         match reason {
             GateStopReason::Error(error) => self.report_gate_error(job, &command, &error),
-            GateStopReason::Cancelled(signal) => {
-                if let Some(cancel_event) = signal.cancel_event() {
-                    self.enqueue_gate_report(WorkerReport::CancelAcknowledged {
+            GateStopReason::Cancelled(CancelSignal::Requested(cancel_event)) => {
+                self.enqueue_gate_report(WorkerReport::CancelAcknowledged { job, cancel_event });
+                self.enqueue_gate_report(WorkerReport::Failed {
+                    job,
+                    reason: FailureKind::Cancelled,
+                });
+            }
+            GateStopReason::Cancelled(CancelSignal::Interrupted) => {
+                if self.clock.now().has_reached(command.deadline()) {
+                    self.report_gate_error(
                         job,
-                        cancel_event,
-                    });
-                    self.enqueue_gate_report(WorkerReport::Failed {
-                        job,
-                        reason: FailureKind::Cancelled,
-                    });
+                        &command,
+                        &ProcessError::TimedOut { timeout: command.limit },
+                    );
+                } else if let Some(output) = output
+                    // The signal may have reached the command too. That is no failed check.
+                    && output.exit != ProcessExit::Signaled
+                    && (!output.exit.is_success()
+                        || command.cmd_index + 1 == command.route.commands.len())
+                {
+                    self.handle_completed_gate_command(job, command, &output);
+                } else {
+                    self.enqueue_gate_report(WorkerReport::InDoubt { job });
                 }
             }
+            GateStopReason::Cancelled(CancelSignal::FenceRetired) => {}
         }
     }
 
@@ -535,7 +551,7 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         !self.gate_jobs.is_empty() || self.gate_orderer.has_any_pending()
     }
 
-    // Only the CLI's terminal report confirms a stop. Both inactivity and
+    // Only a terminal CLI report can send timed-out work to verification. Both inactivity and
     // wall-clock expiry map to TimedOut in the kernel. A startup failure
     // has no completed process telemetry.
     fn observe_cli_report(&mut self, report: &WorkerReport<String>) {
@@ -615,7 +631,9 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
 
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
         let Some(mut active) = self.gate_jobs.remove(&job) else {
-            let _ = self.work_deadlines.remove(&job);
+            if signal != CancelSignal::Interrupted {
+                let _ = self.work_deadlines.remove(&job);
+            }
             self.cli_worker.send_cancel(job, signal);
             return;
         };
@@ -628,11 +646,11 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
                 GATE_STOP_ATTEMPTS,
             ),
             ActiveGateJob::Stopping { ref mut reason, .. } => {
-                let signal = match reason {
-                    GateStopReason::Cancelled(held) => held.merge(signal),
-                    GateStopReason::Error(..) => signal,
-                };
-                *reason = GateStopReason::Cancelled(signal);
+                match reason {
+                    GateStopReason::Cancelled(held) => *held = held.merge(signal),
+                    GateStopReason::Error(_) if signal == CancelSignal::Interrupted => {}
+                    GateStopReason::Error(_) => *reason = GateStopReason::Cancelled(signal),
+                }
                 drop(self.gate_jobs.insert(job, active));
             }
         }

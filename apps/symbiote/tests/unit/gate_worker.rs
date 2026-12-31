@@ -24,8 +24,7 @@ use crate::cli::CliEnvPassthrough;
 use crate::plan_runner::routing::PinnedWorktreeSpawner;
 use crate::session::build_cli_provider_config;
 
-#[path = "../support/gate_stop.rs"]
-pub(super) mod gate_stop;
+use super::super::tests::gate_stop;
 
 #[derive(Clone, Copy)]
 enum Confirmation {
@@ -69,7 +68,18 @@ impl SpawnedProcess for ScriptHandle {
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
         match self.confirmation {
-            Confirmation::OnAttempt(n) if n == self.kills => gate_stop::confirmed(),
+            Confirmation::OnAttempt(n) if n == self.kills => {
+                let status = gate_stop::confirmed();
+                let ProcessStopStatus::ConfirmedWithOutput { termination, .. } = status else {
+                    return status;
+                };
+                match self.result.take() {
+                    Some(Ok(output)) => {
+                        ProcessStopStatus::ConfirmedWithOutput { termination, output }
+                    }
+                    _ => ProcessStopStatus::ConfirmedStopped(termination),
+                }
+            }
             Confirmation::AfterExhaustion(_) => ProcessStopStatus::StillRunning,
             _ => ProcessStopStatus::Inconclusive,
         }
@@ -241,14 +251,15 @@ fn make_job(job_id: u64, transition: u16, capability: u16) -> DispatchedJob<Stri
     }
 }
 
+enum Work {
+    Gated,
+    Ungated,
+    Child,
+}
+
 pub(super) fn check_work_limits(job_number: u64) {
     use symbiote_adapter_cli::{CliTaskRoute, LivenessTimeoutSecs};
 
-    enum Work {
-        Gated,
-        Ungated,
-        Child,
-    }
     use Work::{Child, Gated, Ungated};
 
     let job = JobId::try_new(NonZeroU64::new(job_number).expect("nonzero")).expect("job");
@@ -267,6 +278,7 @@ pub(super) fn check_work_limits(job_number: u64) {
     // Either one can expire while the other clock still has time left.
     for (kind, spawn, seconds, deadline, elapsed, expected) in [
         (Gated, SpawnOutcome::Pending, limit, Some(60_001), 60_000, &verified),
+        (Gated, SpawnOutcome::Pending, limit, Some(60_000), 60_000, &verified),
         (Gated, SpawnOutcome::Pending, limit, Some(59_999), 59_999, &verified),
         (Gated, SpawnOutcome::Pending, limit, Some(60_000), 1_000, &failed),
         (
@@ -330,6 +342,9 @@ pub(super) fn check_work_limits(job_number: u64) {
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
         }
         let _ = port.clock().advance_millis(elapsed);
+        if expected == &verified && deadline == Some(elapsed) {
+            port.send_cancel(job, CancelSignal::Interrupted);
+        }
 
         let report = port.poll_durable_report();
 
@@ -864,6 +879,7 @@ pub(super) fn check_unconfirmed_gate(polls: u8) {
 
 pub(super) fn check_delayed_stop(attempt: u8, look: u8) {
     let job = JobId::const_new::<40>();
+    let clock = ManualClock::new();
     let cancel_event = EventId::try_new(1, 9).expect("event id");
     let request = CancelSignal::Requested(cancel_event);
     let timeout = ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<10>() };
@@ -879,6 +895,7 @@ pub(super) fn check_delayed_stop(attempt: u8, look: u8) {
             (start, false, None, Some(FailureKind::CapabilityError)),
             (trial, true, None, Some(FailureKind::TimedOut)),
             (pending(), false, Some(request), Some(FailureKind::Cancelled)),
+            (pending(), false, Some(CancelSignal::Interrupted), None),
             (pending(), false, Some(CancelSignal::FenceRetired), None),
             (failed(), false, Some(request), Some(FailureKind::Cancelled)),
             (failed(), false, Some(CancelSignal::FenceRetired), None),
@@ -891,13 +908,17 @@ pub(super) fn check_delayed_stop(attempt: u8, look: u8) {
             }
             // Failed starts try once during dispatch and again on the first poll.
             let tried = if matches!(outcome, SpawnOutcome::Unconfirmed(..)) { 2 } else { 1 };
-            let mut port = make_port(vec![outcome], BTreeMap::from([(key, route)]));
+            let mut port =
+                make_port_with_clock(vec![outcome], BTreeMap::from([(key, route)]), &clock);
             port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
             // A cancel of another job does not touch the gate.
             port.send_cancel(JobId::const_new::<41>(), CancelSignal::FenceRetired);
             if let Some(signal) = cancel {
                 port.send_cancel(job, signal);
+                if signal == request {
+                    port.send_cancel(job, CancelSignal::Interrupted);
+                }
                 // A fence cannot erase a request or restart the retry budget.
                 port.send_cancel(job, CancelSignal::FenceRetired);
             }
@@ -914,10 +935,12 @@ pub(super) fn check_delayed_stop(attempt: u8, look: u8) {
                     Some(WorkerReport::CancelAcknowledged { job, cancel_event })
                 );
             }
-            assert_eq!(
-                port.poll_report(),
+            let report = if cancel == Some(CancelSignal::Interrupted) {
+                Some(WorkerReport::InDoubt { job })
+            } else {
                 expected.map(|reason| WorkerReport::Failed { job, reason })
-            );
+            };
+            assert_eq!(port.poll_report(), report);
             assert_eq!(port.poll_report(), None);
             assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
             assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
@@ -967,6 +990,7 @@ pub(super) fn check_gate_deadline(late_ms: u64) {
 
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
         assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+        port.send_cancel(job, CancelSignal::Interrupted);
         let _ = clock.advance_millis(1);
         assert_eq!(port.poll_report(), Some(expected.clone()));
         assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
@@ -988,6 +1012,7 @@ pub(super) fn check_gate_deadline(late_ms: u64) {
             let spawn = SpawnOutcome::FailedAfter(Rc::clone(&clock), elapsed, failure);
             let mut port = make_port_with_clock(vec![spawn], routes.clone(), clock.as_ref());
             port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
+            port.send_cancel(job, CancelSignal::Interrupted);
             let _ = clock.advance_millis(1);
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
             assert_eq!(port.poll_report(), Some(report));
@@ -999,6 +1024,85 @@ pub(super) fn check_gate_deadline(late_ms: u64) {
 #[test]
 fn uses_the_gate_limit_at_the_failed_poll_even_if_confirmation_comes_later() {
     check_gate_deadline(1);
+}
+
+pub(super) fn check_interrupted_gate(nonzero: u8) {
+    let job = JobId::const_new::<40>();
+    let failed = ProcessExit::Exited(ExitCode::new(nonzero));
+    for (trial, more, exit, expected) in [
+        (true, false, ProcessExit::Signaled, None),
+        (false, false, ProcessExit::Signaled, None),
+        (false, true, ProcessExit::Signaled, None),
+        (
+            true,
+            false,
+            failed,
+            Some((GATE_FAIL_GUARD, format!("gate_trial task=T-A cmd=`gate` exit=code_{nonzero}"))),
+        ),
+        (
+            false,
+            true,
+            failed,
+            Some((
+                GATE_FAIL_GUARD,
+                format!("gate_failed task=T-A try=1/2 cmd=`gate` exit=code_{nonzero}"),
+            )),
+        ),
+        (
+            false,
+            false,
+            ProcessExit::SUCCESS,
+            Some((GATE_PASS_GUARD, "gate_passed task=T-A try=1/2 commands=1".to_owned())),
+        ),
+        (false, true, ProcessExit::SUCCESS, None),
+    ] {
+        let (key, mut route) = gate_route(vec![gate_cmd("gate", None)]);
+        if trial {
+            route.attempt = None;
+        }
+        if more {
+            route.commands.push(gate_cmd("must-not-start", None));
+        }
+        let output = ProcessOutput::new(exit, "", "");
+        let clock = ManualClock::new();
+        let mut port = make_port_with_clock(
+            vec![SpawnOutcome::Ready(Ok(output))],
+            BTreeMap::from([(key, route)]),
+            &clock,
+        );
+        port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
+
+        port.send_cancel(job, CancelSignal::Interrupted);
+
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+        let report = expected.map_or(WorkerReport::InDoubt { job }, |(outcome, feedback)| {
+            WorkerReport::Succeeded { job, outcome, context_delta: vec![feedback], expansion: None }
+        });
+        assert_eq!(port.poll_report(), Some(report));
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+    }
+    for (elapsed, report) in [
+        (59_999, WorkerReport::InDoubt { job }),
+        (60_000, WorkerReport::Failed { job, reason: FailureKind::TimedOut }),
+    ] {
+        let (key, mut route) = gate_route(vec![gate_cmd("gate", None)]);
+        route.attempt = None;
+        let clock = ManualClock::new();
+        let spawn = SpawnOutcome::Delayed(None, Confirmation::OnAttempt(2));
+        let mut port = make_port_with_clock(vec![spawn], BTreeMap::from([(key, route)]), &clock);
+        port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
+        port.send_cancel(job, CancelSignal::Interrupted);
+        let _ = clock.advance_millis(elapsed);
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+        assert_eq!(port.poll_report(), Some(report));
+        assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+    }
+}
+
+#[test]
+fn interrupted_gate_keeps_output_without_starting_a_following_command() {
+    check_interrupted_gate(1);
 }
 
 pub(super) fn check_trial_exit(nonzero: u8) {

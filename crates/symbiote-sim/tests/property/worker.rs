@@ -223,6 +223,11 @@ mod sim_worker {
         }
 
         #[test]
+        fn interruption_leaves_the_job_in_doubt(seed in any::<u64>(), job in 1u64..=10000) {
+            super::super::tests::check_interruption(seed, job);
+        }
+
+        #[test]
         fn dispatched_send_cancel_always_honors_ack_first_after_started(
             seed in any::<u64>(),
             raw_job in 1u64..=10_000,

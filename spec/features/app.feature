@@ -594,6 +594,10 @@ Feature: Symbiote composition root and CLI/session policy binary
       And a timeout fails the gate or ends a gate trial as timed out
       And it acknowledges a requested cancellation before reporting the Job as cancelled
       But it reports nothing for a Job retired without a cancellation request
+      When an interruption stops a command that left output before the deadline
+      Then a failed command or the last command gives its normal result
+      But if more commands would follow the Job stays in doubt and no command starts
+      And a command that a signal ended leaves the Job in doubt and spends no try
 
   Rule: Rendered plan task prompts quote control characters uniformly across providers before size enforcement
 
