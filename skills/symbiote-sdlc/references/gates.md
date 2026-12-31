@@ -43,12 +43,14 @@ Symbiote gate bindings:
   accept `cancelled` CI as passed on its own, and block merging on any failing
   or still-running ancestor build), and exact-SHA fast-forward push before
   deleting the remote branch. Immediately before the push,
-  `cargo xtask merge-pr` reads `refs/heads/<base>` and `refs/pull/<PR>/head` in
-  one `git ls-remote` call. It matches both refs by exact full name and refuses
-  the push if either ref is missing or differs from the verified SHA. A brief
-  time-of-check to time-of-use (TOCTOU) window remains between that check and
-  `git push`. Git cannot condition a push to `refs/heads/<base>` on another
-  remote ref, so a concurrent PR update can still land the verified SHA. Keep
+  `cargo xtask merge-pr` confirms that the remote's fetch and push URLs match
+  (blocking `pushurl` and `pushInsteadOf` diversion), reads `refs/heads/<base>`
+  and `refs/pull/<PR>/head` in one `git ls-remote` call, and pushes the exact
+  verified `<SHA>^{commit}` via `git push --atomic` with `--force-with-lease`
+  bound to both `refs/heads/<base>` and the same-repository PR head ref (with
+  credential-redacted error output). For cross-repository fork PRs, Git cannot
+  lease the fork ref on the base remote, so only `refs/heads/<base>` is leased
+  at push time and a brief TOCTOU window remains on `refs/pull/<PR>/head`. Keep
   at most one target-base merge at `HEAD` (replace it on base movement rather
   than stacking merge-on-merge). Merges pulling other prerequisite or sibling
   branches into the feature branch remain valid DAG joins.
