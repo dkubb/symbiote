@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 
 use crate::domain::{
-    FullGitSha, GateKind, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
+    CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateKind, GitBranchName, GitRemoteName,
+    HeadCheckRunDecision, HeadCheckScope, ReparentTargetKind, TaskId, WhatIfCiState,
+    classify_check_run_outcome, classify_check_run_role, decide_head_check_run,
 };
 use crate::merge_pr::{
     CommandRunner, SystemCommandRunner, encode_branch_path_segment, parse_commit_sha_lines,
@@ -75,11 +77,34 @@ struct RawCommitCheckRuns {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawCheckSuiteRef {
+    id: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawCommitCheckRun {
     name: String,
     status: String,
     #[serde(default)]
     conclusion: Option<String>,
+    #[serde(default)]
+    check_suite: Option<RawCheckSuiteRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWhatIfWorkflowRunsPage {
+    #[serde(default)]
+    workflow_runs: Vec<RawWhatIfWorkflowRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWhatIfWorkflowRun {
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    head_sha: String,
+    #[serde(default)]
+    check_suite_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,30 +378,116 @@ pub(crate) fn derive_what_if_ref(branch: &GitBranchName) -> Result<GitBranchName
         .map_err(|err| format!("failed to derive what-if ref for `{branch}`: {err}"))
 }
 
-/// Evaluate GitHub check runs on a reparented HEAD against required grandparent checks.
+fn parse_commit_check_runs(check_runs_json: &str) -> Result<RawCommitCheckRuns, String> {
+    serde_json::from_str(check_runs_json)
+        .map_err(|err| format!("failed to parse GitHub check-runs JSON: {err}"))
+}
+
+/// Parse verified `workflow_dispatch` check-suite IDs for `expected_head` from
+/// slurped `gh api --paginate --slurp repos/{owner}/{repo}/actions/workflows/ci.yml/runs?...` JSON.
+pub(crate) fn parse_workflow_dispatch_check_suite_ids(
+    raw_json: &str,
+    expected_head: &FullGitSha,
+) -> Result<BTreeSet<u64>, String> {
+    let pages: Vec<RawWhatIfWorkflowRunsPage> = serde_json::from_str(raw_json)
+        .map_err(|err| format!("failed to parse GitHub workflow_dispatch runs JSON: {err}"))?;
+    if pages.is_empty() {
+        return Err("GitHub workflow_dispatch runs JSON returned zero pages".to_owned());
+    }
+    let mut suite_ids = BTreeSet::new();
+    for page in pages {
+        for run in page.workflow_runs {
+            if run.event.trim().eq_ignore_ascii_case("workflow_dispatch")
+                && run.head_sha.trim().eq_ignore_ascii_case(expected_head.as_str())
+                && let Some(suite_id) = run.check_suite_id
+                && suite_id > 0
+            {
+                suite_ids.insert(suite_id);
+            }
+        }
+    }
+    Ok(suite_ids)
+}
+
+/// Evaluate GitHub check runs on a reparented HEAD against required grandparent checks,
+/// granting [`HeadCheckScope::WorkflowDispatchWhatIf`] only to check runs belonging to
+/// a verified `workflow_dispatch` `ci.yml` check suite in `workflow_dispatch_suite_ids`.
+#[cfg(test)]
 pub(crate) fn evaluate_what_if_check_runs(
     check_runs_json: &str,
     required_checks: &BTreeSet<String>,
+    workflow_dispatch_suite_ids: &BTreeSet<u64>,
 ) -> Result<WhatIfCheckVerdict, String> {
-    let parsed: RawCommitCheckRuns = serde_json::from_str(check_runs_json)
-        .map_err(|err| format!("failed to parse GitHub check-runs JSON: {err}"))?;
+    let parsed = parse_commit_check_runs(check_runs_json)?;
+    Ok(evaluate_parsed_what_if_check_runs(&parsed, required_checks, workflow_dispatch_suite_ids))
+}
+
+fn evaluate_parsed_what_if_check_runs(
+    parsed: &RawCommitCheckRuns,
+    required_checks: &BTreeSet<String>,
+    workflow_dispatch_suite_ids: &BTreeSet<u64>,
+) -> WhatIfCheckVerdict {
     if parsed.check_runs.is_empty() {
-        return Ok(WhatIfCheckVerdict::Empty);
+        return WhatIfCheckVerdict::Empty;
+    }
+
+    let mut passing_check_run_names = BTreeSet::new();
+    for run in &parsed.check_runs {
+        let name = run.name.trim();
+        let status = run.status.trim();
+        let conclusion = run.conclusion.as_deref().map_or("", str::trim);
+        if classify_check_run_outcome(status, conclusion) == CheckRunOutcomeClass::CompletedSuccess
+            && classify_check_run_role(name) != CheckRunRole::FailFastHelper
+        {
+            passing_check_run_names.insert(name);
+        }
     }
 
     let mut passed_names = BTreeSet::new();
+    let mut verified_dispatch_passed_names = BTreeSet::new();
     let mut pending_names = Vec::new();
+    let mut ignored_verified_dispatch_check = false;
     for run in &parsed.check_runs {
         let name = run.name.trim();
         let status = run.status.trim();
         let conclusion = run.conclusion.as_deref().map_or("", str::trim);
         if status.eq_ignore_ascii_case("completed") {
-            if conclusion.eq_ignore_ascii_case("success") {
-                passed_names.insert(name.to_owned());
+            let outcome = classify_check_run_outcome(status, conclusion);
+            let role = classify_check_run_role(name);
+            let is_required = required_checks.contains(name);
+            let has_same_name_passing_run = passing_check_run_names.contains(name);
+            let scope = if run
+                .check_suite
+                .as_ref()
+                .is_some_and(|suite| workflow_dispatch_suite_ids.contains(&suite.id))
+            {
+                HeadCheckScope::WorkflowDispatchWhatIf
             } else {
-                return Ok(WhatIfCheckVerdict::Failed(format!(
-                    "what-if CI check `{name}` finished with `{conclusion}`"
-                )));
+                HeadCheckScope::PullRequestHead
+            };
+            match decide_head_check_run(
+                outcome,
+                role,
+                scope,
+                is_required,
+                has_same_name_passing_run,
+            ) {
+                HeadCheckRunDecision::Pass => {
+                    passed_names.insert(name.to_owned());
+                    if scope == HeadCheckScope::WorkflowDispatchWhatIf {
+                        verified_dispatch_passed_names.insert(name.to_owned());
+                    }
+                }
+                HeadCheckRunDecision::Ignore => {
+                    if scope == HeadCheckScope::WorkflowDispatchWhatIf {
+                        ignored_verified_dispatch_check = true;
+                    }
+                }
+                HeadCheckRunDecision::Reject => {
+                    return WhatIfCheckVerdict::Failed(format!(
+                        "what-if CI check `{name}` finished with `{conclusion}`"
+                    ));
+                }
             }
         } else {
             pending_names.push(format!("{name} ({status})"));
@@ -384,16 +495,36 @@ pub(crate) fn evaluate_what_if_check_runs(
     }
 
     if !pending_names.is_empty() {
-        return Ok(WhatIfCheckVerdict::Pending(pending_names));
+        return WhatIfCheckVerdict::Pending(pending_names);
     }
 
     let missing: Vec<String> =
         required_checks.iter().filter(|req| !passed_names.contains(*req)).cloned().collect();
     if !missing.is_empty() {
-        return Ok(WhatIfCheckVerdict::Pending(missing));
+        return WhatIfCheckVerdict::Pending(missing);
     }
 
-    Ok(WhatIfCheckVerdict::Passed)
+    if ignored_verified_dispatch_check {
+        let missing_dispatch: Vec<String> = required_checks
+            .iter()
+            .filter(|req| !verified_dispatch_passed_names.contains(*req))
+            .cloned()
+            .collect();
+        if !missing_dispatch.is_empty() {
+            return WhatIfCheckVerdict::Pending(missing_dispatch);
+        }
+        if verified_dispatch_passed_names.is_empty() {
+            return WhatIfCheckVerdict::Pending(vec![
+                "awaiting verification gates for workflow_dispatch run".to_owned(),
+            ]);
+        }
+    }
+
+    if passed_names.is_empty() {
+        return WhatIfCheckVerdict::Empty;
+    }
+
+    WhatIfCheckVerdict::Passed
 }
 
 /// Execute `try-reparent` with an injected [`CommandRunner`].
@@ -792,7 +923,29 @@ fn run_stage2_what_if_ci(
 
     let checks_endpoint = format!("repos/{repo_nwo}/commits/{reparented_head}/check-runs");
     let check_runs_json = run_checked(runner, "gh", &["api", &checks_endpoint], repo_root)?;
-    match evaluate_what_if_check_runs(&check_runs_json, &required_checks)? {
+    let parsed_runs = parse_commit_check_runs(&check_runs_json)?;
+    let needs_workflow_dispatch_suite_lookup = parsed_runs.check_runs.iter().any(|run| {
+        run.check_suite.is_some()
+            && matches!(
+                classify_check_run_role(run.name.trim()),
+                CheckRunRole::PullRequestOnlyGate | CheckRunRole::FailFastHelper
+            )
+    });
+    let workflow_dispatch_suite_ids = if needs_workflow_dispatch_suite_lookup {
+        let wd_endpoint = format!(
+            "repos/{repo_nwo}/actions/workflows/ci.yml/runs?head_sha={reparented_head}&event=workflow_dispatch&per_page=100"
+        );
+        let wd_json =
+            run_checked(runner, "gh", &["api", "--paginate", "--slurp", &wd_endpoint], repo_root)?;
+        parse_workflow_dispatch_check_suite_ids(&wd_json, reparented_head)?
+    } else {
+        BTreeSet::new()
+    };
+    match evaluate_parsed_what_if_check_runs(
+        &parsed_runs,
+        &required_checks,
+        &workflow_dispatch_suite_ids,
+    ) {
         WhatIfCheckVerdict::Passed => Ok(WhatIfCiState::Passed),
         WhatIfCheckVerdict::Failed(reason) => {
             delete_remote_temp_ref(runner, repo_root, remote, temp_ref);

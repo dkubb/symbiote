@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
+use std::time::Duration;
 
 use proptest::prelude::*;
 
@@ -40,6 +41,16 @@ impl CommandRunner for ScriptedRunner {
             Some(ScriptStep::Error(err)) => Err(err),
             None => Err(format!("unexpected command `{program} {}`", args.join(" "))),
         }
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _timeout: Duration,
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args, cwd)
     }
 }
 
@@ -312,7 +323,7 @@ proptest! {
                 },
             ],
         };
-        let req: BTreeSet<String> = ["ci".to_owned()].into_iter().collect();
+        let req: BTreeSet<String> = ["ci".to_owned(), "lint".to_owned()].into_iter().collect();
         prop_assert_eq!(evaluate_pr_readiness(&base_snap, Some(&main_br), &req), Ok(2));
 
         let mut no_review_snap = base_snap.clone();
@@ -373,11 +384,89 @@ proptest! {
         let extra_req: BTreeSet<String> = ["missing-check".to_owned()].into_iter().collect();
         prop_assert!(evaluate_pr_readiness(&base_snap, None, &extra_req).is_err());
 
-        // Ancestor commit check validation: passing, superseded cancelled, non-superseded cancelled,
-        // failed run, failed status, invalid JSONs.
-        let ok_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}";
+        // Skipped fail-fast helpers are ignored on green PRs, rejected when they are the only check,
+        // and non-helper SKIPPED checks always fail closed.
+        let mut with_helper = base_snap.clone();
+        with_helper.status_checks.push(StatusCheck::CheckRun {
+            name: "Fail-Fast Cancel (CI Gate)".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: "SKIPPED".to_owned(),
+        });
+        prop_assert_eq!(evaluate_pr_readiness(&with_helper, Some(&main_br), &req), Ok(2));
+
+        let mut only_helper = base_snap.clone();
+        only_helper.status_checks = vec![StatusCheck::CheckRun {
+            name: "Fail-Fast Cancel (CI Gate)".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: "SKIPPED".to_owned(),
+        }];
+        prop_assert!(evaluate_pr_readiness(&only_helper, None, &BTreeSet::new()).is_err());
+
+        let mut only_passing_helper = base_snap.clone();
+        only_passing_helper.status_checks = vec![StatusCheck::CheckRun {
+            name: "Fail-Fast Cancel (CI Gate)".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: "SUCCESS".to_owned(),
+        }];
+        prop_assert!(evaluate_pr_readiness(&only_passing_helper, None, &BTreeSet::new()).is_err());
+
+        let mut skipped_merge_conflict = base_snap.clone();
+        skipped_merge_conflict.status_checks.push(StatusCheck::CheckRun {
+            name: "Merge Conflict Gate".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: "SKIPPED".to_owned(),
+        });
+        prop_assert!(evaluate_pr_readiness(&skipped_merge_conflict, None, &req).is_err());
+
+        // Legacy StatusContext cannot satisfy a COMPLETED/SKIPPED Merge Conflict Gate CheckRun.
+        let mut legacy_mc_head = skipped_merge_conflict.clone();
+        legacy_mc_head.status_checks.push(StatusCheck::StatusContext {
+            context: "Merge Conflict Gate".to_owned(),
+            state: "SUCCESS".to_owned(),
+        });
+        prop_assert!(evaluate_pr_readiness(&legacy_mc_head, None, &req).is_err());
+
+        // Co-occurring Merge Conflict Gate SKIPPED + SUCCESS (collapsed commit) is accepted.
+        let mut collapsed_mc = skipped_merge_conflict;
+        collapsed_mc.status_checks.push(StatusCheck::CheckRun {
+            name: "Merge Conflict Gate".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: "SUCCESS".to_owned(),
+        });
+        let mut req_mc = req.clone();
+        req_mc.insert("Merge Conflict Gate".to_owned());
+        prop_assert_eq!(evaluate_pr_readiness(&collapsed_mc, Some(&main_br), &req_mc), Ok(3));
+
+        let mut skipped_non_helper = base_snap.clone();
+        skipped_non_helper.status_checks.push(StatusCheck::CheckRun {
+            name: "Other Gate".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: "SKIPPED".to_owned(),
+        });
+        prop_assert!(evaluate_pr_readiness(&skipped_non_helper, None, &req).is_err());
+
+        // Ancestor commit check validation: passing, skipped helper, co-occurring or superseded
+        // Merge Conflict Gate skipped, lone Merge Conflict Gate skipped, non-helper skipped,
+        // superseded cancelled, non-superseded cancelled, failed run, failed status, invalid JSONs.
+        let ok_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"name\":\"Fail-Fast Cancel (CI Gate)\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
         let ok_status = "{\"statuses\":[{\"context\":\"lint\",\"state\":\"success\"}]}";
-        prop_assert_eq!(validate_ancestor_commit_checks(&old_sha, ok_runs, ok_status, None), Ok(2));
+        prop_assert_eq!(validate_ancestor_commit_checks(&old_sha, ok_runs, ok_status, None), Ok(3));
+        let cooccurring_mc = "{\"check_runs\":[{\"name\":\"Merge Conflict Gate\",\"status\":\"completed\",\"conclusion\":\"skipped\"},{\"name\":\"Merge Conflict Gate\",\"status\":\"completed\",\"conclusion\":\"success\"}]}";
+        prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, cooccurring_mc, ok_status, None),
+            Ok(3)
+        );
+        let lone_mc = "{\"check_runs\":[{\"name\":\"Merge Conflict Gate\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
+        let legacy_mc_status = "{\"statuses\":[{\"context\":\"Merge Conflict Gate\",\"state\":\"success\"}]}";
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, lone_mc, legacy_mc_status, None).is_err());
+        prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, lone_mc, ok_status, Some(&req_mc)),
+            Ok(2)
+        );
+        let skipped_other = "{\"check_runs\":[{\"name\":\"other\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
+        prop_assert!(
+            validate_ancestor_commit_checks(&old_sha, skipped_other, ok_status, Some(&req)).is_err()
+        );
 
         let cancelled_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"cancelled\"}]}";
         prop_assert_eq!(

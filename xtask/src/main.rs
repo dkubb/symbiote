@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ci_fail_fast;
 mod commit_msg;
 mod coverage;
 mod domain;
@@ -111,6 +112,9 @@ enum TaskCommand {
     /// Strictly verify and fast-forward merge a GitHub pull request onto its base branch.
     #[verin(wire = "merge-pr")]
     MergePr,
+    /// Cancel active dependent CI runs and sibling jobs after a CI failure.
+    #[verin(wire = "ci-fail-fast")]
+    CiFailFast,
     /// Speculatively test reparenting a child branch onto a grandparent branch.
     #[verin(wire = "try-reparent")]
     TryReparent,
@@ -175,7 +179,7 @@ fn main() -> ExitCode {
 fn run_cli(
     args: &[String],
     repo_root: Result<PathBuf, String>,
-    executor: fn(TaskCommand, &Path, &[String]) -> Result<(), String>,
+    executor: fn(TaskCommand, &Path, &[String]) -> Result<ExitCode, String>,
 ) -> ExitCode {
     let Some((raw_cmd, extra_args)) = args.split_first() else {
         print_usage();
@@ -197,7 +201,7 @@ fn run_cli(
     };
 
     match executor(cmd, &repo_root, extra_args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("xtask `{}` failed: {err}", cmd.as_str());
             ExitCode::FAILURE
@@ -235,6 +239,10 @@ fn print_usage() {
             );
         } else if variant == TaskCommand::MergePr {
             eprintln!("  merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]");
+        } else if variant == TaskCommand::CiFailFast {
+            eprintln!(
+                "  ci-fail-fast --run-id <ID> --sha <SHA> [--repo <OWNER/REPO>] [--workflow <FILE>] [--dry-run]"
+            );
         } else if variant == TaskCommand::TryReparent {
             eprintln!(
                 "  try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]"
@@ -292,6 +300,7 @@ struct CommandHandlers {
     rti: fn(&Path, bool, &[String]) -> Result<(), String>,
     primitive_audit: fn(&Path, &[String]) -> Result<(), String>,
     merge_pr: fn(&Path, &[String]) -> Result<(), String>,
+    ci_fail_fast: fn(&Path, &[String]) -> Result<ExitCode, String>,
     try_reparent: fn(&Path, &[String]) -> Result<(), String>,
     preferences: fn(&Path, &[String]) -> Result<(), String>,
 }
@@ -317,11 +326,12 @@ const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
     rti: runner::run_rti,
     primitive_audit: primitive_audit::run,
     merge_pr: merge_pr::run,
+    ci_fail_fast: ci_fail_fast::run,
     try_reparent: try_reparent::run,
     preferences: preferences::run,
 };
 
-fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result<ExitCode, String> {
     dispatch_with(cmd, repo_root, extra_args, &LIVE_COMMAND_HANDLERS)
 }
 
@@ -342,11 +352,11 @@ fn dispatch_with(
     repo_root: &Path,
     extra_args: &[String],
     handlers: &CommandHandlers,
-) -> Result<(), String> {
+) -> Result<ExitCode, String> {
     if !cmd.accepts_extra_args() {
         reject_unexpected_args(cmd, extra_args)?;
     }
-    match cmd {
+    let unit_res = match cmd {
         TaskCommand::Gate => (handlers.gate)(repo_root, extra_args),
         TaskCommand::Check => (handlers.check)(repo_root),
         TaskCommand::FmtCheck => (handlers.fmt_check)(repo_root),
@@ -367,6 +377,7 @@ fn dispatch_with(
         TaskCommand::RtiAll => (handlers.rti)(repo_root, true, extra_args),
         TaskCommand::PrimitiveAudit => (handlers.primitive_audit)(repo_root, extra_args),
         TaskCommand::MergePr => (handlers.merge_pr)(repo_root, extra_args),
+        TaskCommand::CiFailFast => return (handlers.ci_fail_fast)(repo_root, extra_args),
         TaskCommand::TryReparent => (handlers.try_reparent)(repo_root, extra_args),
         TaskCommand::Preferences => (handlers.preferences)(repo_root, extra_args),
         TaskCommand::Ci => {
@@ -380,7 +391,9 @@ fn dispatch_with(
             (handlers.doc_build)(repo_root)?;
             (handlers.verus)(repo_root)
         }
-    }
+    };
+    unit_res?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Structured constraint provenance for top-level mechanical checks invoked by

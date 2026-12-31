@@ -8,13 +8,17 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use regex_lite::Regex;
 use serde::Deserialize;
 
 use crate::domain::{
-    FullGitSha, GateKind, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
-    PrReviewDecision, PrState, PullRequestNumber,
+    AncestorCheckRunDecision, CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateKind,
+    GitBranchName, GitRemoteName, HeadCheckRunDecision, HeadCheckScope, PrMergeStateStatus,
+    PrMergeableState, PrReviewDecision, PrState, PullRequestNumber, RepoSlug,
+    classify_check_run_outcome, classify_check_run_role, decide_ancestor_check_run,
+    decide_head_check_run,
 };
 use crate::runner::NullStdinCommand;
 
@@ -64,6 +68,14 @@ impl CommandOutput {
 /// Testable command-execution seam for `git` and `gh` invocations.
 pub(crate) trait CommandRunner {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String>;
+
+    fn run_with_timeout(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<CommandOutput, String>;
 }
 
 pub(crate) struct SystemCommandRunner {
@@ -79,10 +91,20 @@ impl SystemCommandRunner {
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
+        self.run_with_timeout(program, args, cwd, self.gate.timeout().as_duration())
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<CommandOutput, String> {
         let output = NullStdinCommand::new(program, self.gate)
             .args(args)
             .current_dir(cwd)
-            .run_output(&format!("failed to spawn `{program}`"))?;
+            .run_output_with_timeout(&format!("failed to spawn `{program}`"), timeout)?;
         Ok(CommandOutput {
             status_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -431,6 +453,74 @@ pub(crate) fn evaluate_pr_readiness(
         .map(|(count, _)| count)
 }
 
+fn collect_passing_check_run_names(status_checks: &[StatusCheck]) -> BTreeSet<&str> {
+    let mut passing = BTreeSet::new();
+    for check in status_checks {
+        if let StatusCheck::CheckRun { name, status, conclusion } = check
+            && classify_check_run_outcome(status, conclusion)
+                == CheckRunOutcomeClass::CompletedSuccess
+            && classify_check_run_role(name) != CheckRunRole::FailFastHelper
+        {
+            passing.insert(name.as_str());
+        }
+    }
+    passing
+}
+
+fn evaluate_pr_status_checks(
+    pr: PullRequestNumber,
+    status_checks: &[StatusCheck],
+    required_checks: &BTreeSet<String>,
+) -> Result<(usize, BTreeSet<String>, BTreeSet<String>), String> {
+    let passing_check_run_names = collect_passing_check_run_names(status_checks);
+    let mut passed_count = 0usize;
+    let mut passing_check_runs = BTreeSet::new();
+    let mut passing_status_contexts = BTreeSet::new();
+    for check in status_checks {
+        match check {
+            StatusCheck::CheckRun { name, status, conclusion } => {
+                let outcome = classify_check_run_outcome(status, conclusion);
+                let role = classify_check_run_role(name);
+                let is_required = required_checks.contains(name.as_str());
+                let has_same_name_passing_run = passing_check_run_names.contains(name.as_str());
+                match decide_head_check_run(
+                    outcome,
+                    role,
+                    HeadCheckScope::PullRequestHead,
+                    is_required,
+                    has_same_name_passing_run,
+                ) {
+                    HeadCheckRunDecision::Pass => {
+                        passed_count += 1;
+                        passing_check_runs.insert(name.clone());
+                    }
+                    HeadCheckRunDecision::Ignore => {}
+                    HeadCheckRunDecision::Reject => {
+                        if status != "COMPLETED" {
+                            return Err(format!(
+                                "PR #{pr} check `{name}` is `{status}` (expected `COMPLETED`/`SUCCESS`)"
+                            ));
+                        }
+                        return Err(format!(
+                            "PR #{pr} check `{name}` concluded with `{conclusion}` (expected `SUCCESS`)"
+                        ));
+                    }
+                }
+            }
+            StatusCheck::StatusContext { context, state } => {
+                if state != "SUCCESS" {
+                    return Err(format!(
+                        "PR #{pr} status context `{context}` is `{state}` (expected `SUCCESS`)"
+                    ));
+                }
+                passed_count += 1;
+                passing_status_contexts.insert(context.clone());
+            }
+        }
+    }
+    Ok((passed_count, passing_check_runs, passing_status_contexts))
+}
+
 fn evaluate_pr_readiness_with_passing(
     snapshot: &PullRequestSnapshot,
     expected_base: Option<&GitBranchName>,
@@ -475,36 +565,21 @@ fn evaluate_pr_readiness_with_passing(
         ));
     }
 
-    let mut passing_checks = BTreeSet::new();
-    for check in &snapshot.status_checks {
-        match check {
-            StatusCheck::CheckRun { name, status, conclusion } => {
-                if status != "COMPLETED" {
-                    return Err(format!(
-                        "PR #{pr} check `{name}` is `{status}` (expected `COMPLETED`/`SUCCESS`)"
-                    ));
-                }
-                if conclusion != "SUCCESS" {
-                    return Err(format!(
-                        "PR #{pr} check `{name}` concluded with `{conclusion}` (expected `SUCCESS`)"
-                    ));
-                }
-                passing_checks.insert(name.clone());
-            }
-            StatusCheck::StatusContext { context, state } => {
-                if state != "SUCCESS" {
-                    return Err(format!(
-                        "PR #{pr} status context `{context}` is `{state}` (expected `SUCCESS`)"
-                    ));
-                }
-                passing_checks.insert(context.clone());
-            }
-        }
+    let (passed_count, passing_check_runs, passing_status_contexts) =
+        evaluate_pr_status_checks(pr, &snapshot.status_checks, required_checks)?;
+    if passed_count == 0 {
+        return Err(format!(
+            "PR #{pr} has no passing status checks recorded on `{}`; refusing to fast-forward unverified commits",
+            snapshot.head_ref_oid,
+        ));
     }
 
     let missing_required: Vec<&str> = required_checks
         .iter()
-        .filter(|req| !passing_checks.contains(req.as_str()))
+        .filter(|req| {
+            !passing_check_runs.contains(req.as_str())
+                && !passing_status_contexts.contains(req.as_str())
+        })
         .map(String::as_str)
         .collect();
     if !missing_required.is_empty() {
@@ -515,7 +590,7 @@ fn evaluate_pr_readiness_with_passing(
         ));
     }
 
-    Ok((snapshot.status_checks.len(), passing_checks))
+    Ok((passed_count, passing_check_runs))
 }
 
 /// Execute `merge-pr` with an injected [`CommandRunner`].
@@ -715,13 +790,11 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
     }
 }
 
-pub(crate) fn run_checked(
-    runner: &mut impl CommandRunner,
+fn check_command_output(
     program: &str,
     args: &[&str],
-    cwd: &Path,
+    output: CommandOutput,
 ) -> Result<String, String> {
-    let output = runner.run(program, args, cwd)?;
     if !output.success() {
         let detail = if output.stderr.trim().is_empty() {
             output.stdout.trim()
@@ -733,23 +806,31 @@ pub(crate) fn run_checked(
     Ok(output.stdout)
 }
 
+pub(crate) fn run_checked(
+    runner: &mut impl CommandRunner,
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+) -> Result<String, String> {
+    let output = runner.run(program, args, cwd)?;
+    check_command_output(program, args, output)
+}
+
+pub(crate) fn run_checked_with_timeout(
+    runner: &mut impl CommandRunner,
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    let output = runner.run_with_timeout(program, args, cwd, timeout)?;
+    check_command_output(program, args, output)
+}
+
 pub(crate) fn parse_repo_nwo(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let Some((owner, repo)) = trimmed.split_once('/') else {
-        return Err(format!(
-            "`gh repo view` returned invalid repository slug `{trimmed}` (expected `owner/repo`)"
-        ));
-    };
-    if owner.is_empty()
-        || repo.is_empty()
-        || repo.contains('/')
-        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
-    {
-        return Err(format!(
-            "`gh repo view` returned invalid repository slug `{trimmed}` (expected `owner/repo`)"
-        ));
-    }
-    Ok(trimmed.to_owned())
+    RepoSlug::try_new(raw.to_owned())
+        .map(RepoSlug::into_inner)
+        .map_err(|err| format!("invalid repository slug `{}`: {err}", raw.trim()))
 }
 
 pub(crate) fn parse_fetched_sha(raw: &str, label: &str) -> Result<FullGitSha, String> {
@@ -907,22 +988,32 @@ pub(crate) fn validate_ancestor_commit_checks(
         format!("failed to parse GitHub combined status JSON for ancestor `{commit}`: {err}")
     })?;
 
+    let mut passing_on_ancestor = BTreeSet::new();
     for run in &runs.check_runs {
         let name = run.name.trim();
         let status = run.status.trim();
         let conclusion = run.conclusion.as_deref().map_or("", str::trim);
-        if status.eq_ignore_ascii_case("completed") && conclusion.eq_ignore_ascii_case("success") {
-            continue;
-        }
-        if status.eq_ignore_ascii_case("completed")
-            && conclusion.eq_ignore_ascii_case("cancelled")
-            && superseded_by_passing_checks.is_some_and(|passing| passing.contains(name))
+        if classify_check_run_outcome(status, conclusion) == CheckRunOutcomeClass::CompletedSuccess
         {
-            continue;
+            passing_on_ancestor.insert(name);
         }
-        return Err(format!(
-            "ancestor commit `{commit}` check run `{name}` is `{status}`/`{conclusion}` (all ancestor builds must pass before merging; cancelled runs are accepted only when superseded by a later passing commit containing the ancestor)"
-        ));
+    }
+
+    for run in &runs.check_runs {
+        let name = run.name.trim();
+        let status = run.status.trim();
+        let conclusion = run.conclusion.as_deref().map_or("", str::trim);
+        let outcome = classify_check_run_outcome(status, conclusion);
+        let role = classify_check_run_role(name);
+        let has_same_name_passing_run = passing_on_ancestor.contains(name);
+        let superseded = superseded_by_passing_checks.is_some_and(|passing| passing.contains(name));
+        if decide_ancestor_check_run(outcome, role, has_same_name_passing_run, superseded)
+            == AncestorCheckRunDecision::Reject
+        {
+            return Err(format!(
+                "ancestor commit `{commit}` check run `{name}` is `{status}`/`{conclusion}` (all ancestor builds must pass before merging; cancelled runs are accepted only when superseded by a later passing commit containing the ancestor)"
+            ));
+        }
     }
 
     for status in &combined.statuses {

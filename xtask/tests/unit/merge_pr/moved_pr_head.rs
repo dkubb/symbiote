@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::{
     BASE_CHECK_RUNS_API, BASE_SHA, BASE_STATUS_API, CommandOutput, CommandRunner, HEAD_SHA,
     MockRunner, OTHER_SHA, PASSING_CHECK_RUNS_JSON, PASSING_STATUS_JSON, Path, RANGE_BASE_HEAD,
@@ -24,6 +26,16 @@ impl CommandRunner for MovingHead {
             _ => {}
         }
         self.script.run(program, args, cwd)
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _timeout: Duration,
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args, cwd)
     }
 }
 
@@ -76,6 +88,16 @@ fn arguments_of_push() -> Vec<String> {
             let output = self.0.run(program, args, cwd);
             self.0.head = HEAD_SHA;
             output
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            _timeout: Duration,
+        ) -> Result<CommandOutput, String> {
+            self.run(program, args, cwd)
         }
     }
 
