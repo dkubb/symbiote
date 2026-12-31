@@ -4,107 +4,216 @@
 //! continue". So without another signal the plan must come to its end, by a resume, or by
 //! `sym reconcile` and a resume if the first one asks for that.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
+use serde::Deserialize;
 use symbiote::AppError;
+use symbiote_kernel::JobId;
 use symbiote_runtime::sync_probe::with_sync;
 
 use super::resume_settings::{Session, Settings};
 use super::state_damage::{Resume, new_session, reconcile, resume};
-use super::{ScratchDir, build_seeded_plan};
+use super::{ExpectedTaskOutcome, PlanModel, ScratchDir, TraceLine, build_seeded_plan};
 
-/// The plan has a first task, two after it that can run at the same time, and a last one.
+/// Two independent tasks between a fork and a join.
 const PLAN_SEED: u64 = 4;
 /// More lines than a run of the plan prints.
 const MAX_LINES: usize = 100;
+const DONE: Resume = Resume::Completed { right: true };
 
-/// The progress lines at which a signal came, by what became of the plan.
-#[derive(Debug, Default)]
-struct Interrupted {
-    done: BTreeSet<usize>,
-    /// The plan did not end, and the signal had stopped a job.
-    stuck_with_a_job: BTreeSet<usize>,
-    /// The plan did not end, and no job had been running at the signal.
-    stuck_without_a_job: BTreeSet<usize>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Running {
+    None,
+    /// No job, but one task has ended and another has not started.
+    BetweenTasks,
+    One,
+    TwoOrMore,
 }
 
-/// Go on without a signal, as `sym` tells. Tells if the plan came to its end.
-fn goes_on(session: &mut Session) -> Result<bool, String> {
-    session.ports.interrupt.store(false, Ordering::Release);
-    for _ in 0..2 {
-        if resume(session, &Settings::new())? == (Resume::Completed { right: true }) {
-            return Ok(true);
-        }
-        if !reconcile(session, &session.state_dir)? {
-            break;
+/// What was running at one signal, and how the run ended that went on.
+#[derive(Debug)]
+struct Interrupted {
+    line: usize,
+    running: Running,
+    end: Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StepKind {
+    Task,
+    PlanFork,
+    PlanJoin,
+}
+
+/// Progress this plan can report up to and including the signal.
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Progress {
+    SessionStarted,
+    JobCreated { job_id: JobId, step_kind: StepKind },
+    JobSubmitted { job_id: JobId },
+    JobRunning { job_id: JobId },
+    JobSucceeded { job_id: JobId },
+    JobFailed { job_id: JobId },
+    JobCancelled { job_id: JobId },
+    WorkerTelemetry { job_id: JobId },
+    Completed,
+}
+
+fn running_at_signal(prefix: &[TraceLine]) -> Result<Running, String> {
+    #[derive(PartialEq, Eq)]
+    enum Phase {
+        Created,
+        Submitted,
+        Running,
+        Ended,
+    }
+
+    let mut jobs = BTreeMap::new();
+    let mut tasks = BTreeSet::new();
+    for (index, (_, line)) in prefix.iter().enumerate() {
+        let number = index + 1;
+        let event: Progress =
+            serde_json::from_str(line).map_err(|e| format!("line {number}: {e}"))?;
+        let valid = match event {
+            Progress::SessionStarted => number == 1,
+            Progress::JobCreated { job_id, step_kind } => {
+                if step_kind == StepKind::Task {
+                    let _new = tasks.insert(job_id);
+                }
+                jobs.insert(job_id, Phase::Created).is_none()
+            }
+            Progress::JobSubmitted { job_id } => {
+                jobs.insert(job_id, Phase::Submitted) == Some(Phase::Created)
+            }
+            Progress::JobRunning { job_id } => {
+                jobs.insert(job_id, Phase::Running) == Some(Phase::Submitted)
+            }
+            Progress::JobSucceeded { job_id }
+            | Progress::JobFailed { job_id }
+            | Progress::JobCancelled { job_id } => {
+                matches!(jobs.insert(job_id, Phase::Ended), Some(Phase::Submitted | Phase::Running))
+            }
+            // The last sample can follow the job's result.
+            Progress::WorkerTelemetry { job_id } => {
+                jobs.get(&job_id).is_some_and(|phase| *phase != Phase::Created)
+            }
+            Progress::Completed => jobs.values().all(|phase| *phase == Phase::Ended),
+        };
+        if !valid {
+            return Err(format!("unexpected progress at line {number}: {line}"));
         }
     }
-    Ok(false)
+    // The coordinator dispatches the worker before it prints job_submitted.
+    // The worker's confirmation (job_running) comes on a later tick.
+    let running = jobs.values().filter(|phase| matches!(phase, Phase::Submitted | Phase::Running));
+    let task_is = |wanted| tasks.iter().any(|job_id| jobs.get(job_id) == Some(&wanted));
+    Ok(match running.count() {
+        0 if task_is(Phase::Ended) && task_is(Phase::Created) => Running::BetweenTasks,
+        0 => Running::None,
+        1 => Running::One,
+        _ => Running::TwoOrMore,
+    })
+}
+
+/// Go on without a signal, as `sym` tells, and tell how the last resume ended.
+fn go_on(session: &mut Session) -> Result<Resume, String> {
+    session.ports.interrupt.store(false, Ordering::Release);
+    let end = resume(session, &Settings::new())?;
+    if end == Resume::Stopped && reconcile(session, &session.state_dir)? {
+        return resume(session, &Settings::new());
+    }
+    Ok(end)
 }
 
 /// Interrupt a run of the plan at each of its lines, and go on.
-fn interrupt_at_each_line() -> Result<Interrupted, String> {
-    let mut seen = Interrupted::default();
+fn interrupt_at_each_line(
+    model: &PlanModel,
+    settings: &Settings,
+) -> Result<Vec<Interrupted>, String> {
+    let mut seen = Vec::new();
     for at in 1..MAX_LINES {
         let scratch = ScratchDir::new("interrupt")?;
-        let mut session = new_session(&scratch, build_seeded_plan(PLAN_SEED, false))?;
+        let mut session = new_session(&scratch, model.clone())?;
         let flag = Arc::clone(&session.ports.interrupt);
         let mut lines = 0;
         let mut see = |_: &str| {
             lines += 1;
-            flag.store(lines >= at, Ordering::Release);
+            if lines == at {
+                flag.store(true, Ordering::Release);
+            }
         };
-        let ended = session.run_with(&Settings::new(), false, usize::MAX, &mut see)?;
+        let ended = session.run_with(settings, false, usize::MAX, &mut see)?;
+        let prefix =
+            session.trace.get(..at).ok_or_else(|| format!("run ended before line {at}"))?;
+        let running = running_at_signal(prefix)?;
         match ended.ok_or("a run crashed by itself")? {
-            Ok(_) => return Ok(seen),
+            Ok(_) => {
+                let completed = prefix.last().is_some_and(|(_, line)| {
+                    matches!(serde_json::from_str(line), Ok(Progress::Completed))
+                });
+                if lines != at || !completed {
+                    return Err(format!("run ignored the signal at line {at}"));
+                }
+                return Ok(seen);
+            }
             Err(AppError::Interrupted { .. }) => {}
             Err(error) => return Err(format!("line {at}: {error}")),
         }
-        let stopped = session.trace.iter().any(|(_, line)| line.contains("\"job_cancelled\""));
-        let _new = match (goes_on(&mut session)?, stopped) {
-            (true, _) => seen.done.insert(at),
-            (false, true) => seen.stuck_with_a_job.insert(at),
-            (false, false) => seen.stuck_without_a_job.insert(at),
-        };
+        seen.push(Interrupted { line: at, running, end: go_on(&mut session)? });
     }
     Err("run-plan prints too many lines".to_owned())
 }
 
-/// The signals of [`interrupt_at_each_line`], which both tests look at.
-fn interrupted() -> &'static Interrupted {
-    static NONE: Interrupted = Interrupted {
-        done: BTreeSet::new(),
-        stuck_with_a_job: BTreeSet::new(),
-        stuck_without_a_job: BTreeSet::new(),
-    };
-    static SEEN: OnceLock<Result<Interrupted, String>> = OnceLock::new();
+/// Interrupt a plan whose tasks run one after the other, and one whose tasks overlap.
+fn interrupt_both_plans() -> Result<Vec<Interrupted>, String> {
+    let mut model = build_seeded_plan(PLAN_SEED, false);
+    let mut seen = interrupt_at_each_line(&model, &Settings::new())?;
+    // The second task starts while the first worker answers its second prompt.
+    model.tasks.first_mut().ok_or("empty plan")?.expected =
+        ExpectedTaskOutcome::AskAgainThenSucceed;
+    seen.extend(interrupt_at_each_line(&model, &[("capacity", Some("2"))].into())?);
+    Ok(seen)
+}
+
+/// The signals of [`interrupt_both_plans`], which both tests look at.
+fn interrupted() -> &'static [Interrupted] {
+    static SEEN: OnceLock<Result<Vec<Interrupted>, String>> = OnceLock::new();
     // The disk keeps its power, so no sync needs to reach it.
-    let run = || with_sync(Rc::new(|_: &File| Ok(())), interrupt_at_each_line);
+    let run = || with_sync(Rc::new(|_: &File| Ok(())), interrupt_both_plans);
     let seen = SEEN.get_or_init(run);
     assert!(seen.is_ok(), "{seen:?}");
-    seen.as_ref().unwrap_or(&NONE)
+    let seen = seen.as_deref().unwrap_or_default();
+    for kind in [Running::None, Running::BetweenTasks, Running::One, Running::TwoOrMore] {
+        assert!(seen.iter().any(|case| case.running == kind), "no signal with {kind:?}: {seen:?}");
+    }
+    seen
 }
 
 #[test]
 fn a_resume_goes_on_after_a_signal_between_jobs() {
-    let seen = interrupted();
-    let stuck = &seen.stuck_without_a_job;
-    assert_eq!(stuck, &BTreeSet::new(), "a resume starts no job after a signal: {seen:?}");
+    for case in interrupted() {
+        let idle = matches!(case.running, Running::None | Running::BetweenTasks);
+        // The known flaw may only stop a plan. It must not hide another end.
+        let known_flaw = !idle && case.end == Resume::Stopped;
+        assert!(
+            case.end == DONE || known_flaw,
+            "a resume goes wrong after a signal at line {}: {case:?}",
+            case.line
+        );
+    }
 }
 
 /// Known flaw: `T-BUG-SIGNAL-ENDS-RUNNING-TASKS`. Remove `should_panic` with the fix.
 #[test]
 #[should_panic(expected = "a job that a signal stopped is never tried again")]
 fn a_resume_tries_a_job_again_that_a_signal_stopped() {
-    let seen = interrupted();
-    let stuck = &seen.stuck_with_a_job;
-    assert_eq!(
-        stuck,
-        &BTreeSet::new(),
-        "a job that a signal stopped is never tried again: {seen:?}"
-    );
+    for case in interrupted() {
+        assert!(case.end == DONE, "a job that a signal stopped is never tried again: {case:?}");
+    }
 }
