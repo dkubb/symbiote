@@ -87,6 +87,10 @@ fn command_wire_round_trip() {
     assert!(super::is_valid_xtask_command("try-reparent"));
     assert_eq!(TaskCommand::parse("preferences"), Ok(TaskCommand::Preferences));
     assert!(super::is_valid_xtask_command("preferences"));
+    assert_eq!(TaskCommand::parse("wt-gc"), Ok(TaskCommand::WtGc));
+    assert!(super::is_valid_xtask_command("wt-gc"));
+    assert_eq!(TaskCommand::parse("wt-add"), Ok(TaskCommand::WtAdd));
+    assert!(super::is_valid_xtask_command("wt-add"));
     super::print_usage();
 }
 
@@ -2253,6 +2257,8 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
         ci_fail_fast: ok_exit_args,
         try_reparent: ok_args,
         preferences: ok_args,
+        wt_gc: ok_args,
+        wt_add: ok_args,
     };
 
     let stray = ["--unexpected".to_owned()];
@@ -2328,6 +2334,8 @@ fn dispatch_with_telemetry_exports_reports_and_propagates_start_errors() -> Resu
         ci_fail_fast: |_, _| Ok(ExitCode::SUCCESS),
         try_reparent: ok_args,
         preferences: ok_args,
+        wt_gc: ok_args,
+        wt_add: ok_args,
     };
 
     let missing_repo = Path::new("/nonexistent-symbiote-telemetry-repo");
@@ -2438,6 +2446,8 @@ fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
         ci_fail_fast: |_, _| Ok(std::process::ExitCode::SUCCESS),
         try_reparent: ok_args,
         preferences: ok_args,
+        wt_gc: ok_args,
+        wt_add: ok_args,
     };
     CI_ORDER.with(|steps| steps.borrow_mut().clear());
     assert_eq!(

@@ -20,6 +20,7 @@ mod runner;
 mod try_reparent;
 mod verify_checks;
 mod verus_runner;
+mod worktree;
 
 use std::env;
 use std::fs;
@@ -124,6 +125,12 @@ enum TaskCommand {
     /// Print the complete prose union of deterministic tool rules and residual preferences.
     #[verin(wire = "preferences")]
     Preferences,
+    /// Audit linked Git worktrees and duplicate `target/` footprint, with opt-in safe cleanup.
+    #[verin(wire = "wt-gc")]
+    WtGc,
+    /// Create a tracked Git worktree and seed local build/tool config via Copy-on-Write cloning.
+    #[verin(wire = "wt-add")]
+    WtAdd,
     /// Run the full PR verification gate.
     #[verin(wire = "ci")]
     Ci,
@@ -455,6 +462,12 @@ fn print_usage() {
             );
         } else if variant == TaskCommand::Preferences {
             eprintln!("  preferences [--stratum <L4|L3|L2|L1>]");
+        } else if variant == TaskCommand::WtGc {
+            eprintln!("  wt-gc [--base <REV>] [--json] [--apply]");
+        } else if variant == TaskCommand::WtAdd {
+            eprintln!(
+                "  wt-add <PATH> (--branch <NEW> | --existing <BRANCH> | --detach) [--base <REV>] [--from <DIR>] [--no-seed]"
+            );
         } else {
             eprintln!("  {}", variant.as_str());
         }
@@ -650,6 +663,8 @@ struct CommandHandlers {
     ci_fail_fast: fn(&Path, &[String]) -> Result<ExitCode, String>,
     try_reparent: fn(&Path, &[String]) -> Result<(), String>,
     preferences: fn(&Path, &[String]) -> Result<(), String>,
+    wt_gc: fn(&Path, &[String]) -> Result<(), String>,
+    wt_add: fn(&Path, &[String]) -> Result<(), String>,
 }
 
 const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
@@ -676,6 +691,8 @@ const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
     ci_fail_fast: ci_fail_fast::run,
     try_reparent: try_reparent::run,
     preferences: preferences::run,
+    wt_gc: worktree::run_gc,
+    wt_add: worktree::run_add,
 };
 
 fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result<ExitCode, String> {
@@ -761,6 +778,8 @@ fn dispatch_with_telemetry(
         TaskCommand::CiFailFast => return (handlers.ci_fail_fast)(repo_root, extra_args),
         TaskCommand::TryReparent => (handlers.try_reparent)(repo_root, extra_args),
         TaskCommand::Preferences => (handlers.preferences)(repo_root, extra_args),
+        TaskCommand::WtGc => (handlers.wt_gc)(repo_root, extra_args),
+        TaskCommand::WtAdd => (handlers.wt_add)(repo_root, extra_args),
         TaskCommand::Ci => {
             let mut recorder =
                 ci_telemetry::CiTelemetryRecorder::start(repo_root, "ci", telemetry_dir)?;

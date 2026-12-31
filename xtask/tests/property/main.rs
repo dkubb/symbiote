@@ -74,6 +74,8 @@ const STUB_HANDLERS: CommandHandlers = CommandHandlers {
     ci_fail_fast: step_exit_args_ok_or_fail,
     try_reparent: step_args_ok_or_fail,
     preferences: step_args_ok_or_fail,
+    wt_gc: step_args_ok_or_fail,
+    wt_add: step_args_ok_or_fail,
 };
 
 fn err_executor(cmd: TaskCommand, _repo: &Path, _args: &[String]) -> Result<ExitCode, String> {

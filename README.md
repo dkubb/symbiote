@@ -222,6 +222,11 @@ organized into tiered verification commands:
         before fast-forwarding the base branch.
     - `cargo xtask try-reparent` — speculatively test reparenting a stacked
         branch onto a grandparent base.
+    - `cargo xtask wt-gc` — report linked worktrees, duplicate `target/`
+        footprint, and live-process/cleanliness guards (read-only by default;
+        opt-in `--apply`).
+    - `cargo xtask wt-add` — create a tracked Git worktree and CoW-seed local
+        `.env`, `.env.local`, `.tools/`, and `target/` artifacts.
 - **Opt-in deep checks:** `cargo xtask dst`, `cargo xtask dst-canary`,
     `cargo xtask dst-cov`, `cargo xtask dst-mutants`, `cargo xtask rti-all`,
     and `cargo xtask primitive-audit`.
