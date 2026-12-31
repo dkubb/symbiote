@@ -564,6 +564,40 @@ fn verus_obligation_floors_cover_every_discovered_workspace_package_and_xtask() 
     Ok(())
 }
 
+/// A helper that is not in the manifest can lose its `ensures` clause unnoticed.
+///
+/// Known flaw: `T-BUG-WEAKENED-ENSURES-PASS-UNNOTICED`.
+#[test]
+#[should_panic(expected = "without a snapshot")]
+fn core_helper_ensures_manifest_lists_every_exported_helper() {
+    let repo_root = repo_root_dir().unwrap();
+    let mut missing = Vec::new();
+    for package in ["petri", "event-log", "context", "kernel", "scheduler"] {
+        let mut dirs = vec![format!("crates/symbiote-{package}/src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(repo_root.join(&dir)).unwrap() {
+                let entry = entry.unwrap();
+                let rel_path = format!("{dir}/{}", entry.file_name().to_str().unwrap());
+                if entry.path().is_dir() {
+                    dirs.push(rel_path);
+                    continue;
+                }
+                let source = std::fs::read_to_string(entry.path()).unwrap();
+                for (fn_name, ensures) in super::extract_exported_helper_ensures(&source).unwrap() {
+                    let listed = super::CORE_HELPER_ENSURES_MANIFEST
+                        .iter()
+                        .any(|item| item.rel_path == rel_path && item.fn_name == fn_name);
+                    if !ensures.is_empty() && !listed {
+                        missing.push(format!("{rel_path}: {fn_name}"));
+                    }
+                }
+            }
+        }
+    }
+    missing.sort();
+    assert!(missing.is_empty(), "{} without a snapshot:\n{}", missing.len(), missing.join("\n"));
+}
+
 #[test]
 fn core_helper_ensures_manifest_matches_repo_and_detects_deletion_or_weakening()
 -> Result<(), String> {
