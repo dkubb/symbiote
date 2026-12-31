@@ -263,7 +263,6 @@ pub(crate) fn gate_commands(
     suite: CoverageSuite,
     xtask: bool,
     packages: &[String],
-    features: &[String],
     property_binary: bool,
 ) -> [CommandSpec; 3] {
     let build = if xtask { build_xtask_command_specs_with } else { build_command_specs_with };
@@ -271,8 +270,11 @@ pub(crate) fn gate_commands(
         build(OsStr::new("cargo"), toolchain.as_str(), suite, property_binary, &[]);
     if let Some(index) = test.args.iter().position(|arg| arg == "--workspace") {
         test.args.splice(index..=index, packages.iter().map(OsString::from));
+        test.envs.extend([
+            ("CARGO_UNSTABLE_FEATURE_UNIFICATION".into(), "true".into()),
+            ("CARGO_RESOLVER_FEATURE_UNIFICATION".into(), "workspace".into()),
+        ]);
     }
-    test.args.extend(features.iter().flat_map(|feature| ["--features".into(), feature.into()]));
     report.args.retain(|arg| arg != "--summary-only");
     [clean, test, report]
 }

@@ -2,6 +2,7 @@
 //! small, controlled llvm-cov and cargo-mutants reports.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
@@ -201,7 +202,7 @@ pub(in crate::gate) fn check_routing(name: &str) -> Result<(), String> {
         "[package]\nname='alpha'\n[features]\nrouting=[]\n[[test]]\nname='property'",
     )?;
     dir.write(SOURCE, "#[ignore]\nfn old() {}\nfn new() {}\n")?;
-    dir.write("crates/b/Cargo.toml", "[package]\nname='beta'\n[features]\nrouting=[]")?;
+    dir.write("crates/b/Cargo.toml", "[package]\nname='beta'")?;
     dir.write(OTHER_SOURCE, "fn other() {}")?;
     fs::remove_dir_all(root.join("apps/b")).unwrap();
     let change = diff::inspect(root, &parse(&[])?)?;
@@ -216,18 +217,22 @@ pub(in crate::gate) fn check_routing(name: &str) -> Result<(), String> {
         if args[0] == "llvm-cov" {
             stages.push(args[1].to_owned());
             assert_eq!(envs[0].0, "RUSTUP_TOOLCHAIN");
-            if args[1] == "nextest" {
-                let standalone = args.contains(&"xtask/Cargo.toml");
-                let features: Vec<_> = args.windows(2).filter(|w| w[0] == "--features").collect();
-                if standalone {
-                    assert_eq!(features, [] as [&[&str]; 0]);
-                } else {
+            let nextest = args[1] == "nextest";
+            let standalone = args.contains(&"xtask/Cargo.toml");
+            for (key, value) in [
+                ("CARGO_UNSTABLE_FEATURE_UNIFICATION", "true"),
+                ("CARGO_RESOLVER_FEATURE_UNIFICATION", "workspace"),
+            ] {
+                assert_eq!(
+                    envs.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_os_str()),
+                    (nextest && !standalone).then_some(OsStr::new(value))
+                );
+            }
+            assert!(!args.contains(&"--features"));
+            if nextest {
+                if !standalone {
                     assert!(args.windows(2).any(|w| w == ["-p", "alpha"]));
                     assert!(args.windows(2).any(|w| w == ["-p", "beta"]));
-                    assert_eq!(
-                        features,
-                        [["--features", "alpha/routing"], ["--features", "beta/routing"]]
-                    );
                 }
                 assert!(args.contains(&"--branch"));
                 let filter = args.windows(2).find(|w| w[0] == "-E").unwrap()[1];
@@ -236,8 +241,6 @@ pub(in crate::gate) fn check_routing(name: &str) -> Result<(), String> {
                     envs.contains(&("PROPTEST_RNG_SEED".into(), "0".into())),
                     !filter.starts_with("not")
                 );
-            } else {
-                assert!(!args.contains(&"--features"));
             }
             assert!(!args.contains(&"--summary-only"));
             return Ok(output(0, &report()));
@@ -322,7 +325,7 @@ pub(in crate::gate) fn check_gaps(line: u64) -> Result<(), String> {
             if program == "rti" {
                 return Ok(output(2, INCOMPLETE));
             }
-            if envs.len() == 2 {
+            if envs.contains(&("PROPTEST_RNG_SEED".into(), "0".into())) {
                 current = "property";
             }
             if args.starts_with(&["llvm-cov", "report"]) && current == suite {

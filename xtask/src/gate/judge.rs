@@ -22,7 +22,6 @@ struct Scope<'a> {
     xtask: bool,
     files: BTreeSet<&'a str>,
     packages: Vec<String>,
-    features: Vec<String>,
     property_binary: bool,
 }
 
@@ -46,20 +45,16 @@ fn scopes<'a>(root: &Path, changes: &'a Changes) -> Result<Vec<Scope<'a>>, Strin
             continue;
         }
         let mut packages = Vec::new();
-        let mut features = Vec::new();
         let mut property_binary = false;
         for dir in dirs {
             let manifest = root.join(dir).join("Cargo.toml");
             let table = verify_checks::read_manifest_table(&manifest)?;
             let name = runner::table_package_name(&table)
                 .ok_or_else(|| format!("missing package name in {}", manifest.display()))?;
-            if runner::table_has_feature(&table, "routing") {
-                features.push(format!("{name}/routing"));
-            }
             packages.extend(["-p".to_owned(), name]);
             property_binary |= coverage::table_declares_property_test_binary(&table);
         }
-        scopes.push(Scope { xtask, files, packages, features, property_binary });
+        scopes.push(Scope { xtask, files, packages, property_binary });
     }
     Ok(scopes)
 }
@@ -85,7 +80,6 @@ pub(super) fn run(
                 suite,
                 scope.xtask,
                 &scope.packages,
-                &scope.features,
                 scope.property_binary,
             ) {
                 let args: Vec<_> = spec.args.iter().map(|s| s.to_string_lossy()).collect();

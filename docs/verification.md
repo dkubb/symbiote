@@ -98,13 +98,15 @@ All levels reject added Rust uses of `unsafe`, `allow`, `ignore`,
     then diff-scoped RTI with coverage and mutation. If RTI reports
     `incomplete` with exit code 2 or passes with a skipped Rust file or
     `Cargo.toml`, the gate checks changed source files for full coverage in
-    the fixed and property suites separately, enabling `routing` for changed
-    packages that declare it. Files with only declarations, derives or
-    expression macros need no data. Function bodies, closures, item macro
-    calls, `verin` attributes and parse errors require data. Proof-only files
-    use `#![cfg(verus_keep_ghost)]` to skip this requirement. The gate names
-    files missing required data, such as files that build only for another
-    platform or with a feature the gate leaves off. It then runs
+    the fixed and property suites separately. The fallback tests each changed
+    workspace package with the features enabled by the whole workspace.
+    Standalone `xtask` uses its default features. Files with only declarations,
+    derives or expression macros need no data. Function bodies, closures, item
+    macro calls, `verin` attributes and parse errors require data. Proof-only
+    files use `#![cfg(verus_keep_ghost)]` to skip this requirement. The gate
+    names files missing required data, such as files that build only for
+    another platform or with a feature outside the selected build. It does not
+    notice such code in a file that has other data. It then runs
     `cargo mutants --in-diff` on the changed packages. RTI failures
     (exit 1) and superseded runs still fail the gate.
 
