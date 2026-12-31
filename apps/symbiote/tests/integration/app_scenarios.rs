@@ -9,6 +9,8 @@
 #[cfg(unix)]
 #[path = "app_scenarios/long_log.rs"]
 mod long_log;
+#[path = "../support/manifest_dir.rs"]
+mod manifest_dir;
 #[cfg(target_os = "macos")]
 #[path = "app_scenarios/no_ps.rs"]
 mod no_ps;
@@ -1078,7 +1080,11 @@ fn app_10_completed_session_joins_all_root_exit_tokens() {
 /// Bound to `spec/features/app.feature` (`@APP-11`).
 #[test]
 fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = manifest_dir::verified_manifest_dir();
+    assert!(manifest_dir.is_ok(), "unexpected manifest mismatch: {manifest_dir:?}");
+    let Ok(manifest_dir) = manifest_dir else {
+        return;
+    };
     let workspace_plan = manifest_dir.join("../../plan.yaml");
     assert!(workspace_plan.is_file(), "expected live plan.yaml at {}", workspace_plan.display());
     let checked = workspace_plan.to_str().map(|plan_str| {
