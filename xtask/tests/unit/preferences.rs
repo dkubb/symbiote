@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::domain::WorkStratum;
@@ -49,10 +49,8 @@ impl Drop for TempRepo {
     }
 }
 
-fn live_repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+fn live_repo_root() -> Result<PathBuf, String> {
+    crate::resolve_repo_root()
 }
 
 #[test]
@@ -87,7 +85,7 @@ fn parses_cli_arguments_and_stratum_forms() {
 
 #[test]
 fn live_repo_passes_union_provenance_and_formats_all_and_filtered_strata() -> Result<(), String> {
-    let root = live_repo_root();
+    let root = live_repo_root()?;
     check_preferences_union_provenance(&root)?;
     let entries = collect_preferences_union(&root)?;
     assert!(entries.len() > 50);
@@ -275,7 +273,7 @@ fn rejects_malformed_ast_grep_rules_and_residual_preferences() -> Result<(), Str
     assert!(collect_preferences_union(&repo.path).is_err());
     assert!(super::run(&repo.path, &[]).is_err());
 
-    let live = live_repo_root();
+    let live = live_repo_root()?;
     repo.write(
         "Cargo.toml",
         &fs::read_to_string(live.join("Cargo.toml")).map_err(|e| e.to_string())?,

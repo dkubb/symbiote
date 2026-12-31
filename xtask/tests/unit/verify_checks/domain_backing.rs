@@ -376,10 +376,8 @@ fn verin_domain_backing_check_scans_crates_apps_and_xtask_and_passes_real_repo()
     };
     assert!(read_err.contains("failed to read"), "unexpected error: {read_err}");
 
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("xtask manifest must live under repo root")?;
-    check_verin_domain_backing(repo_root)?;
+    let repo_root = crate::resolve_repo_root()?;
+    check_verin_domain_backing(&repo_root)?;
 
     #[cfg(unix)]
     {

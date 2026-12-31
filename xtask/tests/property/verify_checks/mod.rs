@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
@@ -77,14 +77,11 @@ proptest! {
     fn run_all_succeeds_on_workspace_root_and_fails_closed_on_empty_root(
         label in "[a-z]{3,8}",
     ) {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(repo_root) = manifest_dir.parent() else {
-            return Err(TestCaseError::fail("xtask manifest dir missing parent"));
-        };
-        let live_res = run_all(repo_root, None);
+        let repo_root = crate::resolve_repo_root().map_err(TestCaseError::fail)?;
+        let live_res = run_all(&repo_root, None);
         prop_assert!(live_res.is_ok(), "run_all failed on workspace root: {:?}", live_res);
 
-        let single_ok = run_all(repo_root, Some(RatchetVerifyCheck::NoPersonalPaths));
+        let single_ok = run_all(&repo_root, Some(RatchetVerifyCheck::NoPersonalPaths));
         prop_assert!(single_ok.is_ok(), "single check failed on workspace root: {:?}", single_ok);
 
         let empty = PropTempDir::new(&label).map_err(TestCaseError::fail)?;
