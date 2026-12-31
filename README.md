@@ -209,9 +209,10 @@ organized into tiered verification commands:
         Verus-enabled package listed in
         [docs/verification.md](docs/verification.md) with per-package
         verified-obligation minimum floors and core `ensures` snapshot checks.
-    - `cargo xtask coverage --fixed` and `cargo xtask coverage --property` —
-        run 4-axis LLVM-cov coverage (regions, functions, lines, branches) at
-        strict 100.00% independently for fixed and property test suites.
+    - `cargo xtask coverage --suite both` (or `--fixed` and `--property`
+        separately) — run 4-axis LLVM-cov coverage (regions, functions, lines,
+        branches) at strict 100.00% independently for fixed and property test
+        suites.
     - `cargo xtask commit-msg` — validate atomic commit subjects and `Task:`
         trailers over a Git revision range.
     - `cargo xtask deny` — verify supply-chain licenses, advisories, and bans.

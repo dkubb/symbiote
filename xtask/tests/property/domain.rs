@@ -5,11 +5,11 @@ use proptest::prelude::*;
 use verin::Predicate as _;
 
 use super::{
-    AxisCounts, CoverageAxis, CoverageFloor, CoverageSuite, CoverageTotals, CrateEdge, CrateTier,
-    DstConfluenceTrials, DstSeedCount, GitOid, InvalidGitBranchNameError, LeadingDashError,
-    MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, NoLeadingDash,
-    PullRequestNumber, ScenarioTag, SourceColumnNumber, SourceLineNumber, StaticCrateEdge,
-    TierDependencyKind, ValidGitBranchName, WorkStratum,
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageSuite, CoverageSuiteSelection, CoverageTotals,
+    CrateEdge, CrateTier, DstConfluenceTrials, DstSeedCount, GitOid, InvalidGitBranchNameError,
+    LeadingDashError, MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs,
+    NoLeadingDash, PullRequestNumber, ScenarioTag, SourceColumnNumber, SourceLineNumber,
+    StaticCrateEdge, TierDependencyKind, ValidGitBranchName, WorkStratum,
 };
 
 proptest! {
@@ -526,6 +526,20 @@ proptest! {
         }
         prop_assert!("0".parse::<super::CanaryPassBudgetSecs>().is_err());
         prop_assert!("10".parse::<super::CanaryPassBudgetSecs>().is_err());
+
+        // CoverageSuiteSelection round-trip and concrete suite expansion
+        for &selection in CoverageSuiteSelection::members() {
+            prop_assert_eq!(CoverageSuiteSelection::parse(selection.as_str()), Ok(selection));
+            let suites = selection.suites();
+            let expected: &[CoverageSuite] = match selection {
+                CoverageSuiteSelection::Combined => &[CoverageSuite::Combined],
+                CoverageSuiteSelection::Fixed => &[CoverageSuite::Fixed],
+                CoverageSuiteSelection::Property => &[CoverageSuite::Property],
+                CoverageSuiteSelection::Both => &[CoverageSuite::Fixed, CoverageSuite::Property],
+            };
+            prop_assert_eq!(suites, expected);
+        }
+        prop_assert!(CoverageSuiteSelection::parse(&bad_stratum).is_err());
 
         // TopLevelVerifyCheck, RatchetVerifyCheck, VerifyCheck, and classify bijection
         for &top in super::TopLevelVerifyCheck::members() {

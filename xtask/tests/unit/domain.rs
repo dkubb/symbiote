@@ -2,12 +2,12 @@ use std::num::{NonZeroU16, NonZeroU32};
 
 use super::{
     AuditRuleId, AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSuite,
-    CoverageToolchain, CoverageTotals, CrateEdge, CrateTier, DEFAULT_MUTANT_TIMEOUT_SECS,
-    DepSection, DstMutantsMode, FullGitSha, GherkinStepKeyword, GitBaseRef, GitOid, GlossaryScope,
-    LeadingDashError, MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs,
-    MutantsPathFilter, NonEmptyProvenanceField, PackageName, ProvenanceKey, PublicTraitKind,
-    ScenarioTag, SourceColumnNumber, SourceLineNumber, StaticCrateEdge, TaskId, TierDependencyKind,
-    VerusLinkageTier,
+    CoverageSuiteSelection, CoverageToolchain, CoverageTotals, CrateEdge, CrateTier,
+    DEFAULT_MUTANT_TIMEOUT_SECS, DepSection, DstMutantsMode, FullGitSha, GherkinStepKeyword,
+    GitBaseRef, GitOid, GlossaryScope, LeadingDashError, MAX_MUTANT_TIMEOUT_SECS,
+    MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, MutantsPathFilter, NonEmptyProvenanceField,
+    PackageName, ProvenanceKey, PublicTraitKind, ScenarioTag, SourceColumnNumber, SourceLineNumber,
+    StaticCrateEdge, TaskId, TierDependencyKind, VerusLinkageTier,
 };
 
 #[test]
@@ -55,6 +55,22 @@ fn coverage_axis_and_mode_closed_sets_round_trip_and_format_display_names() {
         Some("test(/(^|::)proptests::/)")
     );
     assert_eq!(CoverageSuite::Property.proptest_rng_seed(), Some("0"));
+
+    for &selection in CoverageSuiteSelection::members() {
+        assert_eq!(CoverageSuiteSelection::parse(selection.as_str()), Ok(selection));
+    }
+    assert_eq!(CoverageSuiteSelection::parse("combined"), Ok(CoverageSuiteSelection::Combined));
+    assert_eq!(CoverageSuiteSelection::parse("fixed"), Ok(CoverageSuiteSelection::Fixed));
+    assert_eq!(CoverageSuiteSelection::parse("property"), Ok(CoverageSuiteSelection::Property));
+    assert_eq!(CoverageSuiteSelection::parse("both"), Ok(CoverageSuiteSelection::Both));
+    assert!(CoverageSuiteSelection::parse("unknown").is_err());
+    assert_eq!(CoverageSuiteSelection::Combined.suites(), &[CoverageSuite::Combined]);
+    assert_eq!(CoverageSuiteSelection::Fixed.suites(), &[CoverageSuite::Fixed]);
+    assert_eq!(CoverageSuiteSelection::Property.suites(), &[CoverageSuite::Property]);
+    assert_eq!(
+        CoverageSuiteSelection::Both.suites(),
+        &[CoverageSuite::Fixed, CoverageSuite::Property]
+    );
 }
 
 #[test]

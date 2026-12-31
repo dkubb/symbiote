@@ -217,7 +217,7 @@ fn print_usage() {
             eprintln!("  verify [--check <NAME>]");
         } else if variant == TaskCommand::Coverage {
             eprintln!(
-                "  coverage [--floor|--report-only] [--suite <combined|fixed|property>|--fixed|--property|--combined]"
+                "  coverage [--floor|--report-only] [--suite <combined|fixed|property|both>|--fixed|--property|--combined|--both]"
             );
         } else if variant == TaskCommand::CommitMsg {
             eprintln!("  commit-msg [RANGE]");

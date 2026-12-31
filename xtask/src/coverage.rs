@@ -3,14 +3,15 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::domain::GateKind;
 pub use crate::domain::{
     AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageSuite,
-    CoverageToolchain, CoverageTotals,
+    CoverageSuiteSelection, CoverageToolchain, CoverageTotals,
 };
 use crate::runner::NullStdinCommand;
 
@@ -104,7 +105,13 @@ const fn xtask_floor_for_suite(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CoverageConfig {
     mode: CoverageMode,
-    suite: CoverageSuite,
+    suite: CoverageSuiteSelection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoverageCleanMode {
+    Full,
+    ProfrawOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,20 +175,24 @@ fn build_command_specs_with(
     cargo_program: &OsStr,
     toolchain: &str,
     suite: CoverageSuite,
+    clean_mode: CoverageCleanMode,
     has_property_binary: bool,
     extra_envs: &[(OsString, OsString)],
 ) -> (CommandSpec, CommandSpec, CommandSpec) {
     let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
     envs.extend(extra_envs.iter().cloned());
-    let clean = CommandSpec {
-        program: cargo_program.to_os_string(),
-        args: vec![
+    let clean_args = match clean_mode {
+        CoverageCleanMode::Full => {
+            vec![OsString::from("llvm-cov"), OsString::from("clean"), OsString::from("--workspace")]
+        }
+        CoverageCleanMode::ProfrawOnly => vec![
             OsString::from("llvm-cov"),
             OsString::from("clean"),
-            OsString::from("--workspace"),
+            OsString::from("--profraw-only"),
         ],
-        envs: envs.clone(),
     };
+    let clean =
+        CommandSpec { program: cargo_program.to_os_string(), args: clean_args, envs: envs.clone() };
     let mut test_args = vec![
         OsString::from("llvm-cov"),
         OsString::from("nextest"),
@@ -211,21 +222,23 @@ fn build_xtask_command_specs_with(
     cargo_program: &OsStr,
     toolchain: &str,
     suite: CoverageSuite,
+    clean_mode: CoverageCleanMode,
     has_property_binary: bool,
     extra_envs: &[(OsString, OsString)],
 ) -> (CommandSpec, CommandSpec, CommandSpec) {
     let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
     envs.extend(extra_envs.iter().cloned());
-    let clean = CommandSpec {
-        program: cargo_program.to_os_string(),
-        args: vec![
-            OsString::from("llvm-cov"),
-            OsString::from("clean"),
-            OsString::from("--manifest-path"),
-            OsString::from("xtask/Cargo.toml"),
-        ],
-        envs: envs.clone(),
-    };
+    let mut clean_args = vec![
+        OsString::from("llvm-cov"),
+        OsString::from("clean"),
+        OsString::from("--manifest-path"),
+        OsString::from("xtask/Cargo.toml"),
+    ];
+    if clean_mode == CoverageCleanMode::ProfrawOnly {
+        clean_args.push(OsString::from("--profraw-only"));
+    }
+    let clean =
+        CommandSpec { program: cargo_program.to_os_string(), args: clean_args, envs: envs.clone() };
     let mut test_args = vec![
         OsString::from("llvm-cov"),
         OsString::from("nextest"),
@@ -266,8 +279,14 @@ pub(crate) fn gate_commands(
     property_binary: bool,
 ) -> [CommandSpec; 3] {
     let build = if xtask { build_xtask_command_specs_with } else { build_command_specs_with };
-    let (clean, mut test, mut report) =
-        build(OsStr::new("cargo"), toolchain.as_str(), suite, property_binary, &[]);
+    let (clean, mut test, mut report) = build(
+        OsStr::new("cargo"),
+        toolchain.as_str(),
+        suite,
+        CoverageCleanMode::Full,
+        property_binary,
+        &[],
+    );
     if let Some(index) = test.args.iter().position(|arg| arg == "--workspace") {
         test.args.splice(index..=index, packages.iter().map(OsString::from));
         test.envs.extend([
@@ -324,8 +343,13 @@ fn run_command_stdout(repo_root: &Path, spec: &CommandSpec) -> Result<String, St
 }
 
 /// Run `cargo xtask coverage` with stale `.profraw` cleanup, nightly `--branch`
-/// instrumentation, optional per-suite isolation (`--suite <combined|fixed|property>`,
-/// `--fixed`, `--property`, `--combined`), and strict 4-axis zero-miss gating by default.
+/// instrumentation, optional per-suite isolation (`--suite <combined|fixed|property|both>`,
+/// `--fixed`, `--property`, `--combined`, `--both`), and strict 4-axis zero-miss gating by default.
+///
+/// In `--suite both` / `--both` mode, each target (workspace and standalone `xtask`)
+/// performs a full `llvm-cov clean` before the fixed suite and clears only `.profraw`
+/// files (`llvm-cov clean --profraw-only`) before the property suite so compiled
+/// instrumented artifacts are reused across both runs.
 ///
 /// Set `LLVM_COV_TOOLCHAIN` to override the default pinned nightly toolchain.
 /// Pass `--floor` to enforce the checked-in [`WORKSPACE_COVERAGE_FLOOR`]
@@ -353,6 +377,12 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     )
 }
 
+#[derive(Debug, Deserialize)]
+struct CargoMetadataTargetDto {
+    target_directory: String,
+    workspace_root: String,
+}
+
 const SHARED_TARGET_OVERRIDE_ENVS: &[&str] = &[
     "CARGO_LLVM_COV_TARGET_DIR",
     "CARGO_LLVM_COV_BUILD_DIR",
@@ -376,6 +406,66 @@ fn has_shared_target_override(extra_envs: &[(OsString, OsString)]) -> bool {
         .any(|key| lookup_env_override(extra_envs, key).is_some_and(|v| !v.is_empty()))
 }
 
+fn parse_profdata_path_from_metadata(
+    repo_root: &Path,
+    metadata_json: &str,
+    llvm_cov_target_dir: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let meta: CargoMetadataTargetDto = serde_json::from_str(metadata_json)
+        .map_err(|err| format!("failed to parse `cargo metadata` JSON: {err}"))?;
+    let ws_name =
+        Path::new(&meta.workspace_root).file_name().and_then(OsStr::to_str).ok_or_else(|| {
+            format!(
+                "cannot derive llvm-cov profile name from workspace root `{}`",
+                meta.workspace_root
+            )
+        })?;
+    let cov_dir = match llvm_cov_target_dir.filter(|v| !v.is_empty()) {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_relative() { repo_root.join(path) } else { path }
+        }
+        None => PathBuf::from(&meta.target_directory).join("llvm-cov-target"),
+    };
+    Ok(cov_dir.join(format!("{ws_name}.profdata")))
+}
+
+fn resolve_target_profdata_path(
+    repo_root: &Path,
+    cargo_program: &OsStr,
+    toolchain: &str,
+    extra_envs: &[(OsString, OsString)],
+    xtask: bool,
+) -> Result<PathBuf, String> {
+    let mut args = vec![
+        OsString::from("metadata"),
+        OsString::from("--no-deps"),
+        OsString::from("--format-version"),
+        OsString::from("1"),
+    ];
+    if xtask {
+        args.push(OsString::from("--manifest-path"));
+        args.push(OsString::from("xtask/Cargo.toml"));
+    }
+    let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
+    envs.extend(extra_envs.iter().cloned());
+    let spec = CommandSpec { program: cargo_program.to_os_string(), args, envs };
+    let stdout = run_command_stdout(repo_root, &spec)?;
+    parse_profdata_path_from_metadata(
+        repo_root,
+        &stdout,
+        lookup_env_override(extra_envs, "CARGO_LLVM_COV_TARGET_DIR").as_deref(),
+    )
+}
+
+fn remove_stale_profdata_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to remove stale `{}`: {err}", path.display())),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper bundling target coverage execution parameters without an extra one-off struct"
@@ -395,39 +485,65 @@ fn run_target_suites(
     } else {
         ("workspace", "WORKSPACE COVERAGE SUMMARY", "failed to write coverage report")
     };
-    let (clean_spec, test_spec, report_spec) = if xtask {
-        build_xtask_command_specs_with(
-            cargo_program,
-            toolchain.as_str(),
-            config.suite,
-            has_property_binary,
-            extra_envs,
-        )
-    } else {
-        build_command_specs_with(
-            cargo_program,
-            toolchain.as_str(),
-            config.suite,
-            has_property_binary,
-            extra_envs,
-        )
-    };
-    run_command_spec(repo_root, &clean_spec)?;
-    run_command_spec(repo_root, &test_spec)?;
 
-    let json = run_command_stdout(repo_root, &report_spec)?;
-    let (totals, uncovered) = parse_llvm_cov_report(&json)?;
-    let (floor_name, floor, slack) = if xtask {
-        xtask_floor_for_suite(config.suite)
-    } else {
-        workspace_floor_for_suite(config.suite)
-    };
-    let report_text = append_uncovered_files(
-        format_report_for(title, floor_name, totals, config, toolchain, floor),
-        &uncovered,
-    );
-    out.write_all(report_text.as_bytes()).map_err(|err| format!("{write_err_label}: {err}"))?;
-    Ok(evaluate_gate_for(scope_label, floor_name, totals, config.mode, floor, slack))
+    for (idx, &suite) in config.suite.suites().iter().enumerate() {
+        // Perform a full clean before the first suite so stale artifacts cannot
+        // skew totals; clear only `.profraw` and this workspace's merged
+        // `.profdata` before subsequent suites in `--suite both` so compiled
+        // instrumented binaries are reused without allowing `llvm-cov report`
+        // to fall back to the previous suite's `.profdata`.
+        let clean_mode =
+            if idx == 0 { CoverageCleanMode::Full } else { CoverageCleanMode::ProfrawOnly };
+        if clean_mode == CoverageCleanMode::ProfrawOnly {
+            let profdata_path = resolve_target_profdata_path(
+                repo_root,
+                cargo_program,
+                toolchain.as_str(),
+                extra_envs,
+                xtask,
+            )?;
+            remove_stale_profdata_file(&profdata_path)?;
+        }
+        let (clean_spec, test_spec, report_spec) = if xtask {
+            build_xtask_command_specs_with(
+                cargo_program,
+                toolchain.as_str(),
+                suite,
+                clean_mode,
+                has_property_binary,
+                extra_envs,
+            )
+        } else {
+            build_command_specs_with(
+                cargo_program,
+                toolchain.as_str(),
+                suite,
+                clean_mode,
+                has_property_binary,
+                extra_envs,
+            )
+        };
+        run_command_spec(repo_root, &clean_spec)?;
+        run_command_spec(repo_root, &test_spec)?;
+
+        let json = run_command_stdout(repo_root, &report_spec)?;
+        let (totals, uncovered) = parse_llvm_cov_report(&json)?;
+        let (floor_name, floor, slack) =
+            if xtask { xtask_floor_for_suite(suite) } else { workspace_floor_for_suite(suite) };
+        let report_text = append_uncovered_files(
+            format_report_for(title, floor_name, totals, suite, config.mode, toolchain, floor),
+            &uncovered,
+        );
+        out.write_all(report_text.as_bytes()).map_err(|err| format!("{write_err_label}: {err}"))?;
+        // Stop remaining suites for this target on gate failure so subsequent
+        // suites never overwrite the failing suite's `.profraw` files.
+        if let Err(err) =
+            evaluate_gate_for(scope_label, floor_name, totals, config.mode, floor, slack)
+        {
+            return Ok(Err(err));
+        }
+    }
+    Ok(Ok(()))
 }
 
 fn run_with_cargo(
@@ -514,15 +630,17 @@ fn set_once<T>(slot: &mut Option<T>, value: T, label: &str) -> Result<(), String
     Ok(())
 }
 
-fn parse_suite_value(raw: &str) -> Result<CoverageSuite, String> {
-    CoverageSuite::parse(raw).map_err(|_| {
-        format!("unsupported coverage suite `{raw}`; expected `combined`, `fixed`, or `property`")
+fn parse_suite_value(raw: &str) -> Result<CoverageSuiteSelection, String> {
+    CoverageSuiteSelection::parse(raw).map_err(|_| {
+        format!(
+            "unsupported coverage suite `{raw}`; expected `combined`, `fixed`, `property`, or `both`"
+        )
     })
 }
 
 fn parse_args(extra_args: &[String]) -> Result<CoverageConfig, String> {
     let mut mode: Option<CoverageMode> = None;
-    let mut suite: Option<CoverageSuite> = None;
+    let mut suite: Option<CoverageSuiteSelection> = None;
     let mut idx = 0usize;
 
     while idx < extra_args.len() {
@@ -532,12 +650,17 @@ fn parse_args(extra_args: &[String]) -> Result<CoverageConfig, String> {
             "--report-only" | "--allow-below" => {
                 set_once(&mut mode, CoverageMode::ReportOnly, "coverage mode")?;
             }
-            "--combined" => set_once(&mut suite, CoverageSuite::Combined, "coverage suite")?,
-            "--fixed" => set_once(&mut suite, CoverageSuite::Fixed, "coverage suite")?,
-            "--property" => set_once(&mut suite, CoverageSuite::Property, "coverage suite")?,
+            "--combined" => {
+                set_once(&mut suite, CoverageSuiteSelection::Combined, "coverage suite")?;
+            }
+            "--fixed" => set_once(&mut suite, CoverageSuiteSelection::Fixed, "coverage suite")?,
+            "--property" => {
+                set_once(&mut suite, CoverageSuiteSelection::Property, "coverage suite")?;
+            }
+            "--both" => set_once(&mut suite, CoverageSuiteSelection::Both, "coverage suite")?,
             "--suite" => {
                 let raw = extra_args.get(idx + 1).ok_or_else(|| {
-                    "option `--suite` requires a value (`combined`, `fixed`, or `property`)"
+                    "option `--suite` requires a value (`combined`, `fixed`, `property`, or `both`)"
                         .to_owned()
                 })?;
                 let parsed = parse_suite_value(raw)?;
@@ -550,7 +673,7 @@ fn parse_args(extra_args: &[String]) -> Result<CoverageConfig, String> {
                     set_once(&mut suite, parsed, "coverage suite")?;
                 } else {
                     return Err(format!(
-                        "unsupported coverage arguments: `{}`; expected optional mode (`--floor`, `--report-only`, `--allow-below`) and optional suite (`--suite <combined|fixed|property>`, `--fixed`, `--property`, `--combined`)",
+                        "unsupported coverage arguments: `{}`; expected optional mode (`--floor`, `--report-only`, `--allow-below`) and optional suite (`--suite <combined|fixed|property|both>`, `--fixed`, `--property`, `--combined`, `--both`)",
                         extra_args.join(" ")
                     ));
                 }
@@ -561,7 +684,7 @@ fn parse_args(extra_args: &[String]) -> Result<CoverageConfig, String> {
 
     Ok(CoverageConfig {
         mode: mode.unwrap_or(CoverageMode::Strict),
-        suite: suite.unwrap_or(CoverageSuite::Combined),
+        suite: suite.unwrap_or(CoverageSuiteSelection::Combined),
     })
 }
 
@@ -667,7 +790,8 @@ fn format_report_for(
     title: &str,
     floor_const_name: &str,
     totals: CoverageTotals,
-    config: CoverageConfig,
+    suite: CoverageSuite,
+    mode: CoverageMode,
     toolchain: &CoverageToolchain,
     floor: CoverageFloor,
 ) -> String {
@@ -675,11 +799,11 @@ fn format_report_for(
     let _ = writeln!(
         out,
         "=== {title} (suite={}, mode={}, toolchain={}) ===",
-        config.suite.as_str(),
-        config.mode.as_str(),
+        suite.as_str(),
+        mode.as_str(),
         toolchain.as_str()
     );
-    if config.mode == CoverageMode::Floor {
+    if mode == CoverageMode::Floor {
         let _ = writeln!(
             out,
             "{:<12} {:>10} {:>10} {:>10} {:>12} {:>16}",
@@ -869,7 +993,14 @@ mod test_support {
         suite: CoverageSuite,
         has_property_binary: bool,
     ) -> (CommandSpec, CommandSpec, CommandSpec) {
-        build_command_specs_with(OsStr::new("cargo"), toolchain, suite, has_property_binary, &[])
+        build_command_specs_with(
+            OsStr::new("cargo"),
+            toolchain,
+            suite,
+            CoverageCleanMode::Full,
+            has_property_binary,
+            &[],
+        )
     }
 
     pub(super) fn build_xtask_command_specs(
@@ -881,6 +1012,7 @@ mod test_support {
             OsStr::new("cargo"),
             toolchain,
             suite,
+            CoverageCleanMode::Full,
             has_property_binary,
             &[],
         )
@@ -909,15 +1041,17 @@ mod test_support {
 
     pub(super) fn format_report(
         totals: CoverageTotals,
-        config: CoverageConfig,
+        suite: CoverageSuite,
+        mode: CoverageMode,
         toolchain: &CoverageToolchain,
     ) -> String {
-        format_report_with_floor(totals, config, toolchain, WORKSPACE_COVERAGE_FLOOR)
+        format_report_with_floor(totals, suite, mode, toolchain, WORKSPACE_COVERAGE_FLOOR)
     }
 
     pub(super) fn format_report_with_floor(
         totals: CoverageTotals,
-        config: CoverageConfig,
+        suite: CoverageSuite,
+        mode: CoverageMode,
         toolchain: &CoverageToolchain,
         floor: CoverageFloor,
     ) -> String {
@@ -925,7 +1059,8 @@ mod test_support {
             "WORKSPACE COVERAGE SUMMARY",
             "WORKSPACE_COVERAGE_FLOOR",
             totals,
-            config,
+            suite,
+            mode,
             toolchain,
             floor,
         )

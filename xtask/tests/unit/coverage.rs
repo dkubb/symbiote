@@ -7,10 +7,11 @@ use super::test_support::{
 };
 use super::{
     AxisCounts, CoverageAxis, CoverageConfig, CoverageFloor, CoverageMode, CoverageSlackCap,
-    CoverageSuite, CoverageToolchain, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN,
-    PROPTEST_RNG_SEED_ENV, WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP,
-    XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP, decode_report_stdout, parse_args,
-    resolve_coverage_toolchain, resolve_coverage_toolchain_with, run,
+    CoverageSuite, CoverageSuiteSelection, CoverageToolchain, CoverageTotals,
+    DEFAULT_COVERAGE_TOOLCHAIN, PROPTEST_RNG_SEED_ENV, WORKSPACE_COVERAGE_FLOOR,
+    WORKSPACE_COVERAGE_SLACK_CAP, XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP,
+    decode_report_stdout, parse_args, resolve_coverage_toolchain, resolve_coverage_toolchain_with,
+    run,
 };
 
 fn sample_json(
@@ -68,45 +69,68 @@ fn sample_json(
 fn parses_mode_and_suite_flags_and_rejects_duplicates_or_unknown_flags() {
     assert_eq!(
         parse_args(&[]),
-        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuite::Combined })
+        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuiteSelection::Combined })
     );
     assert_eq!(
         parse_args(&["--floor".to_owned()]),
-        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Combined })
+        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuiteSelection::Combined })
     );
     assert_eq!(
         parse_args(&["--report-only".to_owned()]),
-        Ok(CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuite::Combined })
+        Ok(CoverageConfig {
+            mode: CoverageMode::ReportOnly,
+            suite: CoverageSuiteSelection::Combined,
+        })
     );
     assert_eq!(
         parse_args(&["--allow-below".to_owned()]),
-        Ok(CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuite::Combined })
+        Ok(CoverageConfig {
+            mode: CoverageMode::ReportOnly,
+            suite: CoverageSuiteSelection::Combined,
+        })
     );
     assert_eq!(
         parse_args(&["--fixed".to_owned()]),
-        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuite::Fixed })
+        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuiteSelection::Fixed })
     );
     assert_eq!(
         parse_args(&["--property".to_owned(), "--report-only".to_owned()]),
-        Ok(CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuite::Property })
+        Ok(CoverageConfig {
+            mode: CoverageMode::ReportOnly,
+            suite: CoverageSuiteSelection::Property,
+        })
+    );
+    assert_eq!(
+        parse_args(&["--both".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuiteSelection::Both })
     );
     assert_eq!(
         parse_args(&["--floor".to_owned(), "--combined".to_owned()]),
-        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Combined })
+        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuiteSelection::Combined })
     );
     assert_eq!(
         parse_args(&["--suite".to_owned(), "fixed".to_owned()]),
-        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuite::Fixed })
+        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuiteSelection::Fixed })
+    );
+    assert_eq!(
+        parse_args(&["--suite".to_owned(), "both".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuiteSelection::Both })
     );
     assert_eq!(
         parse_args(&["--suite=property".to_owned(), "--floor".to_owned()]),
-        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Property })
+        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuiteSelection::Property })
+    );
+    assert_eq!(
+        parse_args(&["--suite=both".to_owned(), "--report-only".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuiteSelection::Both })
     );
     assert!(parse_args(&["--unknown".to_owned()]).is_err());
     assert!(parse_args(&["--floor".to_owned(), "--report-only".to_owned()]).is_err());
     assert!(parse_args(&["--report-only".to_owned(), "--floor".to_owned()]).is_err());
     assert!(parse_args(&["--fixed".to_owned(), "--property".to_owned()]).is_err());
     assert!(parse_args(&["--fixed".to_owned(), "--combined".to_owned()]).is_err());
+    assert!(parse_args(&["--both".to_owned(), "--fixed".to_owned()]).is_err());
+    assert!(parse_args(&["--both".to_owned(), "--both".to_owned()]).is_err());
     assert!(parse_args(&["--suite".to_owned()]).is_err());
     assert!(parse_args(&["--suite".to_owned(), "bogus".to_owned()]).is_err());
     assert!(parse_args(&["--suite=bogus".to_owned()]).is_err());
@@ -334,11 +358,7 @@ fn passes_strict_gate_when_all_four_axes_are_non_vacuous_and_have_zero_misses() 
 
     let toolchain = CoverageToolchain::try_new(DEFAULT_COVERAGE_TOOLCHAIN.to_owned())
         .map_err(|e| e.to_string())?;
-    let rendered = format_report(
-        totals,
-        CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuite::Combined },
-        &toolchain,
-    );
+    let rendered = format_report(totals, CoverageSuite::Combined, CoverageMode::Strict, &toolchain);
     assert!(rendered.contains("suite=combined"));
     assert!(rendered.contains("mode=strict"));
     assert!(rendered.contains(DEFAULT_COVERAGE_TOOLCHAIN));
@@ -371,11 +391,8 @@ fn rejects_vacuous_zero_count_axes_loudly_in_both_strict_and_report_only_modes()
                 "expected vacuous failure for {axis_name} in mode={mode:?}, got: {err:?}"
             );
         }
-        let rendered = format_report(
-            totals,
-            CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuite::Combined },
-            &toolchain,
-        );
+        let rendered =
+            format_report(totals, CoverageSuite::Combined, CoverageMode::ReportOnly, &toolchain);
         assert!(rendered.contains("0.00% (vacuous)"));
     }
     Ok(())
@@ -393,7 +410,8 @@ fn floor_gate_passes_at_and_below_floor_and_fails_when_any_axis_exceeds_by_one()
     assert_eq!(evaluate_gate_with_floor(exact_totals, CoverageMode::Floor, floor), Ok(()));
     let exact_report = format_report_with_floor(
         exact_totals,
-        CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Combined },
+        CoverageSuite::Combined,
+        CoverageMode::Floor,
         &toolchain,
         floor,
     );
@@ -411,7 +429,8 @@ fn floor_gate_passes_at_and_below_floor_and_fails_when_any_axis_exceeds_by_one()
     assert_eq!(evaluate_gate_with_floor(below_totals, CoverageMode::Floor, floor), Ok(()));
     let below_report = format_report_with_floor(
         below_totals,
-        CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Fixed },
+        CoverageSuite::Fixed,
+        CoverageMode::Floor,
         &toolchain,
         floor,
     );
@@ -630,8 +649,9 @@ mod subprocess_tests {
     use std::thread;
 
     use super::super::{
-        CoverageSuite, SHARED_TARGET_OVERRIDE_ENVS, WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR,
-        build_command_specs_with, has_shared_target_override, lookup_env_override,
+        CoverageCleanMode, CoverageSuite, SHARED_TARGET_OVERRIDE_ENVS, WORKSPACE_COVERAGE_FLOOR,
+        XTASK_COVERAGE_FLOOR, build_command_specs_with, has_shared_target_override,
+        lookup_env_override, parse_profdata_path_from_metadata, remove_stale_profdata_file,
         run_command_spec, run_command_stdout, run_with_cargo,
     };
     use super::{CoverageAxis, sample_json};
@@ -753,6 +773,20 @@ mod subprocess_tests {
         let script = "\
 #!/bin/sh
 printf '%s|%s|%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$PROPTEST_RNG_SEED\" \"$*\" >> \"$FAKE_CARGO_LOG\"
+if [ \"$1\" = \"metadata\" ]; then
+  if [ \"$FAKE_CARGO_MODE\" = \"fail-metadata\" ]; then
+    exit 6
+  fi
+  case \"$*\" in
+    *xtask/Cargo.toml*)
+      printf '{\"target_directory\":\"%s/xtask/target\",\"workspace_root\":\"%s/xtask\"}\\n' \"$PWD\" \"$PWD\"
+      ;;
+    *)
+      printf '{\"target_directory\":\"%s/target\",\"workspace_root\":\"%s\"}\\n' \"$PWD\" \"$PWD\"
+      ;;
+  esac
+  exit 0
+fi
 case \"$2\" in
   clean)
     if [ \"$FAKE_CARGO_MODE\" = \"fail-clean\" ]; then
@@ -780,6 +814,14 @@ case \"$2\" in
         fi
         if [ -n \"$FAKE_CARGO_XTASK_JSON_FILE\" ]; then
           report_file=\"$FAKE_CARGO_XTASK_JSON_FILE\"
+        fi
+        if [ -n \"$FAKE_CARGO_XTASK_PROP_JSON_FILE\" ] && grep -q 'xtask/Cargo.toml --profraw-only' \"$FAKE_CARGO_LOG\"; then
+          report_file=\"$FAKE_CARGO_XTASK_PROP_JSON_FILE\"
+        fi
+        ;;
+      *)
+        if [ -n \"$FAKE_CARGO_WS_PROP_JSON_FILE\" ] && grep -q 'llvm-cov clean --profraw-only' \"$FAKE_CARGO_LOG\"; then
+          report_file=\"$FAKE_CARGO_WS_PROP_JSON_FILE\"
         fi
         ;;
     esac
@@ -1187,6 +1229,7 @@ esac
             OsStr::new("/nonexistent/symbiote-missing-cargo"),
             "nightly",
             CoverageSuite::Combined,
+            CoverageCleanMode::Full,
             false,
             &[],
         );
@@ -1518,7 +1561,7 @@ esac
         let mut shared_out = Vec::new();
         let shared_err = run_with_cargo(
             &repo_dir,
-            &[],
+            &["--both".to_owned()],
             Some(OsStr::new("nightly-2026-12-10")),
             cargo_path.as_os_str(),
             &shared_miss_envs,
@@ -1529,6 +1572,244 @@ esac
             .map_err(|err| format!("failed to read `{}`: {err}", log_path.display()))?;
         assert_eq!(shared_log.lines().count(), 3);
         assert!(!shared_log.contains("xtask/Cargo.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_workspace_profdata_and_removes_only_target_file() -> Result<(), String> {
+        let dir = TestTempDir::new("profdata-clean")?;
+        let repo = &dir.path;
+        let sample_meta = format!(
+            r#"{{"target_directory":"{}/custom-target","workspace_root":"{}"}}"#,
+            repo.display(),
+            repo.display()
+        );
+        let ws_name = repo
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| "temp dir missing UTF-8 file name".to_owned())?;
+        assert_eq!(
+            parse_profdata_path_from_metadata(repo, &sample_meta, None),
+            Ok(repo.join(format!("custom-target/llvm-cov-target/{ws_name}.profdata")))
+        );
+        assert_eq!(
+            parse_profdata_path_from_metadata(repo, &sample_meta, Some(OsStr::new(""))),
+            Ok(repo.join(format!("custom-target/llvm-cov-target/{ws_name}.profdata")))
+        );
+        assert_eq!(
+            parse_profdata_path_from_metadata(
+                repo,
+                &sample_meta,
+                Some(OsStr::new("/tmp/custom-cov")),
+            ),
+            Ok(PathBuf::from(format!("/tmp/custom-cov/{ws_name}.profdata")))
+        );
+        assert_eq!(
+            parse_profdata_path_from_metadata(repo, &sample_meta, Some(OsStr::new("relative-cov"))),
+            Ok(repo.join(format!("relative-cov/{ws_name}.profdata")))
+        );
+        assert!(parse_profdata_path_from_metadata(repo, "{not-json", None).is_err());
+        assert!(
+            parse_profdata_path_from_metadata(
+                repo,
+                r#"{"target_directory":"/tmp/t","workspace_root":"/"}"#,
+                None,
+            )
+            .is_err()
+        );
+
+        // Missing file is a clean no-op.
+        assert_eq!(remove_stale_profdata_file(&repo.join("does-not-exist.profdata")), Ok(()));
+
+        // Removes only the targeted `.profdata` file and preserves sibling `.profdata` files.
+        let target_pd = dir.write_file("target/llvm-cov-target/ws.profdata", "old")?;
+        let other_pd = dir.write_file("target/llvm-cov-target/other.profdata", "keep")?;
+        assert_eq!(remove_stale_profdata_file(&target_pd), Ok(()));
+        assert!(!target_pd.exists());
+        assert!(other_pd.exists());
+
+        // A directory at the target `.profdata` path triggers remove_file error cleanly.
+        let bad_profdata_dir = repo.join("target/llvm-cov-target/dir.profdata");
+        fs::create_dir_all(&bad_profdata_dir)
+            .map_err(|err| format!("failed to create dir.profdata: {err}"))?;
+        let err = remove_stale_profdata_file(&bad_profdata_dir);
+        assert!(err.as_ref().is_err_and(|m| m.contains("failed to remove stale")));
+        Ok(())
+    }
+
+    #[test]
+    fn runs_both_suites_with_profraw_only_reuse_and_cleans_profdata() -> Result<(), String> {
+        let full_json = sample_json((200, 200, 0), (30, 30), (150, 150), (24, 24, 0));
+        let dir = TestTempDir::new("suite-both-reuse")?;
+        let (repo_dir, cargo_path, log_path, json_path) = install_fake_cargo(&dir, &full_json)?;
+        fs::create_dir_all(repo_dir.join("xtask"))
+            .map_err(|err| format!("failed to create xtask dir: {err}"))?;
+        fs::write(repo_dir.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
+            .map_err(|err| format!("failed to write xtask/Cargo.toml: {err}"))?;
+        let ws_profdata = dir.write_file("repo/target/llvm-cov-target/repo.profdata", "stale")?;
+        let ws_other_profdata =
+            dir.write_file("repo/target/llvm-cov-target/other.profdata", "keep")?;
+        let xtask_profdata =
+            dir.write_file("repo/xtask/target/llvm-cov-target/xtask.profdata", "stale")?;
+        let xtask_other_profdata =
+            dir.write_file("repo/xtask/target/llvm-cov-target/other.profdata", "keep")?;
+        let mut envs = base_envs(&log_path, &json_path, "ok");
+        clear_target_override_envs(&mut envs);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_cargo(
+                &repo_dir,
+                &["--suite".to_owned(), "both".to_owned()],
+                Some(OsStr::new("nightly-2026-12-10")),
+                cargo_path.as_os_str(),
+                &envs,
+                &mut out,
+            ),
+            Ok(())
+        );
+        assert!(!ws_profdata.exists(), "workspace stale profdata must be removed");
+        assert!(ws_other_profdata.exists(), "unrelated workspace profdata must stay intact");
+        assert!(!xtask_profdata.exists(), "xtask stale profdata must be removed");
+        assert!(xtask_other_profdata.exists(), "unrelated xtask profdata must stay intact");
+        let rendered = String::from_utf8_lossy(&out);
+        assert_eq!(rendered.matches("suite=fixed").count(), 2);
+        assert_eq!(rendered.matches("suite=property").count(), 2);
+
+        let log = fs::read_to_string(&log_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", log_path.display()))?;
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "nightly-2026-12-10||llvm-cov clean --workspace",
+                "nightly-2026-12-10||llvm-cov nextest --workspace --all-targets --branch --no-report -E not test(/(^|::)proptests::/)",
+                "nightly-2026-12-10||llvm-cov report --json --summary-only",
+                "nightly-2026-12-10||metadata --no-deps --format-version 1",
+                "nightly-2026-12-10||llvm-cov clean --profraw-only",
+                "nightly-2026-12-10|0|llvm-cov nextest --workspace --all-targets --branch --no-report -E test(/(^|::)proptests::/)",
+                "nightly-2026-12-10||llvm-cov report --json --summary-only",
+                "nightly-2026-12-10||llvm-cov clean --manifest-path xtask/Cargo.toml",
+                "nightly-2026-12-10||llvm-cov nextest --manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)",
+                "nightly-2026-12-10||llvm-cov report --manifest-path xtask/Cargo.toml --json --summary-only",
+                "nightly-2026-12-10||metadata --no-deps --format-version 1 --manifest-path xtask/Cargo.toml",
+                "nightly-2026-12-10||llvm-cov clean --manifest-path xtask/Cargo.toml --profraw-only",
+                "nightly-2026-12-10|0|llvm-cov nextest --manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E test(/(^|::)proptests::/)",
+                "nightly-2026-12-10||llvm-cov report --manifest-path xtask/Cargo.toml --json --summary-only",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn isolates_fixed_and_property_misses_across_both_targets() -> Result<(), String> {
+        let full_json = sample_json((200, 200, 0), (30, 30), (150, 150), (24, 24, 0));
+        let miss_json = sample_json((100, 99, 1), (20, 20), (80, 80), (12, 12, 0));
+        let dir = TestTempDir::new("suite-both-misses")?;
+        let (repo_dir, cargo_path, log_path, json_path) = install_fake_cargo(&dir, &full_json)?;
+        fs::create_dir_all(repo_dir.join("xtask"))
+            .map_err(|err| format!("failed to create xtask dir: {err}"))?;
+        fs::write(repo_dir.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
+            .map_err(|err| format!("failed to write xtask/Cargo.toml: {err}"))?;
+        let miss_file = dir.write_file("miss.json", &miss_json)?;
+        let mut envs = base_envs(&log_path, &json_path, "ok");
+        clear_target_override_envs(&mut envs);
+
+        // Workspace fixed miss stops workspace before property (preserving workspace `.profraw`),
+        // while still running standalone `xtask` and returning the workspace error first.
+        let mut miss_envs = base_envs(&log_path, &miss_file, "ok");
+        miss_envs.push((
+            OsString::from("FAKE_CARGO_XTASK_JSON_FILE"),
+            json_path.as_os_str().to_os_string(),
+        ));
+        clear_target_override_envs(&mut miss_envs);
+        let mut fail_out = Vec::new();
+        let err = run_with_cargo(
+            &repo_dir,
+            &["--both".to_owned()],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &miss_envs,
+            &mut fail_out,
+        );
+        assert!(err.as_ref().is_err_and(|m| m.contains("workspace coverage gate failed")));
+        let fail_log = fs::read_to_string(&log_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", log_path.display()))?;
+        assert_eq!(fail_log.lines().count(), 10);
+        assert!(!fail_log.contains("llvm-cov clean --profraw-only"));
+        assert!(
+            fail_log.contains("llvm-cov clean --manifest-path xtask/Cargo.toml --profraw-only")
+        );
+
+        // Workspace fixed passes, workspace property misses: catches workspace property miss
+        // while still running xtask.
+        fs::write(&log_path, "").map_err(|err| format!("failed to clear log: {err}"))?;
+        let mut ws_prop_miss_envs = envs.clone();
+        ws_prop_miss_envs.push((
+            OsString::from("FAKE_CARGO_WS_PROP_JSON_FILE"),
+            miss_file.as_os_str().to_os_string(),
+        ));
+        let mut ws_prop_out = Vec::new();
+        let ws_prop_err = run_with_cargo(
+            &repo_dir,
+            &["--suite=both".to_owned()],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &ws_prop_miss_envs,
+            &mut ws_prop_out,
+        );
+        assert!(ws_prop_err.as_ref().is_err_and(|m| m.contains("workspace coverage gate failed")));
+        let ws_prop_log = fs::read_to_string(&log_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", log_path.display()))?;
+        assert_eq!(ws_prop_log.lines().count(), 14);
+
+        // Xtask fixed passes, xtask property misses: catches xtask property miss.
+        fs::write(&log_path, "").map_err(|err| format!("failed to clear log: {err}"))?;
+        let mut xtask_prop_miss_envs = envs.clone();
+        xtask_prop_miss_envs.push((
+            OsString::from("FAKE_CARGO_XTASK_PROP_JSON_FILE"),
+            miss_file.as_os_str().to_os_string(),
+        ));
+        let mut xtask_prop_out = Vec::new();
+        let xtask_prop_err = run_with_cargo(
+            &repo_dir,
+            &["--suite=both".to_owned()],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &xtask_prop_miss_envs,
+            &mut xtask_prop_out,
+        );
+        assert!(xtask_prop_err.as_ref().is_err_and(|m| m.contains("xtask coverage gate failed")));
+
+        // Metadata failure and blocked `.profdata` removal both abort before the second suite.
+        let mut meta_fail_envs = base_envs(&log_path, &json_path, "fail-metadata");
+        clear_target_override_envs(&mut meta_fail_envs);
+        let mut meta_fail_out = Vec::new();
+        assert!(
+            run_with_cargo(
+                &repo_dir,
+                &["--both".to_owned()],
+                Some(OsStr::new("nightly-2026-12-10")),
+                cargo_path.as_os_str(),
+                &meta_fail_envs,
+                &mut meta_fail_out,
+            )
+            .is_err()
+        );
+
+        let blocked = repo_dir.join("target/llvm-cov-target/repo.profdata");
+        fs::create_dir_all(&blocked)
+            .map_err(|err| format!("failed to create repo.profdata dir: {err}"))?;
+        let mut blocked_out = Vec::new();
+        let blocked_err = run_with_cargo(
+            &repo_dir,
+            &["--both".to_owned()],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &envs,
+            &mut blocked_out,
+        );
+        assert!(blocked_err.as_ref().is_err_and(|m| m.contains("failed to remove stale")));
         Ok(())
     }
 }

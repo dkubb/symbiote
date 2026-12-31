@@ -104,6 +104,37 @@ impl CoverageSuite {
     }
 }
 
+/// CLI test-suite selection for `cargo xtask coverage`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoverageSuiteSelection {
+    /// Run all unit, integration, and property tests with default random property seeds.
+    #[verin(wire = "combined")]
+    Combined,
+    /// Run fixed unit and integration tests only, excluding all `mod proptests` tests.
+    #[verin(wire = "fixed")]
+    Fixed,
+    /// Run `mod proptests` property tests only, with deterministic `PROPTEST_RNG_SEED=0`.
+    #[verin(wire = "property")]
+    Property,
+    /// Run fixed then property suites in sequence, reusing compiled instrumented artifacts.
+    #[verin(wire = "both")]
+    Both,
+}
+
+impl CoverageSuiteSelection {
+    /// Return the ordered concrete [`CoverageSuite`] runs implied by this selection.
+    #[must_use]
+    pub const fn suites(self) -> &'static [CoverageSuite] {
+        match self {
+            Self::Combined => &[CoverageSuite::Combined],
+            Self::Fixed => &[CoverageSuite::Fixed],
+            Self::Property => &[CoverageSuite::Property],
+            Self::Both => &[CoverageSuite::Fixed, CoverageSuite::Property],
+        }
+    }
+}
+
 /// Validated Rustup toolchain identifier for `cargo xtask coverage` (`1..=128` ASCII bytes).
 #[verin::domain(
     normalize(trim_ascii),
