@@ -203,7 +203,12 @@ mod capacity {
 
     proptest! {
         #[test]
-        fn try_new_matches_inclusive_bound(raw in 0usize..=4096) {
+        fn try_new_matches_inclusive_bound(raw in prop_oneof![
+            Just(0usize),
+            1024usize..=1025,
+            Just(65_537usize),
+            0usize..=4096,
+        ]) {
             let expected = (1..=1024).contains(&raw);
             let result = Capacity::try_from_usize(raw);
             prop_assert_eq!(result.is_some(), expected);
