@@ -3865,7 +3865,11 @@ verin::verus! {
     }
 
     /// Prove that `spec_decide_pre_push` permits pushing if and only if both
-    /// the remote base ref and the remote PR head ref matched.
+    /// inputs are `PrePushRefStatus::Matched`.
+    ///
+    /// Note: this lemma proves only the pure decision table in
+    /// `spec_decide_pre_push`; it does not prove that remote refs were read,
+    /// parsed, or compared accurately against the pushed repository.
     pub proof fn lemma_allow_push_requires_both_refs_matched(
         base: PrePushRefStatus,
         pr_head: PrePushRefStatus,
@@ -3877,8 +3881,12 @@ verin::verus! {
     {
     }
 
-    /// Prove that a missing or replaced PR head never authorizes a push, even
-    /// when the remote base branch is unchanged.
+    /// Prove that a missing or replaced PR head input never yields `AllowPush`
+    /// in `spec_decide_pre_push`, even when the base input is `Matched`.
+    ///
+    /// Note: this lemma proves only the pure decision table in
+    /// `spec_decide_pre_push`; it does not prove that remote refs were read,
+    /// parsed, or compared accurately against the pushed repository.
     pub proof fn lemma_unmatched_pr_head_never_allows_push(
         base: PrePushRefStatus,
         pr_head: PrePushRefStatus,
