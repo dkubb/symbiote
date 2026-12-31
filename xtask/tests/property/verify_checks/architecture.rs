@@ -246,12 +246,9 @@ proptest! {
         prop_assume!(pkg_a != pkg_b);
 
         // Live repo exercises `check_architecture_doc_parity` and `check_crate_tier_dependencies`.
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(repo_root) = manifest_dir.parent() else {
-            return Err(TestCaseError::fail("missing repo root"));
-        };
-        prop_assert!(check_architecture_doc_parity(repo_root).is_ok());
-        prop_assert!(check_crate_tier_dependencies(repo_root).is_ok());
+        let repo_root = crate::resolve_repo_root().map_err(TestCaseError::fail)?;
+        prop_assert!(check_architecture_doc_parity(&repo_root).is_ok());
+        prop_assert!(check_crate_tier_dependencies(&repo_root).is_ok());
 
         // Synthetic repo with fake cargo binary exercises every error and success path cleanly.
         let dir = PropTempDir::new("docparity").map_err(TestCaseError::fail)?;

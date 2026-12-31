@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::check_doc_repo_path_references;
@@ -235,8 +235,6 @@ fn non_line_colon_citations_fail_with_diagnostics() -> Result<(), String> {
 
 #[test]
 fn live_workspace_doc_repo_path_references_pass() -> Result<(), String> {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root =
-        manifest_dir.parent().ok_or("CARGO_MANIFEST_DIR should have workspace parent directory")?;
-    check_doc_repo_path_references(repo_root)
+    let repo_root = crate::resolve_repo_root()?;
+    check_doc_repo_path_references(&repo_root)
 }

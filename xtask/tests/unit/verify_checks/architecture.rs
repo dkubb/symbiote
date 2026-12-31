@@ -419,10 +419,7 @@ rt_alias = { package = \"symbiote-rt\", path = \"../symbiote-rt\" }
 #[test]
 fn crate_tier_dependencies_validates_real_repo_and_rejects_malformed_manifests()
 -> Result<(), String> {
-    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or("failed to resolve repo root")?;
+    let repo_root = crate::resolve_repo_root()?;
     assert_eq!(super::check_crate_tier_dependencies(&repo_root), Ok(()));
 
     let dir = TempDir::new("tier-malformed-manifests")?;

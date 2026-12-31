@@ -397,7 +397,7 @@ fn no_code_or_test_depends_on_a_unified_feature_being_off() -> Result<(), String
         assert_eq!(feature_off_dependencies(independent, &["serde"]), Vec::<String>::new());
     }
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("xtask has no parent")?;
+    let root = crate::resolve_repo_root()?;
     let mut sources = Vec::new();
     collect_rust_sources(&root.join("crates"), &mut sources)?;
     collect_rust_sources(&root.join("apps"), &mut sources)?;

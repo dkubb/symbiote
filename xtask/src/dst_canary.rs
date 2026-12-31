@@ -101,7 +101,10 @@ impl CanaryCommandRunner for SystemCanaryRunner {
         cwd: &Path,
         envs: &[(&str, &str)],
     ) -> Result<CommandOutput, String> {
-        let mut command = NullStdinCommand::new(program, GateKind::Dst).args(args).current_dir(cwd);
+        let mut command = NullStdinCommand::new(program, GateKind::Dst)
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("CARGO_TARGET_DIR");
         for &(key, val) in envs {
             command = command.env(key, val);
         }

@@ -82,6 +82,7 @@ impl CommandRunner for SystemCommandRunner {
         let output = NullStdinCommand::new(program, self.gate)
             .args(args)
             .current_dir(cwd)
+            .env_remove("CARGO_TARGET_DIR")
             .run_output(&format!("failed to spawn `{program}`"))?;
         Ok(CommandOutput {
             status_code: output.status.code(),

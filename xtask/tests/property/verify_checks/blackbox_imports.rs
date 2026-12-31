@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
@@ -170,11 +170,8 @@ proptest! {
     fn live_workspace_passes_blackbox_import_check_with_zero_babl_allowlist_entries(
         idx in 0usize..BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST.len(),
     ) {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(repo_root) = manifest_dir.parent() else {
-            return Err(TestCaseError::fail("xtask manifest dir missing parent"));
-        };
-        prop_assert_eq!(check_blackbox_unit_prop_imports(repo_root), Ok(()));
+        let repo_root = crate::resolve_repo_root().map_err(TestCaseError::fail)?;
+        prop_assert_eq!(check_blackbox_unit_prop_imports(&repo_root), Ok(()));
         prop_assert!(!BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST[idx].starts_with("crates/symbiote-babl/"));
     }
 }

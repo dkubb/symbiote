@@ -18,6 +18,8 @@ use symbiote_babl::{
     ClaimStatus, FormatVersion, SignalBody, SignalEvent, SignalSource, WorkStratum,
 };
 
+#[path = "../support/manifest_dir.rs"]
+mod manifest_dir;
 #[path = "review_scenarios/real_diffs.rs"]
 mod real_diffs;
 
@@ -522,7 +524,12 @@ fn review_06_incomplete_patch_fails_closed_and_canonical_git_diff_flags_are_pass
 
 #[test]
 fn seeded_reference_pack_schema_parses_and_has_zero_false_tensions_against_local_preferences() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest_dir = manifest_dir::verified_manifest_dir();
+    assert!(manifest_dir.is_ok(), "unexpected manifest mismatch: {manifest_dir:?}");
+    let Ok(manifest_dir) = manifest_dir else {
+        return;
+    };
+    let repo_root = manifest_dir.join("../..");
     let schema_doc =
         fs::read_to_string(repo_root.join("skills/symbiote-sdlc/references/babl-f-pack-schema.md"));
     assert!(schema_doc.is_ok());

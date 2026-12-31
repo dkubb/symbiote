@@ -466,6 +466,14 @@ proptest! {
         let mut sys = SystemCommandRunner::new(crate::domain::GateKind::NetworkHelper);
         let git_ver = sys.run("git", &["--version"], cwd);
         prop_assert!(git_ver.is_ok_and(|o| o.success()));
+        #[cfg(unix)]
+        {
+            let env_out = sys.run("env", &[], cwd).map_err(TestCaseError::fail)?;
+            prop_assert!(env_out.success());
+            prop_assert!(
+                !env_out.stdout.lines().any(|line| line.starts_with("CARGO_TARGET_DIR="))
+            );
+        }
         prop_assert!(sys.run("/nonexistent/binary-for-merge-pr", &[], cwd).is_err());
 
         // Helper building the common prefix up through `rev-parse FETCH_HEAD` (head) + is-ancestor.

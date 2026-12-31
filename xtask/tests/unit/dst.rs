@@ -638,8 +638,8 @@ fn a_failed_run_still_audits_and_reports_seed_window_receipts() -> Result<(), St
 
 #[test]
 fn dst_is_never_wired_into_xtask_ci() -> Result<(), String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let main_src = fs::read_to_string(manifest_dir.join("src/main.rs"))
+    let repo_root = crate::resolve_repo_root()?;
+    let main_src = fs::read_to_string(repo_root.join("xtask/src/main.rs"))
         .map_err(|err| format!("failed to read xtask/src/main.rs: {err}"))?;
     let ci_arm_start = main_src
         .find("TaskCommand::Ci =>")

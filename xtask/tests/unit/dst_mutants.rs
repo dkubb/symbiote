@@ -261,8 +261,8 @@ fn write_temp_diff_file_cleans_up_on_drop_and_reports_dir_creation_errors() -> R
 
 #[test]
 fn dst_mutants_is_never_wired_into_xtask_ci() -> Result<(), String> {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let main_src = std::fs::read_to_string(manifest_dir.join("src/main.rs"))
+    let repo_root = crate::resolve_repo_root()?;
+    let main_src = std::fs::read_to_string(repo_root.join("xtask/src/main.rs"))
         .map_err(|err| format!("failed to read xtask/src/main.rs: {err}"))?;
     let (_, ci_tail) = main_src
         .split_once("TaskCommand::Ci =>")

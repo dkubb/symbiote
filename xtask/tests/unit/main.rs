@@ -2411,31 +2411,592 @@ fn run_verify_executes_full_suite_or_isolated_single_check() -> Result<(), Strin
 #[test]
 fn resolve_repo_root_prefers_checkout_directory_and_falls_back_to_manifest_parent()
 -> Result<(), String> {
-    let fallback = Path::new("/fallback/repo");
-    let manifest_dir = fallback.join("xtask");
+    let compiled_checkout = TestTempDir::new("repo-root-compiled")?;
+    compiled_checkout.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let compiled_subdir = compiled_checkout.path.join("crates/demo");
+    fs::create_dir_all(&compiled_subdir)
+        .map_err(|err| format!("failed to create compiled subdir: {err}"))?;
+    let manifest_dir = compiled_checkout.path.join("xtask");
+    let canonical_compiled_root = fs::canonicalize(&compiled_checkout.path)
+        .map_err(|err| format!("failed to canonicalize compiled root: {err}"))?;
 
     let with_git = TestTempDir::new("repo-root-git")?;
     with_git.write(".git", "gitdir: ../main/.git/worktrees/linked\n")?;
+    let canonical_with_git = fs::canonicalize(&with_git.path)
+        .map_err(|err| format!("failed to canonicalize git root: {err}"))?;
     assert_eq!(
-        super::resolve_repo_root_in(Some(&with_git.path), &manifest_dir),
-        Ok(with_git.path.clone())
+        super::resolve_repo_root_in(Some(&with_git.path), None, &manifest_dir),
+        Ok(canonical_with_git.clone())
+    );
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&with_git.path), Some(&manifest_dir), &manifest_dir),
+        Ok(canonical_with_git)
     );
 
     let with_xtask_manifest = TestTempDir::new("repo-root-xtask")?;
     with_xtask_manifest.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let canonical_with_xtask = fs::canonicalize(&with_xtask_manifest.path)
+        .map_err(|err| format!("failed to canonicalize xtask root: {err}"))?;
     assert_eq!(
-        super::resolve_repo_root_in(Some(&with_xtask_manifest.path), &manifest_dir),
-        Ok(with_xtask_manifest.path.clone())
+        super::resolve_repo_root_in(Some(&with_xtask_manifest.path), None, &manifest_dir),
+        Ok(canonical_with_xtask)
     );
 
+    // Unset CARGO_MANIFEST_DIR inside compiled checkout falls back to canonical compiled root.
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&compiled_subdir), None, &manifest_dir),
+        Ok(canonical_compiled_root.clone())
+    );
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&compiled_subdir), Some(&manifest_dir), &manifest_dir),
+        Ok(canonical_compiled_root.clone())
+    );
+
+    // Matching runtime CARGO_MANIFEST_DIR outside any checkout uses canonical compiled root.
+    let fs_root =
+        canonical_compiled_root.ancestors().last().ok_or("compiled root has no filesystem root")?;
+    let canonical_fs_root = fs::canonicalize(fs_root)
+        .map_err(|err| format!("failed to canonicalize filesystem root: {err}"))?;
+    if super::has_checkout_root_markers(fs_root)? {
+        assert_eq!(
+            super::resolve_repo_root_in(Some(fs_root), Some(&manifest_dir), &manifest_dir),
+            Ok(canonical_fs_root)
+        );
+    } else {
+        assert_eq!(
+            super::resolve_repo_root_in(Some(fs_root), Some(&manifest_dir), &manifest_dir),
+            Ok(canonical_compiled_root.clone())
+        );
+        assert!(
+            super::resolve_repo_root_in(Some(fs_root), Some(fs_root), fs_root).is_err(),
+            "root manifest dir has no parent repository directory"
+        );
+    }
+    assert_eq!(
+        super::resolve_repo_root_from(fs_root),
+        Err("xtask manifest has no parent repository directory".to_owned())
+    );
     let empty = TestTempDir::new("repo-root-empty")?;
-    assert_eq!(
-        super::resolve_repo_root_in(Some(&empty.path), &manifest_dir),
-        Ok(fallback.to_path_buf())
-    );
-    assert!(super::resolve_repo_root_in(Some(&empty.path), Path::new("/")).is_err());
+    let empty_canonical = fs::canonicalize(&empty.path)
+        .map_err(|err| format!("failed to canonicalize empty temp dir: {err}"))?;
+    if super::any_ancestor_has_checkout_root_markers(empty_canonical.ancestors().skip(1))? {
+        let err_empty_inside_ancestor =
+            super::resolve_repo_root_in(Some(&empty.path), Some(&manifest_dir), &manifest_dir)
+                .err()
+                .ok_or("expected empty dir inside checkout TMPDIR to fail closed")?;
+        assert!(
+            err_empty_inside_ancestor.contains("inside another checkout rather than at its root"),
+            "unexpected empty-in-checkout error: {err_empty_inside_ancestor}"
+        );
+    } else {
+        assert_eq!(
+            super::resolve_repo_root_in(Some(&empty.path), Some(&manifest_dir), &manifest_dir),
+            Ok(canonical_compiled_root)
+        );
+    }
 
-    assert_eq!(super::resolve_repo_root_in(None, &manifest_dir), Ok(fallback.to_path_buf()));
-    assert!(super::resolve_repo_root_in(None, Path::new("/")).is_err());
     Ok(())
+}
+
+#[test]
+fn resolve_repo_root_requires_marked_compiled_parent_for_inside_compiled_checkout()
+-> Result<(), String> {
+    let unmarked_compiled = TestTempDir::new("repo-root-unmarked-compiled")?;
+    let unmarked_manifest = unmarked_compiled.path.join("xtask");
+    let unmarked_subdir = unmarked_compiled.path.join("crates/sub");
+    fs::create_dir_all(&unmarked_manifest)
+        .map_err(|err| format!("failed to create unmarked manifest dir: {err}"))?;
+    fs::create_dir_all(&unmarked_subdir)
+        .map_err(|err| format!("failed to create unmarked subdir: {err}"))?;
+    let canonical_unmarked = fs::canonicalize(&unmarked_compiled.path)
+        .map_err(|err| format!("failed to canonicalize unmarked compiled dir: {err}"))?;
+    let unmarked_has_ancestor =
+        super::any_ancestor_has_checkout_root_markers(canonical_unmarked.ancestors().skip(1))?;
+    let unmarked_unset_err =
+        super::resolve_repo_root_in(Some(&unmarked_subdir), None, &unmarked_manifest).err().ok_or(
+            "expected unmarked compiled parent to refuse when CARGO_MANIFEST_DIR is unset",
+        )?;
+    if unmarked_has_ancestor {
+        assert!(
+            unmarked_unset_err.contains("inside another checkout rather than at its root"),
+            "unexpected unmarked-in-checkout unset error: {unmarked_unset_err}"
+        );
+        let unmarked_match_err = super::resolve_repo_root_in(
+            Some(&unmarked_subdir),
+            Some(&unmarked_manifest),
+            &unmarked_manifest,
+        )
+        .err()
+        .ok_or("expected unmarked compiled parent inside checkout TMPDIR to refuse")?;
+        assert!(
+            unmarked_match_err.contains("inside another checkout rather than at its root"),
+            "unexpected unmarked-in-checkout matching error: {unmarked_match_err}"
+        );
+    } else {
+        assert!(
+            unmarked_unset_err.contains("CARGO_MANIFEST_DIR is unset")
+                && unmarked_unset_err.contains("outside any checkout"),
+            "unexpected unmarked outside-checkout unset error: {unmarked_unset_err}"
+        );
+        assert_eq!(
+            super::resolve_repo_root_in(
+                Some(&unmarked_subdir),
+                Some(&unmarked_manifest),
+                &unmarked_manifest,
+            ),
+            Ok(canonical_unmarked)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resolve_repo_root_refuses_unavailable_missing_and_outside_checkout_cwd() -> Result<(), String> {
+    let compiled_checkout = TestTempDir::new("repo-root-refuse-compiled")?;
+    compiled_checkout.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let manifest_dir = compiled_checkout.path.join("xtask");
+    let canonical_compiled_root = fs::canonicalize(&compiled_checkout.path)
+        .map_err(|err| format!("failed to canonicalize compiled root: {err}"))?;
+    let fs_root =
+        canonical_compiled_root.ancestors().last().ok_or("compiled root has no filesystem root")?;
+
+    let other_checkout = TestTempDir::new("repo-root-refuse-other")?;
+    other_checkout.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let other_subdir = other_checkout.path.join("crates/other");
+    fs::create_dir_all(&other_subdir)
+        .map_err(|err| format!("failed to create other subdir: {err}"))?;
+
+    let empty = TestTempDir::new("repo-root-refuse-empty")?;
+    let nonexistent_cwd = empty.path.join("does-not-exist");
+
+    // Matching runtime CARGO_MANIFEST_DIR refuses unavailable, missing, or other-checkout cwd.
+    let err_matching_none_cwd =
+        super::resolve_repo_root_in(None, Some(&manifest_dir), &manifest_dir)
+            .err()
+            .ok_or("expected matching env with unavailable cwd to fail closed")?;
+    assert!(
+        err_matching_none_cwd.contains("current directory is unavailable"),
+        "unexpected matching unavailable cwd error: {err_matching_none_cwd}"
+    );
+    let err_matching_missing_cwd =
+        super::resolve_repo_root_in(Some(&nonexistent_cwd), Some(&manifest_dir), &manifest_dir)
+            .err()
+            .ok_or("expected matching env with missing cwd to fail closed")?;
+    assert!(
+        err_matching_missing_cwd.contains("cannot canonicalize current directory"),
+        "unexpected matching missing cwd error: {err_matching_missing_cwd}"
+    );
+    let err_matching_other_subdir =
+        super::resolve_repo_root_in(Some(&other_subdir), Some(&manifest_dir), &manifest_dir)
+            .err()
+            .ok_or("expected matching env in another checkout's subdir to fail closed")?;
+    assert!(
+        err_matching_other_subdir.contains("inside another checkout rather than at its root")
+            && err_matching_other_subdir.contains(&other_subdir.display().to_string())
+            && err_matching_other_subdir.contains("Change into the target checkout root"),
+        "unexpected matching other subdir error: {err_matching_other_subdir}"
+    );
+
+    // Unset CARGO_MANIFEST_DIR outside compiled checkout refuses fail-closed.
+    let err_other_subdir = super::resolve_repo_root_in(Some(&other_subdir), None, &manifest_dir)
+        .err()
+        .ok_or("expected unset env in another checkout's subdir to fail closed")?;
+    assert!(
+        err_other_subdir.contains("inside another checkout rather than at its root")
+            && err_other_subdir.contains(&other_subdir.display().to_string())
+            && err_other_subdir.contains("Change into the target checkout root"),
+        "unexpected outside subdir error: {err_other_subdir}"
+    );
+    let canonical_fs_root = fs::canonicalize(fs_root)
+        .map_err(|err| format!("failed to canonicalize filesystem root: {err}"))?;
+    if super::has_checkout_root_markers(fs_root)? {
+        assert_eq!(
+            super::resolve_repo_root_in(Some(fs_root), None, &manifest_dir),
+            Ok(canonical_fs_root)
+        );
+    } else {
+        let err_fs_root = super::resolve_repo_root_in(Some(fs_root), None, &manifest_dir)
+            .err()
+            .ok_or("expected unset env at filesystem root to fail closed")?;
+        assert!(
+            err_fs_root.contains("CARGO_MANIFEST_DIR is unset")
+                && err_fs_root.contains("outside any checkout"),
+            "unexpected filesystem root error: {err_fs_root}"
+        );
+        assert!(super::resolve_repo_root_in(Some(fs_root), None, fs_root).is_err());
+    }
+    assert!(super::resolve_repo_root_in(Some(&empty.path), None, &manifest_dir).is_err());
+    assert!(super::resolve_repo_root_in(Some(&empty.path), None, fs_root).is_err());
+    let err_unset_missing_cwd =
+        super::resolve_repo_root_in(Some(&nonexistent_cwd), None, &manifest_dir)
+            .err()
+            .ok_or("expected unset env with missing cwd to fail closed")?;
+    assert!(
+        err_unset_missing_cwd.contains("cannot canonicalize current directory"),
+        "unexpected unset missing cwd error: {err_unset_missing_cwd}"
+    );
+    let err_none_cwd = super::resolve_repo_root_in(None, None, &manifest_dir)
+        .err()
+        .ok_or("expected unset env with unavailable cwd to fail closed")?;
+    assert!(
+        err_none_cwd.contains("current directory is unavailable"),
+        "unexpected unavailable cwd error: {err_none_cwd}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn resolve_repo_root_fails_closed_on_marker_inspection_errors() -> Result<(), String> {
+    let compiled_checkout = TestTempDir::new("repo-root-marker-compiled")?;
+    compiled_checkout.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let manifest_dir = compiled_checkout.path.join("xtask");
+    let canonical_compiled_root = fs::canonicalize(&compiled_checkout.path)
+        .map_err(|err| format!("failed to canonicalize compiled root: {err}"))?;
+
+    // Marker lookup treats NotADirectory and non-file `xtask/Cargo.toml` as absent,
+    // while propagating non-NotFound/NotADirectory I/O errors fail-closed.
+    let not_a_dir_marker = compiled_checkout.path.join("not-a-dir");
+    compiled_checkout.write("not-a-dir/xtask", "regular file blocking xtask/Cargo.toml\n")?;
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&not_a_dir_marker), Some(&manifest_dir), &manifest_dir),
+        Ok(canonical_compiled_root.clone())
+    );
+    let dir_as_manifest = compiled_checkout.path.join("manifest-dir");
+    fs::create_dir_all(dir_as_manifest.join("xtask/Cargo.toml"))
+        .map_err(|err| format!("failed to create directory at xtask/Cargo.toml: {err}"))?;
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&dir_as_manifest), Some(&manifest_dir), &manifest_dir),
+        Ok(canonical_compiled_root)
+    );
+    let nul_canon_err =
+        super::resolve_repo_root_in(Some(Path::new("bad\0dir")), None, &manifest_dir)
+            .err()
+            .ok_or("expected NUL path canonicalization to fail closed")?;
+    assert!(
+        nul_canon_err.contains("cannot canonicalize current directory"),
+        "unexpected NUL canonicalization error: {nul_canon_err}"
+    );
+    let nul_marker_err = super::has_checkout_root_markers(Path::new("bad\0dir"))
+        .err()
+        .ok_or("expected NUL path marker inspection to fail closed")?;
+    assert!(
+        nul_marker_err.contains("cannot inspect checkout marker"),
+        "unexpected NUL marker error: {nul_marker_err}"
+    );
+
+    #[cfg(unix)]
+    {
+        // Place self-referential symlink loops under `target/` so `check_no_python`
+        // never encounters ELOOP when `TMPDIR` lies inside the checkout.
+        let broken_root = compiled_checkout.path.join("target/broken-marker");
+        let broken_ancestor_sub = broken_root.join("sub");
+        let broken_xtask = broken_root.join("xtask");
+        fs::create_dir_all(&broken_xtask)
+            .map_err(|err| format!("failed to create broken-marker/xtask: {err}"))?;
+        fs::create_dir_all(&broken_ancestor_sub)
+            .map_err(|err| format!("failed to create broken-marker/sub: {err}"))?;
+        std::os::unix::fs::symlink("Cargo.toml", broken_xtask.join("Cargo.toml"))
+            .map_err(|err| format!("failed to create symlink loop: {err}"))?;
+        let cwd_loop_err = super::resolve_repo_root_in(Some(&broken_root), None, &manifest_dir)
+            .err()
+            .ok_or("expected cwd symlink loop marker inspection to fail closed")?;
+        assert!(
+            cwd_loop_err.contains("cannot inspect checkout marker"),
+            "unexpected cwd symlink loop error: {cwd_loop_err}"
+        );
+        let loop_err = super::resolve_repo_root_in(Some(&broken_ancestor_sub), None, &manifest_dir)
+            .err()
+            .ok_or("expected ancestor symlink loop marker inspection to fail closed")?;
+        assert!(
+            loop_err.contains("cannot inspect checkout marker"),
+            "unexpected symlink loop error: {loop_err}"
+        );
+        let compiled_loop_err =
+            super::resolve_repo_root_in(Some(&broken_ancestor_sub), None, &broken_xtask)
+                .err()
+                .ok_or("expected compiled-root symlink loop marker inspection to fail closed")?;
+        assert!(
+            compiled_loop_err.contains("cannot inspect checkout marker"),
+            "unexpected compiled-root symlink loop error: {compiled_loop_err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn resolve_repo_root_refuses_nested_worktree_subdir_and_allows_deleted_compiled_tree_at_root()
+-> Result<(), String> {
+    let compiled_checkout = TestTempDir::new("repo-root-nested-compiled")?;
+    compiled_checkout.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let manifest_dir = compiled_checkout.path.join("xtask");
+
+    let nested_git_root = compiled_checkout.path.join(".worktrees/b");
+    let nested_git_subdir = nested_git_root.join("crates");
+    fs::create_dir_all(&nested_git_subdir)
+        .map_err(|err| format!("failed to create nested git worktree subdir: {err}"))?;
+    compiled_checkout.write(".worktrees/b/.git", "gitdir: ../../../.git/worktrees/b\n")?;
+    let err_nested_git = super::resolve_repo_root_in(Some(&nested_git_subdir), None, &manifest_dir)
+        .err()
+        .ok_or("expected nested .git worktree subdir to fail closed when env is unset")?;
+    assert!(
+        err_nested_git.contains("inside another checkout rather than at its root")
+            && err_nested_git.contains("Change into the target checkout root"),
+        "unexpected nested worktree error: {err_nested_git}"
+    );
+    let err_nested_git_matching =
+        super::resolve_repo_root_in(Some(&nested_git_subdir), Some(&manifest_dir), &manifest_dir)
+            .err()
+            .ok_or(
+                "expected nested .git worktree subdir to fail closed when env matches compiled",
+            )?;
+    assert!(
+        err_nested_git_matching.contains("inside another checkout rather than at its root")
+            && err_nested_git_matching.contains("Change into the target checkout root"),
+        "unexpected matching nested worktree error: {err_nested_git_matching}"
+    );
+    let canonical_nested_git_root = fs::canonicalize(&nested_git_root)
+        .map_err(|err| format!("failed to canonicalize nested git root: {err}"))?;
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&nested_git_root), None, &manifest_dir),
+        Ok(canonical_nested_git_root)
+    );
+
+    let nested_xtask_subdir = compiled_checkout.path.join("target/b/crates");
+    fs::create_dir_all(&nested_xtask_subdir)
+        .map_err(|err| format!("failed to create nested xtask checkout subdir: {err}"))?;
+    compiled_checkout.write("target/b/xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    assert!(
+        super::resolve_repo_root_in(Some(&nested_xtask_subdir), None, &manifest_dir).is_err(),
+        "expected nested xtask checkout subdir to fail closed when env is unset"
+    );
+    assert!(
+        super::resolve_repo_root_in(Some(&nested_xtask_subdir), Some(&manifest_dir), &manifest_dir)
+            .is_err(),
+        "expected nested xtask checkout subdir to fail closed when env matches compiled"
+    );
+
+    // Trusted-base binary copied out of a deleted worktree still works when invoked
+    // from a marked checkout root with CARGO_MANIFEST_DIR unset.
+    let with_git = TestTempDir::new("repo-root-deleted-git")?;
+    with_git.write(".git", "gitdir: ../main/.git/worktrees/linked\n")?;
+    let with_xtask_manifest = TestTempDir::new("repo-root-deleted-xtask")?;
+    with_xtask_manifest.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let empty = TestTempDir::new("repo-root-deleted-empty")?;
+    let missing_manifest = empty.path.join("missing/xtask");
+
+    let canonical_with_git = fs::canonicalize(&with_git.path)
+        .map_err(|err| format!("failed to canonicalize deleted-tree git root: {err}"))?;
+    let canonical_with_xtask = fs::canonicalize(&with_xtask_manifest.path)
+        .map_err(|err| format!("failed to canonicalize deleted-tree xtask root: {err}"))?;
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&with_git.path), None, &missing_manifest),
+        Ok(canonical_with_git)
+    );
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&with_xtask_manifest.path), None, &missing_manifest),
+        Ok(canonical_with_xtask)
+    );
+    // Missing or inaccessible manifest paths still fail closed whenever compiled_manifest_dir
+    // is needed (non-root cwd with unset env, or any set CARGO_MANIFEST_DIR).
+    let stale_unset_err = super::resolve_repo_root_in(Some(&empty.path), None, &missing_manifest)
+        .err()
+        .ok_or("missing compiled manifest must fail closed outside checkout roots")?;
+    assert!(
+        stale_unset_err.contains(&missing_manifest.display().to_string())
+            && stale_unset_err.contains("outlived its build checkout")
+            && stale_unset_err
+                .contains("Change into the target checkout root before running `xtask` directly"),
+        "expected stale-binary recovery guidance when CARGO_MANIFEST_DIR is unset, got: {stale_unset_err}"
+    );
+    assert!(
+        super::resolve_repo_root_in(None, None, &missing_manifest).is_err(),
+        "missing compiled manifest must fail closed when cwd is unavailable"
+    );
+    assert!(
+        super::resolve_repo_root_in(Some(&empty.path), Some(&missing_manifest), &missing_manifest,)
+            .is_err(),
+        "identical missing paths must never count as MatchesCompiled"
+    );
+    assert!(
+        super::resolve_repo_root_in(Some(&empty.path), Some(&missing_manifest), &manifest_dir)
+            .is_err(),
+        "missing runtime manifest must fail closed"
+    );
+    let stale_err =
+        super::resolve_repo_root_in(Some(&with_git.path), Some(&manifest_dir), &missing_manifest)
+            .err()
+            .ok_or("missing compiled manifest must fail closed when CARGO_MANIFEST_DIR is set")?;
+    assert!(
+        stale_err.contains(&missing_manifest.display().to_string())
+            && stale_err.contains(&manifest_dir.display().to_string())
+            && stale_err.contains("CARGO_TARGET_DIR")
+            && stale_err.contains("cargo clean --manifest-path xtask/Cargo.toml -p xtask"),
+        "expected both paths and recovery guidance for stale binary error, got: {stale_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn resolve_repo_root_refuses_mismatched_manifest_and_canonicalizes_symlinks() -> Result<(), String>
+{
+    let compiled_checkout = TestTempDir::new("repo-root-mismatch-compiled")?;
+    compiled_checkout.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let manifest_dir = compiled_checkout.path.join("xtask");
+    let canonical_compiled_root = fs::canonicalize(&compiled_checkout.path)
+        .map_err(|err| format!("failed to canonicalize compiled root: {err}"))?;
+
+    let other_checkout = TestTempDir::new("repo-root-mismatch-other")?;
+    other_checkout.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    let other_manifest_dir = other_checkout.path.join("xtask");
+    let canonical_other_root = fs::canonicalize(&other_checkout.path)
+        .map_err(|err| format!("failed to canonicalize other root: {err}"))?;
+
+    let with_git = TestTempDir::new("repo-root-mismatch-git")?;
+    with_git.write(".git", "gitdir: ../main/.git/worktrees/linked\n")?;
+    let empty = TestTempDir::new("repo-root-mismatch-empty")?;
+
+    // Mismatched runtime CARGO_MANIFEST_DIR fails closed regardless of current_dir markers.
+    let err_with_git =
+        super::resolve_repo_root_in(Some(&with_git.path), Some(&other_manifest_dir), &manifest_dir)
+            .err()
+            .ok_or("expected mismatched manifest dir with .git to fail closed")?;
+    assert!(
+        err_with_git.contains(&canonical_compiled_root.display().to_string()),
+        "missing built checkout: {err_with_git}"
+    );
+    assert!(
+        err_with_git.contains(&canonical_other_root.display().to_string()),
+        "missing caller checkout: {err_with_git}"
+    );
+    assert!(
+        err_with_git.contains("CARGO_TARGET_DIR")
+            && err_with_git.contains("cargo clean --manifest-path xtask/Cargo.toml -p xtask"),
+        "missing guidance: {err_with_git}"
+    );
+
+    let err_without_markers =
+        super::resolve_repo_root_in(Some(&empty.path), Some(&other_manifest_dir), &manifest_dir)
+            .err()
+            .ok_or("expected mismatched manifest dir without markers to fail closed")?;
+    assert!(err_without_markers.contains("CARGO_TARGET_DIR"));
+
+    // Filesystem root has no parent, exercising checkout_label fallback on both sides.
+    let fs_root =
+        canonical_compiled_root.ancestors().last().ok_or("compiled root has no filesystem root")?;
+    let canonical_fs_root = fs::canonicalize(fs_root)
+        .map_err(|err| format!("failed to canonicalize filesystem root: {err}"))?;
+    let expected_root_label = format!("`{}`", canonical_fs_root.display());
+    let err_root_compiled =
+        super::resolve_repo_root_in(Some(&with_git.path), Some(&other_manifest_dir), fs_root)
+            .err()
+            .ok_or("expected root compiled manifest mismatch to fail closed")?;
+    assert!(
+        err_root_compiled.contains(&expected_root_label),
+        "expected `{expected_root_label}` in: {err_root_compiled}"
+    );
+    let err_root_runtime =
+        super::resolve_repo_root_in(Some(&with_git.path), Some(fs_root), &manifest_dir)
+            .err()
+            .ok_or("expected root runtime manifest mismatch to fail closed")?;
+    assert!(
+        err_root_runtime.contains(&expected_root_label),
+        "expected `{expected_root_label}` in: {err_root_runtime}"
+    );
+
+    #[cfg(unix)]
+    {
+        let real_checkout = TestTempDir::new("repo-root-symlink-real")?;
+        real_checkout.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+        let real_subdir = real_checkout.path.join("crates");
+        fs::create_dir_all(&real_subdir)
+            .map_err(|err| format!("failed to create real subdir: {err}"))?;
+        let canonical_real = fs::canonicalize(&real_checkout.path)
+            .map_err(|err| format!("failed to canonicalize real checkout: {err}"))?;
+        let symlink_holder = TestTempDir::new("repo-root-symlink-alias")?;
+        let alias_manifest = symlink_holder.path.join("xtask");
+        std::os::unix::fs::symlink(canonical_real.join("xtask"), &alias_manifest)
+            .map_err(|err| format!("failed to create symlink: {err}"))?;
+
+        // Forward symlink: runtime points via symlink to compiled manifest dir.
+        assert_eq!(
+            super::resolve_repo_root_in(
+                Some(&real_subdir),
+                Some(&alias_manifest),
+                &real_checkout.path.join("xtask"),
+            ),
+            Ok(canonical_real.clone())
+        );
+
+        // Reverse symlink: compiled manifest dir is a symlink to real checkout,
+        // runtime is real checkout, no cwd markers -> resolves to canonical real checkout, not alias.
+        assert_eq!(
+            super::resolve_repo_root_in(
+                Some(&real_subdir),
+                Some(&real_checkout.path.join("xtask")),
+                &alias_manifest,
+            ),
+            Ok(canonical_real)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn repo_root_decision_refuses_mismatched_runtime_manifest_fail_closed() {
+    use super::{CurrentDirCheckout, RepoRootDecision, RuntimeManifestStatus, decide_repo_root};
+
+    let manifest_statuses = [
+        RuntimeManifestStatus::Unset,
+        RuntimeManifestStatus::MatchesCompiled,
+        RuntimeManifestStatus::DiffersFromCompiled,
+    ];
+    let current_states = [
+        CurrentDirCheckout::CheckoutRoot,
+        CurrentDirCheckout::InsideCompiledCheckout,
+        CurrentDirCheckout::InsideOtherCheckout,
+        CurrentDirCheckout::OutsideAnyCheckout,
+    ];
+    for runtime_manifest in manifest_statuses {
+        for current_dir in current_states {
+            let decision = decide_repo_root(runtime_manifest, current_dir);
+            let expected = match (runtime_manifest, current_dir) {
+                (RuntimeManifestStatus::DiffersFromCompiled, _) => {
+                    RepoRootDecision::RefuseMismatchedCheckout
+                }
+                (
+                    RuntimeManifestStatus::Unset | RuntimeManifestStatus::MatchesCompiled,
+                    CurrentDirCheckout::CheckoutRoot,
+                ) => RepoRootDecision::UseCurrentDir,
+                (
+                    RuntimeManifestStatus::Unset | RuntimeManifestStatus::MatchesCompiled,
+                    CurrentDirCheckout::InsideOtherCheckout,
+                )
+                | (RuntimeManifestStatus::Unset, CurrentDirCheckout::OutsideAnyCheckout) => {
+                    RepoRootDecision::RefuseOutsideCheckout
+                }
+                (RuntimeManifestStatus::Unset, CurrentDirCheckout::InsideCompiledCheckout)
+                | (
+                    RuntimeManifestStatus::MatchesCompiled,
+                    CurrentDirCheckout::InsideCompiledCheckout
+                    | CurrentDirCheckout::OutsideAnyCheckout,
+                ) => RepoRootDecision::UseCompiledManifestParent,
+            };
+            assert_eq!(decision, expected);
+            assert_eq!(
+                decision == RepoRootDecision::RefuseMismatchedCheckout,
+                runtime_manifest == RuntimeManifestStatus::DiffersFromCompiled
+            );
+            assert_eq!(
+                decision == RepoRootDecision::RefuseOutsideCheckout,
+                runtime_manifest != RuntimeManifestStatus::DiffersFromCompiled
+                    && (current_dir == CurrentDirCheckout::InsideOtherCheckout
+                        || (runtime_manifest == RuntimeManifestStatus::Unset
+                            && current_dir == CurrentDirCheckout::OutsideAnyCheckout))
+            );
+        }
+    }
 }

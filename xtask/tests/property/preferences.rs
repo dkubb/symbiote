@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
@@ -397,13 +397,10 @@ proptest! {
         stratum_idx in 0usize..4,
     ) {
         let stratum = WorkStratum::members()[stratum_idx];
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(repo_root) = manifest_dir.parent() else {
-            return Err(TestCaseError::fail("missing repo root"));
-        };
+        let repo_root = crate::resolve_repo_root().map_err(TestCaseError::fail)?;
 
-        prop_assert!(check_preferences_union_provenance(repo_root).is_ok());
-        let union = collect_preferences_union(repo_root).map_err(TestCaseError::fail)?;
+        prop_assert!(check_preferences_union_provenance(&repo_root).is_ok());
+        let union = collect_preferences_union(&repo_root).map_err(TestCaseError::fail)?;
         let min_expected = WORKSPACE_LINT_DESCRIPTORS.len()
             + CLIPPY_DISALLOWED_METHOD_DESCRIPTORS.len()
             + CARGO_DENY_RULE_DESCRIPTORS.len();
@@ -411,9 +408,9 @@ proptest! {
 
         // `run` succeeds with valid stratum filter and fails on invalid args or empty repo.
         let stratum_arg = format!("--stratum={}", stratum_short(stratum));
-        let run_ok = run(repo_root, &[stratum_arg]);
+        let run_ok = run(&repo_root, &[stratum_arg]);
         prop_assert!(run_ok.is_ok());
-        prop_assert!(run(repo_root, &["--bad".to_owned()]).is_err());
+        prop_assert!(run(&repo_root, &["--bad".to_owned()]).is_err());
 
         // Stepwise failure propagation in `check_preferences_union_provenance` and `collect_preferences_union`.
         let tmp = PropTempDir::new("union-err").map_err(TestCaseError::fail)?;
