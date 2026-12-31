@@ -1770,6 +1770,93 @@ mod parse_cli_args {
             Err(CliParseError::DuplicateFlag("--task-timeout")),
         );
     }
+
+    #[test]
+    fn watch_help_describes_max_passes_and_periodic_probe_gating() {
+        let watch_help = parse_cli_args(["watch", "--help"]);
+        assert!(matches!(watch_help, Ok(CliCommand::Help(_))));
+        let Ok(CliCommand::Help(help_text)) = watch_help else {
+            return;
+        };
+        let text = help_text.as_str();
+        let find_option_line = |flag: &str| -> Option<usize> {
+            let mut offset = 0usize;
+            for line in text.split_inclusive('\n') {
+                let trimmed = line.trim_start();
+                let indent = line.len() - trimmed.len();
+                let matches_flag = trimmed
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\n', '\r']));
+                if indent <= 6 && matches_flag {
+                    return Some(offset);
+                }
+                offset += line.len();
+            }
+            None
+        };
+        let section_between = |start_flag: &str, end_flag: &str| -> String {
+            let start = find_option_line(start_flag);
+            assert!(start.is_some(), "missing {start_flag} option header in watch --help:\n{text}");
+            let end = find_option_line(end_flag);
+            assert!(end.is_some(), "missing {end_flag} option header in watch --help:\n{text}");
+            let start = start.unwrap_or(0);
+            let end = end.unwrap_or(text.len());
+            assert!(
+                start < end,
+                "expected {start_flag} before {end_flag} in watch --help:\n{text}"
+            );
+            text[start..end].split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+
+        let max_passes_help = section_between("--max-passes", "--continuous");
+        assert!(
+            max_passes_help.contains("Initial verification pass budget per commit"),
+            "--max-passes help: {max_passes_help}"
+        );
+        assert!(
+            max_passes_help.contains(
+                "Periodic probes can exceed this budget when --max-passes is at least 2 and a DST pass is scheduled"
+            ),
+            "--max-passes help: {max_passes_help}"
+        );
+        assert!(
+            max_passes_help.contains(
+                "each configured periodic cadence (--cov-probe-every or --mutants-probe-every) replaces its corresponding initial budget selection independently"
+            ),
+            "--max-passes help: {max_passes_help}"
+        );
+
+        for (flag, next_flag, desc, probe_name, other_flag) in [
+            (
+                "--cov-probe-every",
+                "--mutants-probe-every",
+                "dst-cov plateau probe",
+                "dst-cov",
+                "--mutants-probe-every",
+            ),
+            (
+                "--mutants-probe-every",
+                "--max-window-budget-ms",
+                "diff-scoped dst-mutants probe",
+                "dst-mutants",
+                "--cov-probe-every",
+            ),
+        ] {
+            let section = section_between(flag, next_flag);
+            assert!(
+                section.contains(&format!(
+                    "Periodic {desc} cadence in DST seed windows (1..=10000), due when the scheduled window (`completed_windows.saturating_add(1)`) is divisible by the cadence."
+                )),
+                "{flag} help: {section}"
+            );
+            assert!(
+                section.contains(&format!(
+                    "Replaces the initial budget selection for {probe_name} independently of {other_flag}, runs only in cycles that schedule a DST pass (skipped for --max-passes 1 or when seed windows are exhausted), and retries of a harness-failed or timed-out sweep can repeat due probes without advancing the cursor"
+                )),
+                "{flag} help: {section}"
+            );
+        }
+    }
 }
 
 mod cli_env_passthrough {
