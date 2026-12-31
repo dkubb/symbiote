@@ -2037,3 +2037,12 @@ tasks:
   - T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER
   - T-BUG-PLAN-TASK-HAS-FIVE-MINUTES
   - T-ADD-REASONING-EFFORT-OPTION
+- id: T-BUG-GATE-MISSES-CODE-BEHIND-FEATURES
+  title: Measure code behind features that the workspace turns on
+  description: 'Maturity: publishable. Existing promise: docs/verification.md says that cargo xtask gate --level publishable measures the coverage of changed Rust. Its fallback (xtask/src/gate/judge.rs, gate_commands in xtask/src/coverage.rs) runs cargo llvm-cov nextest with -p for the changed packages only. Cargo then leaves off features that other packages of the workspace turn on, so code behind them is not compiled, and a file with other covered code passes. Measured with clean builds: crates/symbiote-petri/src/net.rs has 484 lines in the coverage of the workspace and 305 in a run with -p symbiote-petri, which reports 100%. Give the changed packages the features of the whole workspace with CARGO_UNSTABLE_FEATURE_UNIFICATION=true and CARGO_RESOLVER_FEATURE_UNIFICATION=workspace, and remove the special rule for the feature routing.'
+  status: completed
+  assignee: https://github.com/dkubb
+  evidence: 'Written by GPT Sol through sym run-plan with a hidden gate, on the first try. The hidden test failed before and passes now. Measured with clean builds: with the setting, runs of only symbiote-petri, symbiote-runtime and symbiote-atlas have the same regions, functions, lines and branches as the workspace in all 54 source files. All tests of xtask pass on macOS arm64, and the fixed and the property tests each cover 100% of regions, functions, lines and branches of xtask.'
+  git_branch: dkubb/fix/gate-measures-workspace-features
+  git_base_revision: 26b151716b85d7ae10fd8211ee95ac59b9911386
+  git_head_revision: 135c502e19c5bf78b1fac33ec7e7f900137d5f60
