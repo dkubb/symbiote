@@ -1824,3 +1824,209 @@ fn a_stale_lockfile_of_xtask_is_refused() -> std::io::Result<()> {
     assert_eq!(after, before);
     Ok(())
 }
+
+fn assert_ci_job_upload_step(
+    steps: &[yaml_rust2::Yaml],
+    job_id: &str,
+    expected_dir: &str,
+) -> Result<(), String> {
+    use yaml_rust2::Yaml;
+
+    let upload_step = steps
+        .iter()
+        .filter_map(Yaml::as_hash)
+        .find(|s| {
+            s.get(&Yaml::String("name".to_owned())).and_then(Yaml::as_str)
+                == Some("Upload CI telemetry artifact")
+        })
+        .ok_or_else(|| format!("missing `Upload CI telemetry artifact` step in `{job_id}`"))?;
+    assert_eq!(
+        upload_step.get(&Yaml::String("if".to_owned())).and_then(Yaml::as_str),
+        Some("always()"),
+        "job `{job_id}` upload step must run with `if: always()`"
+    );
+    let uses = upload_step
+        .get(&Yaml::String("uses".to_owned()))
+        .and_then(Yaml::as_str)
+        .unwrap_or_default();
+    assert!(
+        uses.starts_with("actions/upload-artifact@v"),
+        "job `{job_id}` upload step must pin `actions/upload-artifact` to an explicit version tag"
+    );
+    let with_map = upload_step
+        .get(&Yaml::String("with".to_owned()))
+        .and_then(Yaml::as_hash)
+        .ok_or_else(|| format!("missing `with` block on upload step in `{job_id}`"))?;
+    assert_eq!(
+        with_map.get(&Yaml::String("name".to_owned())).and_then(Yaml::as_str),
+        Some(expected_dir)
+    );
+    assert_eq!(
+        with_map.get(&Yaml::String("compression-level".to_owned())).and_then(Yaml::as_i64),
+        Some(0),
+        "job `{job_id}` upload step must set `compression-level: 0` to avoid double compression"
+    );
+    let retention = with_map.get(&Yaml::String("retention-days".to_owned())).and_then(Yaml::as_i64);
+    assert!(
+        retention.is_some_and(|days| (1..=14).contains(&days)),
+        "job `{job_id}` upload step must set a short staging `retention-days` (got {retention:?})"
+    );
+    Ok(())
+}
+
+fn assert_ci_job_telemetry_steps(
+    jobs: &yaml_rust2::yaml::Hash,
+    job_id: &str,
+) -> Result<(), String> {
+    use yaml_rust2::Yaml;
+
+    let Some(Yaml::Hash(job)) = jobs.get(&Yaml::String(job_id.to_owned())) else {
+        return Err(format!("missing `{job_id}` job in ci.yml"));
+    };
+    if let Some(Yaml::Hash(job_env)) = job.get(&Yaml::String("env".to_owned())) {
+        for (k, v) in job_env {
+            let val = v.as_str().unwrap_or_default();
+            assert!(
+                !val.contains("runner."),
+                "job `{job_id}` env key `{k:?}` must not reference `runner.*` context (GitHub rejects it at parse time)"
+            );
+        }
+    }
+
+    let Some(Yaml::Array(steps)) = job.get(&Yaml::String("steps".to_owned())) else {
+        return Err(format!("missing `steps` in job `{job_id}`"));
+    };
+    let expected_dir = format!("ci-telemetry-{job_id}");
+    let xtask_step = steps
+        .iter()
+        .filter_map(Yaml::as_hash)
+        .find(|s| {
+            s.get(&Yaml::String("run".to_owned()))
+                .and_then(Yaml::as_str)
+                .is_some_and(|r| r.contains(&format!("cargo xtask {job_id}")))
+        })
+        .ok_or_else(|| format!("missing `cargo xtask {job_id}` step in `{job_id}`"))?;
+    let xtask_env = xtask_step
+        .get(&Yaml::String("env".to_owned()))
+        .and_then(Yaml::as_hash)
+        .and_then(|e| e.get(&Yaml::String("SYMBIOTE_CI_TELEMETRY_DIR".to_owned())))
+        .and_then(Yaml::as_str);
+    assert!(
+        xtask_env.is_some_and(|v| v.contains(&expected_dir)),
+        "job `{job_id}` xtask step must set `SYMBIOTE_CI_TELEMETRY_DIR` in step-level env"
+    );
+
+    let package_step = steps
+        .iter()
+        .filter_map(Yaml::as_hash)
+        .find(|s| {
+            s.get(&Yaml::String("name".to_owned())).and_then(Yaml::as_str)
+                == Some("Package CI telemetry bundle")
+        })
+        .ok_or_else(|| format!("missing `Package CI telemetry bundle` step in `{job_id}`"))?;
+    assert_eq!(
+        package_step.get(&Yaml::String("if".to_owned())).and_then(Yaml::as_str),
+        Some("always()"),
+        "job `{job_id}` packaging step must run with `if: always()`"
+    );
+    let package_env = package_step
+        .get(&Yaml::String("env".to_owned()))
+        .and_then(Yaml::as_hash)
+        .and_then(|e| e.get(&Yaml::String("SYMBIOTE_CI_TELEMETRY_DIR".to_owned())))
+        .and_then(Yaml::as_str);
+    assert!(
+        package_env.is_some_and(|v| v.contains(&expected_dir)),
+        "job `{job_id}` packaging step must set `SYMBIOTE_CI_TELEMETRY_DIR` in step-level env"
+    );
+    let package_run = package_step
+        .get(&Yaml::String("run".to_owned()))
+        .and_then(Yaml::as_str)
+        .unwrap_or_default();
+    assert!(
+        package_run.contains("zstd")
+            && package_run.contains(".tar.zst.tmp")
+            && package_run.contains("mv -f")
+            && package_run.contains(&format!("ci-telemetry-{job_id}.tar.zst")),
+        "job `{job_id}` packaging step must atomically stage and rename a Zstd `.tar.zst` bundle"
+    );
+
+    assert_ci_job_upload_step(steps, job_id, &expected_dir)
+}
+
+fn assert_nextest_ci_junit_config(
+    path: &std::path::Path,
+    min_overrides: usize,
+) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+    let doc: toml::Table =
+        raw.parse().map_err(|err| format!("failed to parse `{}`: {err}", path.display()))?;
+    let ci_profile = doc
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|p| p.get("ci"))
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| format!("missing `[profile.ci]` in `{}`", path.display()))?;
+    assert_eq!(
+        ci_profile.get("fail-fast").and_then(toml::Value::as_bool),
+        Some(true),
+        "expected `[profile.ci] fail-fast = true` in `{}`",
+        path.display()
+    );
+    let junit = ci_profile
+        .get("junit")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| format!("missing `[profile.ci.junit]` in `{}`", path.display()))?;
+    assert_eq!(junit.get("path").and_then(toml::Value::as_str), Some("junit.xml"));
+    assert_eq!(junit.get("store-success-output").and_then(toml::Value::as_bool), Some(false));
+    assert_eq!(junit.get("store-failure-output").and_then(toml::Value::as_bool), Some(true));
+    let overrides = ci_profile
+        .get("overrides")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| format!("missing `[[profile.ci.overrides]]` in `{}`", path.display()))?;
+    assert!(
+        overrides.len() >= min_overrides,
+        "expected at least {min_overrides} `[profile.ci.overrides]` entries in `{}`",
+        path.display()
+    );
+    Ok(())
+}
+
+/// `.config/nextest.toml`, `xtask/.config/nextest.toml`, and `.github/workflows/ci.yml`
+/// must configure `JUnit` timing export, per-suite slow overrides, and `if: always()`
+/// atomic Zstd-compressed artifact upload (`compression-level: 0`, short retention) on
+/// `ci`, `deny`, and `coverage` without referencing `runner.*` in job-level `env`.
+#[test]
+fn ci_workflow_and_nextest_export_zstd_telemetry_artifacts() -> Result<(), String> {
+    use yaml_rust2::{Yaml, YamlLoader};
+
+    let repo_root = live_repo_root()?;
+    assert_nextest_ci_junit_config(&repo_root.join(".config/nextest.toml"), 3)?;
+    assert_nextest_ci_junit_config(&repo_root.join("xtask/.config/nextest.toml"), 2)?;
+
+    let ci_path = repo_root.join(".github/workflows/ci.yml");
+    let content = std::fs::read_to_string(&ci_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", ci_path.display()))?;
+    let docs = YamlLoader::load_from_str(&content)
+        .map_err(|err| format!("failed to parse `{}`: {err}", ci_path.display()))?;
+    let [Yaml::Hash(root)] = docs.as_slice() else {
+        return Err(format!("expected a single YAML mapping in `{}`", ci_path.display()));
+    };
+    if let Some(Yaml::Hash(top_env)) = root.get(&Yaml::String("env".to_owned())) {
+        for (k, v) in top_env {
+            let val = v.as_str().unwrap_or_default();
+            assert!(
+                !val.contains("runner."),
+                "workflow env key `{k:?}` must not reference `runner.*` context"
+            );
+        }
+    }
+    let Some(Yaml::Hash(jobs)) = root.get(&Yaml::String("jobs".to_owned())) else {
+        return Err("missing `jobs` mapping in ci.yml".to_owned());
+    };
+
+    for job_id in ["ci", "deny", "coverage"] {
+        assert_ci_job_telemetry_steps(jobs, job_id)?;
+    }
+    Ok(())
+}

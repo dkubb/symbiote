@@ -155,7 +155,8 @@ or nested checkout refuses fail-closed for both unset and matching
 
 - **Unit, integration, and `xtask` suites:** `cargo xtask test` runs all
     non-doc test binaries through `cargo nextest run` using
-    `.config/nextest.toml` (`retries = 0`).
+    `.config/nextest.toml` for the workspace and `xtask/.config/nextest.toml`
+    for standalone `xtask` (`retries = 0`).
 - **Doctests:** `cargo-nextest` does not execute doctests, so
     `cargo xtask test` continues running `cargo test --workspace --doc`.
 - **One workspace test pass:** `cargo xtask test` runs the workspace tests and
@@ -256,9 +257,16 @@ or nested checkout refuses fail-closed for both unset and matching
     `orthogonal_challenges`, and removes the disposable worktree, scratch
     directory, and temporary branch unconditionally on exit. It remains
     strictly opt-in and is excluded from `cargo xtask ci`.
-- **CI pinning and fail-fast:** GitHub Actions installs pinned
-    `cargo-nextest@0.9.152` and runs with `NEXTEST_PROFILE=ci`
-    (`fail-fast = true` in `.config/nextest.toml`). All five build and gate
+- **CI pinning, fail-fast, and timing telemetry:** GitHub Actions installs
+    pinned `cargo-nextest@0.9.152` and runs with `NEXTEST_PROFILE=ci`
+    (`fail-fast = true` and `[profile.ci.junit]` in `.config/nextest.toml` and
+    `xtask/.config/nextest.toml`). When `SYMBIOTE_CI_TELEMETRY_DIR` is set,
+    `cargo xtask ci`, `coverage`, and `deny` export a versioned
+    `ci-step-timings.json` (`format_version: 1`) alongside archived nextest
+    JUnit XML and coverage JSON summaries, packaged atomically into a
+    Zstd-compressed `.tar.zst` bundle uploaded with `if: always()`,
+    `compression-level: 0`, and short staging retention (`retention-days: 7`).
+    All five build and gate
     jobs (`merge-conflict`, `preflight`, `ci`, `deny`, `coverage`) run strictly
     read-only (`permissions: { contents: read }`). Dedicated post-failure
     watcher jobs (`fail-fast-ci`, `fail-fast-deny`, `fail-fast-coverage`) run

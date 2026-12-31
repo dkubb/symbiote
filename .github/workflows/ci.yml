@@ -326,7 +326,32 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - name: Run cargo xtask ci
+        env:
+          SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-ci
         run: cargo xtask ci
+      - name: Package CI telemetry bundle
+        if: always()
+        env:
+          SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-ci
+        run: |
+          if [[ -d "${SYMBIOTE_CI_TELEMETRY_DIR}" ]]; then
+              bundle_tmp="${RUNNER_TEMP}/ci-telemetry-ci.tar.zst.tmp"
+              bundle_out="${RUNNER_TEMP}/ci-telemetry-ci.tar.zst"
+              trap 'rm -f "${bundle_tmp}"' EXIT
+              rm -f "${bundle_tmp}" "${bundle_out}"
+              tar -cf - -C "${SYMBIOTE_CI_TELEMETRY_DIR}" . | zstd -19 -T0 -o "${bundle_tmp}"
+              mv -f "${bundle_tmp}" "${bundle_out}"
+              ls -lh "${bundle_out}"
+          fi
+      - name: Upload CI telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-telemetry-ci
+          path: ${{ runner.temp }}/ci-telemetry-ci.tar.zst
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: warn
 
   deny:
     name: Supply-Chain Gate (cargo-deny)
@@ -349,7 +374,32 @@ jobs:
         with:
           tool: cargo-deny@0.22.3
       - name: Run cargo xtask deny (workspace and xtask)
+        env:
+          SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-deny
         run: cargo xtask deny
+      - name: Package CI telemetry bundle
+        if: always()
+        env:
+          SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-deny
+        run: |
+          if [[ -d "${SYMBIOTE_CI_TELEMETRY_DIR}" ]]; then
+              bundle_tmp="${RUNNER_TEMP}/ci-telemetry-deny.tar.zst.tmp"
+              bundle_out="${RUNNER_TEMP}/ci-telemetry-deny.tar.zst"
+              trap 'rm -f "${bundle_tmp}"' EXIT
+              rm -f "${bundle_tmp}" "${bundle_out}"
+              tar -cf - -C "${SYMBIOTE_CI_TELEMETRY_DIR}" . | zstd -19 -T0 -o "${bundle_tmp}"
+              mv -f "${bundle_tmp}" "${bundle_out}"
+              ls -lh "${bundle_out}"
+          fi
+      - name: Upload CI telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-telemetry-deny
+          path: ${{ runner.temp }}/ci-telemetry-deny.tar.zst
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: warn
 
   coverage:
     name: Coverage Gate (4-axis nightly llvm-cov)
@@ -406,6 +456,8 @@ jobs:
       # workspace and standalone `xtask`, reusing compiled instrumented
       # artifacts between suites via `llvm-cov clean --profraw-only`.
       - name: Run cargo xtask coverage --suite both
+        env:
+          SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-coverage
         run: cargo xtask coverage --suite both
       - name: Print uncovered lines on coverage failure
         if: failure()
@@ -439,6 +491,29 @@ jobs:
                 | select(.best_br < .total_br or .best_reg < .total_reg)
               )
           ' /tmp/ws-cov.json
+      - name: Package CI telemetry bundle
+        if: always()
+        env:
+          SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-coverage
+        run: |
+          if [[ -d "${SYMBIOTE_CI_TELEMETRY_DIR}" ]]; then
+              bundle_tmp="${RUNNER_TEMP}/ci-telemetry-coverage.tar.zst.tmp"
+              bundle_out="${RUNNER_TEMP}/ci-telemetry-coverage.tar.zst"
+              trap 'rm -f "${bundle_tmp}"' EXIT
+              rm -f "${bundle_tmp}" "${bundle_out}"
+              tar -cf - -C "${SYMBIOTE_CI_TELEMETRY_DIR}" . | zstd -19 -T0 -o "${bundle_tmp}"
+              mv -f "${bundle_tmp}" "${bundle_out}"
+              ls -lh "${bundle_out}"
+          fi
+      - name: Upload CI telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-telemetry-coverage
+          path: ${{ runner.temp }}/ci-telemetry-coverage.tar.zst
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: warn
 
   fail-fast-ci:
     name: Fail-Fast Cancel (CI Gate)
