@@ -430,7 +430,7 @@ fn print_usage() {
                 "  coverage [--floor|--report-only] [--suite <combined|fixed|property|both>|--fixed|--property|--combined|--both]"
             );
         } else if variant == TaskCommand::CommitMsg {
-            eprintln!("  commit-msg [RANGE]");
+            eprintln!("  commit-msg [<RANGE> | --candidate <RANGE>]");
         } else if variant == TaskCommand::Dst {
             eprintln!(
                 "  dst [--profile <bounded|deep|full>] [--start-seed <U64>] [--seeds <COUNT>] [--trials <COUNT>] [--seed-tracks-only|--filter <EXPR>] [--dry-run]"
