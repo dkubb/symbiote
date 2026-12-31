@@ -12,7 +12,7 @@ leak-timeout = "500ms"
 
 [profile.ci]
 retries = 0
-fail-fast = false
+fail-fast = true
 slow-timeout = { period = "90s", terminate-after = 5 }
 leak-timeout = "1s"
 status-level = "pass"

@@ -832,6 +832,517 @@ pub struct GitBranchName(String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GitRemoteName(String);
 
+/// Typed error returned when a GitHub `owner/repo` repository slug violates
+/// strict owner or repository naming constraints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvalidRepoSlugError;
+
+impl fmt::Display for InvalidRepoSlugError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid GitHub repository slug (expected `owner/repo`)")
+    }
+}
+
+impl std::error::Error for InvalidRepoSlugError {}
+
+/// Pure `verin` predicate enforcing strict GitHub `owner/repo` repository slug
+/// constraints:
+/// - exactly one `/` separating non-empty `owner` and `repo`
+/// - `owner` uses `[A-Za-z0-9-]+` with no leading or trailing `-`
+/// - `repo` uses `[A-Za-z0-9._-]+` with no leading `-`, is not `.`, and contains no `..`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValidRepoSlug;
+
+impl verin::Predicate<str> for ValidRepoSlug {
+    type Error = InvalidRepoSlugError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        let Some((owner, repo)) = value.split_once('/') else {
+            return Err(InvalidRepoSlugError);
+        };
+        let valid_owner = !owner.is_empty()
+            && !owner.starts_with('-')
+            && !owner.ends_with('-')
+            && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let valid_repo = !repo.is_empty()
+            && !repo.starts_with('-')
+            && repo != "."
+            && !repo.contains("..")
+            && !repo.contains('/');
+        if valid_owner && valid_repo { Ok(()) } else { Err(InvalidRepoSlugError) }
+    }
+}
+
+/// Validated GitHub `owner/repo` repository slug (`3..=200` safe ASCII bytes).
+///
+/// Rejects path traversal (`..`), query, fragment, and percent characters
+/// (`?`, `#`, `%`), leading or trailing dashes on `owner`, leading dashes on
+/// `repo`, whitespace, and control bytes.
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(3..=200),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | '/'),
+    predicate(ValidRepoSlug),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepoSlug(String);
+
+mod check_runs {
+    /// Closed set of dedicated post-failure fail-fast cancellation helper check
+    /// run names emitted by `.github/workflows/ci.yml`.
+    ///
+    /// On green runs these helper jobs are skipped by their failure guard. They
+    /// never count as passing verification gates and never satisfy required checks.
+    #[verin::closed_set]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum FailFastHelperCheck {
+        /// Post-failure cancellation watcher for `CI Gate`.
+        #[verin(wire = "Fail-Fast Cancel (CI Gate)")]
+        Ci,
+        /// Post-failure cancellation watcher for `Supply-Chain Gate (cargo-deny)`.
+        #[verin(wire = "Fail-Fast Cancel (Supply-Chain Gate)")]
+        Deny,
+        /// Post-failure cancellation watcher for `Coverage Gate`.
+        #[verin(wire = "Fail-Fast Cancel (Coverage Gate)")]
+        Coverage,
+    }
+
+    /// Closed set of pull-request-only verification gate check run names that
+    /// `.github/workflows/ci.yml` intentionally skips on `workflow_dispatch` runs
+    /// (such as `cargo xtask try-reparent` what-if CI).
+    #[verin::closed_set]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum WorkflowDispatchSkippedCheck {
+        /// Pull-request merge conflict gate skipped when `github.event_name != 'pull_request'`.
+        #[verin(wire = "Merge Conflict Gate")]
+        MergeConflictGate,
+    }
+
+    /// Classify a GitHub `CheckRun` name into its closed [`CheckRunRole`].
+    #[must_use]
+    pub(crate) fn classify_check_run_role(name: &str) -> CheckRunRole {
+        if FailFastHelperCheck::parse(name).is_ok() {
+            CheckRunRole::FailFastHelper
+        } else if WorkflowDispatchSkippedCheck::parse(name).is_ok() {
+            CheckRunRole::PullRequestOnlyGate
+        } else {
+            CheckRunRole::VerificationGate
+        }
+    }
+
+    /// Classify a GitHub `CheckRun` `(status, conclusion)` pair into a closed
+    /// outcome class for Verus-verified merge-gate decisions.
+    #[must_use]
+    pub(crate) fn classify_check_run_outcome(
+        status: &str,
+        conclusion: &str,
+    ) -> CheckRunOutcomeClass {
+        if !status.eq_ignore_ascii_case("completed") {
+            return CheckRunOutcomeClass::OtherNonPassing;
+        }
+        if conclusion.eq_ignore_ascii_case("success") {
+            CheckRunOutcomeClass::CompletedSuccess
+        } else if conclusion.eq_ignore_ascii_case("skipped") {
+            CheckRunOutcomeClass::CompletedSkipped
+        } else if conclusion.eq_ignore_ascii_case("cancelled") {
+            CheckRunOutcomeClass::CompletedCancelled
+        } else {
+            CheckRunOutcomeClass::OtherNonPassing
+        }
+    }
+
+    verin::verus! {
+        /// Closed outcome class of a GitHub `CheckRun` relevant to fail-closed merge gates.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CheckRunOutcomeClass {
+            /// `CheckRun` is `COMPLETED` with conclusion `SUCCESS`.
+            CompletedSuccess,
+            /// `CheckRun` is `COMPLETED` with conclusion `SKIPPED`.
+            CompletedSkipped,
+            /// `CheckRun` is `COMPLETED` with conclusion `CANCELLED`.
+            CompletedCancelled,
+            /// `CheckRun` is incomplete or concluded with any non-passing conclusion.
+            OtherNonPassing,
+        }
+
+        /// Closed role of a GitHub `CheckRun` in `.github/workflows/ci.yml`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CheckRunRole {
+            /// Standard verification gate that must conclude `SUCCESS`.
+            VerificationGate,
+            /// Pull-request-only verification gate skipped by design on `workflow_dispatch`.
+            PullRequestOnlyGate,
+            /// Post-failure fail-fast cancellation helper (never counts as a passing gate).
+            FailFastHelper,
+        }
+
+        /// Closed evaluation scope for head check-run evaluation.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum HeadCheckScope {
+            /// Pull request head evaluated by `cargo xtask merge-pr`.
+            PullRequestHead,
+            /// Temporary ref evaluated by `cargo xtask try-reparent` after `workflow_dispatch`.
+            WorkflowDispatchWhatIf,
+        }
+
+        /// Decision for evaluating one `CheckRun` on a PR head or what-if commit.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum HeadCheckRunDecision {
+            /// Verification gate passed and counts toward required and non-empty passing checks.
+            Pass,
+            /// Non-gate helper or intentionally event-skipped check that does not fail the run
+            /// and never counts as a passing verification gate.
+            Ignore,
+            /// Reject the commit fail-closed.
+            Reject,
+        }
+
+        /// Specification decision for one `CheckRun` on a PR head or what-if commit.
+        pub open spec fn spec_decide_head_check_run(
+            outcome: CheckRunOutcomeClass,
+            role: CheckRunRole,
+            scope: HeadCheckScope,
+            is_required: bool,
+            has_same_name_passing_run: bool,
+        ) -> HeadCheckRunDecision {
+            match (outcome, role) {
+                (CheckRunOutcomeClass::CompletedSuccess, CheckRunRole::FailFastHelper) => {
+                    if is_required {
+                        HeadCheckRunDecision::Reject
+                    } else {
+                        HeadCheckRunDecision::Ignore
+                    }
+                }
+                (CheckRunOutcomeClass::CompletedSuccess, _) => HeadCheckRunDecision::Pass,
+                (CheckRunOutcomeClass::CompletedSkipped, CheckRunRole::FailFastHelper)
+                    if !is_required =>
+                {
+                    HeadCheckRunDecision::Ignore
+                }
+                (CheckRunOutcomeClass::CompletedSkipped, CheckRunRole::PullRequestOnlyGate)
+                    if has_same_name_passing_run
+                        || (matches!(scope, HeadCheckScope::WorkflowDispatchWhatIf)
+                            && !is_required) =>
+                {
+                    HeadCheckRunDecision::Ignore
+                }
+                _ => HeadCheckRunDecision::Reject,
+            }
+        }
+
+        /// Decide whether one `CheckRun` on a PR head or what-if commit passes as a
+        /// verification gate, is ignored without counting as passed, or fails closed.
+        #[inline]
+        #[must_use]
+        pub const fn decide_head_check_run(
+            outcome: CheckRunOutcomeClass,
+            role: CheckRunRole,
+            scope: HeadCheckScope,
+            is_required: bool,
+            has_same_name_passing_run: bool,
+        ) -> (out: HeadCheckRunDecision)
+            ensures
+                out == spec_decide_head_check_run(
+                    outcome,
+                    role,
+                    scope,
+                    is_required,
+                    has_same_name_passing_run,
+                ),
+                (out == HeadCheckRunDecision::Pass)
+                    <==> (outcome == CheckRunOutcomeClass::CompletedSuccess
+                        && role != CheckRunRole::FailFastHelper),
+                (role == CheckRunRole::FailFastHelper) ==> (out != HeadCheckRunDecision::Pass),
+                (is_required && !has_same_name_passing_run)
+                    ==> (out != HeadCheckRunDecision::Ignore),
+                (role == CheckRunRole::VerificationGate
+                    && outcome == CheckRunOutcomeClass::CompletedSkipped)
+                    ==> (out == HeadCheckRunDecision::Reject),
+                (scope == HeadCheckScope::PullRequestHead
+                    && role != CheckRunRole::FailFastHelper
+                    && !has_same_name_passing_run
+                    && outcome == CheckRunOutcomeClass::CompletedSkipped)
+                    ==> (out == HeadCheckRunDecision::Reject),
+        {
+            match (outcome, role) {
+                (CheckRunOutcomeClass::CompletedSuccess, CheckRunRole::FailFastHelper) => {
+                    if is_required {
+                        HeadCheckRunDecision::Reject
+                    } else {
+                        HeadCheckRunDecision::Ignore
+                    }
+                }
+                (CheckRunOutcomeClass::CompletedSuccess, _) => HeadCheckRunDecision::Pass,
+                (CheckRunOutcomeClass::CompletedSkipped, CheckRunRole::FailFastHelper)
+                    if !is_required =>
+                {
+                    HeadCheckRunDecision::Ignore
+                }
+                (CheckRunOutcomeClass::CompletedSkipped, CheckRunRole::PullRequestOnlyGate)
+                    if has_same_name_passing_run
+                        || (matches!(scope, HeadCheckScope::WorkflowDispatchWhatIf)
+                            && !is_required) =>
+                {
+                    HeadCheckRunDecision::Ignore
+                }
+                _ => HeadCheckRunDecision::Reject,
+            }
+        }
+
+        /// Decision for evaluating one `CheckRun` on an ancestor commit.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum AncestorCheckRunDecision {
+            /// Check passed, was superseded by a passing descendant, or is an allowed skipped check.
+            Accept,
+            /// Reject the ancestor commit fail-closed.
+            Reject,
+        }
+
+        /// Specification decision for one `CheckRun` on an ancestor commit.
+        pub open spec fn spec_decide_ancestor_check_run(
+            outcome: CheckRunOutcomeClass,
+            role: CheckRunRole,
+            has_same_name_passing_run: bool,
+            superseded_by_passing_descendant: bool,
+        ) -> AncestorCheckRunDecision {
+            match outcome {
+                CheckRunOutcomeClass::CompletedSuccess => AncestorCheckRunDecision::Accept,
+                CheckRunOutcomeClass::CompletedSkipped => match role {
+                    CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
+                    CheckRunRole::PullRequestOnlyGate
+                        if has_same_name_passing_run || superseded_by_passing_descendant =>
+                    {
+                        AncestorCheckRunDecision::Accept
+                    }
+                    _ => AncestorCheckRunDecision::Reject,
+                },
+                CheckRunOutcomeClass::CompletedCancelled => match role {
+                    CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
+                    _ if superseded_by_passing_descendant => AncestorCheckRunDecision::Accept,
+                    _ => AncestorCheckRunDecision::Reject,
+                },
+                CheckRunOutcomeClass::OtherNonPassing => AncestorCheckRunDecision::Reject,
+            }
+        }
+
+        /// Decide whether one `CheckRun` on an ancestor commit is accepted or rejected.
+        #[inline]
+        #[must_use]
+        pub const fn decide_ancestor_check_run(
+            outcome: CheckRunOutcomeClass,
+            role: CheckRunRole,
+            has_same_name_passing_run: bool,
+            superseded_by_passing_descendant: bool,
+        ) -> (out: AncestorCheckRunDecision)
+            ensures
+                out == spec_decide_ancestor_check_run(
+                    outcome,
+                    role,
+                    has_same_name_passing_run,
+                    superseded_by_passing_descendant,
+                ),
+                (outcome == CheckRunOutcomeClass::OtherNonPassing)
+                    ==> (out == AncestorCheckRunDecision::Reject),
+                (role == CheckRunRole::VerificationGate
+                    && outcome == CheckRunOutcomeClass::CompletedSkipped)
+                    ==> (out == AncestorCheckRunDecision::Reject),
+                (role == CheckRunRole::PullRequestOnlyGate
+                    && !has_same_name_passing_run
+                    && !superseded_by_passing_descendant
+                    && outcome == CheckRunOutcomeClass::CompletedSkipped)
+                    ==> (out == AncestorCheckRunDecision::Reject),
+                (role != CheckRunRole::FailFastHelper
+                    && !superseded_by_passing_descendant
+                    && outcome == CheckRunOutcomeClass::CompletedCancelled)
+                    ==> (out == AncestorCheckRunDecision::Reject),
+        {
+            match outcome {
+                CheckRunOutcomeClass::CompletedSuccess => AncestorCheckRunDecision::Accept,
+                CheckRunOutcomeClass::CompletedSkipped => match role {
+                    CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
+                    CheckRunRole::PullRequestOnlyGate
+                        if has_same_name_passing_run || superseded_by_passing_descendant =>
+                    {
+                        AncestorCheckRunDecision::Accept
+                    }
+                    _ => AncestorCheckRunDecision::Reject,
+                },
+                CheckRunOutcomeClass::CompletedCancelled => match role {
+                    CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
+                    _ if superseded_by_passing_descendant => AncestorCheckRunDecision::Accept,
+                    _ => AncestorCheckRunDecision::Reject,
+                },
+                CheckRunOutcomeClass::OtherNonPassing => AncestorCheckRunDecision::Reject,
+            }
+        }
+
+        /// Prove that a required status check without a co-occurring same-name pass
+        /// can never be ignored on a PR head or what-if commit.
+        pub proof fn lemma_required_check_never_ignored_without_same_name_pass(
+            outcome: CheckRunOutcomeClass,
+            role: CheckRunRole,
+            scope: HeadCheckScope,
+        )
+            ensures
+                spec_decide_head_check_run(outcome, role, scope, true, false)
+                    != HeadCheckRunDecision::Ignore,
+        {
+        }
+
+        /// Prove that a fail-fast cancellation helper can never count as a passing verification gate.
+        pub proof fn lemma_fail_fast_helper_never_passes_head_check(
+            outcome: CheckRunOutcomeClass,
+            scope: HeadCheckScope,
+            is_required: bool,
+            has_same_name_passing_run: bool,
+        )
+            ensures
+                spec_decide_head_check_run(
+                    outcome,
+                    CheckRunRole::FailFastHelper,
+                    scope,
+                    is_required,
+                    has_same_name_passing_run,
+                ) != HeadCheckRunDecision::Pass,
+        {
+        }
+
+        /// Prove that on a PR head without a co-occurring same-name pass, any
+        /// non-helper `SKIPPED` check run (including `Merge Conflict Gate`) is
+        /// always rejected, and on an ancestor any unsuperseded non-helper
+        /// `SKIPPED` check run without a co-occurring same-name pass is rejected.
+        pub proof fn lemma_pr_head_rejects_unmatched_non_helper_skipped_checks(
+            role: CheckRunRole,
+            is_required: bool,
+        )
+            requires
+                role != CheckRunRole::FailFastHelper,
+            ensures
+                spec_decide_head_check_run(
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    role,
+                    HeadCheckScope::PullRequestHead,
+                    is_required,
+                    false,
+                ) == HeadCheckRunDecision::Reject,
+                spec_decide_ancestor_check_run(
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    role,
+                    false,
+                    false,
+                ) == AncestorCheckRunDecision::Reject,
+        {
+        }
+
+        /// Prove that a collapsed commit carrying both an earlier `workflow_dispatch`
+        /// `SKIPPED` `Merge Conflict Gate` and a passing `Merge Conflict Gate`
+        /// (or a passing descendant on ancestors) is accepted cleanly.
+        pub proof fn lemma_cooccurring_pr_only_skipped_check_accepted(
+            is_required: bool,
+            superseded_by_passing_descendant: bool,
+        )
+            ensures
+                spec_decide_head_check_run(
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    CheckRunRole::PullRequestOnlyGate,
+                    HeadCheckScope::PullRequestHead,
+                    is_required,
+                    true,
+                ) == HeadCheckRunDecision::Ignore,
+                spec_decide_ancestor_check_run(
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    CheckRunRole::PullRequestOnlyGate,
+                    true,
+                    superseded_by_passing_descendant,
+                ) == AncestorCheckRunDecision::Accept,
+                spec_decide_ancestor_check_run(
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    CheckRunRole::PullRequestOnlyGate,
+                    false,
+                    true,
+                ) == AncestorCheckRunDecision::Accept,
+        {
+        }
+
+        /// Prove that any standard verification gate concluding `SKIPPED` is
+        /// rejected fail-closed on PR heads, `workflow_dispatch` what-if runs,
+        /// and ancestor commits alike.
+        pub proof fn lemma_verification_gate_skipped_always_rejected_everywhere(
+            scope: HeadCheckScope,
+            is_required: bool,
+            has_same_name_passing_run: bool,
+            superseded_by_passing_descendant: bool,
+        )
+            ensures
+                spec_decide_head_check_run(
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    CheckRunRole::VerificationGate,
+                    scope,
+                    is_required,
+                    has_same_name_passing_run,
+                ) == HeadCheckRunDecision::Reject,
+                spec_decide_ancestor_check_run(
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    CheckRunRole::VerificationGate,
+                    has_same_name_passing_run,
+                    superseded_by_passing_descendant,
+                ) == AncestorCheckRunDecision::Reject,
+        {
+        }
+
+        /// Prove that any failed or incomplete check run is always rejected on both head and ancestor commits.
+        pub proof fn lemma_non_passing_always_rejected_everywhere(
+            role: CheckRunRole,
+            scope: HeadCheckScope,
+            is_required: bool,
+            has_same_name_passing_run: bool,
+            superseded_by_passing_descendant: bool,
+        )
+            ensures
+                spec_decide_head_check_run(
+                    CheckRunOutcomeClass::OtherNonPassing,
+                    role,
+                    scope,
+                    is_required,
+                    has_same_name_passing_run,
+                ) == HeadCheckRunDecision::Reject,
+                spec_decide_ancestor_check_run(
+                    CheckRunOutcomeClass::OtherNonPassing,
+                    role,
+                    has_same_name_passing_run,
+                    superseded_by_passing_descendant,
+                ) == AncestorCheckRunDecision::Reject,
+        {
+        }
+
+        /// Prove that an unsuperseded `CANCELLED` non-helper check run is always rejected on ancestor commits.
+        pub proof fn lemma_unsuperseded_cancelled_rejected_on_ancestor(
+            role: CheckRunRole,
+            has_same_name_passing_run: bool,
+        )
+            requires
+                role != CheckRunRole::FailFastHelper,
+            ensures
+                spec_decide_ancestor_check_run(
+                    CheckRunOutcomeClass::CompletedCancelled,
+                    role,
+                    has_same_name_passing_run,
+                    false,
+                ) == AncestorCheckRunDecision::Reject,
+        {
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use check_runs::WorkflowDispatchSkippedCheck;
+pub(crate) use check_runs::{
+    AncestorCheckRunDecision, CheckRunOutcomeClass, CheckRunRole, FailFastHelperCheck,
+    HeadCheckRunDecision, HeadCheckScope, classify_check_run_outcome, classify_check_run_role,
+    decide_ancestor_check_run, decide_head_check_run,
+};
+
 /// Closed set of GitHub pull request lifecycle states returned by `gh pr view`.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1147,104 +1658,108 @@ pub enum RatchetVerifyCheck {
     VerinDomainBacking,
 }
 
-/// Closed set of all mechanical checks runnable via `cargo xtask verify --check <NAME>`.
-#[verin::closed_set]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum VerifyCheck {
-    /// Reject Python files, shebangs, and Python command invocations.
-    #[verin(wire = "check_no_python")]
-    NoPython,
-    /// Verify `docs/verification.md` TCB manifest and Verus crate linkage parity.
-    #[verin(wire = "check_tcb_manifest")]
-    TcbManifest,
-    /// Verify `#![forbid(unsafe_code)]`, zero `#[coverage(off)]`, and zero proof escapes.
-    #[verin(wire = "check_rust_hygiene")]
-    RustHygiene,
-    /// Verify Tier 0 crate independence and zero harness vocabulary leakage.
-    #[verin(wire = "check_tier0_isolation")]
-    Tier0Isolation,
-    /// Reject forbidden glossary synonyms within each architectural scope.
-    #[verin(wire = "check_glossary_forbidden_synonyms")]
-    GlossaryForbiddenSynonyms,
-    /// Reject machine-specific personal filesystem paths.
-    #[verin(wire = "check_no_personal_paths")]
-    NoPersonalPaths,
-    /// Enforce `mod tests` before `mod proptests`.
-    #[verin(wire = "check_tests_before_proptests")]
-    TestsBeforeProptests,
-    /// Enforce out-of-line `./tests/` layout.
-    #[verin(wire = "check_external_test_layout")]
-    ExternalTestLayout,
-    /// Enforce every `proptest!` block resides in `mod proptests`.
-    #[verin(wire = "check_proptest_module_isolation")]
-    ProptestModuleIsolation,
-    /// Enforce public-API-only test imports outside the shrinking allowlist.
-    #[verin(wire = "check_blackbox_unit_prop_imports")]
-    BlackboxUnitPropImports,
-    /// Enforce consistent `verus` feature forwarding across workspace dependencies.
-    #[verin(wire = "check_verus_feature_forwarding")]
-    VerusFeatureForwarding,
-    /// Require crates using `verin` macros to enable Verus verification.
-    #[verin(wire = "check_verin_crates_enable_verus")]
-    VerinCratesEnableVerus,
-    /// Reject `.unwrap_or_default()` on `EventLogStore::load_snapshot()`.
-    #[verin(wire = "check_no_load_snapshot_unwrap_or_default")]
-    NoLoadSnapshotUnwrapOrDefault,
-    /// Reject local `.sort()` normalization on replay-confluence oracles.
-    #[verin(wire = "check_no_oracle_fingerprint_sort")]
-    NoOracleFingerprintSort,
-    /// Verify `skills/` naming, frontmatter, index parity, and relative links.
-    #[verin(wire = "check_skills_artifacts")]
-    SkillsArtifacts,
-    /// Verify 100% `@TAG` and `@DST` scenario parity in `spec/features/*.feature`.
-    #[verin(wire = "check_gherkin_scenario_tag_parity")]
-    GherkinScenarioTagParity,
-    /// Reject Rust implementation leakage in Gherkin `.feature` steps.
-    #[verin(wire = "check_gherkin_no_implementation_leakage")]
-    GherkinNoImplementationLeakage,
-    /// Require generic `JsonSchema` types to override `schema_id`.
-    #[verin(wire = "check_generic_json_schema_id")]
-    GenericJsonSchemaId,
-    /// Verify GitHub Actions workflow pinning and `actions.lock` parity.
-    #[verin(wire = "check_github_workflows_pinned")]
-    GithubWorkflowsPinned,
-    /// Verify identical `verin` git revision across workspace and `xtask` manifests/lockfiles.
-    #[verin(wire = "check_verin_pin_parity")]
-    VerinPinParity,
-    /// Verify closed `PUBLIC_TRAIT_MANIFEST` and simulator port coverage.
-    #[verin(wire = "check_port_parity")]
-    PortParity,
-    /// Verify `docs/architecture.md` crate and trait inventory parity.
-    #[verin(wire = "check_architecture_doc_parity")]
-    ArchitectureDocParity,
-    /// Verify strictly downward workspace crate tier dependencies.
-    #[verin(wire = "check_crate_tier_dependencies")]
-    CrateTierDependencies,
-    /// Confine direct concrete real-world port construction to composition roots.
-    #[verin(wire = "check_composition_root_isolation")]
-    CompositionRootIsolation,
-    /// Verify every documented `cargo xtask <cmd>` matches a valid `TaskCommand`.
-    #[verin(wire = "check_xtask_command_doc_parity")]
-    XtaskCommandDocParity,
-    /// Verify completed `plan.yaml` tasks have reachable commits and non-empty evidence.
-    #[verin(wire = "check_plan_yaml_provenance")]
-    PlanYamlProvenance,
-    /// Enforce `plan.yaml` root/leaf port budget limits.
-    #[verin(wire = "check_plan_yaml_port_budget")]
-    PlanYamlPortBudget,
-    /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
-    #[verin(wire = "check_constraint_provenance")]
-    ConstraintProvenance,
-    /// Enforce 1:1 readable prose metadata across workspace lints, deny, ast-grep, and preferences.
-    #[verin(wire = "check_preferences_union_provenance")]
-    PreferencesUnionProvenance,
-    /// Verify documented repository file paths resolve to existing files.
-    #[verin(wire = "check_doc_repo_path_references")]
-    DocRepoPathReferences,
-    /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
-    #[verin(wire = "check_verin_domain_backing")]
-    VerinDomainBacking,
+mod verify_check {
+    /// Closed set of all mechanical checks runnable via `cargo xtask verify --check <NAME>`.
+    #[verin::closed_set]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum VerifyCheck {
+        /// Reject Python files, shebangs, and Python command invocations.
+        #[verin(wire = "check_no_python")]
+        NoPython,
+        /// Verify `docs/verification.md` TCB manifest and Verus crate linkage parity.
+        #[verin(wire = "check_tcb_manifest")]
+        TcbManifest,
+        /// Verify `#![forbid(unsafe_code)]`, zero `#[coverage(off)]`, and zero proof escapes.
+        #[verin(wire = "check_rust_hygiene")]
+        RustHygiene,
+        /// Verify Tier 0 crate independence and zero harness vocabulary leakage.
+        #[verin(wire = "check_tier0_isolation")]
+        Tier0Isolation,
+        /// Reject forbidden glossary synonyms within each architectural scope.
+        #[verin(wire = "check_glossary_forbidden_synonyms")]
+        GlossaryForbiddenSynonyms,
+        /// Reject machine-specific personal filesystem paths.
+        #[verin(wire = "check_no_personal_paths")]
+        NoPersonalPaths,
+        /// Enforce `mod tests` before `mod proptests`.
+        #[verin(wire = "check_tests_before_proptests")]
+        TestsBeforeProptests,
+        /// Enforce out-of-line `./tests/` layout.
+        #[verin(wire = "check_external_test_layout")]
+        ExternalTestLayout,
+        /// Enforce every `proptest!` block resides in `mod proptests`.
+        #[verin(wire = "check_proptest_module_isolation")]
+        ProptestModuleIsolation,
+        /// Enforce public-API-only test imports outside the shrinking allowlist.
+        #[verin(wire = "check_blackbox_unit_prop_imports")]
+        BlackboxUnitPropImports,
+        /// Enforce consistent `verus` feature forwarding across workspace dependencies.
+        #[verin(wire = "check_verus_feature_forwarding")]
+        VerusFeatureForwarding,
+        /// Require crates using `verin` macros to enable Verus verification.
+        #[verin(wire = "check_verin_crates_enable_verus")]
+        VerinCratesEnableVerus,
+        /// Reject `.unwrap_or_default()` on `EventLogStore::load_snapshot()`.
+        #[verin(wire = "check_no_load_snapshot_unwrap_or_default")]
+        NoLoadSnapshotUnwrapOrDefault,
+        /// Reject local `.sort()` normalization on replay-confluence oracles.
+        #[verin(wire = "check_no_oracle_fingerprint_sort")]
+        NoOracleFingerprintSort,
+        /// Verify `skills/` naming, frontmatter, index parity, and relative links.
+        #[verin(wire = "check_skills_artifacts")]
+        SkillsArtifacts,
+        /// Verify 100% `@TAG` and `@DST` scenario parity in `spec/features/*.feature`.
+        #[verin(wire = "check_gherkin_scenario_tag_parity")]
+        GherkinScenarioTagParity,
+        /// Reject Rust implementation leakage in Gherkin `.feature` steps.
+        #[verin(wire = "check_gherkin_no_implementation_leakage")]
+        GherkinNoImplementationLeakage,
+        /// Require generic `JsonSchema` types to override `schema_id`.
+        #[verin(wire = "check_generic_json_schema_id")]
+        GenericJsonSchemaId,
+        /// Verify GitHub Actions workflow pinning and `actions.lock` parity.
+        #[verin(wire = "check_github_workflows_pinned")]
+        GithubWorkflowsPinned,
+        /// Verify identical `verin` git revision across workspace and `xtask` manifests/lockfiles.
+        #[verin(wire = "check_verin_pin_parity")]
+        VerinPinParity,
+        /// Verify closed `PUBLIC_TRAIT_MANIFEST` and simulator port coverage.
+        #[verin(wire = "check_port_parity")]
+        PortParity,
+        /// Verify `docs/architecture.md` crate and trait inventory parity.
+        #[verin(wire = "check_architecture_doc_parity")]
+        ArchitectureDocParity,
+        /// Verify strictly downward workspace crate tier dependencies.
+        #[verin(wire = "check_crate_tier_dependencies")]
+        CrateTierDependencies,
+        /// Confine direct concrete real-world port construction to composition roots.
+        #[verin(wire = "check_composition_root_isolation")]
+        CompositionRootIsolation,
+        /// Verify every documented `cargo xtask <cmd>` matches a valid `TaskCommand`.
+        #[verin(wire = "check_xtask_command_doc_parity")]
+        XtaskCommandDocParity,
+        /// Verify completed `plan.yaml` tasks have reachable commits and non-empty evidence.
+        #[verin(wire = "check_plan_yaml_provenance")]
+        PlanYamlProvenance,
+        /// Enforce `plan.yaml` root/leaf port budget limits.
+        #[verin(wire = "check_plan_yaml_port_budget")]
+        PlanYamlPortBudget,
+        /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
+        #[verin(wire = "check_constraint_provenance")]
+        ConstraintProvenance,
+        /// Enforce 1:1 readable prose metadata across workspace lints, deny, ast-grep, and preferences.
+        #[verin(wire = "check_preferences_union_provenance")]
+        PreferencesUnionProvenance,
+        /// Verify documented repository file paths resolve to existing files.
+        #[verin(wire = "check_doc_repo_path_references")]
+        DocRepoPathReferences,
+        /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
+        #[verin(wire = "check_verin_domain_backing")]
+        VerinDomainBacking,
+    }
 }
+
+pub use verify_check::VerifyCheck;
 
 mod gate_timeout {
     use std::num::NonZeroU16;
@@ -1284,6 +1799,9 @@ mod gate_timeout {
         /// Fast local repository helpers (`git`, `cargo metadata`, `cargo clean -p`, `verus --version`, `ast-grep`, 120s).
         #[verin(wire = "local-helper")]
         LocalHelper,
+        /// Bounded GitHub CLI calls inside `ci-fail-fast` watchers (30s, keeping Layer 3 and Layer 2 strictly inside the 8-minute watcher budget).
+        #[verin(wire = "fail-fast-helper")]
+        FailFastHelper,
         /// Supply-chain audit (`cargo deny check`, 180s).
         #[verin(wire = "deny")]
         Deny,
@@ -1337,6 +1855,55 @@ mod gate_timeout {
         )]
         pub const MAX_GATE_TIMEOUT_SECS: u16 = 14_400;
 
+        /// GitHub Actions watcher job wall-clock timeout in minutes (`8`, or 480 seconds).
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified watcher budget constant mirrored by CI workflow timeout-minutes"
+            )
+        )]
+        pub const WATCHER_TIMEOUT_MINUTES: u16 = 8;
+
+        /// Conservative reserve in seconds for a cold cache-free `xtask` build (`180`).
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified watcher budget reserve used by budget proofs"
+            )
+        )]
+        pub const WATCHER_COLD_BUILD_RESERVE_SECS: u32 = 180;
+
+        /// GNU `timeout -k` SIGKILL escalation grace period in seconds (`10`).
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified watcher kill-escalation grace constant mirrored by CI workflow"
+            )
+        )]
+        pub const WATCHER_TIMEOUT_KILL_GRACE_SECS: u32 = 10;
+
+        /// Per-command timeout in seconds for fail-fast helper invocations (`30`).
+        pub const FAIL_FAST_HELPER_TIMEOUT_SECS: u16 = 30;
+
+        /// Per-command timeout in milliseconds for fail-fast helper invocations (`30_000`).
+        pub const FAIL_FAST_HELPER_TIMEOUT_MS: u64 = 30_000;
+
+        /// Aggregate wall-clock deadline in seconds for Layer 3 dependent cancellation (`120`).
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified Layer 3 budget constant in seconds matched against millisecond budget"
+            )
+        )]
+        pub const LAYER3_AGGREGATE_BUDGET_SECS: u16 = 120;
+
+        /// Aggregate wall-clock deadline in milliseconds for Layer 3 dependent cancellation (`120_000`).
+        pub const LAYER3_AGGREGATE_BUDGET_MS: u64 = 120_000;
+
         impl GateTimeoutSecs {
             /// Return the underlying timeout in seconds (`1..=14_400`).
             #[inline]
@@ -1385,6 +1952,7 @@ mod gate_timeout {
             /// Specification timeout in seconds for each subprocess gate class (about twice its worst case).
             pub open spec fn spec_timeout_secs(self) -> u16 {
                 match self {
+                    GateKind::FailFastHelper => FAIL_FAST_HELPER_TIMEOUT_SECS,
                     GateKind::FmtCheck => 60,
                     GateKind::Docs => 60,
                     GateKind::LocalHelper => 120,
@@ -1410,6 +1978,9 @@ mod gate_timeout {
                     MIN_GATE_TIMEOUT_SECS <= out@ && out@ <= MAX_GATE_TIMEOUT_SECS,
             {
                 match self {
+                    Self::FailFastHelper => {
+                        GateTimeoutSecs::const_new::<FAIL_FAST_HELPER_TIMEOUT_SECS>()
+                    }
                     Self::FmtCheck | Self::Docs => GateTimeoutSecs::const_new::<60>(),
                     Self::LocalHelper => GateTimeoutSecs::const_new::<120>(),
                     Self::Deny => GateTimeoutSecs::const_new::<180>(),
@@ -1430,12 +2001,36 @@ mod gate_timeout {
                 kind.spec_timeout_secs() <= MAX_GATE_TIMEOUT_SECS,
         {
         }
+
+        /// Prove that millisecond and second constants agree, and that a
+        /// bounded cold `xtask` build with kill escalation, clamped Layer 3
+        /// aggregate deadline, Layer 2 probe and self-cancel, and bounded shell
+        /// fallback with kill escalation all fit strictly inside the 8-minute
+        /// watcher `timeout-minutes` budget.
+        pub proof fn lemma_fail_fast_helper_timeout_within_watcher_budget()
+            ensures
+                GateKind::FailFastHelper.spec_timeout_secs() == FAIL_FAST_HELPER_TIMEOUT_SECS,
+                FAIL_FAST_HELPER_TIMEOUT_MS == (FAIL_FAST_HELPER_TIMEOUT_SECS as u64) * 1_000,
+                LAYER3_AGGREGATE_BUDGET_MS == (LAYER3_AGGREGATE_BUDGET_SECS as u64) * 1_000,
+                WATCHER_COLD_BUILD_RESERVE_SECS
+                    + WATCHER_TIMEOUT_KILL_GRACE_SECS
+                    + (LAYER3_AGGREGATE_BUDGET_SECS as u32)
+                    + (GateKind::FailFastHelper.spec_timeout_secs() as u32) * 2
+                    + (GateKind::FailFastHelper.spec_timeout_secs() as u32)
+                    + WATCHER_TIMEOUT_KILL_GRACE_SECS
+                    <= (WATCHER_TIMEOUT_MINUTES as u32) * 60,
+        {
+        }
     }
 }
 
-pub use gate_timeout::GateKind;
+pub use gate_timeout::{FAIL_FAST_HELPER_TIMEOUT_MS, GateKind, LAYER3_AGGREGATE_BUDGET_MS};
 #[cfg(test)]
-pub use gate_timeout::{GateTimeoutSecs, MAX_GATE_TIMEOUT_SECS, MIN_GATE_TIMEOUT_SECS};
+pub use gate_timeout::{
+    FAIL_FAST_HELPER_TIMEOUT_SECS, GateTimeoutSecs, LAYER3_AGGREGATE_BUDGET_SECS,
+    MAX_GATE_TIMEOUT_SECS, MIN_GATE_TIMEOUT_SECS, WATCHER_COLD_BUILD_RESERVE_SECS,
+    WATCHER_TIMEOUT_KILL_GRACE_SECS, WATCHER_TIMEOUT_MINUTES,
+};
 
 verin::verus! {
     impl AxisCounts {

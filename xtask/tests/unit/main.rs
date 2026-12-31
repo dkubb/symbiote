@@ -81,6 +81,8 @@ fn command_wire_round_trip() {
     assert!(super::is_valid_xtask_command("dst-mutants"));
     assert_eq!(TaskCommand::parse("merge-pr"), Ok(TaskCommand::MergePr));
     assert!(super::is_valid_xtask_command("merge-pr"));
+    assert_eq!(TaskCommand::parse("ci-fail-fast"), Ok(TaskCommand::CiFailFast));
+    assert!(super::is_valid_xtask_command("ci-fail-fast"));
     assert_eq!(TaskCommand::parse("try-reparent"), Ok(TaskCommand::TryReparent));
     assert!(super::is_valid_xtask_command("try-reparent"));
     assert_eq!(TaskCommand::parse("preferences"), Ok(TaskCommand::Preferences));
@@ -2085,8 +2087,11 @@ fn main_regex_helpers_enforce_ascii_only_digits_and_program_boundaries() {
 fn run_cli_handles_missing_unknown_repo_root_and_executor_outcomes() {
     use std::process::ExitCode;
 
-    let ok_exec: fn(TaskCommand, &Path, &[String]) -> Result<(), String> = |_, _, _| Ok(());
-    let err_exec: fn(TaskCommand, &Path, &[String]) -> Result<(), String> =
+    let ok_exec: fn(TaskCommand, &Path, &[String]) -> Result<ExitCode, String> =
+        |_, _, _| Ok(ExitCode::SUCCESS);
+    let coded_exec: fn(TaskCommand, &Path, &[String]) -> Result<ExitCode, String> =
+        |_, _, _| Ok(ExitCode::from(2));
+    let err_exec: fn(TaskCommand, &Path, &[String]) -> Result<ExitCode, String> =
         |_, _, _| Err("boom".to_owned());
 
     assert_eq!(super::run_cli(&[], Ok(PathBuf::from(".")), ok_exec), ExitCode::FAILURE);
@@ -2101,6 +2106,10 @@ fn run_cli_handles_missing_unknown_repo_root_and_executor_outcomes() {
     assert_eq!(
         super::run_cli(&["check".to_owned()], Ok(PathBuf::from(".")), ok_exec),
         ExitCode::SUCCESS
+    );
+    assert_eq!(
+        super::run_cli(&["ci-fail-fast".to_owned()], Ok(PathBuf::from(".")), coded_exec),
+        ExitCode::from(2)
     );
     assert_eq!(
         super::run_cli(&["check".to_owned()], Ok(PathBuf::from(".")), err_exec),
@@ -2200,8 +2209,12 @@ fn verify_arg_parsing_pass_formatting_and_descriptor_parity_preserve_contracts()
 
 #[test]
 fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
+    use std::process::ExitCode;
+
     let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
     let ok_args: fn(&Path, &[String]) -> Result<(), String> = |_, _| Ok(());
+    let ok_exit_args: fn(&Path, &[String]) -> Result<ExitCode, String> =
+        |_, _| Ok(ExitCode::SUCCESS);
     let ok_rti: fn(&Path, bool, &[String]) -> Result<(), String> = |_, _, _| Ok(());
     let fail_path: fn(&Path) -> Result<(), String> = |_| Err("step failed".to_owned());
     let fail_args: fn(&Path, &[String]) -> Result<(), String> =
@@ -2228,16 +2241,20 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
         rti: ok_rti,
         primitive_audit: ok_args,
         merge_pr: ok_args,
+        ci_fail_fast: ok_exit_args,
         try_reparent: ok_args,
         preferences: ok_args,
     };
 
     let stray = ["--unexpected".to_owned()];
     for &cmd in TaskCommand::members() {
-        assert_eq!(super::dispatch_with(cmd, Path::new("."), &[], &ok_handlers), Ok(()));
+        assert_eq!(
+            super::dispatch_with(cmd, Path::new("."), &[], &ok_handlers),
+            Ok(ExitCode::SUCCESS)
+        );
         let with_extra = super::dispatch_with(cmd, Path::new("."), &stray, &ok_handlers);
         if cmd.accepts_extra_args() {
-            assert_eq!(with_extra, Ok(()));
+            assert_eq!(with_extra, Ok(ExitCode::SUCCESS));
         } else {
             let err = with_extra.expect_err("no-arg command must refuse extra args");
             assert!(err.contains(cmd.as_str()), "missing command name in error: {err}");
@@ -2326,13 +2343,14 @@ fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
         rti: ok_rti,
         primitive_audit: ok_args,
         merge_pr: ok_args,
+        ci_fail_fast: |_, _| Ok(std::process::ExitCode::SUCCESS),
         try_reparent: ok_args,
         preferences: ok_args,
     };
     CI_ORDER.with(|steps| steps.borrow_mut().clear());
     assert_eq!(
         super::dispatch_with(TaskCommand::Ci, Path::new("."), &[], &recording_handlers),
-        Ok(())
+        Ok(std::process::ExitCode::SUCCESS)
     );
     CI_ORDER.with(|steps| {
         assert_eq!(
