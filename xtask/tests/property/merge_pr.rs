@@ -10,14 +10,17 @@ use crate::domain::{
 };
 
 use super::{
-    CommandOutput, CommandRunner, MergePrArgs, MergePrOutcome, ObservedPrePushRefs,
-    PullRequestSnapshot, StatusCheck, SystemCommandRunner, build_bound_push_args,
-    encode_branch_path_segment, evaluate_pr_readiness, format_outcome, parse_args,
+    AncestorCheckOutcome, AncestorVerificationSummary, CommandOutput, CommandRunner, MergePrArgs,
+    MergePrOutcome, ObservedPrePushRefs, PostMergeCleanupReport, PrepareCandidateOutcome,
+    PrepareCandidateRequest, PullRequestSnapshot, RemovableMergedWorktree, StatusCheck,
+    SystemCommandRunner, build_bound_push_args, encode_branch_path_segment, evaluate_pr_readiness,
+    format_bytes_human, format_outcome, inspect_post_merge_cleanup, parse_args,
     parse_commit_sha_lines, parse_fetched_sha, parse_github_repo_slug_from_url,
-    parse_merge_parents_lines, parse_pr_snapshot, parse_pre_push_ls_remote, parse_repo_nwo,
-    parse_required_checks_from_branch_rules, redact_remote_url, redact_urls_in_text, run,
-    run_and_print, run_checked, run_with_runner, validate_ancestor_commit_checks,
-    verify_pr_url_matches_repo, verify_remote_matches_gh_repo,
+    parse_merge_parents_lines, parse_merge_tree_conflicts, parse_pr_snapshot,
+    parse_pre_push_ls_remote, parse_repo_nwo, parse_required_checks_from_branch_rules,
+    prepare_integration_candidate, redact_remote_url, redact_urls_in_text, run, run_and_print,
+    run_checked, run_with_runner, validate_ancestor_commit_checks, verify_pr_url_matches_repo,
+    verify_remote_matches_gh_repo,
 };
 
 #[derive(Clone)]
@@ -51,6 +54,16 @@ impl CommandRunner for ScriptedRunner {
         args: &[&str],
         cwd: &Path,
         _timeout: Duration,
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args, cwd)
+    }
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _envs: &[(&str, &str)],
     ) -> Result<CommandOutput, String> {
         self.run(program, args, cwd)
     }
@@ -95,26 +108,27 @@ proptest! {
         pr in 1u32..99_999,
         base in "[a-z]{2,8}/[a-z]{2,8}",
         remote in "[a-z]{2,8}",
-        use_eq in any::<bool>(),
         dry_run in any::<bool>(),
     ) {
-        let mut argv = vec![pr.to_string()];
-        if use_eq {
-            argv.push(format!("--base={base}"));
-            argv.push(format!("--remote={remote}"));
-        } else {
-            argv.push("--base".to_owned());
-            argv.push(base.clone());
-            argv.push("--remote".to_owned());
-            argv.push(remote.clone());
-        }
+        let mut argv_eq =
+            vec![pr.to_string(), format!("--base={base}"), format!("--remote={remote}")];
+        let mut argv_sep = vec![
+            pr.to_string(),
+            "--base".to_owned(),
+            base.clone(),
+            "--remote".to_owned(),
+            remote.clone(),
+        ];
         if dry_run {
-            argv.push("--dry-run".to_owned());
+            argv_eq.push("--dry-run".to_owned());
+            argv_sep.push("--dry-run".to_owned());
         }
 
-        let parsed = parse_args(&argv);
-        prop_assert!(parsed.is_ok());
-        if let Ok(MergePrArgs { pr_number, expected_base, remote: r, dry_run: dr }) = parsed {
+        let parsed_eq = parse_args(&argv_eq);
+        let parsed_sep = parse_args(&argv_sep);
+        prop_assert_eq!(&parsed_eq, &parsed_sep);
+        prop_assert!(parsed_eq.is_ok());
+        if let Ok(MergePrArgs { pr_number, expected_base, remote: r, dry_run: dr }) = parsed_eq {
             prop_assert_eq!(pr_number.as_u32(), pr);
             prop_assert_eq!(expected_base.as_ref().map(GitBranchName::as_str), Some(base.as_str()));
             prop_assert_eq!(r.as_str(), remote.as_str());
@@ -201,11 +215,27 @@ proptest! {
             prop_assert!(res.is_err());
         }
 
-        // Branch rules parsing.
-        let rules_json = "[{\"type\":\"other\"},{\"type\":\"required_status_checks\",\"parameters\":null},{\"type\":\"required_status_checks\",\"parameters\":{\"required_status_checks\":[{\"context\":\"ci\"},{\"context\":\"  \"}]}}]";
+        // Branch rules parsing (single-page, multi-page, empty, invalid).
+        let rules_json = "[{\"type\":\"other\"},{\"type\":\"required_status_checks\",\"parameters\":null},{\"type\":\"required_status_checks\",\"parameters\":{\"required_status_checks\":[{\"context\":\"ci\"},{\"context\":\"  \"}]}}][{\"type\":\"required_status_checks\",\"parameters\":{\"required_status_checks\":[{\"context\":\"cov\"}]}}]";
         let req = parse_required_checks_from_branch_rules(rules_json);
-        prop_assert_eq!(req, Ok(["ci".to_owned()].into_iter().collect()));
+        prop_assert_eq!(req, Ok(["ci".to_owned(), "cov".to_owned()].into_iter().collect()));
+        prop_assert!(parse_required_checks_from_branch_rules("").is_err());
         prop_assert!(parse_required_checks_from_branch_rules("bad json").is_err());
+
+        // Byte formatting across all binary units and merge-tree conflict parsing.
+        prop_assert!(format_bytes_human(512).ends_with(" B"));
+        prop_assert!(format_bytes_human(2048).ends_with(" KiB"));
+        prop_assert!(format_bytes_human(2 * 1024 * 1024).ends_with(" MiB"));
+        prop_assert!(format_bytes_human(2 * 1024 * 1024 * 1024).ends_with(" GiB"));
+        let raw_conflict = format!("{sha_a}\0z.rs\0a.rs\0\0CONFLICT\0");
+        prop_assert_eq!(
+            parse_merge_tree_conflicts(&raw_conflict),
+            Ok(vec!["a.rs".to_owned(), "z.rs".to_owned()])
+        );
+        prop_assert!(parse_merge_tree_conflicts("").is_err());
+        prop_assert!(parse_merge_tree_conflicts("bad\0a.rs\0\0").is_err());
+        let empty_conflict = format!("{sha_a}\0\0info");
+        prop_assert!(parse_merge_tree_conflicts(&empty_conflict).is_err());
 
         // Repo slug, SHA, merge parents, commit lines, and ls-remote parsers.
         prop_assert_eq!(parse_repo_nwo("  org/repo \n"), Ok("org/repo".to_owned()));
@@ -645,18 +675,32 @@ proptest! {
         // superseded cancelled, non-superseded cancelled, failed run, failed status, invalid JSONs.
         let ok_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"name\":\"Fail-Fast Cancel (CI Gate)\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
         let ok_status = "{\"statuses\":[{\"context\":\"lint\",\"state\":\"success\"}]}";
-        prop_assert_eq!(validate_ancestor_commit_checks(&old_sha, ok_runs, ok_status, None), Ok(3));
+        let empty_status = "{\"statuses\":[]}";
+        let empty_runs = "{\"check_runs\":[]}";
+        prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, empty_runs, ok_status, None),
+            Ok(AncestorCheckOutcome::Green)
+        );
+        prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, ok_runs, ok_status, None),
+            Ok(AncestorCheckOutcome::Green)
+        );
         let cooccurring_mc = "{\"check_runs\":[{\"name\":\"Merge Conflict Gate\",\"status\":\"completed\",\"conclusion\":\"skipped\"},{\"name\":\"Merge Conflict Gate\",\"status\":\"completed\",\"conclusion\":\"success\"}]}";
         prop_assert_eq!(
             validate_ancestor_commit_checks(&old_sha, cooccurring_mc, ok_status, None),
-            Ok(3)
+            Ok(AncestorCheckOutcome::Green)
         );
         let lone_mc = "{\"check_runs\":[{\"name\":\"Merge Conflict Gate\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
         let legacy_mc_status = "{\"statuses\":[{\"context\":\"Merge Conflict Gate\",\"state\":\"success\"}]}";
         prop_assert!(validate_ancestor_commit_checks(&old_sha, lone_mc, legacy_mc_status, None).is_err());
         prop_assert_eq!(
-            validate_ancestor_commit_checks(&old_sha, lone_mc, ok_status, Some(&req_mc)),
-            Ok(2)
+            validate_ancestor_commit_checks(&old_sha, lone_mc, empty_status, Some(&req_mc)),
+            Ok(AncestorCheckOutcome::SupersededOrSkippedOnly)
+        );
+        let passing_helper_only = "{\"check_runs\":[{\"name\":\"Fail-Fast Cancel (CI Gate)\",\"status\":\"completed\",\"conclusion\":\"success\"}]}";
+        prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, passing_helper_only, empty_status, None),
+            Ok(AncestorCheckOutcome::SupersededOrSkippedOnly)
         );
         let skipped_other = "{\"check_runs\":[{\"name\":\"other\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
         prop_assert!(
@@ -665,8 +709,12 @@ proptest! {
 
         let cancelled_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"cancelled\"}]}";
         prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, cancelled_runs, empty_status, Some(&req)),
+            Ok(AncestorCheckOutcome::SupersededOrSkippedOnly)
+        );
+        prop_assert_eq!(
             validate_ancestor_commit_checks(&old_sha, cancelled_runs, ok_status, Some(&req)),
-            Ok(2)
+            Ok(AncestorCheckOutcome::Green)
         );
         prop_assert!(validate_ancestor_commit_checks(&old_sha, cancelled_runs, ok_status, None).is_err());
         prop_assert!(
@@ -681,6 +729,30 @@ proptest! {
         prop_assert!(validate_ancestor_commit_checks(&old_sha, ok_runs, fail_status, None).is_err());
         prop_assert!(validate_ancestor_commit_checks(&old_sha, "bad", ok_status, None).is_err());
         prop_assert!(validate_ancestor_commit_checks(&old_sha, ok_runs, "bad", None).is_err());
+        let empty_obj = "{}";
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, empty_obj, ok_status, None).is_err());
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, ok_runs, empty_obj, None).is_err());
+        let trunc = "{\"total_count\":2,\"check_runs\":[{\"id\":7,\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"name\":\"lint\",\"status\":\"completed\",\"conclusion\":\"success\"}]}";
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, trunc, ok_status, None).is_err());
+        let full = "{\"total_count\":2,\"check_runs\":[{\"id\":7,\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"id\":8,\"name\":\"lint\",\"status\":\"completed\",\"conclusion\":\"success\"}]}";
+        prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, full, ok_status, None),
+            Ok(AncestorCheckOutcome::Green)
+        );
+        let empty_pending = "{\"state\":\"pending\",\"total_count\":0,\"statuses\":[]}";
+        prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, empty_runs, empty_pending, None),
+            Ok(AncestorCheckOutcome::ZeroChecks)
+        );
+        let ok_agg = "{\"state\":\"success\",\"total_count\":1,\"statuses\":[{\"context\":\"ci/lint\",\"state\":\"success\"}]}";
+        prop_assert_eq!(
+            validate_ancestor_commit_checks(&old_sha, empty_runs, ok_agg, None),
+            Ok(AncestorCheckOutcome::Green)
+        );
+        let fail_agg = "{\"state\":\"failure\",\"total_count\":1,\"statuses\":[{\"context\":\"ci/lint\",\"state\":\"success\"}]}";
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, empty_runs, fail_agg, None).is_err());
+        let pending_nonzero = "{\"state\":\"pending\",\"total_count\":1,\"statuses\":[]}";
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, empty_runs, pending_nonzero, None).is_err());
 
         // `build_bound_push_args` and `format_outcome` across same-repo, fork, and all 3 display states.
         let expected_base_lease = format!("--force-with-lease=refs/heads/main:{old_sha}");
@@ -704,23 +776,41 @@ proptest! {
             pr_url: base_snap.url,
             remote,
             base_branch: main_br,
-            head_branch: dev_br,
+            head_branch: dev_br.clone(),
             old_base_sha: old_sha,
             new_head_sha: new_sha,
             passed_checks: 2,
             required_checks: 1,
+            ancestor_summary: AncestorVerificationSummary {
+                checked: 3,
+                green: 1,
+                superseded_or_skipped: 1,
+                zero_check: 1,
+            },
             is_cross_repository: false,
             dry_run: true,
             local_branch_fast_forwarded: false,
+            cleanup_report: PostMergeCleanupReport::default(),
         };
         prop_assert!(format_outcome(&outcome).contains("dry-run"));
+        prop_assert!(format_outcome(&outcome).contains("3 checked (1 green, 1 superseded/skipped-only, 1 with zero recorded checks)"));
         outcome.is_cross_repository = true;
         prop_assert!(!format_outcome(&outcome).contains("--atomic"));
         outcome.is_cross_repository = false;
         outcome.dry_run = false;
         prop_assert!(format_outcome(&outcome).contains("left local checkout unchanged"));
         outcome.local_branch_fast_forwarded = true;
-        prop_assert!(format_outcome(&outcome).contains("fast-forwarded local"));
+        outcome.cleanup_report = PostMergeCleanupReport {
+            removable_branch: Some(dev_br),
+            removable_worktrees: vec![RemovableMergedWorktree {
+                path: Path::new("/tmp/wt-merged").to_path_buf(),
+                target_bytes: 2048,
+            }],
+        };
+        let rendered = format_outcome(&outcome);
+        prop_assert!(rendered.contains("fast-forwarded local"));
+        prop_assert!(rendered.contains("is now merged and removable"));
+        prop_assert!(rendered.contains("2.0 KiB"));
 
         // `CommandOutput::success` and `run_checked` stderr vs stdout fallback.
         let out_ok = CommandOutput { status_code: Some(0), stdout: "ok".to_owned(), stderr: String::new() };
@@ -794,6 +884,7 @@ proptest! {
                 ok_out(""),              // git fetch pr
                 ok_out(fetched_head),    // rev-parse FETCH_HEAD (head)
                 exit_out(is_anc_code, "", "merge-base err"),
+                ok_out("false\n"),       // rev-parse --is-shallow-repository
             ]
         };
 
@@ -816,36 +907,154 @@ proptest! {
         let mut r = ScriptedRunner::from_results(base_steps(pr_resp.clone(), &head_sha, 2));
         prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
 
-        // 5. Redundant merge commit (parent A is ancestor of parent B) fails topology check.
+        // 4b. Shallow repository (true, unexpected output, and command error) is rejected.
+        for bad_shallow in [ok_out("true\n"), ok_out("maybe\n"), exit_out(1, "", "shallow err")] {
+            let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+            steps.pop(); // replace default "false\n"
+            steps.push(bad_shallow);
+            let mut r = ScriptedRunner::from_results(steps);
+            prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+        }
+
+        // 5. Redundant merge commit (parent A is ancestor of parent B, and parent B is ancestor of parent A) fails topology check.
         let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
         steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")));
-        steps.push(exit_out(0, "", "")); // parent_a is ancestor of parent_b -> redundant!
+        steps.push(ok_out(format!("{old_sha}\n"))); // rev-list --first-parent old_sha
+        steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha}\n"))); // rev-list --first-parent --parents range
+        steps.push(exit_out(0, "", "")); // parent_0 is ancestor of parent_1 -> redundant!
         let mut r = ScriptedRunner::from_results(steps);
         prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
 
-        // 6. Foxtrot merge (head merge first parent != old_base_sha) fails topology check.
+        let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+        steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")));
+        steps.push(ok_out(format!("{old_sha}\n")));
+        steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")));
+        steps.push(exit_out(1, "", ""));
+        steps.push(exit_out(0, "", "")); // parent_1 is ancestor of parent_0 -> redundant!
+        let mut r = ScriptedRunner::from_results(steps);
+        prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+
+        // 5b. 3-parent octopus HEAD ([old_sha, mid_sha, other_sha]) fails immediately.
+        let sib_oct = format!("6{}", &other_sha[1..]);
+        let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+        steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha} {other_sha}\n")));
+        steps.push(ok_out(format!("{old_sha}\n")));
+        steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha} {other_sha}\n")));
+        let mut r = ScriptedRunner::from_results(steps);
+        prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+
+        // 5c. Buried 3-parent target-base octopus below HEAD fails after pairwise checks.
+        let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+        steps.push(ok_out(format!("{mid_sha} {old_sha} {other_sha} {sib_oct}\n")));
+        steps.push(ok_out(format!("{old_sha}\n")));
+        steps.push(ok_out(format!("{head_sha} {mid_sha}\n{mid_sha} {old_sha} {other_sha} {sib_oct}\n")));
+        for _ in 0..6 {
+            steps.push(exit_out(1, "", ""));
+        }
+        let mut r = ScriptedRunner::from_results(steps);
+        prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+
+        // 6. Direct/indirect foxtrot (`old_sha` absent from first-parent spine) AND interior foxtrot fail.
+        let old_parent_sha = format!("7{}", &old_sha[1..]);
         let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
         steps.push(ok_out(format!("{head_sha} {mid_sha} {old_sha}\n")));
-        steps.push(exit_out(1, "", "")); // mid not anc of old
-        steps.push(exit_out(1, "", "")); // old not anc of mid
+        steps.push(ok_out(format!("{old_sha}\n")));
+        steps.push(ok_out(format!("{head_sha} {mid_sha} {old_sha}\n{mid_sha} {old_parent_sha}\n")));
         let mut r = ScriptedRunner::from_results(steps);
         prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
 
-        // 7. Dry-run succeeds with valid merge topology (both non-HEAD and HEAD merges) and intermediate ancestor commit.
         let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
-        steps.push(ok_out(format!("{mid_sha} {old_sha} {other_sha}\n{head_sha} {old_sha} {mid_sha}\n")));
-        steps.push(exit_out(1, "", "")); // old not anc of other
-        steps.push(exit_out(1, "", "")); // other not anc of old
+        steps.push(ok_out(format!("{mid_sha} {other_sha} {old_parent_sha}\n")));
+        steps.push(ok_out(format!("{old_sha}\n{old_parent_sha}\n")));
+        steps.push(ok_out(format!("{head_sha} {old_sha}\n")));
+        steps.push(exit_out(1, "", ""));
+        steps.push(exit_out(1, "", ""));
+        let mut r = ScriptedRunner::from_results(steps);
+        prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+
+        // 6b. Unlanded queue merge at HEAD ([mid_sha, other_sha] where mid_sha != old_sha) fails.
+        let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+        steps.push(ok_out(format!("{head_sha} {mid_sha} {other_sha}\n")));
+        steps.push(ok_out(format!("{old_sha}\n")));
+        steps.push(ok_out(format!("{head_sha} {mid_sha} {other_sha}\n{mid_sha} {old_sha}\n")));
+        steps.push(exit_out(1, "", ""));
+        steps.push(exit_out(1, "", ""));
+        let mut r = ScriptedRunner::from_results(steps);
+        prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+
+        // 6c. Stacked target-base merge, chained queue Q2=[Q1,F2]->HEAD, buried stale merge, and off-spine merge fail.
+        for (merges_out, base_fp, head_fp) in [
+            (
+                format!("{head_sha} {old_sha} {mid_sha}\n{mid_sha} {old_sha} {other_sha}\n"),
+                format!("{old_sha}\n"),
+                format!("{head_sha} {old_sha} {mid_sha}\n"),
+            ),
+            (
+                format!("{mid_sha} {old_parent_sha} {other_sha}\n"),
+                format!("{old_sha}\n{old_parent_sha}\n"),
+                format!("{head_sha} {mid_sha}\n{mid_sha} {old_sha}\n"),
+            ),
+            (
+                format!("{other_sha} {mid_sha} {sib_oct}\n{mid_sha} {old_sha} {old_parent_sha}\n"),
+                format!("{old_sha}\n"),
+                format!("{head_sha} {other_sha}\n{other_sha} {mid_sha} {sib_oct}\n{mid_sha} {old_sha} {old_parent_sha}\n"),
+            ),
+        ] {
+            let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+            let is_two = merges_out.lines().count() == 2;
+            steps.push(ok_out(merges_out));
+            steps.push(ok_out(base_fp));
+            steps.push(ok_out(head_fp));
+            for _ in 0..(if is_two { 4 } else { 2 }) {
+                steps.push(exit_out(1, "", ""));
+            }
+            let mut r = ScriptedRunner::from_results(steps);
+            prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+        }
+
+        // 6d. Missing old_sha in rev-list --first-parent OR empty first-parent range fails closed.
+        let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+        steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")));
+        steps.push(ok_out(format!("{other_sha}\n")));
+        let mut r = ScriptedRunner::from_results(steps);
+        prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+
+        let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+        steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")));
+        steps.push(ok_out(format!("{old_sha}\n")));
+        steps.push(ok_out(""));
+        let mut r = ScriptedRunner::from_results(steps);
+        prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+
+        // 7. Dry-run succeeds with valid dag-chart sibling join + canonical HEAD merge, and
+        //    rejects a buried target-base merge below HEAD even when its first parent is `old_sha`.
+        let sib_sha = format!("5{}", &other_sha[1..]);
+        let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+        steps.push(ok_out(format!("{mid_sha} {other_sha} {sib_sha}\n{head_sha} {old_sha} {mid_sha}\n")));
+        steps.push(ok_out(format!("{old_sha}\n")));
+        steps.push(ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")));
+        steps.push(exit_out(1, "", "")); // other not anc of sib
+        steps.push(exit_out(1, "", "")); // sib not anc of other
         steps.push(exit_out(1, "", "")); // old not anc of mid
         steps.push(exit_out(1, "", "")); // mid not anc of old
         steps.push(ok_out(format!("{head_sha}\n{mid_sha}\n"))); // rev-list range
-        steps.push(ok_out(empty_runs));   // old_sha check-runs
+        steps.push(ok_out("{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}"));   // old_sha check-runs (green)
         steps.push(ok_out(empty_status)); // old_sha status
-        steps.push(ok_out(empty_runs));   // mid_sha check-runs
+        steps.push(ok_out("{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"cancelled\"}]}")); // mid_sha check-runs (superseded-only)
         steps.push(ok_out(empty_status)); // mid_sha status
         let mut r = ScriptedRunner::from_results(steps);
         let dry_res = run_and_print(cwd, &[pr_arg.clone(), "--dry-run".to_owned()], &mut r);
         prop_assert!(dry_res.is_ok());
+
+        let mut steps_buried = base_steps(pr_resp.clone(), &head_sha, 0);
+        steps_buried.push(ok_out(format!("{mid_sha} {old_sha} {other_sha}\n")));
+        steps_buried.push(ok_out(format!("{old_sha}\n")));
+        steps_buried.push(ok_out(format!("{head_sha} {mid_sha}\n{mid_sha} {old_sha} {other_sha}\n")));
+        steps_buried.push(exit_out(1, "", ""));
+        steps_buried.push(exit_out(1, "", ""));
+        let mut r_buried = ScriptedRunner::from_results(steps_buried);
+        let buried_res = run_and_print(cwd, &[pr_arg.clone(), "--dry-run".to_owned()], &mut r_buried);
+        prop_assert!(buried_res.is_err());
 
         // 8. Pre-push ref check fails closed when remote base, PR head, or same-repo PR branch is missing or moved.
         let pr_ref = format!("refs/pull/{pr}/head");
@@ -893,6 +1102,7 @@ proptest! {
             steps.push(ok_out(format!("{head_sha}\n"))); // rev-list
             steps.push(ok_out(empty_runs));
             steps.push(ok_out(empty_status));
+            steps.push(ok_out(pr_resp.clone())); // refresh readiness before push
             steps.push(ok_out(ls_out));
             let mut r = ScriptedRunner::from_results(steps);
             let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
@@ -906,15 +1116,17 @@ proptest! {
             &head_sha[..7]
         );
         let fork_pr_resp = pr_json_with_cross_repo(pr, "main", "feat/work", &head_sha, "ci", true);
-        let mut fork_steps = base_steps(fork_pr_resp, &head_sha, 0);
+        let mut fork_steps = base_steps(fork_pr_resp.clone(), &head_sha, 0);
         fork_steps.push(ok_out(""));
         fork_steps.push(ok_out(format!("{head_sha}\n")));
         fork_steps.push(ok_out(empty_runs));
         fork_steps.push(ok_out(empty_status));
+        fork_steps.push(ok_out(fork_pr_resp)); // refresh readiness before push
         fork_steps.push(ok_out(format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n")));
         fork_steps.push(ok_out(&porcelain_ff)); // git push (base-only lease)
-        fork_steps.push(ok_out("")); // git fetch --prune
+        fork_steps.push(ok_out("")); // git fetch base
         fork_steps.push(exit_out(1, "", "")); // detached HEAD
+        fork_steps.push(ok_out("")); // git worktree list --porcelain
         let mut r_fork = ScriptedRunner::from_results(fork_steps);
         let fork_out = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r_fork)
             .map_err(TestCaseError::fail)?;
@@ -939,6 +1151,7 @@ proptest! {
             steps.push(ok_out(format!("{head_sha}\n"))); // rev-list
             steps.push(ok_out(empty_runs));
             steps.push(ok_out(empty_status));
+            steps.push(ok_out(pr_resp.clone())); // refresh readiness before push
             let ls_all = if idx % 2 == 0 {
                 format!(
                     "{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
@@ -958,6 +1171,11 @@ proptest! {
                     steps.push(ok_out("")); // git merge --ff-only
                 }
             }
+            steps.push(ok_out(format!("{head_sha}\n"))); // rev-parse head branch (merged)
+            steps.push(ok_out(format!(
+                "worktree /tmp/primary\nHEAD {old_sha}\nbranch refs/heads/main\n\nworktree /tmp/wt-1\nHEAD {head_sha}\nbranch {pr_branch_ref}\n"
+            )));
+            steps.push(ok_out("")); // git status --porcelain --untracked-files=normal
             let mut r = ScriptedRunner::from_results(steps);
             let outcome = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r)
                 .map_err(TestCaseError::fail)?;
@@ -977,24 +1195,30 @@ proptest! {
             ok_out(""),                                       // 7: git fetch pr
             ok_out(&head_sha),                                // 8: rev-parse head
             exit_out(0, "", ""),                              // 9: is-ancestor base..head
-            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 10: rev-list --merges
-            exit_out(1, "", ""),                              // 11: is-ancestor p0..p1
-            exit_out(1, "", ""),                              // 12: is-ancestor p1..p0
-            ok_out(format!("{head_sha}\n")),                  // 13: rev-list range
-            ok_out(empty_runs),                               // 14: ancestor check-runs
-            ok_out(empty_status),                             // 15: ancestor status
+            ok_out("false\n"),                                // 10: rev-parse --is-shallow-repository
+            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 11: rev-list --merges
+            ok_out(format!("{old_sha}\n")),                   // 12: rev-list --first-parent old_sha
+            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 13: rev-list --first-parent --parents range
+            exit_out(1, "", ""),                              // 14: is-ancestor p0..p1
+            exit_out(1, "", ""),                              // 15: is-ancestor p1..p0
+            ok_out(format!("{head_sha}\n")),                  // 16: rev-list range
+            ok_out(empty_runs),                               // 17: ancestor check-runs
+            ok_out(empty_status),                             // 18: ancestor status
+            ok_out(pr_resp.clone()),                          // 19: gh pr view refresh before push
             ok_out(format!(
                 "{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
-            )),                                               // 16: ls-remote
-            ok_out(&porcelain_ff),                            // 17: git push
-            ok_out(""),                                       // 18: git fetch --prune
-            ok_out("main\n"),                                 // 19: symbolic-ref
-            ok_out(""),                                       // 20: git status --porcelain
-            ok_out(""),                                       // 21: git merge --ff-only
+            )),                                               // 20: ls-remote
+            ok_out(&porcelain_ff),                            // 21: git push
+            ok_out(""),                                       // 22: git fetch --prune
+            ok_out("main\n"),                                 // 23: symbolic-ref
+            ok_out(""),                                       // 24: git status --porcelain --untracked-files=normal
+            ok_out(""),                                       // 25: git merge --ff-only
+            exit_out(1, "", ""),                              // 26: rev-parse head branch (fail-soft)
+            ok_out(""),                                       // 27: worktree list (fail-soft)
         ];
 
-        // Runner error at every step index fails closed.
-        for fail_idx in 0..full_live_steps.len() {
+        // Runner error at every fail-closed step index (0..=25) fails closed.
+        for fail_idx in 0..=25 {
             let mut mutated = full_live_steps.clone();
             mutated[fail_idx] = ScriptStep::Error("injected failure".to_owned());
             let mut r = ScriptedRunner::from_results(mutated);
@@ -1003,6 +1227,13 @@ proptest! {
         }
 
         // Parse/validation errors on valid exit-0 outputs at each payload step fail closed.
+        let moved_pr_resp = pr_json(pr, "main", "feat/work", &other_sha, "ci");
+        let failed_rerun_pr_resp = pr_json(pr, "main", "feat/work", &head_sha, "other-check");
+        let mirror_pr_resp = pr_resp.replace("org/repo", "evil/mirror");
+        let status_only_pr_resp = pr_resp.replace(
+            "{\"__typename\":\"CheckRun\",\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}",
+            "{\"__typename\":\"StatusContext\",\"context\":\"ci\",\"state\":\"SUCCESS\"}",
+        );
         for (idx, bad_payload) in [
             (0usize, "not-json".to_owned()),
             (1, "invalid-slug".to_owned()),
@@ -1012,11 +1243,19 @@ proptest! {
             (4, "not-json".to_owned()),
             (6, "not-a-sha".to_owned()),
             (8, "not-a-sha".to_owned()),
-            (10, "not-a-sha".to_owned()),
+            (10, "true\n".to_owned()),
+            (11, "not-a-sha".to_owned()),
+            (12, "not-a-sha".to_owned()),
             (13, "not-a-sha".to_owned()),
-            (14, "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}".to_owned()),
-            (16, "bad\trefs/heads/main\n".to_owned()),
-            (17, format!("To origin\n=\t{head_sha}^{{commit}}:refs/heads/main\t[up to date]\nDone\n")),
+            (16, "not-a-sha".to_owned()),
+            (17, "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}".to_owned()),
+            (19, "not-json".to_owned()),
+            (19, mirror_pr_resp),
+            (19, moved_pr_resp),
+            (19, failed_rerun_pr_resp),
+            (19, status_only_pr_resp),
+            (20, "bad\trefs/heads/main\n".to_owned()),
+            (21, format!("To origin\n=\t{head_sha}^{{commit}}:refs/heads/main\t[up to date]\nDone\n")),
         ] {
             let mut mutated = full_live_steps.clone();
             mutated[idx] = ok_out(bad_payload);
@@ -1031,7 +1270,7 @@ proptest! {
             exit_out(1, "!\tref\t[rejected] (stale info)", "atomic push failed"),
         ] {
             let mut mutated = full_live_steps.clone();
-            mutated[17] = push_err_step;
+            mutated[21] = push_err_step;
             let mut r = ScriptedRunner::from_results(mutated);
             let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
             prop_assert!(res.is_err());
@@ -1045,5 +1284,333 @@ proptest! {
             &mut r,
         );
         prop_assert!(base_mismatch.is_err());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2))]
+
+    #[test]
+    fn prepare_candidate_and_cleanup_cover_all_paths(
+        x_sha in "1[0-9a-f]{39}",
+        f_sha in "2[0-9a-f]{39}",
+        c_sha in "3[0-9a-f]{39}",
+        x2_sha in "4[0-9a-f]{39}",
+    ) {
+        let cwd = Path::new(".");
+        let x = FullGitSha::try_new(x_sha).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let f = FullGitSha::try_new(f_sha).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let c = FullGitSha::try_new(c_sha).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let x2 = FullGitSha::try_new(x2_sha).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let main_br = GitBranchName::try_new("main".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let feat_br = GitBranchName::try_new("dkubb/add/feat".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let task = crate::domain::TaskId::try_new("T-APP".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+        // 1. SystemCommandRunner::run_with_env & run_checked_with_timeout work on real `git --version`.
+        let mut sys = SystemCommandRunner::new(crate::domain::GateKind::LocalHelper);
+        let env_ver = sys.run_with_env("git", &["--version"], cwd, &[("SYMBIOTE_TEST", "1")]);
+        prop_assert!(env_ver.is_ok_and(|o| o.success()));
+        let to_ver = super::run_checked_with_timeout(
+            &mut sys,
+            "git",
+            &["--version"],
+            cwd,
+            Duration::from_secs(5),
+        );
+        prop_assert!(to_ver.is_ok());
+        let to_err = super::run_checked_with_timeout(
+            &mut sys,
+            "/nonexistent/binary-for-merge-pr-prop",
+            &[],
+            cwd,
+            Duration::from_secs(5),
+        );
+        prop_assert!(to_err.is_err());
+
+        // 1. Inherited `GIT_CONFIG_COUNT` parsing.
+        prop_assert_eq!(super::inherited_git_config_count(None), 0);
+        prop_assert_eq!(super::inherited_git_config_count(Some("bad")), 0);
+        prop_assert_eq!(super::inherited_git_config_count(Some(" 3 ")), 3);
+
+        // 2. Post-merge cleanup inspection (matching branch via ancestor + matching worktree + real dir_size_bytes + fork PR + fail-soft Errs).
+        let tmp_wt = std::env::temp_dir().join(format!("sym-prop-cleanup-{}", std::process::id()));
+        drop(std::fs::create_dir_all(tmp_wt.join("target")));
+        drop(std::fs::write(tmp_wt.join("target/a.bin"), b"abcd"));
+        let wt_porcelain = format!(
+            "stray-header\nworktree /tmp/primary\nHEAD {x}\nbranch refs/heads/main\n\nworktree {}\nHEAD {f}\nbranch refs/heads/dkubb/add/feat\n\nworktree /tmp/main-linked\nHEAD {c}\nbranch refs/heads/main\n\nworktree /tmp/bare-wt\nbare\n\nworktree /tmp/unmerged-feat\nHEAD {x2}\nbranch refs/heads/dkubb/add/feat\n\nworktree /tmp/unmatched\nHEAD {x2}\ndetached\n",
+            tmp_wt.display()
+        );
+        let mut r_clean = ScriptedRunner::from_results(vec![
+            ok_out(format!("{f}\n")),     // rev-parse head branch (not equal to c -> checks ancestor)
+            exit_out(0, "", ""),          // is-ancestor(f, c) == true (for removable_branch)
+            ok_out(wt_porcelain),         // worktree list --porcelain
+            exit_out(0, "", ""),          // is-ancestor(f, c) == true (for tmp_wt)
+            ok_out(""),                   // git status --porcelain clean (for tmp_wt)
+            exit_out(1, "", ""),          // is-ancestor(x2, c) == false (for /tmp/unmerged-feat -> skipped!)
+        ]);
+        let report = inspect_post_merge_cleanup(&mut r_clean, cwd, &main_br, &feat_br, false, &c);
+        prop_assert_eq!(report.removable_branch, Some(feat_br.clone()));
+        prop_assert_eq!(report.removable_worktrees.len(), 1);
+        prop_assert_eq!(report.removable_worktrees[0].target_bytes, 4);
+        drop(std::fs::remove_dir_all(&tmp_wt));
+
+        // Base-branch linked worktrees MUST NOT be reported; fork PRs never report branch-name matches;
+        // detached worktree at `c` IS reported when clean, skipped when dirty or status errors.
+        let mut r_fork_clean = ScriptedRunner::from_results(vec![
+            ok_out(format!(
+                "worktree /tmp/primary\nHEAD {x}\nbranch refs/heads/main\n\nworktree /tmp/base-wt\nHEAD {c}\nbranch refs/heads/main\n\nworktree /tmp/detached-ok\nHEAD {c}\ndetached\n\nworktree /tmp/detached-dirty\nHEAD {c}\ndetached\n\nworktree /tmp/detached-err\nHEAD {c}\ndetached\n\nworktree /tmp/detached-spawn-err\nHEAD {c}\ndetached\n"
+            )),
+            ok_out(""),
+            ok_out("?? dirty.txt\n"),
+            exit_out(1, "", "status err"),
+            ScriptStep::Error("status spawn err".to_owned()),
+        ]);
+        let fork_rep =
+            inspect_post_merge_cleanup(&mut r_fork_clean, cwd, &main_br, &feat_br, true, &c);
+        prop_assert_eq!(fork_rep.removable_branch, None);
+        prop_assert_eq!(fork_rep.removable_worktrees.len(), 1);
+        prop_assert_eq!(fork_rep.removable_worktrees[0].path.as_path(), Path::new("/tmp/detached-ok"));
+
+        // Non-existent repo_root covers fallback in `normalized_worktree_path`, and matching repo_root is skipped.
+        let fake_root = Path::new("/nonexistent-sym-prop-root");
+        let mut r_same_root = ScriptedRunner::from_results(vec![ok_out(format!(
+            "worktree /tmp/primary\nHEAD {x}\nbranch refs/heads/main\n\nworktree /nonexistent-sym-prop-root\nHEAD {c}\ndetached\n"
+        ))]);
+        let self_rep =
+            inspect_post_merge_cleanup(&mut r_same_root, fake_root, &main_br, &main_br, false, &c);
+        prop_assert!(self_rep.removable_worktrees.is_empty());
+
+        let mut r_clean_err = ScriptedRunner::from_results(vec![
+            ScriptStep::Error("rp err".to_owned()),
+            ScriptStep::Error("wt err".to_owned()),
+        ]);
+        prop_assert_eq!(
+            inspect_post_merge_cleanup(&mut r_clean_err, cwd, &main_br, &feat_br, false, &c),
+            PostMergeCleanupReport::default()
+        );
+        let mut r_clean_bad = ScriptedRunner::from_results(vec![
+            ok_out("not-a-sha\n"),
+            exit_out(1, "", "wt fail"),
+        ]);
+        prop_assert_eq!(
+            inspect_post_merge_cleanup(&mut r_clean_bad, cwd, &main_br, &feat_br, false, &c),
+            PostMergeCleanupReport::default()
+        );
+        let mut r_clean_missing = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),
+            ok_out(""),
+        ]);
+        prop_assert_eq!(
+            inspect_post_merge_cleanup(&mut r_clean_missing, cwd, &main_br, &feat_br, false, &c),
+            PostMergeCleanupReport::default()
+        );
+        let mut r_clean_not_anc = ScriptedRunner::from_results(vec![
+            ok_out(format!("{x2}\n")),
+            exit_out(1, "", ""),
+            ok_out(""),
+        ]);
+        prop_assert_eq!(
+            inspect_post_merge_cleanup(&mut r_clean_not_anc, cwd, &main_br, &feat_br, false, &c),
+            PostMergeCleanupReport::default()
+        );
+
+        // 3. `prepare_integration_candidate`: target-contains-feature, already-contains, clean merge with Task trailer, conflict, and error paths.
+        let plan_ok = "tasks:\n- id: T-APP\n";
+        let req = PrepareCandidateRequest {
+            target_sha: x.clone(),
+            target_label: "main".to_owned(),
+            feature_head_sha: f.clone(),
+            head_branch: feat_br.clone(),
+            task_id: task.clone(),
+        };
+        let bad_label_req = PrepareCandidateRequest {
+            target_label: "bad label.".to_owned(),
+            ..req.clone()
+        };
+        let mut r_bad_msg = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),
+            exit_out(1, "", ""),
+            ok_out(format!("{x}\0")),
+            ok_out(plan_ok),
+            ok_out(""),
+        ]);
+        prop_assert!(prepare_integration_candidate(&mut r_bad_msg, cwd, &bad_label_req).is_err());
+        let unknown_task_req = PrepareCandidateRequest {
+            task_id: crate::domain::TaskId::try_new("T-DELIBERATELY-UNKNOWN-TASK".to_owned())
+                .map_err(|e| TestCaseError::fail(e.to_string()))?,
+            ..req.clone()
+        };
+        let mut r_unknown_task = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),
+            exit_out(0, "", ""),
+            ok_out(plan_ok),
+            ok_out(""),
+        ]);
+        prop_assert!(prepare_integration_candidate(&mut r_unknown_task, cwd, &unknown_task_req).is_err());
+        let mut r_already = ScriptedRunner::from_results(vec![exit_out(0, "", "")]);
+        prop_assert_eq!(
+            prepare_integration_candidate(&mut r_already, cwd, &req),
+            Ok(PrepareCandidateOutcome::TargetAlreadyContainsFeature { target_sha: x.clone() })
+        );
+
+        let mut r_ff = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),
+            exit_out(0, "", ""),
+            ok_out("tasks: []\n"),
+            ok_out("docs/plan-archive.yaml\n"),
+            ok_out(plan_ok),
+        ]);
+        prop_assert_eq!(
+            prepare_integration_candidate(&mut r_ff, cwd, &req),
+            Ok(PrepareCandidateOutcome::FeatureAlreadyContainsTarget { candidate_sha: f.clone() })
+        );
+
+        let mut r_merge = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),             // is-ancestor(F, X) false
+            exit_out(1, "", ""),             // is-ancestor(X, F) false
+            ok_out(format!("{x}\0")),        // merge-tree exit 0
+            ok_out(plan_ok),                 // show <tree>:plan.yaml
+            ok_out(""),                      // ls-tree --name-only <tree> -- docs/plan-archive.yaml absent
+            ok_out("1700000000\n\n1700000010\n"), // show -s --format=%ct
+            ok_out(format!("{c}\n")),        // commit-tree
+        ]);
+        prop_assert_eq!(
+            prepare_integration_candidate(&mut r_merge, cwd, &req),
+            Ok(PrepareCandidateOutcome::MergeCommitCreated { candidate_sha: c.clone() })
+        );
+
+        let mut r_conf = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),
+            exit_out(1, "", ""),
+            exit_out(1, &format!("{x}\0conflict.rs\0\0CONFLICT\0"), ""),
+        ]);
+        prop_assert_eq!(
+            prepare_integration_candidate(&mut r_conf, cwd, &req),
+            Ok(PrepareCandidateOutcome::Conflict { conflicting_files: vec!["conflict.rs".to_owned()] })
+        );
+
+        for bad_steps in [
+            vec![],
+            vec![exit_out(1, "", "")],
+            vec![exit_out(1, "", ""), exit_out(0, "", "")],
+            vec![exit_out(1, "", ""), exit_out(0, "", ""), ok_out("not: [valid")],
+            vec![exit_out(1, "", ""), exit_out(0, "", ""), ok_out(plan_ok)],
+            vec![exit_out(1, "", ""), exit_out(0, "", ""), ok_out(plan_ok), exit_out(1, "", "ls-tree err")],
+            vec![exit_out(1, "", ""), exit_out(0, "", ""), ok_out(plan_ok), ok_out("docs/plan-archive.yaml\n")],
+            vec![exit_out(1, "", ""), exit_out(0, "", ""), ok_out(plan_ok), ok_out("docs/plan-archive.yaml\n"), ok_out("not: [valid")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), exit_out(128, "", "fatal")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ok_out("not-a-sha\0")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ok_out(format!("{x}\0"))],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ok_out(format!("{x}\0")), ok_out(plan_ok), ok_out(""), exit_out(1, "", "show fail")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ok_out(format!("{x}\0")), ok_out(plan_ok), ok_out(""), ok_out("not-a-ts\n")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ok_out(format!("{x}\0")), ok_out(plan_ok), ok_out(""), ok_out("  \n")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ok_out(format!("{x}\0")), ok_out(plan_ok), ok_out(""), ok_out("10\n")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ok_out(format!("{x}\0")), ok_out(plan_ok), ok_out(""), ok_out("10\n"), exit_out(1, "", "ct fail")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ok_out(format!("{x}\0")), ok_out(plan_ok), ok_out(""), ok_out("10\n"), ok_out("bad-commit\n")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), exit_out(1, "bad-tree\0a.rs\0\0", "")],
+            vec![exit_out(1, "", ""), exit_out(1, "", ""), ScriptStep::Error("spawn".to_owned())],
+        ] {
+            let mut r_bad = ScriptedRunner::from_results(bad_steps);
+            prop_assert!(prepare_integration_candidate(&mut r_bad, cwd, &req).is_err());
+        }
+
+        // OS nonce reader failure + distinctness in property suite too.
+        prop_assert!(super::read_os_nonce_from(Path::new("/nonexistent/symbiote-nonce")).is_err());
+        prop_assert!(super::read_os_nonce_from(Path::new("/dev/null")).is_err());
+        let mut empty_r = ScriptedRunner::from_results(vec![]);
+        prop_assert!(super::run_with_verified_remote_from(&mut empty_r, cwd, "https://github.com/org/repo.git", &["ls-remote", "__symbiote_verified"], Path::new("/dev/null")).is_err());
+        // 6. `--prepare` CLI mode in `run_and_print`: fast-forward, target-contains-feature, merge created, conflict, topology errors, runner error, and invalid flags.
+        let mut r_p_err = ScriptedRunner::from_results(vec![]);
+        prop_assert!(run_and_print(
+            cwd,
+            &["--prepare".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "dkubb/add/feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            &mut r_p_err,
+        ).is_err());
+        let mut r_p_ff = ScriptedRunner::from_results(vec![exit_out(1, "", ""), exit_out(0, "", ""), ok_out(plan_ok), ok_out(""), ok_out("false\n"), ok_out("")]);
+        prop_assert!(run_and_print(
+            cwd,
+            &[
+                "--prepare".to_owned(),
+                x.as_str().to_owned(),
+                f.as_str().to_owned(),
+                "dkubb/add/feat".to_owned(),
+                "--target-label".to_owned(),
+                "main".to_owned(),
+                "--task".to_owned(),
+                "T-APP".to_owned(),
+            ],
+            &mut r_p_ff,
+        ).is_ok());
+        let mut r_p_ff_topo_err = ScriptedRunner::from_results(vec![exit_out(1, "", ""), exit_out(0, "", ""), ok_out(plan_ok), ok_out(""), ok_out("true\n")]);
+        prop_assert!(run_and_print(
+            cwd,
+            &["--prepare".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "dkubb/add/feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            &mut r_p_ff_topo_err,
+        ).is_err());
+        let mut r_p_am = ScriptedRunner::from_results(vec![exit_out(0, "", "")]);
+        prop_assert!(run_and_print(
+            cwd,
+            &["--prepare".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "dkubb/add/feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            &mut r_p_am,
+        ).is_ok());
+        let mut r_p_mk = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),
+            exit_out(1, "", ""),
+            ok_out(format!("{x}\0")),
+            ok_out(plan_ok),
+            ok_out(""),
+            ok_out("10\n"),
+            ok_out(format!("{c}\n")),
+            ok_out("false\n"),
+            ok_out(""),
+        ]);
+        prop_assert!(run_and_print(
+            cwd,
+            &["--prepare".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "dkubb/add/feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            &mut r_p_mk,
+        ).is_ok());
+        let mut r_p_mk_topo_err = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),
+            exit_out(1, "", ""),
+            ok_out(format!("{x}\0")),
+            ok_out(plan_ok),
+            ok_out(""),
+            ok_out("10\n"),
+            ok_out(format!("{c}\n")),
+            ok_out("true\n"),
+        ]);
+        prop_assert!(run_and_print(
+            cwd,
+            &["--prepare".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "dkubb/add/feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            &mut r_p_mk_topo_err,
+        ).is_err());
+        let mut r_p_conf = ScriptedRunner::from_results(vec![
+            exit_out(1, "", ""),
+            exit_out(1, "", ""),
+            exit_out(1, &format!("{x}\0a.rs\0\0CONFLICT\0"), ""),
+        ]);
+        prop_assert!(run_and_print(
+            cwd,
+            &["--prepare".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "dkubb/add/feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            &mut r_p_conf,
+        ).is_err());
+        for bad_prep in [
+            vec!["--prepare".to_owned()],
+            vec!["--prepare".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "feat".to_owned()],
+            vec!["--prepare".to_owned(), "--target-label".to_owned()],
+            vec!["--prepare".to_owned(), "--target-label".to_owned(), " ".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            vec!["--prepare".to_owned(), "--task".to_owned()],
+            vec!["--prepare".to_owned(), "--task".to_owned(), "bad id".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "feat".to_owned()],
+            vec!["--prepare".to_owned(), "--unknown".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            vec!["--prepare".to_owned(), "bad".to_owned(), f.as_str().to_owned(), "feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            vec!["--prepare".to_owned(), x.as_str().to_owned(), "bad".to_owned(), "feat".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+            vec!["--prepare".to_owned(), x.as_str().to_owned(), f.as_str().to_owned(), "bad..branch".to_owned(), "--task".to_owned(), "T-APP".to_owned()],
+        ] {
+            let mut r_bad = ScriptedRunner::from_results(vec![]);
+            prop_assert!(run_and_print(cwd, &bad_prep, &mut r_bad).is_err());
+        }
     }
 }

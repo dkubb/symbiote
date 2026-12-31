@@ -3,14 +3,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{
-    CommandOutput, CommandRunner, MergePrArgs, ObservedPrePushRefs, PR_VIEW_JSON_FIELDS,
-    PullRequestSnapshot, StatusCheck, SystemCommandRunner, build_bound_push_args,
-    encode_branch_path_segment, evaluate_pr_readiness, format_outcome, parse_args,
-    parse_commit_sha_lines, parse_github_repo_slug_from_url, parse_merge_parents_lines,
-    parse_pr_snapshot, parse_pre_push_ls_remote, parse_required_checks_from_branch_rules,
-    redact_remote_url, redact_urls_in_text, run, run_and_print, run_checked_with_timeout,
-    run_with_runner, validate_ancestor_commit_checks, verify_pr_url_matches_repo,
-    verify_remote_matches_gh_repo,
+    AncestorCheckOutcome, AncestorVerificationSummary, CommandOutput, CommandRunner, MergePrArgs,
+    ObservedPrePushRefs, PR_VIEW_JSON_FIELDS, PostMergeCleanupReport, PullRequestSnapshot,
+    RemovableMergedWorktree, StatusCheck, SystemCommandRunner, build_bound_push_args,
+    encode_branch_path_segment, evaluate_pr_readiness, format_bytes_human, format_outcome,
+    parse_args, parse_commit_sha_lines, parse_github_repo_slug_from_url, parse_merge_parents_lines,
+    parse_merge_tree_conflicts, parse_pr_snapshot, parse_pre_push_ls_remote,
+    parse_required_checks_from_branch_rules, redact_remote_url, redact_urls_in_text, run,
+    run_and_print, run_checked_with_timeout, run_with_runner, validate_ancestor_commit_checks,
+    verify_pr_url_matches_repo, verify_remote_matches_gh_repo,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
@@ -18,22 +19,23 @@ use crate::domain::{
 };
 
 const REMOTE_URL: &str = "https://github.com/dkubb/symbiote.git\n";
-const GIT_FETCH_MAIN: &[&str] = &["fetch", "--no-tags", "origin", "refs/heads/main"];
-const GIT_FETCH_PR12: &[&str] = &["fetch", "--no-tags", "origin", "refs/pull/12/head"];
+const GIT_FETCH_MAIN: &[&str] = &["fetch", "--no-tags", "__symbiote_verified", "refs/heads/main"];
+const GIT_FETCH_PR12: &[&str] = &["fetch", "--no-tags", "__symbiote_verified", "refs/pull/12/head"];
 const GIT_FETCH_STREAM_A: &[&str] =
-    &["fetch", "--no-tags", "origin", "refs/heads/dkubb/add/stream-a"];
-const GIT_FETCH_PR15: &[&str] = &["fetch", "--no-tags", "origin", "refs/pull/15/head"];
-const GIT_FETCH_PRUNE_ORIGIN: &[&str] = &["fetch", "--prune", "origin"];
+    &["fetch", "--no-tags", "__symbiote_verified", "refs/heads/dkubb/add/stream-a"];
+const GIT_FETCH_PR15: &[&str] = &["fetch", "--no-tags", "__symbiote_verified", "refs/pull/15/head"];
+const GIT_FETCH_PRUNE_ORIGIN: &[&str] =
+    &["fetch", "--no-tags", "__symbiote_verified", "+refs/heads/main:refs/remotes/origin/main"];
 const GIT_LS_REMOTE_PR12: &[&str] = &[
     "ls-remote",
-    "origin",
+    "__symbiote_verified",
     "refs/heads/main",
     "refs/pull/12/head",
     "refs/heads/dkubb/add/xtask-merge-pr",
 ];
 const GIT_LS_REMOTE_PR15: &[&str] = &[
     "ls-remote",
-    "origin",
+    "__symbiote_verified",
     "refs/heads/dkubb/add/stream-a",
     "refs/pull/15/head",
     "refs/heads/dkubb/add/stream-b",
@@ -42,29 +44,45 @@ const BASE_SHA: &str = "2ec9668744b4bf438746a3c399f34a9eb2d31e05";
 const HEAD_SHA: &str = "86db1300b8af1ab07b340fb9cff47d4a8563e1d1";
 const OTHER_SHA: &str = "1111111111111111111111111111111111111111";
 const FEATURE_SHA: &str = "2222222222222222222222222222222222222222";
+const SIBLING_SHA: &str = "3333333333333333333333333333333333333333";
+const OLD_BASE_PARENT_SHA: &str = "4444444444444444444444444444444444444444";
 const RANGE_BASE_HEAD: &str =
     "2ec9668744b4bf438746a3c399f34a9eb2d31e05..86db1300b8af1ab07b340fb9cff47d4a8563e1d1";
 const BASE_CHECK_RUNS_API: &str =
-    "repos/dkubb/symbiote/commits/2ec9668744b4bf438746a3c399f34a9eb2d31e05/check-runs";
+    "repos/dkubb/symbiote/commits/2ec9668744b4bf438746a3c399f34a9eb2d31e05/check-runs?per_page=100";
 const BASE_STATUS_API: &str =
-    "repos/dkubb/symbiote/commits/2ec9668744b4bf438746a3c399f34a9eb2d31e05/status";
+    "repos/dkubb/symbiote/commits/2ec9668744b4bf438746a3c399f34a9eb2d31e05/status?per_page=100";
 const FEATURE_CHECK_RUNS_API: &str =
-    "repos/dkubb/symbiote/commits/2222222222222222222222222222222222222222/check-runs";
+    "repos/dkubb/symbiote/commits/2222222222222222222222222222222222222222/check-runs?per_page=100";
 const FEATURE_STATUS_API: &str =
-    "repos/dkubb/symbiote/commits/2222222222222222222222222222222222222222/status";
+    "repos/dkubb/symbiote/commits/2222222222222222222222222222222222222222/status?per_page=100";
+const RULES_MAIN_API: &str = "repos/dkubb/symbiote/rules/branches/main?per_page=100";
+const RULES_STREAM_A_API: &str =
+    "repos/dkubb/symbiote/rules/branches/dkubb%2Fadd%2Fstream-a?per_page=100";
 const EMPTY_CHECK_RUNS_JSON: &str = r#"{"check_runs":[]}"#;
 const EMPTY_STATUS_JSON: &str = r#"{"statuses":[]}"#;
 const PASSING_CHECK_RUNS_JSON: &str =
     r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"success"}]}"#;
 const PASSING_STATUS_JSON: &str =
     r#"{"statuses":[{"context":"Supply-Chain Gate","state":"success"}]}"#;
+const GIT_IS_SHALLOW: &[&str] = &["rev-parse", "--is-shallow-repository"];
+const GIT_STATUS_PORCELAIN: &[&str] = &["status", "--porcelain", "--untracked-files=normal"];
 const GIT_REV_LIST_MERGES: &[&str] =
     &["--no-replace-objects", "rev-list", "--merges", "--parents", RANGE_BASE_HEAD];
+const GIT_REV_LIST_FIRST_PARENT_BASE: &[&str] =
+    &["--no-replace-objects", "rev-list", "--first-parent", BASE_SHA];
+const GIT_REV_LIST_FIRST_PARENT_RANGE: &[&str] =
+    &["--no-replace-objects", "rev-list", "--first-parent", "--parents", RANGE_BASE_HEAD];
 const GIT_REV_LIST_RANGE: &[&str] = &["--no-replace-objects", "rev-list", RANGE_BASE_HEAD];
 const GH_REPO_VIEW: &[&str] =
     &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"];
-const GH_BASE_CHECK_RUNS: &[&str] = &["api", "--hostname", "github.com", BASE_CHECK_RUNS_API];
-const GH_BASE_STATUS: &[&str] = &["api", "--hostname", "github.com", BASE_STATUS_API];
+const GH_RULES_MAIN: &[&str] = &["api", "--paginate", "--hostname", "github.com", RULES_MAIN_API];
+const GH_RULES_STREAM_A: &[&str] =
+    &["api", "--paginate", "--hostname", "github.com", RULES_STREAM_A_API];
+const GH_BASE_CHECK_RUNS: &[&str] =
+    &["api", "--paginate", "--hostname", "github.com", BASE_CHECK_RUNS_API];
+const GH_BASE_STATUS: &[&str] = &["api", "--paginate", "--hostname", "github.com", BASE_STATUS_API];
+const GIT_WORKTREE_LIST: &[&str] = &["worktree", "list", "--porcelain"];
 
 fn s(raw: &[&str]) -> Vec<String> {
     raw.iter().map(|item| (*item).to_owned()).collect()
@@ -105,7 +123,16 @@ impl MockRunner {
 
 impl CommandRunner for MockRunner {
     fn run(&mut self, program: &str, args: &[&str], _cwd: &Path) -> Result<CommandOutput, String> {
-        let actual_args = s(args);
+        let actual_args: Vec<String> = args
+            .iter()
+            .map(|arg| {
+                if arg.starts_with("__symbiote_verified_") {
+                    "__symbiote_verified".to_owned()
+                } else {
+                    (*arg).to_owned()
+                }
+            })
+            .collect();
         self.recorded.push((program.to_owned(), actual_args.clone()));
         let Some((expected_prog, expected_args, output)) = self.responses.pop_front() else {
             return Err(format!("unexpected command `{program} {}`", actual_args.join(" ")));
@@ -121,6 +148,16 @@ impl CommandRunner for MockRunner {
         args: &[&str],
         cwd: &Path,
         _timeout: Duration,
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args, cwd)
+    }
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _envs: &[(&str, &str)],
     ) -> Result<CommandOutput, String> {
         self.run(program, args, cwd)
     }
@@ -533,7 +570,17 @@ fn validate_ancestor_checks_accepts_cooccurring_or_superseded_merge_conflict_ski
             EMPTY_STATUS_JSON,
             None,
         )?,
-        2
+        AncestorCheckOutcome::Green
+    );
+    // Passing fail-fast helper alone does NOT count as green (counted as superseded/skipped-only).
+    assert_eq!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            r#"{"check_runs":[{"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"success"}]}"#,
+            EMPTY_STATUS_JSON,
+            None,
+        )?,
+        AncestorCheckOutcome::SupersededOrSkippedOnly
     );
     // Co-occurring SKIPPED + SUCCESS Merge Conflict Gate on an ancestor (collapsed what-if SHA) is accepted.
     assert_eq!(
@@ -543,9 +590,9 @@ fn validate_ancestor_checks_accepts_cooccurring_or_superseded_merge_conflict_ski
             EMPTY_STATUS_JSON,
             None,
         )?,
-        2
+        AncestorCheckOutcome::Green
     );
-    // Merge Conflict Gate SKIPPED superseded by a passing descendant is accepted on an ancestor.
+    // Merge Conflict Gate SKIPPED superseded by a passing descendant is accepted on an ancestor as superseded/skipped-only.
     assert_eq!(
         validate_ancestor_commit_checks(
             &anc_sha,
@@ -553,7 +600,7 @@ fn validate_ancestor_checks_accepts_cooccurring_or_superseded_merge_conflict_ski
             EMPTY_STATUS_JSON,
             Some(&descendant_passing),
         )?,
-        1
+        AncestorCheckOutcome::SupersededOrSkippedOnly
     );
     // Lone unsuperseded Merge Conflict Gate SKIPPED without a co-occurring CheckRun pass fails closed,
     // even when a passing legacy StatusContext with the same name exists on the commit.
@@ -595,33 +642,26 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
     let head_lease = format!("--force-with-lease=refs/heads/dkubb/add/xtask-merge-pr:{HEAD_SHA}");
     let base_refspec = format!("{HEAD_SHA}^{{commit}}:refs/heads/main");
     let head_refspec = format!("{HEAD_SHA}^{{commit}}:refs/heads/dkubb/add/xtask-merge-pr");
-    let mut runner = MockRunner::new(vec![
-        ("gh", &["pr", "view", "12", "--json", PR_VIEW_JSON_FIELDS], ok_out(&pr_json)),
-        (
-            "gh",
-            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-            ok_out("dkubb/symbiote\n"),
-        ),
-        ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
-        ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-        (
-            "gh",
-            &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
-            ok_out(rules_json_for_main()),
-        ),
-        ("git", GIT_FETCH_MAIN, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(&format!("{BASE_SHA}\n"))),
-        ("git", GIT_FETCH_PR12, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(&format!("{HEAD_SHA}\n"))),
-        (
-            "git",
-            &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
-            ok_out(""),
-        ),
+    let pr_view_args = ["pr", "view", "12", "--json", PR_VIEW_JSON_FIELDS];
+    let push_args = [
+        "push",
+        "--porcelain",
+        "--atomic",
+        "--no-follow-tags",
+        &base_lease,
+        &head_lease,
+        "__symbiote_verified",
+        &base_refspec,
+        &head_refspec,
+    ];
+    let mut steps = merge_ff_prefix(&pr_json, &pr_view_args);
+    steps[4] = ("gh", GH_RULES_MAIN, ok_out(rules_json_for_main()));
+    steps.extend(vec![
         ("git", GIT_REV_LIST_MERGES, ok_out("")),
         ("git", GIT_REV_LIST_RANGE, ok_out(&format!("{HEAD_SHA}\n"))),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(PASSING_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(PASSING_STATUS_JSON)),
+        ("gh", &pr_view_args, ok_out(&pr_json)),
         (
             "git",
             GIT_LS_REMOTE_PR12,
@@ -629,36 +669,61 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
                 "{BASE_SHA}\trefs/heads/main\n{HEAD_SHA}\trefs/pull/12/head\n{HEAD_SHA}\trefs/heads/dkubb/add/xtask-merge-pr\n"
             )),
         ),
-        (
-            "git",
-            &[
-                "push",
-                "--porcelain",
-                "--atomic",
-                "--no-follow-tags",
-                &base_lease,
-                &head_lease,
-                "origin",
-                &base_refspec,
-                &head_refspec,
-            ],
-            porcelain_ff(&base_refspec),
-        ),
+        ("git", &push_args, porcelain_ff(&base_refspec)),
         ("git", GIT_FETCH_PRUNE_ORIGIN, ok_out("")),
         ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("main\n")),
-        ("git", &["status", "--porcelain"], ok_out("")),
+        ("git", GIT_STATUS_PORCELAIN, ok_out("")),
         ("git", &["merge", "--ff-only", HEAD_SHA], ok_out("")),
+        (
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/xtask-merge-pr"],
+            ok_out(&format!("{HEAD_SHA}\n")),
+        ),
+        (
+            "git",
+            GIT_WORKTREE_LIST,
+            ok_out(&format!(
+                "worktree /tmp/main\nHEAD {BASE_SHA}\nbranch refs/heads/main\n\nworktree /tmp/wt-pr12\nHEAD {HEAD_SHA}\nbranch refs/heads/dkubb/add/xtask-merge-pr\n"
+            )),
+        ),
+        ("git", GIT_STATUS_PORCELAIN, ok_out("")),
     ]);
-
+    let mut runner = MockRunner::new(steps);
     let outcome = run_with_runner(Path::new("."), &s(&["12", "--base", "main"]), &mut runner)?;
     runner.assert_drained();
     assert!(!outcome.dry_run);
     assert!(outcome.local_branch_fast_forwarded);
     assert_eq!(outcome.passed_checks, 3);
     assert_eq!(outcome.required_checks, 3);
+    assert_eq!(
+        outcome.ancestor_summary,
+        AncestorVerificationSummary {
+            checked: 1,
+            green: 1,
+            superseded_or_skipped: 0,
+            zero_check: 0
+        }
+    );
+    let expected_branch =
+        GitBranchName::try_new("dkubb/add/xtask-merge-pr".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(outcome.cleanup_report.removable_branch, Some(expected_branch));
+    assert_eq!(
+        outcome.cleanup_report.removable_worktrees,
+        vec![RemovableMergedWorktree {
+            path: Path::new("/tmp/wt-pr12").to_path_buf(),
+            target_bytes: 0,
+        }]
+    );
     let rendered = format_outcome(&outcome);
-    assert!(rendered.contains("fast-forwarded PR #12"));
-    assert!(rendered.contains("fast-forwarded local `main`"));
+    for needle in [
+        "fast-forwarded PR #12",
+        "fast-forwarded local `main`",
+        "1 checked (1 green, 0 superseded/skipped-only, 0 with zero recorded checks)",
+        "local branch `dkubb/add/xtask-merge-pr` is now merged",
+        "linked worktree `/tmp/wt-pr12` is now merged",
+    ] {
+        assert!(rendered.contains(needle), "missing `{needle}` in `{rendered}`");
+    }
     Ok(())
 }
 
@@ -674,16 +739,7 @@ fn run_with_runner_supports_dry_run_on_stacked_base() -> Result<(), String> {
         ),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-        (
-            "gh",
-            &[
-                "api",
-                "--hostname",
-                "github.com",
-                "repos/dkubb/symbiote/rules/branches/dkubb%2Fadd%2Fstream-a",
-            ],
-            ok_out("[]"),
-        ),
+        ("gh", GH_RULES_STREAM_A, ok_out("[]")),
         ("git", GIT_FETCH_STREAM_A, ok_out("")),
         ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
         ("git", GIT_FETCH_PR15, ok_out("")),
@@ -693,6 +749,7 @@ fn run_with_runner_supports_dry_run_on_stacked_base() -> Result<(), String> {
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
             ok_out(""),
         ),
+        ("git", GIT_IS_SHALLOW, ok_out("false\n")),
         ("git", GIT_REV_LIST_MERGES, ok_out("")),
         ("git", GIT_REV_LIST_RANGE, ok_out(&format!("{HEAD_SHA}\n"))),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
@@ -707,8 +764,23 @@ fn run_with_runner_supports_dry_run_on_stacked_base() -> Result<(), String> {
     dry_runner.assert_drained();
     assert!(dry_outcome.dry_run);
     assert!(!dry_outcome.local_branch_fast_forwarded);
+    assert_eq!(
+        dry_outcome.ancestor_summary,
+        AncestorVerificationSummary {
+            checked: 1,
+            green: 0,
+            superseded_or_skipped: 0,
+            zero_check: 1,
+        }
+    );
+    assert_eq!(dry_outcome.cleanup_report, PostMergeCleanupReport::default());
     let dry_text = format_outcome(&dry_outcome);
     assert!(dry_text.contains("merge-pr (dry-run)"));
+    assert!(
+        dry_text.contains(
+            "1 checked (0 green, 0 superseded/skipped-only, 1 with zero recorded checks)"
+        )
+    );
     assert!(dry_text.contains(&format!(
         "git push --porcelain --atomic --no-follow-tags --force-with-lease=refs/heads/dkubb/add/stream-a:{BASE_SHA} --force-with-lease=refs/heads/dkubb/add/stream-b:{HEAD_SHA} origin {HEAD_SHA}^{{commit}}:refs/heads/dkubb/add/stream-a {HEAD_SHA}^{{commit}}:refs/heads/dkubb/add/stream-b"
     )));
@@ -731,16 +803,7 @@ fn run_with_runner_leaves_other_local_branch_unchanged() -> Result<(), String> {
         ),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-        (
-            "gh",
-            &[
-                "api",
-                "--hostname",
-                "github.com",
-                "repos/dkubb/symbiote/rules/branches/dkubb%2Fadd%2Fstream-a",
-            ],
-            ok_out("[]"),
-        ),
+        ("gh", GH_RULES_STREAM_A, ok_out("[]")),
         ("git", GIT_FETCH_STREAM_A, ok_out("")),
         ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
         ("git", GIT_FETCH_PR15, ok_out("")),
@@ -750,10 +813,12 @@ fn run_with_runner_leaves_other_local_branch_unchanged() -> Result<(), String> {
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
             ok_out(""),
         ),
+        ("git", GIT_IS_SHALLOW, ok_out("false\n")),
         ("git", GIT_REV_LIST_MERGES, ok_out("")),
         ("git", GIT_REV_LIST_RANGE, ok_out(&format!("{HEAD_SHA}\n"))),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", &["pr", "view", "15", "--json", PR_VIEW_JSON_FIELDS], ok_out(&pr_json)),
         (
             "git",
             GIT_LS_REMOTE_PR15,
@@ -770,14 +835,29 @@ fn run_with_runner_leaves_other_local_branch_unchanged() -> Result<(), String> {
                 "--no-follow-tags",
                 &base_lease,
                 &head_lease,
-                "origin",
+                "__symbiote_verified",
                 &base_refspec,
                 &head_refspec,
             ],
             porcelain_ff(&base_refspec),
         ),
-        ("git", GIT_FETCH_PRUNE_ORIGIN, ok_out("")),
+        (
+            "git",
+            &[
+                "fetch",
+                "--no-tags",
+                "__symbiote_verified",
+                "+refs/heads/dkubb/add/stream-a:refs/remotes/origin/dkubb/add/stream-a",
+            ],
+            ok_out(""),
+        ),
         ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("main\n")),
+        (
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/stream-b"],
+            err_out(1, "", ""),
+        ),
+        ("git", GIT_WORKTREE_LIST, err_out(1, "", "")),
     ]);
     let other_outcome = run_with_runner(Path::new("."), &s(&["15"]), &mut other_branch_runner)?;
     other_branch_runner.assert_drained();
@@ -802,16 +882,7 @@ fn run_with_runner_leaves_dirty_local_checkout_unchanged() -> Result<(), String>
         ),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-        (
-            "gh",
-            &[
-                "api",
-                "--hostname",
-                "github.com",
-                "repos/dkubb/symbiote/rules/branches/dkubb%2Fadd%2Fstream-a",
-            ],
-            ok_out("[]"),
-        ),
+        ("gh", GH_RULES_STREAM_A, ok_out("[]")),
         ("git", GIT_FETCH_STREAM_A, ok_out("")),
         ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
         ("git", GIT_FETCH_PR15, ok_out("")),
@@ -821,10 +892,12 @@ fn run_with_runner_leaves_dirty_local_checkout_unchanged() -> Result<(), String>
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
             ok_out(""),
         ),
+        ("git", GIT_IS_SHALLOW, ok_out("false\n")),
         ("git", GIT_REV_LIST_MERGES, ok_out("")),
         ("git", GIT_REV_LIST_RANGE, ok_out(&format!("{HEAD_SHA}\n"))),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", &["pr", "view", "15", "--json", PR_VIEW_JSON_FIELDS], ok_out(&pr_json)),
         (
             "git",
             GIT_LS_REMOTE_PR15,
@@ -841,15 +914,30 @@ fn run_with_runner_leaves_dirty_local_checkout_unchanged() -> Result<(), String>
                 "--no-follow-tags",
                 &base_lease,
                 &head_lease,
-                "origin",
+                "__symbiote_verified",
                 &base_refspec,
                 &head_refspec,
             ],
             porcelain_ff(&base_refspec),
         ),
-        ("git", GIT_FETCH_PRUNE_ORIGIN, ok_out("")),
+        (
+            "git",
+            &[
+                "fetch",
+                "--no-tags",
+                "__symbiote_verified",
+                "+refs/heads/dkubb/add/stream-a:refs/remotes/origin/dkubb/add/stream-a",
+            ],
+            ok_out(""),
+        ),
         ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("dkubb/add/stream-a\n")),
-        ("git", &["status", "--porcelain"], ok_out(" M plan.yaml\n")),
+        ("git", GIT_STATUS_PORCELAIN, ok_out(" M plan.yaml\n")),
+        (
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/stream-b"],
+            err_out(1, "", ""),
+        ),
+        ("git", GIT_WORKTREE_LIST, ok_out("")),
     ]);
     let dirty_outcome = run_with_runner(Path::new("."), &s(&["15"]), &mut dirty_runner)?;
     dirty_runner.assert_drained();
@@ -902,11 +990,7 @@ fn run_with_runner_rejects_sha_drift_noop_and_non_ff() -> Result<(), String> {
         ("gh", GH_REPO_VIEW, ok_out("dkubb/symbiote")),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-        (
-            "gh",
-            &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
-            ok_out("[]"),
-        ),
+        ("gh", GH_RULES_MAIN, ok_out("[]")),
     ];
 
     let mut bad_sha_steps = prefix.clone();
@@ -971,6 +1055,9 @@ fn system_command_runner_executes_real_command_and_reports_spawn_errors() -> Res
     let bounded =
         runner.run_with_timeout("git", &["--version"], Path::new("."), Duration::from_secs(5))?;
     assert!(bounded.success());
+    let env_run =
+        runner.run_with_env("git", &["--version"], Path::new("."), &[("SYMBIOTE_TEST", "1")])?;
+    assert!(env_run.success());
     let bounded_out = run_checked_with_timeout(
         &mut runner,
         "git",
@@ -1089,11 +1176,14 @@ fn run_with_runner_propagates_all_pipeline_and_sync_errors() {
             ("gh", GH_REPO_VIEW, ok_out("dkubb/symbiote")),
             ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-            (
-                "gh",
-                &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
-                err_out(1, "", "api fail"),
-            ),
+            ("gh", GH_RULES_MAIN, err_out(1, "", "api fail")),
+        ],
+        vec![
+            ("gh", pr_view_args, ok_out(&pr_json)),
+            ("gh", GH_REPO_VIEW, ok_out("dkubb/symbiote")),
+            ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
+            ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+            ("gh", GH_RULES_MAIN, ok_out("bad-json")),
         ],
         vec![
             ("gh", pr_view_args, ok_out(&pr_json)),
@@ -1102,18 +1192,7 @@ fn run_with_runner_propagates_all_pipeline_and_sync_errors() {
             ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
             (
                 "gh",
-                &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
-                ok_out("bad-json"),
-            ),
-        ],
-        vec![
-            ("gh", pr_view_args, ok_out(&pr_json)),
-            ("gh", GH_REPO_VIEW, ok_out("dkubb/symbiote")),
-            ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
-            ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-            (
-                "gh",
-                &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
+                GH_RULES_MAIN,
                 ok_out(
                     r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Unmet"}]}}]"#,
                 ),
@@ -1141,11 +1220,7 @@ fn run_with_runner_propagates_fetch_errors() {
         ),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-        (
-            "gh",
-            &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
-            ok_out("[]"),
-        ),
+        ("gh", GH_RULES_MAIN, ok_out("[]")),
     ];
     let base_fetched: Vec<MockStep<'_>> = vec![
         ("git", GIT_FETCH_MAIN, ok_out("")),
@@ -1204,7 +1279,7 @@ fn run_with_runner_propagates_push_error() -> Result<(), String> {
         "--no-follow-tags",
         base_lease.as_str(),
         head_lease.as_str(),
-        "origin",
+        "__symbiote_verified",
         base_refspec.as_str(),
         head_refspec.as_str(),
     ];
@@ -1232,6 +1307,7 @@ fn run_with_runner_propagates_push_error() -> Result<(), String> {
             ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
             ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
             ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+            ("gh", pr_view_args, ok_out(&pr_json)),
             ("git", GIT_LS_REMOTE_PR12, ok_out(&ls_ok)),
         ]);
         if let Some(resp) = push_resp {
@@ -1272,7 +1348,7 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
         "--no-follow-tags",
         base_lease.as_str(),
         head_lease.as_str(),
-        "origin",
+        "__symbiote_verified",
         base_refspec.as_str(),
         head_refspec.as_str(),
     ];
@@ -1285,11 +1361,7 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
         ),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-        (
-            "gh",
-            &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
-            ok_out("[]"),
-        ),
+        ("gh", GH_RULES_MAIN, ok_out("[]")),
         ("git", GIT_FETCH_MAIN, ok_out("")),
         ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
         ("git", GIT_FETCH_PR12, ok_out("")),
@@ -1299,10 +1371,12 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
             ok_out(""),
         ),
+        ("git", GIT_IS_SHALLOW, ok_out("false\n")),
         ("git", GIT_REV_LIST_MERGES, ok_out("")),
         ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&pr_json)),
         (
             "git",
             GIT_LS_REMOTE_PR12,
@@ -1314,17 +1388,18 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
     ];
 
     let sync_fail_tails: Vec<Vec<MockStep<'_>>> = vec![
+        vec![],
         vec![("git", GIT_FETCH_PRUNE_ORIGIN, err_out(1, "", "prune"))],
         vec![("git", GIT_FETCH_PRUNE_ORIGIN, ok_out(""))],
         vec![
             ("git", GIT_FETCH_PRUNE_ORIGIN, ok_out("")),
             ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("main\n")),
-            ("git", &["status", "--porcelain"], err_out(1, "", "status")),
+            ("git", GIT_STATUS_PORCELAIN, err_out(1, "", "status")),
         ],
         vec![
             ("git", GIT_FETCH_PRUNE_ORIGIN, ok_out("")),
             ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("main\n")),
-            ("git", &["status", "--porcelain"], ok_out("")),
+            ("git", GIT_STATUS_PORCELAIN, ok_out("")),
             ("git", &["merge", "--ff-only", HEAD_SHA], err_out(1, "", "ff")),
         ],
     ];
@@ -1334,6 +1409,7 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
         let mut runner = MockRunner::new(steps);
         assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut runner).is_err());
     }
+    assert_bad_refresh_rejected(&pushed_prefix[..pushed_prefix.len() - 3], pr_view_args, &pr_json);
 
     let mut detached_steps = pushed_prefix;
     detached_steps.push(("git", GIT_FETCH_PRUNE_ORIGIN, ok_out("")));
@@ -1342,10 +1418,38 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
         err_out(1, "", ""),
     ));
+    detached_steps.push((
+        "git",
+        &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/xtask-merge-pr"],
+        err_out(1, "", ""),
+    ));
+    detached_steps.push(("git", GIT_WORKTREE_LIST, ok_out("")));
     let mut detached_runner = MockRunner::new(detached_steps);
     run_and_print(Path::new("."), &s(&["12"]), &mut detached_runner)?;
     detached_runner.assert_drained();
     Ok(())
+}
+
+fn assert_bad_refresh_rejected<'a>(
+    before_refresh: &[MockStep<'a>],
+    pr_view_args: &'a [&'a str],
+    pr_json: &str,
+) {
+    let status_context_swap = pr_json.replace(
+        "\"__typename\": \"CheckRun\",\n                    \"name\": \"CI Gate\",\n                    \"status\": \"COMPLETED\",\n                    \"conclusion\": \"SUCCESS\"",
+        "\"__typename\": \"StatusContext\",\n                    \"context\": \"CI Gate\",\n                    \"state\": \"SUCCESS\"",
+    );
+    assert_ne!(status_context_swap, pr_json);
+    for bad_refresh_json in [
+        pr_json.replace("\"SUCCESS\"", "\"FAILURE\""),
+        pr_json.replace("dkubb/symbiote", "evil/mirror"),
+        status_context_swap,
+    ] {
+        let mut refreshed_bad = before_refresh.to_vec();
+        refreshed_bad.push(("gh", pr_view_args, ok_out(&bad_refresh_json)));
+        let mut bad_runner = MockRunner::new(refreshed_bad);
+        assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut bad_runner).is_err());
+    }
 }
 
 #[test]
@@ -1369,7 +1473,16 @@ fn parsers_for_merge_parents_commit_lines_ls_remote_and_ancestor_checks_enforce_
 
     assert_eq!(
         validate_ancestor_commit_checks(&base_sha, EMPTY_CHECK_RUNS_JSON, EMPTY_STATUS_JSON, None)?,
-        0
+        AncestorCheckOutcome::ZeroChecks
+    );
+    assert_eq!(
+        validate_ancestor_commit_checks(
+            &base_sha,
+            EMPTY_CHECK_RUNS_JSON,
+            PASSING_STATUS_JSON,
+            None,
+        )?,
+        AncestorCheckOutcome::Green
     );
     assert_eq!(
         validate_ancestor_commit_checks(
@@ -1378,7 +1491,7 @@ fn parsers_for_merge_parents_commit_lines_ls_remote_and_ancestor_checks_enforce_
             PASSING_STATUS_JSON,
             None,
         )?,
-        2
+        AncestorCheckOutcome::Green
     );
     Ok(())
 }
@@ -1721,7 +1834,8 @@ fn validate_ancestor_commit_checks_distinguishes_superseded_cancelled_from_failu
 -> Result<(), String> {
     let base_sha = FullGitSha::try_new(BASE_SHA.to_owned()).map_err(|e| e.to_string())?;
     let superseded_checks: BTreeSet<String> = ["CI Gate".to_owned()].into_iter().collect();
-    // Cancelled run accepted ONLY when superseded by a later commit that passed that check.
+    // Cancelled run accepted ONLY when superseded by a later commit that passed that check,
+    // and reported as SupersededOrSkippedOnly (NOT Green).
     assert_eq!(
         validate_ancestor_commit_checks(
             &base_sha,
@@ -1729,7 +1843,7 @@ fn validate_ancestor_commit_checks_distinguishes_superseded_cancelled_from_failu
             EMPTY_STATUS_JSON,
             Some(&superseded_checks),
         )?,
-        1
+        AncestorCheckOutcome::SupersededOrSkippedOnly
     );
     // Cancelled run rejected when not superseded (e.g., on origin/<base>) or check not passed on descendant.
     assert!(
@@ -1804,11 +1918,7 @@ fn merge_ff_prefix<'a>(pr_json: &'a str, pr_view_args: &'a [&'a str]) -> Vec<Moc
         ),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
-        (
-            "gh",
-            &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
-            ok_out("[]"),
-        ),
+        ("gh", GH_RULES_MAIN, ok_out("[]")),
         ("git", GIT_FETCH_MAIN, ok_out("")),
         ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
         ("git", GIT_FETCH_PR12, ok_out("")),
@@ -1818,6 +1928,7 @@ fn merge_ff_prefix<'a>(pr_json: &'a str, pr_view_args: &'a [&'a str]) -> Vec<Moc
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
             ok_out(""),
         ),
+        ("git", GIT_IS_SHALLOW, ok_out("false\n")),
     ]
 }
 
@@ -1833,6 +1944,16 @@ fn run_with_runner_enforces_minimal_dag_merge_topology() -> Result<(), String> {
         ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n"))),
         (
             "git",
+            GIT_REV_LIST_FIRST_PARENT_BASE,
+            ok_out(&format!("{BASE_SHA}\n{OLD_BASE_PARENT_SHA}\n")),
+        ),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_RANGE,
+            ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n")),
+        ),
+        (
+            "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
             err_out(1, "", ""),
         ),
@@ -1846,10 +1967,14 @@ fn run_with_runner_enforces_minimal_dag_merge_topology() -> Result<(), String> {
         ("gh", GH_BASE_STATUS, ok_out(PASSING_STATUS_JSON)),
         (
             "gh",
-            &["api", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
             ok_out(PASSING_CHECK_RUNS_JSON),
         ),
-        ("gh", &["api", "--hostname", "github.com", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "gh",
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_STATUS_API],
+            ok_out(EMPTY_STATUS_JSON),
+        ),
     ];
     valid_merge_steps.extend(valid_tail);
     let mut valid_merge_runner = MockRunner::new(valid_merge_steps);
@@ -1857,19 +1982,40 @@ fn run_with_runner_enforces_minimal_dag_merge_topology() -> Result<(), String> {
         run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut valid_merge_runner)?;
     valid_merge_runner.assert_drained();
     assert!(outcome.dry_run);
+    assert_eq!(
+        outcome.ancestor_summary,
+        AncestorVerificationSummary {
+            checked: 2,
+            green: 2,
+            superseded_or_skipped: 0,
+            zero_check: 0,
+        }
+    );
 
-    // 2. Valid non-HEAD interior merge commit does not require parent_1 == BASE_SHA.
+    // 2. Valid non-HEAD dag-chart sibling join [OTHER_SHA, SIBLING_SHA] (neither parent on first-parent(old_base)) is permitted.
     let mut interior_merge_steps = ff_prefix.clone();
     let interior_tail: Vec<MockStep<'_>> = vec![
-        ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{FEATURE_SHA} {OTHER_SHA} {BASE_SHA}\n"))),
+        ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{FEATURE_SHA} {OTHER_SHA} {SIBLING_SHA}\n"))),
         (
             "git",
-            &["--no-replace-objects", "merge-base", "--is-ancestor", OTHER_SHA, BASE_SHA],
+            GIT_REV_LIST_FIRST_PARENT_BASE,
+            ok_out(&format!("{BASE_SHA}\n{OLD_BASE_PARENT_SHA}\n")),
+        ),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_RANGE,
+            ok_out(&format!(
+                "{HEAD_SHA} {FEATURE_SHA}\n{FEATURE_SHA} {OTHER_SHA} {SIBLING_SHA}\n{OTHER_SHA} {BASE_SHA}\n"
+            )),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", OTHER_SHA, SIBLING_SHA],
             err_out(1, "", ""),
         ),
         (
             "git",
-            &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, OTHER_SHA],
+            &["--no-replace-objects", "merge-base", "--is-ancestor", SIBLING_SHA, OTHER_SHA],
             err_out(1, "", ""),
         ),
         ("git", GIT_REV_LIST_RANGE, ok_out(&format!("{HEAD_SHA}\n"))),
@@ -1881,10 +2027,23 @@ fn run_with_runner_enforces_minimal_dag_merge_topology() -> Result<(), String> {
     drop(run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut interior_runner)?);
     interior_runner.assert_drained();
 
-    // 3. Rejects redundant merge commit (parent_1 ancestor of parent_2).
-    let mut redundant_steps = ff_prefix.clone();
+    // 3. Rejects redundant merge commit (parent_1 ancestor of parent_2, and parent_2 ancestor of parent_1).
+    assert_redundant_merge_rejections(&ff_prefix)?;
+
+    // 4. Rejects true target-base foxtrot merge HEAD ([FEATURE_SHA, BASE_SHA]) and interior foxtrot ([OTHER_SHA, OLD_BASE_PARENT_SHA]).
+    assert_foxtrot_queue_and_stacked_rejections(&ff_prefix)
+}
+
+fn assert_redundant_merge_rejections(ff_prefix: &[MockStep<'_>]) -> Result<(), String> {
+    let mut redundant_steps = ff_prefix.to_vec();
     let redundant_tail: Vec<MockStep<'_>> = vec![
         ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n"))),
+        ("git", GIT_REV_LIST_FIRST_PARENT_BASE, ok_out(&format!("{BASE_SHA}\n"))),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_RANGE,
+            ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n")),
+        ),
         (
             "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
@@ -1898,19 +2057,50 @@ fn run_with_runner_enforces_minimal_dag_merge_topology() -> Result<(), String> {
         .ok_or("redundant merge must fail")?;
     assert!(err.contains("redundant merge commit"));
 
-    // 4. Rejects reversed foxtrot merge HEAD ([FEATURE_SHA, BASE_SHA]).
-    let mut foxtrot_steps = ff_prefix;
-    let foxtrot_tail: Vec<MockStep<'_>> = vec![
-        ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{HEAD_SHA} {FEATURE_SHA} {BASE_SHA}\n"))),
+    let mut redundant_rev_steps = ff_prefix.to_vec();
+    redundant_rev_steps.extend(vec![
+        ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n"))),
+        ("git", GIT_REV_LIST_FIRST_PARENT_BASE, ok_out(&format!("{BASE_SHA}\n"))),
         (
             "git",
-            &["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA],
-            err_out(1, "", ""),
+            GIT_REV_LIST_FIRST_PARENT_RANGE,
+            ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n")),
         ),
         (
             "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
             err_out(1, "", ""),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA],
+            ok_out(""),
+        ),
+    ]);
+    let mut redundant_rev_runner = MockRunner::new(redundant_rev_steps);
+    let rev_err =
+        run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut redundant_rev_runner)
+            .err()
+            .ok_or("reverse redundant merge must fail")?;
+    assert!(rev_err.contains("redundant merge commit"));
+    Ok(())
+}
+
+fn assert_foxtrot_queue_and_stacked_rejections(ff_prefix: &[MockStep<'_>]) -> Result<(), String> {
+    let mut foxtrot_steps = ff_prefix.to_vec();
+    let foxtrot_tail: Vec<MockStep<'_>> = vec![
+        ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{HEAD_SHA} {FEATURE_SHA} {BASE_SHA}\n"))),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_BASE,
+            ok_out(&format!("{BASE_SHA}\n{OLD_BASE_PARENT_SHA}\n")),
+        ),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_RANGE,
+            ok_out(&format!(
+                "{HEAD_SHA} {FEATURE_SHA} {BASE_SHA}\n{FEATURE_SHA} {OLD_BASE_PARENT_SHA}\n"
+            )),
         ),
     ];
     foxtrot_steps.extend(foxtrot_tail);
@@ -1918,7 +2108,103 @@ fn run_with_runner_enforces_minimal_dag_merge_topology() -> Result<(), String> {
     let err = run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut foxtrot_runner)
         .err()
         .ok_or("foxtrot merge must fail")?;
+    assert!(err.contains("target-base foxtrot"));
+
+    // 5. Rejects unlanded queue merge at HEAD ([OTHER_SHA, FEATURE_SHA]) where parent_1 != BASE_SHA.
+    let mut queue_steps = ff_prefix.to_vec();
+    let queue_tail: Vec<MockStep<'_>> = vec![
+        ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{HEAD_SHA} {OTHER_SHA} {FEATURE_SHA}\n"))),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_BASE,
+            ok_out(&format!("{BASE_SHA}\n{OLD_BASE_PARENT_SHA}\n")),
+        ),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_RANGE,
+            ok_out(&format!("{HEAD_SHA} {OTHER_SHA} {FEATURE_SHA}\n{OTHER_SHA} {BASE_SHA}\n")),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", OTHER_SHA, FEATURE_SHA],
+            err_out(1, "", ""),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, OTHER_SHA],
+            err_out(1, "", ""),
+        ),
+    ];
+    queue_steps.extend(queue_tail);
+    let mut queue_runner = MockRunner::new(queue_steps);
+    let err = run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut queue_runner)
+        .err()
+        .ok_or("unlanded queue merge at HEAD must fail")?;
     assert!(err.contains("first parent"));
+
+    // 6. Rejects stacked target-base merge at HEAD ([BASE_SHA, FEATURE_SHA] where FEATURE_SHA = [OLD_BASE_PARENT_SHA, OTHER_SHA]).
+    assert_stacked_target_base_rejection(ff_prefix)
+}
+
+fn assert_stacked_target_base_rejection(ff_prefix: &[MockStep<'_>]) -> Result<(), String> {
+    let mut stacked_steps = ff_prefix.to_vec();
+    let stacked_tail: Vec<MockStep<'_>> = vec![
+        (
+            "git",
+            GIT_REV_LIST_MERGES,
+            ok_out(&format!(
+                "{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n{FEATURE_SHA} {OLD_BASE_PARENT_SHA} {OTHER_SHA}\n"
+            )),
+        ),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_BASE,
+            ok_out(&format!("{BASE_SHA}\n{OLD_BASE_PARENT_SHA}\n")),
+        ),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_RANGE,
+            ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n")),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
+            err_out(1, "", ""),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA],
+            err_out(1, "", ""),
+        ),
+        (
+            "git",
+            &[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                OLD_BASE_PARENT_SHA,
+                OTHER_SHA,
+            ],
+            err_out(1, "", ""),
+        ),
+        (
+            "git",
+            &[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                OTHER_SHA,
+                OLD_BASE_PARENT_SHA,
+            ],
+            err_out(1, "", ""),
+        ),
+    ];
+    stacked_steps.extend(stacked_tail);
+    let mut stacked_runner = MockRunner::new(stacked_steps);
+    let err = run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut stacked_runner)
+        .err()
+        .ok_or("stacked target-base merge must fail")?;
+    assert!(err.contains("target-base merge"));
     Ok(())
 }
 
@@ -1937,12 +2223,16 @@ fn run_with_runner_enforces_ancestor_ci_unchanged_base_and_error_paths() -> Resu
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         (
             "gh",
-            &["api", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
             ok_out(
                 r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"cancelled"}]}"#,
             ),
         ),
-        ("gh", &["api", "--hostname", "github.com", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "gh",
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_STATUS_API],
+            ok_out(EMPTY_STATUS_JSON),
+        ),
     ];
     cancelled_superseded.extend(cancelled_superseded_tail);
     let mut cancelled_superseded_runner = MockRunner::new(cancelled_superseded);
@@ -1953,6 +2243,15 @@ fn run_with_runner_enforces_ancestor_ci_unchanged_base_and_error_paths() -> Resu
     )?;
     cancelled_superseded_runner.assert_drained();
     assert!(outcome.dry_run);
+    assert_eq!(
+        outcome.ancestor_summary,
+        AncestorVerificationSummary {
+            checked: 2,
+            green: 1,
+            superseded_or_skipped: 1,
+            zero_check: 0,
+        }
+    );
 
     // 2. Rejects cancelled check run on origin/<base> itself (never superseded by PR head).
     let mut cancelled_base = ff_prefix.clone();
@@ -1984,12 +2283,16 @@ fn run_with_runner_enforces_ancestor_ci_unchanged_base_and_error_paths() -> Resu
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         (
             "gh",
-            &["api", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
             ok_out(
                 r#"{"check_runs":[{"name":"CI Gate","status":"in_progress","conclusion":null}]}"#,
             ),
         ),
-        ("gh", &["api", "--hostname", "github.com", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "gh",
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_STATUS_API],
+            ok_out(EMPTY_STATUS_JSON),
+        ),
     ];
     running_ancestor.extend(running_tail);
     let mut running_ancestor_runner = MockRunner::new(running_ancestor);
@@ -2032,12 +2335,16 @@ fn run_with_runner_rejects_legacy_status_context_superseding_ancestor_check_run(
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         (
             "gh",
-            &["api", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
             ok_out(
                 r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"}]}"#,
             ),
         ),
-        ("gh", &["api", "--hostname", "github.com", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "gh",
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_STATUS_API],
+            ok_out(EMPTY_STATUS_JSON),
+        ),
     ];
     legacy_mc_steps.extend(legacy_tail);
     let mut legacy_mc_runner = MockRunner::new(legacy_mc_steps);
@@ -2066,12 +2373,16 @@ fn run_with_runner_rejects_failed_ancestor_and_base_drift() -> Result<(), String
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         (
             "gh",
-            &["api", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
             ok_out(
                 r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"failure"}]}"#,
             ),
         ),
-        ("gh", &["api", "--hostname", "github.com", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "gh",
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_STATUS_API],
+            ok_out(EMPTY_STATUS_JSON),
+        ),
     ];
     failing_ancestor.extend(failing_tail);
     let mut failing_ancestor_runner = MockRunner::new(failing_ancestor);
@@ -2088,6 +2399,7 @@ fn run_with_runner_rejects_failed_ancestor_and_base_drift() -> Result<(), String
         ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&pr_json)),
         (
             "git",
             GIT_LS_REMOTE_PR12,
@@ -2123,6 +2435,7 @@ fn run_with_runner_rejects_missing_or_replaced_pre_push_refs() -> Result<(), Str
         ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&pr_json)),
         (
             "git",
             ls_args,
@@ -2147,6 +2460,7 @@ fn run_with_runner_rejects_missing_or_replaced_pre_push_refs() -> Result<(), Str
         ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&pr_json)),
         (
             "git",
             ls_args,
@@ -2170,6 +2484,7 @@ fn run_with_runner_rejects_missing_or_replaced_pre_push_refs() -> Result<(), Str
         ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&pr_json)),
         (
             "git",
             ls_args,
@@ -2206,6 +2521,7 @@ fn run_with_runner_enforces_pr_branch_ref_and_fork_base_only_lease() -> Result<(
         ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&pr_json)),
         (
             "git",
             ls_args,
@@ -2228,6 +2544,7 @@ fn run_with_runner_enforces_pr_branch_ref_and_fork_base_only_lease() -> Result<(
         ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&pr_json)),
         (
             "git",
             ls_args,
@@ -2254,7 +2571,7 @@ fn run_with_runner_enforces_pr_branch_ref_and_fork_base_only_lease() -> Result<(
         "--porcelain",
         "--no-follow-tags",
         base_lease.as_str(),
-        "origin",
+        "__symbiote_verified",
         base_refspec.as_str(),
     ];
     let mut fork_steps = merge_ff_prefix(&fork_pr_json, pr_view_args);
@@ -2263,14 +2580,16 @@ fn run_with_runner_enforces_pr_branch_ref_and_fork_base_only_lease() -> Result<(
         ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&fork_pr_json)),
         (
             "git",
-            &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+            &["ls-remote", "__symbiote_verified", "refs/heads/main", "refs/pull/12/head"],
             ok_out(&format!("{BASE_SHA}\trefs/heads/main\n{HEAD_SHA}\trefs/pull/12/head\n")),
         ),
         ("git", &fork_push_args, porcelain_ff(&base_refspec)),
         ("git", GIT_FETCH_PRUNE_ORIGIN, ok_out("")),
         ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], err_out(1, "", "")),
+        ("git", GIT_WORKTREE_LIST, ok_out("")),
     ];
     fork_steps.extend(fork_tail);
     let mut fork_runner = MockRunner::new(fork_steps);
@@ -2286,15 +2605,58 @@ fn run_with_runner_propagates_topology_ancestor_and_ls_remote_errors() {
     let pr_view_args: &[&str] = &["pr", "view", "12", "--json", PR_VIEW_JSON_FIELDS];
     let ff_prefix = merge_ff_prefix(&pr_json, pr_view_args);
     let ls_args: &[&str] = GIT_LS_REMOTE_PR12;
-    let error_tails: Vec<Vec<MockStep<'_>>> = vec![
+    let head_fp = format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n");
+    let merge_step: MockStep<'_> = ("git", GIT_REV_LIST_MERGES, ok_out(&head_fp));
+    let base_fp_step: MockStep<'_> =
+        ("git", GIT_REV_LIST_FIRST_PARENT_BASE, ok_out(&format!("{BASE_SHA}\n")));
+    let head_fp_step: MockStep<'_> = ("git", GIT_REV_LIST_FIRST_PARENT_RANGE, ok_out(&head_fp));
+    let mut error_tails: Vec<Vec<MockStep<'_>>> = vec![
         vec![("git", GIT_REV_LIST_MERGES, err_out(1, "", "e"))],
         vec![("git", GIT_REV_LIST_MERGES, ok_out("bad"))],
+        vec![merge_step.clone(), ("git", GIT_REV_LIST_FIRST_PARENT_BASE, err_out(1, "", "fp"))],
+        vec![merge_step.clone(), ("git", GIT_REV_LIST_FIRST_PARENT_BASE, ok_out("not-a-sha\n"))],
         vec![
-            ("git", GIT_REV_LIST_MERGES, ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n"))),
+            merge_step.clone(),
+            ("git", GIT_REV_LIST_FIRST_PARENT_BASE, ok_out(&format!("{OTHER_SHA}\n"))),
+        ],
+        vec![
+            merge_step.clone(),
+            base_fp_step.clone(),
+            ("git", GIT_REV_LIST_FIRST_PARENT_RANGE, err_out(1, "", "fp range fail")),
+        ],
+        vec![
+            merge_step.clone(),
+            base_fp_step.clone(),
+            ("git", GIT_REV_LIST_FIRST_PARENT_RANGE, ok_out("not-a-sha\n")),
+        ],
+        vec![
+            merge_step.clone(),
+            base_fp_step.clone(),
+            ("git", GIT_REV_LIST_FIRST_PARENT_RANGE, ok_out("")),
+        ],
+        vec![
+            merge_step.clone(),
+            base_fp_step.clone(),
+            head_fp_step.clone(),
             (
                 "git",
                 &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
                 err_out(128, "", "e"),
+            ),
+        ],
+        vec![
+            merge_step,
+            base_fp_step,
+            head_fp_step,
+            (
+                "git",
+                &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
+                err_out(1, "", ""),
+            ),
+            (
+                "git",
+                &["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA],
+                err_out(128, "", "e2"),
             ),
         ],
         vec![
@@ -2316,35 +2678,22 @@ fn run_with_runner_propagates_topology_ancestor_and_ls_remote_errors() {
             ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
             ("gh", GH_BASE_STATUS, err_out(1, "", "status fail")),
         ],
-        vec![
-            ("git", GIT_REV_LIST_MERGES, ok_out("")),
-            ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
-            ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
-            ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
-            ("git", ls_args, err_out(1, "", "ls fail")),
-        ],
-        vec![
-            ("git", GIT_REV_LIST_MERGES, ok_out("")),
-            ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
-            ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
-            ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
-            ("git", ls_args, ok_out("")),
-        ],
-        vec![
-            ("git", GIT_REV_LIST_MERGES, ok_out("")),
-            ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
-            ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
-            ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
-            ("git", ls_args, ok_out(&format!("{BASE_SHA}\trefs/heads/other\n"))),
-        ],
-        vec![
-            ("git", GIT_REV_LIST_MERGES, ok_out("")),
-            ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
-            ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
-            ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
-            ("git", ls_args, ok_out("not-a-sha\trefs/heads/main\n")),
-        ],
     ];
+    for ls_out in [
+        err_out(1, "", "ls fail"),
+        ok_out(""),
+        ok_out(&format!("{BASE_SHA}\trefs/heads/other\n")),
+        ok_out("not-a-sha\trefs/heads/main\n"),
+    ] {
+        error_tails.push(vec![
+            ("git", GIT_REV_LIST_MERGES, ok_out("")),
+            ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
+            ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
+            ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+            ("gh", pr_view_args, ok_out(&pr_json)),
+            ("git", ls_args, ls_out),
+        ]);
+    }
     for tail in error_tails {
         let mut steps = ff_prefix.clone();
         steps.extend(tail);
@@ -2353,7 +2702,668 @@ fn run_with_runner_propagates_topology_ancestor_and_ls_remote_errors() {
     }
 }
 
+#[test]
+fn run_with_runner_rejects_pre_push_readiness_refresh_failures() {
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let pr_view_args: &[&str] = &["pr", "view", "12", "--json", PR_VIEW_JSON_FIELDS];
+    let ff_prefix = merge_ff_prefix(&pr_json, pr_view_args);
+    let bad_rerun_pr_json = valid_pr_json(
+        12,
+        "main",
+        "dkubb/add/xtask-merge-pr",
+        HEAD_SHA,
+        r#",{"__typename":"CheckRun","name":"Rerun Gate","status":"COMPLETED","conclusion":"FAILURE"}"#,
+    );
+    let moved_pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", OTHER_SHA, "");
+    for refresh_out in [
+        err_out(1, "", "gh refresh fail"),
+        ok_out("not-json"),
+        ok_out(&moved_pr_json),
+        ok_out(&bad_rerun_pr_json),
+    ] {
+        let mut steps = ff_prefix.clone();
+        steps.extend([
+            ("git", GIT_REV_LIST_MERGES, ok_out("")),
+            ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
+            ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
+            ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+            ("gh", pr_view_args, refresh_out),
+        ]);
+        let mut runner = MockRunner::new(steps);
+        assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut runner).is_err());
+    }
+}
+
+#[test]
+fn paginated_parsers_format_bytes_and_merge_tree_conflicts_enforce_contracts() -> Result<(), String>
+{
+    // Multi-page branch rules, check-runs, and combined statuses merge across JSON documents.
+    let multi_rules = r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI Gate"}]}}][{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Coverage Gate"}]}}]"#;
+    let parsed_rules = parse_required_checks_from_branch_rules(multi_rules)?;
+    assert_eq!(parsed_rules, BTreeSet::from(["CI Gate".to_owned(), "Coverage Gate".to_owned()]));
+    assert!(parse_required_checks_from_branch_rules("   ").is_err());
+
+    let anc_sha = FullGitSha::try_new(BASE_SHA.to_owned()).map_err(|e| e.to_string())?;
+    let multi_runs = r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"success"}]}{"check_runs":[{"name":"Coverage Gate","status":"completed","conclusion":"success"}]}"#;
+    let multi_statuses = r#"{"statuses":[{"context":"Gate A","state":"success"}]}{"statuses":[{"context":"Gate B","state":"success"}]}"#;
+    assert_eq!(
+        validate_ancestor_commit_checks(&anc_sha, multi_runs, multi_statuses, None)?,
+        AncestorCheckOutcome::Green
+    );
+
+    // Page-2 failure reports exact blocking ancestor SHA and check name.
+    let page2_fail_runs = r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"success"}]}{"check_runs":[{"name":"Page2 Gate","status":"completed","conclusion":"failure"}]}"#;
+    let fail_err =
+        validate_ancestor_commit_checks(&anc_sha, page2_fail_runs, EMPTY_STATUS_JSON, None)
+            .err()
+            .ok_or("page 2 failure must block")?;
+    assert!(fail_err.contains(BASE_SHA));
+    assert!(fail_err.contains("Page2 Gate"));
+    assert!(validate_ancestor_commit_checks(&anc_sha, "", EMPTY_STATUS_JSON, None).is_err());
+    assert!(validate_ancestor_commit_checks(&anc_sha, EMPTY_CHECK_RUNS_JSON, "", None).is_err());
+    assert!(validate_ancestor_commit_checks(&anc_sha, "{}", EMPTY_STATUS_JSON, None).is_err());
+    assert!(validate_ancestor_commit_checks(&anc_sha, EMPTY_CHECK_RUNS_JSON, "{}", None).is_err());
+    let truncated_runs = r#"{"total_count":2,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}{"total_count":2,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}"#;
+    assert!(
+        validate_ancestor_commit_checks(&anc_sha, truncated_runs, EMPTY_STATUS_JSON, None).is_err()
+    );
+    let unkeyed_runs = r#"{"total_count":2,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}{"total_count":2,"check_runs":[{"name":"Coverage Gate","status":"completed","conclusion":"success"}]}"#;
+    assert!(
+        validate_ancestor_commit_checks(&anc_sha, unkeyed_runs, EMPTY_STATUS_JSON, None).is_err()
+    );
+    let complete_runs = r#"{"total_count":2,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}{"total_count":2,"check_runs":[{"id":2,"name":"Coverage Gate","status":"completed","conclusion":"success"}]}"#;
+    assert_eq!(
+        validate_ancestor_commit_checks(&anc_sha, complete_runs, EMPTY_STATUS_JSON, None)?,
+        AncestorCheckOutcome::Green
+    );
+    assert_eq!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            EMPTY_CHECK_RUNS_JSON,
+            r#"{"state":"pending","total_count":0,"statuses":[]}"#,
+            None
+        )?,
+        AncestorCheckOutcome::ZeroChecks
+    );
+    assert_eq!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            EMPTY_CHECK_RUNS_JSON,
+            r#"{"state":"success","total_count":1,"statuses":[{"context":"Gate A","state":"success"}]}"#,
+            None
+        )?,
+        AncestorCheckOutcome::Green
+    );
+    for bad_agg in [
+        r#"{"state":"failure","total_count":0,"statuses":[]}"#,
+        r#"{"state":"pending","total_count":1,"statuses":[]}"#,
+        r#"{"state":"failure","total_count":1,"statuses":[{"context":"Gate A","state":"success"}]}"#,
+    ] {
+        assert!(
+            validate_ancestor_commit_checks(&anc_sha, EMPTY_CHECK_RUNS_JSON, bad_agg, None)
+                .is_err()
+        );
+    }
+
+    // Human-readable byte formatter across all 4 binary units.
+    assert_eq!(format_bytes_human(0), "0 B");
+    assert_eq!(format_bytes_human(1_536), "1.5 KiB");
+    assert_eq!(format_bytes_human(2 * 1024 * 1024), "2.0 MiB");
+    assert_eq!(format_bytes_human(3 * 1024 * 1024 * 1024), "3.0 GiB");
+
+    // NUL-delimited `git merge-tree --write-tree --name-only -z` conflict parser.
+    let raw_conflict = format!(
+        "{BASE_SHA}\0src/b.rs\0src/a.rs\0src/b.rs\0\0CONFLICT (content): Merge conflict in src/a.rs\0"
+    );
+    assert_eq!(
+        parse_merge_tree_conflicts(&raw_conflict)?,
+        vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]
+    );
+    assert!(parse_merge_tree_conflicts("").is_err());
+    assert!(parse_merge_tree_conflicts("not-a-sha\0file.rs\0\0").is_err());
+    assert!(parse_merge_tree_conflicts(&format!("{BASE_SHA}\0\0info")).is_err());
+
+    // Inherited GIT_CONFIG_COUNT parser and `/dev/urandom` OS nonce reader fail closed on errors.
+    assert_eq!(super::inherited_git_config_count(None), 0);
+    assert_eq!(super::inherited_git_config_count(Some("bad")), 0);
+    assert_eq!(super::inherited_git_config_count(Some(" 3 ")), 3);
+    assert!(super::read_os_nonce_from(Path::new("/nonexistent/symbiote-nonce")).is_err());
+    assert!(super::read_os_nonce_from(Path::new("/dev/null")).is_err());
+    let mut empty_r = MockRunner::new(vec![]);
+    assert!(
+        super::run_with_verified_remote_from(
+            &mut empty_r,
+            Path::new("."),
+            "https://github.com/dkubb/symbiote.git",
+            &["ls-remote", "__symbiote_verified"],
+            Path::new("/dev/null"),
+        )
+        .is_err()
+    );
+    let n1 = super::format_nonce_hex(super::read_os_nonce_from(Path::new("/dev/urandom"))?);
+    let n2 = super::format_nonce_hex(super::read_os_nonce_from(Path::new("/dev/urandom"))?);
+    assert_eq!(n1.len(), 32);
+    assert_eq!(n2.len(), 32);
+    assert_ne!(n1, n2);
+    Ok(())
+}
+
+#[test]
+fn prepare_cli_mode_handles_ff_created_conflict_and_invalid_args() -> Result<(), String> {
+    let repo_root = Path::new(".");
+    let feat_plan = format!("{FEATURE_SHA}:plan.yaml");
+    let ls_feat_arch = [
+        "--no-replace-objects",
+        "ls-tree",
+        "--name-only",
+        FEATURE_SHA,
+        "--",
+        "docs/plan-archive.yaml",
+    ];
+    // Missing `plan.yaml` in candidate tree fails closed.
+    let mut no_plan = MockRunner::new(vec![
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA],
+            err_out(1, "", ""),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
+            ok_out(""),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "show", &feat_plan],
+            err_out(128, "", "missing plan.yaml"),
+        ),
+    ]);
+    let no_plan_err = run_and_print(
+        repo_root,
+        &s(&["--prepare", BASE_SHA, FEATURE_SHA, "dkubb/add/feat", "--task", "T-APP"]),
+        &mut no_plan,
+    )
+    .err()
+    .ok_or("missing plan.yaml must fail closed")?;
+    assert!(no_plan_err.contains("plan.yaml"), "got: {no_plan_err}");
+
+    // `--prepare` CLI mode parsing and runner dispatch (fast-forward, created, conflict, bad args).
+    let range_ff = format!("{BASE_SHA}..{FEATURE_SHA}");
+    let rev_anc = ["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA];
+    let is_anc = ["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA];
+    let prep_args = s(&["--prepare", BASE_SHA, FEATURE_SHA, "dkubb/add/feat", "--task", "T-APP"]);
+    let mut prep_ff = MockRunner::new(vec![
+        ("git", &rev_anc, err_out(1, "", "")),
+        ("git", &is_anc, ok_out("")),
+        ("git", &["--no-replace-objects", "show", &feat_plan], ok_out("tasks:\n- id: T-APP\n")),
+        ("git", &ls_feat_arch, ok_out("")),
+        ("git", GIT_IS_SHALLOW, ok_out("false\n")),
+        (
+            "git",
+            &["--no-replace-objects", "rev-list", "--merges", "--parents", &range_ff],
+            ok_out(""),
+        ),
+    ]);
+    run_and_print(
+        repo_root,
+        &s(&[
+            "--prepare",
+            BASE_SHA,
+            FEATURE_SHA,
+            "dkubb/add/feat",
+            "--target-label",
+            "main",
+            "--task",
+            "T-APP",
+        ]),
+        &mut prep_ff,
+    )?;
+    prep_ff.assert_drained();
+
+    for bad_shallow in [ok_out("true\n"), ok_out("maybe\n"), err_out(1, "", "shallow err")] {
+        let mut prep_ff_topo_err = MockRunner::new(vec![
+            ("git", &rev_anc, err_out(1, "", "")),
+            ("git", &is_anc, ok_out("")),
+            ("git", &["--no-replace-objects", "show", &feat_plan], ok_out("tasks:\n- id: T-APP\n")),
+            ("git", &ls_feat_arch, ok_out("")),
+            ("git", GIT_IS_SHALLOW, bad_shallow),
+        ]);
+        assert!(run_and_print(repo_root, &prep_args, &mut prep_ff_topo_err).is_err());
+    }
+
+    let mut prep_already_merged = MockRunner::new(vec![("git", &rev_anc, ok_out(""))]);
+    run_and_print(repo_root, &prep_args, &mut prep_already_merged)?;
+    prep_already_merged.assert_drained();
+    assert_prepare_cli_created_and_conflict(repo_root)
+}
+
+fn assert_prepare_cli_created_and_conflict(repo_root: &Path) -> Result<(), String> {
+    let range_head = format!("{BASE_SHA}..{HEAD_SHA}");
+    let rev_anc = ["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA];
+    let is_anc = ["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA];
+    let mt = [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "-z",
+        BASE_SHA,
+        FEATURE_SHA,
+    ];
+    let tree_plan = format!("{OTHER_SHA}:plan.yaml");
+    let show_plan = ["--no-replace-objects", "show", &tree_plan];
+    let ls_arch = [
+        "--no-replace-objects",
+        "ls-tree",
+        "--name-only",
+        OTHER_SHA,
+        "--",
+        "docs/plan-archive.yaml",
+    ];
+    let show = [
+        "--no-replace-objects",
+        "show",
+        "-s",
+        "--encoding=UTF-8",
+        "--no-show-signature",
+        "--format=%ct",
+        BASE_SHA,
+        FEATURE_SHA,
+    ];
+    let ct = [
+        "commit-tree",
+        OTHER_SHA,
+        "-p",
+        BASE_SHA,
+        "-p",
+        FEATURE_SHA,
+        "-m",
+        "Merge dkubb/add/feat onto main\n\nTask: T-APP",
+    ];
+    let create_prefix: Vec<MockStep<'_>> = vec![
+        ("git", &rev_anc, err_out(1, "", "")),
+        ("git", &is_anc, err_out(1, "", "")),
+        ("git", &mt, ok_out(&format!("{OTHER_SHA}\0"))),
+        ("git", &show_plan, ok_out("tasks:\n- id: T-APP\n")),
+        ("git", &ls_arch, ok_out("")),
+        ("git", &show, ok_out("1700000000\n1700000010\n")),
+        ("git", &ct, ok_out(&format!("{HEAD_SHA}\n"))),
+    ];
+    let topo_head_args = ["--no-replace-objects", "rev-list", "--merges", "--parents", &range_head];
+    let mut created_ok = create_prefix.clone();
+    created_ok.push(("git", GIT_IS_SHALLOW, ok_out("false\n")));
+    created_ok.push(("git", &topo_head_args, ok_out("")));
+    let mut prep_created = MockRunner::new(created_ok);
+    let cli_args = s(&["--prepare", BASE_SHA, FEATURE_SHA, "dkubb/add/feat", "--task", "T-APP"]);
+    run_and_print(repo_root, &cli_args, &mut prep_created)?;
+    prep_created.assert_drained();
+
+    let mut created_bad_topo = create_prefix;
+    created_bad_topo.push(("git", GIT_IS_SHALLOW, ok_out("true\n")));
+    let mut prep_created_topo_err = MockRunner::new(created_bad_topo);
+    assert!(run_and_print(repo_root, &cli_args, &mut prep_created_topo_err).is_err());
+
+    let mut prep_conflict = MockRunner::new(vec![
+        ("git", &rev_anc, err_out(1, "", "")),
+        ("git", &is_anc, err_out(1, "", "")),
+        ("git", &mt, err_out(1, &format!("{OTHER_SHA}\0src/a.rs\0\0CONFLICT\0"), "")),
+    ]);
+    let conf_err = run_and_print(repo_root, &cli_args, &mut prep_conflict)
+        .err()
+        .ok_or("conflict must return Err")?;
+    assert!(conf_err.contains("src/a.rs"));
+    Ok(())
+}
+
+#[test]
+fn prepare_cli_mode_rejects_invalid_args() {
+    for bad_prep in [
+        s(&["--prepare"]),
+        s(&["--prepare", BASE_SHA, FEATURE_SHA, "dkubb/add/feat"]),
+        s(&["--prepare", "--target-label"]),
+        s(&[
+            "--prepare",
+            "--target-label",
+            "   ",
+            BASE_SHA,
+            FEATURE_SHA,
+            "dkubb/add/feat",
+            "--task",
+            "T-APP",
+        ]),
+        s(&["--prepare", "--task"]),
+        s(&["--prepare", "--task", "bad task", BASE_SHA, FEATURE_SHA, "dkubb/add/feat"]),
+        s(&["--prepare", "--bogus", BASE_SHA, FEATURE_SHA, "dkubb/add/feat", "--task", "T-APP"]),
+        s(&["--prepare", "bad", FEATURE_SHA, "dkubb/add/feat", "--task", "T-APP"]),
+        s(&["--prepare", BASE_SHA, "bad", "dkubb/add/feat", "--task", "T-APP"]),
+        s(&["--prepare", BASE_SHA, FEATURE_SHA, "bad..branch", "--task", "T-APP"]),
+    ] {
+        let mut empty = MockRunner::new(vec![]);
+        assert!(run_and_print(Path::new("."), &bad_prep, &mut empty).is_err());
+    }
+}
+
+#[test]
+fn prepare_and_cleanup_error_paths_fail_closed_or_soft() -> Result<(), String> {
+    let base_sha = FullGitSha::try_new(BASE_SHA.to_owned()).map_err(|e| e.to_string())?;
+    let feat_sha = FullGitSha::try_new(FEATURE_SHA.to_owned()).map_err(|e| e.to_string())?;
+    let head_br = GitBranchName::try_new("dkubb/add/feat".to_owned()).map_err(|e| e.to_string())?;
+    let main_br = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+
+    // Worktree porcelain parser ignores leading noise before first `worktree ` stanza and
+    // skips unmatched worktrees; fork PR (`head_branch == base_branch`) never deletes `main`.
+    let mut r_wt = MockRunner::new(vec![(
+        "git",
+        GIT_WORKTREE_LIST,
+        ok_out(&format!(
+            "stray-header\nworktree /tmp/primary\nHEAD {BASE_SHA}\nbranch refs/heads/main\n\nworktree /tmp/other\nHEAD {OTHER_SHA}\nbranch refs/heads/other\n"
+        )),
+    )]);
+    let fork_cleanup = super::inspect_post_merge_cleanup(
+        &mut r_wt,
+        Path::new("."),
+        &main_br,
+        &head_br,
+        true,
+        &feat_sha,
+    );
+    r_wt.assert_drained();
+    assert_eq!(fork_cleanup, PostMergeCleanupReport::default());
+
+    // `prepare_integration_candidate` error paths: merge-tree exit 128, bad timestamp, empty timestamp.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("xtask manifest must have workspace parent")?;
+    let task_id = crate::domain::TaskId::try_new("T-APP".to_owned()).map_err(|e| e.to_string())?;
+    let req = super::PrepareCandidateRequest {
+        target_sha: base_sha.clone(),
+        target_label: "main".to_owned(),
+        feature_head_sha: feat_sha.clone(),
+        head_branch: head_br.clone(),
+        task_id,
+    };
+    let rev_anc = ["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA];
+    let is_anc = ["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA];
+    let mt = [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "-z",
+        BASE_SHA,
+        FEATURE_SHA,
+    ];
+    let mut r_mt_err = MockRunner::new(vec![
+        ("git", &rev_anc, err_out(1, "", "")),
+        ("git", &is_anc, err_out(1, "", "")),
+        ("git", &mt, err_out(128, "", "fatal")),
+    ]);
+    assert!(super::prepare_integration_candidate(&mut r_mt_err, repo_root, &req).is_err());
+
+    let tree_plan = format!("{OTHER_SHA}:plan.yaml");
+    for bad_ts in ["not-a-ts\n", "  \n"] {
+        let mut r_ts = MockRunner::new(vec![
+            ("git", &rev_anc, err_out(1, "", "")),
+            ("git", &is_anc, err_out(1, "", "")),
+            ("git", &mt, ok_out(&format!("{OTHER_SHA}\0"))),
+            ("git", &["--no-replace-objects", "show", &tree_plan], ok_out("tasks:\n- id: T-APP\n")),
+            (
+                "git",
+                &[
+                    "--no-replace-objects",
+                    "ls-tree",
+                    "--name-only",
+                    OTHER_SHA,
+                    "--",
+                    "docs/plan-archive.yaml",
+                ],
+                ok_out(""),
+            ),
+            (
+                "git",
+                &[
+                    "--no-replace-objects",
+                    "show",
+                    "-s",
+                    "--encoding=UTF-8",
+                    "--no-show-signature",
+                    "--format=%ct",
+                    BASE_SHA,
+                    FEATURE_SHA,
+                ],
+                ok_out(bad_ts),
+            ),
+        ]);
+        assert!(super::prepare_integration_candidate(&mut r_ts, repo_root, &req).is_err());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn prepare_and_cleanup_error_propagation_covers_every_branch() -> Result<(), String> {
+    let base_sha = FullGitSha::try_new(BASE_SHA.to_owned()).map_err(|e| e.to_string())?;
+    let feat_sha = FullGitSha::try_new(FEATURE_SHA.to_owned()).map_err(|e| e.to_string())?;
+    let head_sha = FullGitSha::try_new(HEAD_SHA.to_owned()).map_err(|e| e.to_string())?;
+    let head_br = GitBranchName::try_new("dkubb/add/feat".to_owned()).map_err(|e| e.to_string())?;
+    let main_br = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+    let cwd = Path::new(".");
+
+    // 1. `inspect_post_merge_cleanup` fail-soft branches: rev-parse Err, bad SHA, non-ancestor, worktree Err.
+    let mut r_err = MockRunner::new(vec![]);
+    assert_eq!(
+        super::inspect_post_merge_cleanup(&mut r_err, cwd, &main_br, &head_br, false, &head_sha),
+        PostMergeCleanupReport::default()
+    );
+    let mut r_bad_sha = MockRunner::new(vec![
+        ("git", &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/feat"], ok_out("bad")),
+        ("git", GIT_WORKTREE_LIST, err_out(1, "", "wt err")),
+    ]);
+    assert_eq!(
+        super::inspect_post_merge_cleanup(
+            &mut r_bad_sha,
+            cwd,
+            &main_br,
+            &head_br,
+            false,
+            &head_sha
+        ),
+        PostMergeCleanupReport::default()
+    );
+    let mut r_not_anc = MockRunner::new(vec![
+        (
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/feat"],
+            ok_out(&format!("{OTHER_SHA}\n")),
+        ),
+        (
+            "git",
+            &["--no-replace-objects", "merge-base", "--is-ancestor", OTHER_SHA, HEAD_SHA],
+            err_out(1, "", ""),
+        ),
+        (
+            "git",
+            GIT_WORKTREE_LIST,
+            ok_out(&format!(
+                "worktree /tmp/primary\nHEAD {BASE_SHA}\nbranch refs/heads/main\n\nworktree /tmp/base-linked\nHEAD {HEAD_SHA}\nbranch refs/heads/main\n\nworktree /tmp/bare-entry\nbare\n\nworktree /tmp/status-fail\nHEAD {HEAD_SHA}\nbranch refs/heads/dkubb/add/feat\n\nworktree /tmp/status-spawn-err\nHEAD {HEAD_SHA}\nbranch refs/heads/dkubb/add/feat\n"
+            )),
+        ),
+        ("git", GIT_STATUS_PORCELAIN, err_out(1, "", "status fail")),
+        // Intentionally omit the step for `/tmp/status-spawn-err` so MockRunner returns `Err`.
+    ]);
+    assert_eq!(
+        super::inspect_post_merge_cleanup(
+            &mut r_not_anc,
+            cwd,
+            &main_br,
+            &head_br,
+            false,
+            &head_sha
+        ),
+        PostMergeCleanupReport::default()
+    );
+
+    assert_prepare_candidate_error_propagation(&base_sha, &feat_sha, &head_br)
+}
+
+fn assert_prepare_candidate_error_propagation(
+    base_sha: &FullGitSha,
+    feat_sha: &FullGitSha,
+    head_br: &GitBranchName,
+) -> Result<(), String> {
+    let cwd = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("xtask manifest must have workspace parent")?;
+    let mut r_prep_err = MockRunner::new(vec![]);
+    assert!(
+        run_and_print(
+            cwd,
+            &s(&["--prepare", BASE_SHA, FEATURE_SHA, "dkubb/add/feat", "--task", "T-APP"]),
+            &mut r_prep_err
+        )
+        .is_err()
+    );
+    let task_id = crate::domain::TaskId::try_new("T-APP".to_owned()).map_err(|e| e.to_string())?;
+    let req = super::PrepareCandidateRequest {
+        target_sha: base_sha.clone(),
+        target_label: "main".to_owned(),
+        feature_head_sha: feat_sha.clone(),
+        head_branch: head_br.clone(),
+        task_id: task_id.clone(),
+    };
+    let is_anc = ["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA];
+    let rev_anc = ["--no-replace-objects", "merge-base", "--is-ancestor", FEATURE_SHA, BASE_SHA];
+    let mt = [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "-z",
+        BASE_SHA,
+        FEATURE_SHA,
+    ];
+    let tree_plan = format!("{OTHER_SHA}:plan.yaml");
+    let tree_arch = format!("{OTHER_SHA}:docs/plan-archive.yaml");
+    let show_plan = ["--no-replace-objects", "show", &tree_plan];
+    let ls_arch = [
+        "--no-replace-objects",
+        "ls-tree",
+        "--name-only",
+        OTHER_SHA,
+        "--",
+        "docs/plan-archive.yaml",
+    ];
+    let show_arch = ["--no-replace-objects", "show", &tree_arch];
+    let anc_false: MockStep<'_> = ("git", &is_anc, err_out(1, "", ""));
+    let rev_false: MockStep<'_> = ("git", &rev_anc, err_out(1, "", ""));
+    let mt_ok: MockStep<'_> = ("git", &mt, ok_out(&format!("{OTHER_SHA}\0")));
+    let bad_label_req = super::PrepareCandidateRequest {
+        target_label: "bad label.".to_owned(),
+        task_id,
+        ..req.clone()
+    };
+    let mut r_bad_msg = MockRunner::new(vec![
+        rev_false.clone(),
+        anc_false.clone(),
+        mt_ok.clone(),
+        ("git", &show_plan, ok_out("tasks:\n- id: T-APP\n")),
+        ("git", &ls_arch, ok_out("")),
+    ]);
+    assert!(super::prepare_integration_candidate(&mut r_bad_msg, cwd, &bad_label_req).is_err());
+    for prefix_fail in [
+        vec![],
+        vec![rev_false.clone()],
+        vec![rev_false.clone(), anc_false.clone()],
+        vec![rev_false.clone(), anc_false.clone(), ("git", &mt, ok_out("not-a-sha\0"))],
+        vec![
+            rev_false.clone(),
+            anc_false.clone(),
+            ("git", &mt, err_out(1, "bad-tree\0a.rs\0\0", "")),
+        ],
+    ] {
+        assert!(
+            super::prepare_integration_candidate(&mut MockRunner::new(prefix_fail), cwd, &req)
+                .is_err()
+        );
+    }
+    assert_prepare_tree_and_commit_errors(
+        cwd,
+        &req,
+        &[rev_false, anc_false, mt_ok],
+        &show_plan,
+        &ls_arch,
+        &show_arch,
+    );
+    Ok(())
+}
+
+fn assert_prepare_tree_and_commit_errors<'a>(
+    cwd: &Path,
+    req: &super::PrepareCandidateRequest,
+    prefix: &[MockStep<'a>],
+    show_plan: &'a [&'a str],
+    ls_arch: &'a [&'a str],
+    show_arch: &'a [&'a str],
+) {
+    let show = [
+        "--no-replace-objects",
+        "show",
+        "-s",
+        "--encoding=UTF-8",
+        "--no-show-signature",
+        "--format=%ct",
+        BASE_SHA,
+        FEATURE_SHA,
+    ];
+    let ct = [
+        "commit-tree",
+        OTHER_SHA,
+        "-p",
+        BASE_SHA,
+        "-p",
+        FEATURE_SHA,
+        "-m",
+        "Merge dkubb/add/feat onto main\n\nTask: T-APP",
+    ];
+    let plan_ok: MockStep<'a> = ("git", show_plan, ok_out("tasks:\n- id: T-APP\n"));
+    let no_arch: MockStep<'a> = ("git", ls_arch, ok_out(""));
+    let has_arch: MockStep<'a> = ("git", ls_arch, ok_out("docs/plan-archive.yaml\n"));
+    for tail in [
+        vec![],
+        vec![("git", show_plan, ok_out("not: [valid"))],
+        vec![plan_ok.clone()],
+        vec![plan_ok.clone(), ("git", ls_arch, err_out(1, "", "ls-tree err"))],
+        vec![plan_ok.clone(), has_arch.clone()],
+        vec![plan_ok.clone(), has_arch, ("git", show_arch, ok_out("not: [valid"))],
+        vec![plan_ok.clone(), no_arch.clone(), ("git", &show, err_out(1, "", "show fail"))],
+        vec![
+            plan_ok.clone(),
+            no_arch.clone(),
+            ("git", &show, ok_out("1700000000\n\n1700000005\n")),
+        ],
+        vec![
+            plan_ok.clone(),
+            no_arch.clone(),
+            ("git", &show, ok_out("1700000000\n")),
+            ("git", &ct, err_out(1, "", "ct fail")),
+        ],
+        vec![
+            plan_ok,
+            no_arch,
+            ("git", &show, ok_out("1700000000\n")),
+            ("git", &ct, ok_out("bad-commit-sha\n")),
+        ],
+    ] {
+        let mut steps = prefix.to_vec();
+        steps.extend(tail);
+        let mut r_fail = MockRunner::new(steps);
+        assert!(super::prepare_integration_candidate(&mut r_fail, cwd, req).is_err());
+    }
+}
+
 #[path = "merge_pr/feature_head_ci.rs"]
 mod feature_head_ci;
 #[path = "merge_pr/moved_pr_head.rs"]
 mod moved_pr_head;
+#[path = "merge_pr/topology_and_prepare.rs"]
+mod topology_and_prepare;

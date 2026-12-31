@@ -6,17 +6,21 @@
 //! commits or triggering duplicate CI builds.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex_lite::Regex;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::domain::{
     AncestorCheckRunDecision, CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateKind,
     GitBranchName, GitRemoteName, HeadCheckRunDecision, HeadCheckScope, PrMergeStateStatus,
-    PrMergeableState, PrReviewDecision, PrState, PullRequestNumber, RepoSlug,
+    PrMergeableState, PrReviewDecision, PrState, PullRequestNumber, RepoSlug, TaskId,
     classify_check_run_outcome, classify_check_run_role, decide_ancestor_check_run,
     decide_head_check_run,
 };
@@ -26,8 +30,7 @@ const DEFAULT_REMOTE: &str = "origin";
 
 const PR_VIEW_JSON_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
 
-const USAGE_HINT: &str =
-    "usage: cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]";
+const USAGE_HINT: &str = "usage: cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run] | cargo xtask merge-pr --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]";
 
 // Anchored GitHub remote URL parser for HTTPS, HTTP, SSH (including GitHub's
 // documented `ssh.github.com:443` endpoint), and SCP-style URLs. Userinfo
@@ -93,6 +96,14 @@ pub(crate) trait CommandRunner {
         cwd: &Path,
         timeout: Duration,
     ) -> Result<CommandOutput, String>;
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String>;
 }
 
 pub(crate) struct SystemCommandRunner {
@@ -104,11 +115,37 @@ impl SystemCommandRunner {
     pub(crate) const fn new(gate: GateKind) -> Self {
         Self { gate }
     }
+
+    fn run_inner(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        timeout: Duration,
+        envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        let mut cmd = NullStdinCommand::new(program, self.gate)
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", "/dev/null");
+        for (key, value) in envs {
+            cmd = cmd.env(key, value);
+        }
+        let output =
+            cmd.run_output_with_timeout(&format!("failed to spawn `{program}`"), timeout)?;
+        Ok(CommandOutput {
+            status_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
 }
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
-        self.run_with_timeout(program, args, cwd, self.gate.timeout().as_duration())
+        self.run_inner(program, args, cwd, self.gate.timeout().as_duration(), &[])
     }
 
     fn run_with_timeout(
@@ -118,18 +155,17 @@ impl CommandRunner for SystemCommandRunner {
         cwd: &Path,
         timeout: Duration,
     ) -> Result<CommandOutput, String> {
-        let output = NullStdinCommand::new(program, self.gate)
-            .args(args)
-            .current_dir(cwd)
-            .env_remove("CARGO_TARGET_DIR")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_GRAFT_FILE", "/dev/null")
-            .run_output_with_timeout(&format!("failed to spawn `{program}`"), timeout)?;
-        Ok(CommandOutput {
-            status_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        self.run_inner(program, args, cwd, timeout, &[])
+    }
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        self.run_inner(program, args, cwd, self.gate.timeout().as_duration(), envs)
     }
 }
 
@@ -157,6 +193,44 @@ pub(crate) struct PullRequestSnapshot {
     pub(crate) status_checks: Vec<StatusCheck>,
 }
 
+/// Outcome of validating recorded CI checks on one ancestor commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AncestorCheckOutcome {
+    /// At least one non-helper check run or status context succeeded on this commit.
+    Green,
+    /// Recorded checks existed, but every check was accepted only as a superseded cancellation or fail-fast helper.
+    SupersededOrSkippedOnly,
+    /// Zero check runs and zero status contexts were recorded on this commit.
+    ZeroChecks,
+}
+
+/// Summary of ancestor commit build checks verified across `old_base` and `old_base..HEAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct AncestorVerificationSummary {
+    /// Total ancestor commits inspected (`old_base` plus non-HEAD commits in `old_base..HEAD`).
+    pub(crate) checked: usize,
+    /// Ancestor commits with at least one actual successful non-helper check run or status context.
+    pub(crate) green: usize,
+    /// Ancestor commits with only superseded cancelled or skipped/helper checks (zero direct successes).
+    pub(crate) superseded_or_skipped: usize,
+    /// Ancestor commits that had zero recorded check runs and zero status contexts.
+    pub(crate) zero_check: usize,
+}
+
+/// One linked worktree that is now merged and removable after a live `merge-pr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemovableMergedWorktree {
+    pub(crate) path: PathBuf,
+    pub(crate) target_bytes: u64,
+}
+
+/// Local cleanup candidates discovered fail-softly after a successful live `merge-pr`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct PostMergeCleanupReport {
+    pub(crate) removable_branch: Option<GitBranchName>,
+    pub(crate) removable_worktrees: Vec<RemovableMergedWorktree>,
+}
+
 /// Verified outcome of a `cargo xtask merge-pr` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MergePrOutcome {
@@ -169,9 +243,11 @@ pub(crate) struct MergePrOutcome {
     pub(crate) new_head_sha: FullGitSha,
     pub(crate) passed_checks: usize,
     pub(crate) required_checks: usize,
+    pub(crate) ancestor_summary: AncestorVerificationSummary,
     pub(crate) is_cross_repository: bool,
     pub(crate) dry_run: bool,
     pub(crate) local_branch_fast_forwarded: bool,
+    pub(crate) cleanup_report: PostMergeCleanupReport,
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,11 +312,14 @@ struct RawRequiredStatusCheck {
 #[derive(Debug, Deserialize)]
 struct RawCommitCheckRuns {
     #[serde(default)]
+    total_count: Option<usize>,
     check_runs: Vec<RawCommitCheckRun>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawCommitCheckRun {
+    #[serde(default)]
+    id: Option<u64>,
     name: String,
     status: String,
     #[serde(default)]
@@ -250,6 +329,9 @@ struct RawCommitCheckRun {
 #[derive(Debug, Deserialize)]
 struct RawCommitCombinedStatus {
     #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    total_count: Option<usize>,
     statuses: Vec<RawCommitStatus>,
 }
 
@@ -270,9 +352,112 @@ pub(crate) fn run_and_print(
     extra_args: &[String],
     runner: &mut impl CommandRunner,
 ) -> Result<(), String> {
+    if extra_args.first().map(String::as_str) == Some("--prepare") {
+        let req = parse_prepare_args(&extra_args[1..])?;
+        let outcome = prepare_integration_candidate(runner, repo_root, &req)?;
+        match outcome {
+            PrepareCandidateOutcome::FeatureAlreadyContainsTarget { candidate_sha } => {
+                verify_minimal_dag_merge_topology(
+                    runner,
+                    repo_root,
+                    &req.target_label,
+                    &req.target_sha,
+                    &candidate_sha,
+                )?;
+                println!(
+                    "merge-pr --prepare: feature head `{candidate_sha}` already contains `{}`",
+                    req.target_sha
+                );
+                return Ok(());
+            }
+            PrepareCandidateOutcome::TargetAlreadyContainsFeature { target_sha } => {
+                println!(
+                    "merge-pr --prepare: target `{target_sha}` already contains `{}`; no merge commit needed",
+                    req.feature_head_sha
+                );
+                return Ok(());
+            }
+            PrepareCandidateOutcome::MergeCommitCreated { candidate_sha } => {
+                verify_minimal_dag_merge_topology(
+                    runner,
+                    repo_root,
+                    &req.target_label,
+                    &req.target_sha,
+                    &candidate_sha,
+                )?;
+                println!(
+                    "merge-pr --prepare: created integration merge `{candidate_sha}` ([{}, {}])",
+                    req.target_sha, req.feature_head_sha
+                );
+                return Ok(());
+            }
+            PrepareCandidateOutcome::Conflict { conflicting_files } => {
+                return Err(format!(
+                    "merge-pr --prepare: conflict merging `{}` onto `{}` in file(s): {}",
+                    req.feature_head_sha,
+                    req.target_sha,
+                    conflicting_files.join(", "),
+                ));
+            }
+        }
+    }
     let outcome = run_with_runner(repo_root, extra_args, runner)?;
     print!("{}", format_outcome(&outcome));
     Ok(())
+}
+
+/// Parse CLI arguments for `cargo xtask merge-pr --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]`.
+pub(crate) fn parse_prepare_args(extra_args: &[String]) -> Result<PrepareCandidateRequest, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut target_label: Option<String> = None;
+    let mut task_id: Option<TaskId> = None;
+    let mut idx = 0usize;
+    while idx < extra_args.len() {
+        let arg = extra_args[idx].as_str();
+        if arg == "--target-label" {
+            let value = extra_args
+                .get(idx + 1)
+                .ok_or_else(|| format!("`--target-label` requires a value ({USAGE_HINT})"))?;
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(format!("`--target-label` cannot be empty ({USAGE_HINT})"));
+            }
+            target_label = Some(trimmed.to_owned());
+            idx += 2;
+        } else if arg == "--task" {
+            let value = extra_args
+                .get(idx + 1)
+                .ok_or_else(|| format!("`--task` requires a task ID ({USAGE_HINT})"))?;
+            task_id = Some(
+                TaskId::try_new(value.clone())
+                    .map_err(|err| format!("invalid `--task` ID `{value}`: {err}"))?,
+            );
+            idx += 2;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown `merge-pr --prepare` option `{arg}` ({USAGE_HINT})"));
+        } else {
+            positional.push(arg);
+            idx += 1;
+        }
+    }
+    let [raw_target, raw_feature, raw_branch] = positional.as_slice() else {
+        return Err(format!(
+            "`--prepare` requires `<TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH>` ({USAGE_HINT})"
+        ));
+    };
+    let task_id =
+        task_id.ok_or_else(|| format!("`--prepare` requires `--task <TASK_ID>` ({USAGE_HINT})"))?;
+    let target_sha = parse_fetched_sha(raw_target, "target SHA")?;
+    let feature_head_sha = parse_fetched_sha(raw_feature, "feature head SHA")?;
+    let head_branch = GitBranchName::try_new((*raw_branch).to_owned())
+        .map_err(|err| format!("invalid `<HEAD_BRANCH>` `{raw_branch}`: {err}"))?;
+    Ok(PrepareCandidateRequest {
+        target_sha,
+        target_label: target_label.unwrap_or_else(|| "main".to_owned()),
+        feature_head_sha,
+        head_branch,
+        task_id,
+    })
 }
 
 /// Parse CLI arguments for `cargo xtask merge-pr`.
@@ -436,23 +621,40 @@ pub(crate) fn parse_pr_snapshot(raw_json: &str) -> Result<PullRequestSnapshot, S
     })
 }
 
-/// Parse required status check context names from GitHub's
-/// `GET /repos/{owner}/{repo}/rules/branches/{branch}` response JSON.
+fn parse_paginated_json_pages<T: DeserializeOwned>(
+    raw_json: &str,
+    label: &str,
+) -> Result<Vec<T>, String> {
+    let mut pages = Vec::new();
+    for page in serde_json::Deserializer::from_str(raw_json).into_iter::<T>() {
+        let parsed = page.map_err(|err| format!("failed to parse {label}: {err}"))?;
+        pages.push(parsed);
+    }
+    if pages.is_empty() {
+        return Err(format!("failed to parse {label}: empty JSON response"));
+    }
+    Ok(pages)
+}
+
+/// Parse required status check context names from GitHub's paginated
+/// `GET /repos/{owner}/{repo}/rules/branches/{branch}?per_page=100` response JSON.
 pub(crate) fn parse_required_checks_from_branch_rules(
     raw_json: &str,
 ) -> Result<BTreeSet<String>, String> {
-    let rules: Vec<RawBranchRule> = serde_json::from_str(raw_json)
-        .map_err(|err| format!("failed to parse GitHub branch rules JSON: {err}"))?;
+    let pages: Vec<Vec<RawBranchRule>> =
+        parse_paginated_json_pages(raw_json, "GitHub branch rules JSON")?;
     let mut required = BTreeSet::new();
-    for rule in rules {
-        if rule.rule_type != "required_status_checks" {
-            continue;
-        }
-        if let Some(params) = rule.parameters {
-            for check in params.required_status_checks {
-                let ctx = check.context.trim();
-                if !ctx.is_empty() {
-                    required.insert(ctx.to_owned());
+    for rules in pages {
+        for rule in rules {
+            if rule.rule_type != "required_status_checks" {
+                continue;
+            }
+            if let Some(params) = rule.parameters {
+                for check in params.required_status_checks {
+                    let ctx = check.context.trim();
+                    if !ctx.is_empty() {
+                        required.insert(ctx.to_owned());
+                    }
                 }
             }
         }
@@ -654,15 +856,15 @@ pub(crate) fn run_with_runner(
         repo_root,
     )?)?;
     verify_pr_url_matches_repo(&snapshot, &repo_nwo)?;
-    verify_remote_matches_gh_repo(runner, repo_root, &args.remote, &repo_nwo)?;
+    let verified_url = verify_remote_matches_gh_repo(runner, repo_root, &args.remote, &repo_nwo)?;
     let rules_endpoint = format!(
-        "repos/{repo_nwo}/rules/branches/{}",
+        "repos/{repo_nwo}/rules/branches/{}?per_page=100",
         encode_branch_path_segment(&snapshot.base_ref_name)
     );
     let rules_json = run_checked(
         runner,
         "gh",
-        &["api", "--hostname", "github.com", &rules_endpoint],
+        &["api", "--paginate", "--hostname", "github.com", &rules_endpoint],
         repo_root,
     )?;
     let required_checks = parse_required_checks_from_branch_rules(&rules_json)?;
@@ -674,9 +876,9 @@ pub(crate) fn run_with_runner(
     )?;
 
     let (old_base_sha, fetched_head_sha) =
-        fetch_and_verify_fast_forward_shas(runner, repo_root, &args, &snapshot)?;
+        fetch_and_verify_fast_forward_shas(runner, repo_root, &args, &snapshot, &verified_url)?;
 
-    verify_ancestor_builds_passing(
+    let ancestor_summary = verify_ancestor_builds_passing(
         runner,
         repo_root,
         &repo_nwo,
@@ -685,27 +887,20 @@ pub(crate) fn run_with_runner(
         &head_passing_checks,
     )?;
 
-    let local_branch_fast_forwarded = if args.dry_run {
-        false
+    let (local_branch_fast_forwarded, cleanup_report) = if args.dry_run {
+        (false, PostMergeCleanupReport::default())
     } else {
-        let verified_refs = pre_push_gate::verify_remote_refs_before_push(
+        execute_verified_live_push_and_sync(
             runner,
             repo_root,
-            &args.remote,
-            &snapshot.base_ref_name,
-            &snapshot.head_ref_name,
-            snapshot.is_cross_repository,
-            args.pr_number,
+            &args,
+            &snapshot,
+            &repo_nwo,
+            &verified_url,
             &old_base_sha,
             &fetched_head_sha,
-        )?;
-        verified_refs.push(runner)?;
-        sync_local_checkout_if_on_clean_base(
-            runner,
-            repo_root,
-            &args.remote,
-            &snapshot.base_ref_name,
-            &fetched_head_sha,
+            &required_checks,
+            &head_passing_checks,
         )?
     };
 
@@ -719,10 +914,127 @@ pub(crate) fn run_with_runner(
         new_head_sha: fetched_head_sha,
         passed_checks,
         required_checks: required_checks.len(),
+        ancestor_summary,
         is_cross_repository: snapshot.is_cross_repository,
         dry_run: args.dry_run,
         local_branch_fast_forwarded,
+        cleanup_report,
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "executes live readiness refresh, pre-push lease push, and local base sync from verified snapshot state"
+)]
+fn execute_verified_live_push_and_sync(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    args: &MergePrArgs,
+    snapshot: &PullRequestSnapshot,
+    repo_nwo: &str,
+    verified_url: &str,
+    old_base_sha: &FullGitSha,
+    fetched_head_sha: &FullGitSha,
+    required_checks: &BTreeSet<String>,
+    initial_passing_checks: &BTreeSet<String>,
+) -> Result<(bool, PostMergeCleanupReport), String> {
+    refresh_pr_readiness_before_push(
+        runner,
+        repo_root,
+        args,
+        snapshot,
+        repo_nwo,
+        fetched_head_sha,
+        required_checks,
+        initial_passing_checks,
+    )?;
+    let verified_refs = pre_push_gate::verify_remote_refs_before_push(
+        runner,
+        repo_root,
+        &args.remote,
+        verified_url,
+        &snapshot.base_ref_name,
+        &snapshot.head_ref_name,
+        snapshot.is_cross_repository,
+        args.pr_number,
+        old_base_sha,
+        fetched_head_sha,
+    )?;
+    verified_refs.push(runner)?;
+    let synced = sync_local_checkout_if_on_clean_base(
+        runner,
+        repo_root,
+        &args.remote,
+        verified_url,
+        &snapshot.base_ref_name,
+        fetched_head_sha,
+    )?;
+    let cleanup = inspect_post_merge_cleanup(
+        runner,
+        repo_root,
+        &snapshot.base_ref_name,
+        &snapshot.head_ref_name,
+        snapshot.is_cross_repository,
+        fetched_head_sha,
+    );
+    Ok((synced, cleanup))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "re-verifies PR repository, metadata, readiness, and passing CheckRuns immediately before push"
+)]
+fn refresh_pr_readiness_before_push(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    args: &MergePrArgs,
+    snapshot: &PullRequestSnapshot,
+    repo_nwo: &str,
+    expected_head_sha: &FullGitSha,
+    required_checks: &BTreeSet<String>,
+    initial_passing_checks: &BTreeSet<String>,
+) -> Result<(), String> {
+    let pr_str = args.pr_number.to_string();
+    let pr_json = run_checked(
+        runner,
+        "gh",
+        &["pr", "view", &pr_str, "--json", PR_VIEW_JSON_FIELDS],
+        repo_root,
+    )?;
+    let refreshed = parse_pr_snapshot(&pr_json)?;
+    verify_pr_url_matches_repo(&refreshed, repo_nwo)?;
+    let expected_identity = (
+        args.pr_number,
+        expected_head_sha,
+        &snapshot.base_ref_name,
+        &snapshot.head_ref_name,
+        snapshot.is_cross_repository,
+    );
+    let refreshed_identity = (
+        refreshed.number,
+        &refreshed.head_ref_oid,
+        &refreshed.base_ref_name,
+        &refreshed.head_ref_name,
+        refreshed.is_cross_repository,
+    );
+    if refreshed_identity != expected_identity {
+        return Err(format!(
+            "PR #{} metadata or head moved during verification before push (expected head `{expected_head_sha}`)",
+            args.pr_number
+        ));
+    }
+    let (_, refreshed_passing_checks) = evaluate_pr_readiness_with_passing(
+        &refreshed,
+        args.expected_base.as_ref(),
+        required_checks,
+    )?;
+    if !initial_passing_checks.is_subset(&refreshed_passing_checks) {
+        return Err(format!(
+            "PR #{} passing CheckRun set shrank during verification before push",
+            args.pr_number
+        ));
+    }
+    Ok(())
 }
 
 fn fetch_and_verify_fast_forward_shas(
@@ -730,13 +1042,14 @@ fn fetch_and_verify_fast_forward_shas(
     repo_root: &Path,
     args: &MergePrArgs,
     snapshot: &PullRequestSnapshot,
+    verified_url: &str,
 ) -> Result<(FullGitSha, FullGitSha), String> {
     let base_refspec = format!("refs/heads/{}", snapshot.base_ref_name);
-    drop(run_checked(
+    drop(run_checked_with_verified_remote(
         runner,
-        "git",
-        &["fetch", "--no-tags", args.remote.as_str(), &base_refspec],
         repo_root,
+        verified_url,
+        &["fetch", "--no-tags", VERIFIED_REMOTE_SLOT, &base_refspec],
     )?);
     let old_base_sha = parse_fetched_sha(
         &run_checked(runner, "git", &["rev-parse", "FETCH_HEAD"], repo_root)?,
@@ -744,11 +1057,11 @@ fn fetch_and_verify_fast_forward_shas(
     )?;
 
     let pr_refspec = format!("refs/pull/{}/head", args.pr_number);
-    drop(run_checked(
+    drop(run_checked_with_verified_remote(
         runner,
-        "git",
-        &["fetch", "--no-tags", args.remote.as_str(), &pr_refspec],
         repo_root,
+        verified_url,
+        &["fetch", "--no-tags", VERIFIED_REMOTE_SLOT, &pr_refspec],
     )?);
     let fetched_head_sha = parse_fetched_sha(
         &run_checked(runner, "git", &["rev-parse", "FETCH_HEAD"], repo_root)?,
@@ -791,9 +1104,9 @@ fn fetch_and_verify_fast_forward_shas(
 }
 
 /// Build the exact `git push` argument vector binding the push to the verified
-/// target URL/remote, verified base commit (and, for same-repository PRs,
-/// atomically to the verified PR branch commit using `<SHA>^{commit}` source
-/// refspecs), with `--porcelain` and `--no-follow-tags`.
+/// target remote binding, verified base commit lease, and (for same-repository
+/// PRs) `--atomic` with the verified PR branch lease using `<SHA>^{commit}`
+/// source refspecs, `--porcelain`, and `--no-follow-tags`.
 pub(crate) fn build_bound_push_args(
     remote_target: &str,
     base_branch: &GitBranchName,
@@ -832,11 +1145,32 @@ pub(crate) fn build_bound_push_args(
     }
 }
 
+/// Format a byte count into a human-readable binary unit string (`B`, `KiB`, `MiB`, `GiB`).
+#[must_use]
+pub(crate) fn format_bytes_human(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        let tenths = u128::from(bytes).saturating_mul(10) / u128::from(GIB);
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    } else if bytes >= MIB {
+        let tenths = u128::from(bytes).saturating_mul(10) / u128::from(MIB);
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else if bytes >= KIB {
+        let tenths = u128::from(bytes).saturating_mul(10) / u128::from(KIB);
+        format!("{}.{} KiB", tenths / 10, tenths % 10)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Render a human-readable summary of a completed or dry-run `merge-pr` execution.
 #[must_use]
 pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
     let old_short = &outcome.old_base_sha.as_str()[..9];
     let new_short = &outcome.new_head_sha.as_str()[..9];
+    let anc = outcome.ancestor_summary;
     let push_args = build_bound_push_args(
         outcome.remote.as_str(),
         &outcome.base_branch,
@@ -848,7 +1182,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
     let push_cmd = format!("git {}", push_args.join(" "));
     if outcome.dry_run {
         format!(
-            "merge-pr (dry-run): PR #{} ({}) verified for strict fast-forward\n  base: {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  push: {push_cmd}\n",
+            "merge-pr (dry-run): PR #{} ({}) verified for strict fast-forward\n  base: {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  ancestors: {} checked ({} green, {} superseded/skipped-only, {} with zero recorded checks)\n  push: {push_cmd}\n",
             outcome.pr_number,
             outcome.pr_url,
             outcome.remote,
@@ -857,6 +1191,10 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
             outcome.new_head_sha,
             outcome.passed_checks,
             outcome.required_checks,
+            anc.checked,
+            anc.green,
+            anc.superseded_or_skipped,
+            anc.zero_check,
         )
     } else {
         let local_note = if outcome.local_branch_fast_forwarded {
@@ -864,8 +1202,8 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
         } else {
             "left local checkout unchanged (not on a clean target base branch)".to_owned()
         };
-        format!(
-            "merge-pr: fast-forwarded PR #{} ({}) onto {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  local: {local_note}\n",
+        let mut rendered = format!(
+            "merge-pr: fast-forwarded PR #{} ({}) onto {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  ancestors: {} checked ({} green, {} superseded/skipped-only, {} with zero recorded checks)\n  local: {local_note}\n",
             outcome.pr_number,
             outcome.pr_url,
             outcome.remote,
@@ -874,7 +1212,26 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
             outcome.new_head_sha,
             outcome.passed_checks,
             outcome.required_checks,
-        )
+            anc.checked,
+            anc.green,
+            anc.superseded_or_skipped,
+            anc.zero_check,
+        );
+        if let Some(branch) = &outcome.cleanup_report.removable_branch {
+            let _ = writeln!(
+                rendered,
+                "  cleanup: local branch `{branch}` is now merged and removable"
+            );
+        }
+        for wt in &outcome.cleanup_report.removable_worktrees {
+            let _ = writeln!(
+                rendered,
+                "  cleanup: linked worktree `{}` is now merged (target/ footprint: {})",
+                wt.path.display(),
+                format_bytes_human(wt.target_bytes),
+            );
+        }
+        rendered
     }
 }
 
@@ -903,7 +1260,7 @@ fn check_command_output(
 }
 
 pub(crate) fn run_checked(
-    runner: &mut impl CommandRunner,
+    runner: &mut (impl CommandRunner + ?Sized),
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -1021,16 +1378,116 @@ fn parse_single_remote_url(
     Ok((*url).to_owned())
 }
 
+const VERIFIED_REMOTE_SLOT: &str = "__symbiote_verified";
+
+fn inherited_git_config_count(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0)
+}
+
+fn read_os_nonce_from(path: &Path) -> Result<[u8; 16], String> {
+    let mut file = fs::File::open(path).map_err(|err| {
+        format!("failed to open `{}` for remote binding nonce: {err}", path.display())
+    })?;
+    let mut bytes = [0u8; 16];
+    file.read_exact(&mut bytes).map_err(|err| {
+        format!("failed to read 16 random bytes from `{}`: {err}", path.display())
+    })?;
+    Ok(bytes)
+}
+
+fn format_nonce_hex(bytes: [u8; 16]) -> String {
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Run a Git subprocess against an ephemeral single-rewrite remote binding.
+///
+/// Every call draws a fresh 128-bit OS CSPRNG nonce from `/dev/urandom`, builds an
+/// ephemeral alias `__symbiote_verified_<32-hex>` and URL token
+/// `symbiote-verified-<32-hex>:`, substitutes `VERIFIED_REMOTE_SLOT` in `args`, and
+/// maps `remote.<alias>.url = <token>`, `remote.<alias>.pushurl = <token>`, and
+/// `url.<verified_url>.insteadOf = <token>` via `GIT_CONFIG_*` environment variables
+/// appended after any inherited `GIT_CONFIG_COUNT` entries. Because Git applies
+/// `url.*.insteadOf` at most once (picking the longest matching prefix), an explicit
+/// `remote.<alias>.pushurl` suppresses `url.*.pushInsteadOf`, and each 128-bit draw
+/// is fresh OS entropy, neither static chained `insteadOf` rules nor dynamic
+/// `.git/config` / inherited `GIT_CONFIG_*` entries can predict or redirect the target,
+/// and the parent `git` command's `argv` contains only the opaque alias.
+fn run_with_verified_remote_from(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    verified_url: &str,
+    args: &[&str],
+    entropy_path: &Path,
+) -> Result<CommandOutput, String> {
+    let nonce = format_nonce_hex(read_os_nonce_from(entropy_path)?);
+    let alias = format!("__symbiote_verified_{nonce}");
+    let token = format!("symbiote-verified-{nonce}:");
+    let bound_args: Vec<&str> = args
+        .iter()
+        .map(|arg| if *arg == VERIFIED_REMOTE_SLOT { alias.as_str() } else { *arg })
+        .collect();
+    let base = inherited_git_config_count(std::env::var("GIT_CONFIG_COUNT").ok().as_deref());
+    let count_str = base.saturating_add(3).to_string();
+    let k0 = format!("GIT_CONFIG_KEY_{base}");
+    let v0 = format!("GIT_CONFIG_VALUE_{base}");
+    let k1 = format!("GIT_CONFIG_KEY_{}", base.saturating_add(1));
+    let v1 = format!("GIT_CONFIG_VALUE_{}", base.saturating_add(1));
+    let k2 = format!("GIT_CONFIG_KEY_{}", base.saturating_add(2));
+    let v2 = format!("GIT_CONFIG_VALUE_{}", base.saturating_add(2));
+    let url_key = format!("remote.{alias}.url");
+    let pushurl_key = format!("remote.{alias}.pushurl");
+    let instead_key = format!("url.{verified_url}.insteadOf");
+    runner.run_with_env(
+        "git",
+        &bound_args,
+        repo_root,
+        &[
+            ("GIT_CONFIG_COUNT", &count_str),
+            (&k0, &url_key),
+            (&v0, &token),
+            (&k1, &pushurl_key),
+            (&v1, &token),
+            (&k2, &instead_key),
+            (&v2, &token),
+        ],
+    )
+}
+
+fn run_with_verified_remote(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    verified_url: &str,
+    args: &[&str],
+) -> Result<CommandOutput, String> {
+    run_with_verified_remote_from(runner, repo_root, verified_url, args, Path::new("/dev/urandom"))
+}
+
+fn run_checked_with_verified_remote(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    verified_url: &str,
+    args: &[&str],
+) -> Result<String, String> {
+    let output = run_with_verified_remote(runner, repo_root, verified_url, args)?;
+    check_command_output("git", args, output)
+}
+
 /// Verify that `remote`'s effective fetch and push URLs (after Git
 /// `url.*.insteadOf` and `url.*.pushInsteadOf` resolution) are single,
 /// identical, and point to the same GitHub repository that `gh` resolved
-/// (`repo_nwo`).
+/// (`repo_nwo`). Returns the verified URL so subsequent remote operations can
+/// bind an ephemeral `GIT_CONFIG_COUNT` remote alias without exposing URLs in
+/// process arguments or re-reading mutable `remote.<name>.*` config.
 pub(crate) fn verify_remote_matches_gh_repo(
-    runner: &mut impl CommandRunner,
+    runner: &mut dyn CommandRunner,
     repo_root: &Path,
     remote: &GitRemoteName,
     repo_nwo: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let fetch_raw =
         run_checked(runner, "git", &["remote", "get-url", "--all", remote.as_str()], repo_root)?;
     let fetch_url = parse_single_remote_url(&fetch_raw, remote, "fetch")?;
@@ -1054,7 +1511,7 @@ pub(crate) fn verify_remote_matches_gh_repo(
             "remote `{remote}` (`{remote_slug}`) does not match GitHub repository `{repo_nwo}`"
         ));
     }
-    Ok(())
+    Ok(fetch_url)
 }
 
 pub(crate) fn parse_fetched_sha(raw: &str, label: &str) -> Result<FullGitSha, String> {
@@ -1064,7 +1521,7 @@ pub(crate) fn parse_fetched_sha(raw: &str, label: &str) -> Result<FullGitSha, St
 }
 
 fn is_git_ancestor(
-    runner: &mut impl CommandRunner,
+    runner: &mut (impl CommandRunner + ?Sized),
     repo_root: &Path,
     ancestor: &FullGitSha,
     descendant: &FullGitSha,
@@ -1106,29 +1563,37 @@ pub(crate) fn verify_fast_forward_ancestry(
 }
 
 /// Parse `git rev-list --merges --parents` output lines into `(commit, parents)` tuples.
-pub(crate) fn parse_merge_parents_lines(
+fn parse_rev_list_parents_lines(
     raw: &str,
+    min_parents: usize,
+    label: &str,
 ) -> Result<Vec<(FullGitSha, Vec<FullGitSha>)>, String> {
-    let mut merges = Vec::new();
+    let mut rows = Vec::new();
     for line in raw.lines() {
         let mut parts = line.split_ascii_whitespace();
         let Some(commit_raw) = parts.next() else {
             continue;
         };
-        let commit = parse_fetched_sha(commit_raw, "merge commit")?;
+        let commit = parse_fetched_sha(commit_raw, "commit")?;
         let mut parents = Vec::new();
         for parent_raw in parts {
-            parents.push(parse_fetched_sha(parent_raw, "merge parent")?);
+            parents.push(parse_fetched_sha(parent_raw, "parent commit")?);
         }
-        if parents.len() < 2 {
+        if parents.len() < min_parents {
             return Err(format!(
-                "invalid `git rev-list --merges --parents` line `{}`: expected at least 2 parents",
+                "invalid `{label}` line `{}`: expected at least {min_parents} parent(s)",
                 line.trim()
             ));
         }
-        merges.push((commit, parents));
+        rows.push((commit, parents));
     }
-    Ok(merges)
+    Ok(rows)
+}
+
+pub(crate) fn parse_merge_parents_lines(
+    raw: &str,
+) -> Result<Vec<(FullGitSha, Vec<FullGitSha>)>, String> {
+    parse_rev_list_parents_lines(raw, 2, "git rev-list --merges --parents")
 }
 
 /// Parse newline-delimited full Git commit SHAs from `git rev-list`.
@@ -1233,30 +1698,62 @@ pub(crate) fn parse_pre_push_ls_remote(
     Ok(ObservedPrePushRefs { base, pr_head, pr_branch })
 }
 
-/// Validate recorded GitHub check runs and status contexts on an ancestor
-/// commit (commits with no recorded checks are permitted).
+/// Validate recorded paginated GitHub check runs and status contexts on an
+/// ancestor commit (commits with no recorded checks are permitted).
 ///
 /// When `superseded_by_passing_checks` is `Some(descendant_passing)`, a
 /// `completed`/`cancelled` check run is accepted only if a strictly later
 /// descendant commit containing `commit` passed all required checks including
 /// that check name. Real failures (`failure`, `timed_out`, etc.), still-running
 /// checks (`in_progress`, `queued`, etc.), and non-superseded cancelled checks
-/// (such as on `origin/<base>`) always fail closed.
+/// (such as on `origin/<base>`) always fail closed, reporting the exact
+/// blocking ancestor commit SHA and exact blocking check run or status context.
 pub(crate) fn validate_ancestor_commit_checks(
     commit: &FullGitSha,
     check_runs_json: &str,
     status_json: &str,
     superseded_by_passing_checks: Option<&BTreeSet<String>>,
-) -> Result<usize, String> {
-    let runs: RawCommitCheckRuns = serde_json::from_str(check_runs_json).map_err(|err| {
-        format!("failed to parse GitHub check-runs JSON for ancestor `{commit}`: {err}")
-    })?;
-    let combined: RawCommitCombinedStatus = serde_json::from_str(status_json).map_err(|err| {
-        format!("failed to parse GitHub combined status JSON for ancestor `{commit}`: {err}")
-    })?;
+) -> Result<AncestorCheckOutcome, String> {
+    let run_pages: Vec<RawCommitCheckRuns> = parse_paginated_json_pages(
+        check_runs_json,
+        &format!("GitHub check-runs JSON for ancestor `{commit}`"),
+    )?;
+    let status_pages: Vec<RawCommitCombinedStatus> = parse_paginated_json_pages(
+        status_json,
+        &format!("GitHub combined status JSON for ancestor `{commit}`"),
+    )?;
+
+    let expected_total_runs = run_pages.iter().filter_map(|page| page.total_count).max();
+    let check_runs: Vec<RawCommitCheckRun> =
+        run_pages.into_iter().flat_map(|page| page.check_runs).collect();
+    if let Some(expected) = expected_total_runs {
+        let seen_ids: BTreeSet<u64> = check_runs.iter().filter_map(|run| run.id).collect();
+        if seen_ids.len() < expected {
+            return Err(format!(
+                "paginated GitHub check-runs response for ancestor `{commit}` is incomplete: observed {} distinct check-run IDs, expected at least {expected}",
+                seen_ids.len(),
+            ));
+        }
+    }
+    let expected_total_statuses = status_pages.iter().filter_map(|page| page.total_count).max();
+    let aggregate_states: Vec<String> =
+        status_pages.iter().filter_map(|page| page.state.clone()).collect();
+    let statuses: Vec<RawCommitStatus> =
+        status_pages.into_iter().flat_map(|page| page.statuses).collect();
+    let has_recorded_statuses =
+        !statuses.is_empty() || expected_total_statuses.is_some_and(|total| total > 0);
+    for state in &aggregate_states {
+        let trimmed = state.trim();
+        let is_empty_pending = !has_recorded_statuses && trimmed.eq_ignore_ascii_case("pending");
+        if !trimmed.eq_ignore_ascii_case("success") && !is_empty_pending {
+            return Err(format!(
+                "blocking ancestor commit `{commit}`: combined GitHub commit status is `{trimmed}` (expected `success`)"
+            ));
+        }
+    }
 
     let mut passing_on_ancestor = BTreeSet::new();
-    for run in &runs.check_runs {
+    for run in &check_runs {
         let name = run.name.trim();
         let status = run.status.trim();
         let conclusion = run.conclusion.as_deref().map_or("", str::trim);
@@ -1266,7 +1763,8 @@ pub(crate) fn validate_ancestor_commit_checks(
         }
     }
 
-    for run in &runs.check_runs {
+    let mut actual_successes = 0usize;
+    for run in &check_runs {
         let name = run.name.trim();
         let status = run.status.trim();
         let conclusion = run.conclusion.as_deref().map_or("", str::trim);
@@ -1278,31 +1776,60 @@ pub(crate) fn validate_ancestor_commit_checks(
             == AncestorCheckRunDecision::Reject
         {
             return Err(format!(
-                "ancestor commit `{commit}` check run `{name}` is `{status}`/`{conclusion}` (all ancestor builds must pass before merging; cancelled runs are accepted only when superseded by a later passing commit containing the ancestor)"
+                "blocking ancestor commit `{commit}`: check run `{name}` is `{status}`/`{conclusion}` (all ancestor builds must pass before merging; cancelled runs are accepted only when superseded by a later passing commit containing the ancestor)"
             ));
+        }
+        if outcome == CheckRunOutcomeClass::CompletedSuccess && role != CheckRunRole::FailFastHelper
+        {
+            actual_successes += 1;
         }
     }
 
-    for status in &combined.statuses {
+    for status in &statuses {
         let context = status.context.trim();
         let state = status.state.trim();
         if !state.eq_ignore_ascii_case("success") {
             return Err(format!(
-                "ancestor commit `{commit}` status `{context}` is `{state}` (all ancestor builds must pass before merging)"
+                "blocking ancestor commit `{commit}`: status `{context}` is `{state}` (all ancestor builds must pass before merging)"
             ));
         }
+        actual_successes += 1;
     }
 
-    Ok(runs.check_runs.len() + combined.statuses.len())
+    if check_runs.is_empty() && statuses.is_empty() {
+        Ok(AncestorCheckOutcome::ZeroChecks)
+    } else if actual_successes > 0 {
+        Ok(AncestorCheckOutcome::Green)
+    } else {
+        Ok(AncestorCheckOutcome::SupersededOrSkippedOnly)
+    }
 }
 
-fn verify_minimal_dag_merge_topology(
-    runner: &mut impl CommandRunner,
+fn reject_shallow_repository(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+) -> Result<(), String> {
+    let shallow = run_checked(runner, "git", &["rev-parse", "--is-shallow-repository"], repo_root)?;
+    match shallow.trim() {
+        "false" => Ok(()),
+        "true" => Err(
+            "repository is a shallow clone (`git rev-parse --is-shallow-repository` returned `true`); unshallow before verifying merge topology and ancestors"
+                .to_owned(),
+        ),
+        other => Err(format!(
+            "unexpected output from `git rev-parse --is-shallow-repository`: `{other}`"
+        )),
+    }
+}
+
+pub(crate) fn verify_minimal_dag_merge_topology(
+    runner: &mut dyn CommandRunner,
     repo_root: &Path,
     base_label: &str,
     old_base_sha: &FullGitSha,
     fetched_head_sha: &FullGitSha,
 ) -> Result<(), String> {
+    reject_shallow_repository(runner, repo_root)?;
     let range = format!("{old_base_sha}..{fetched_head_sha}");
     let out = run_checked(
         runner,
@@ -1311,20 +1838,80 @@ fn verify_minimal_dag_merge_topology(
         repo_root,
     )?;
     let merges = parse_merge_parents_lines(&out)?;
+    if merges.is_empty() {
+        return Ok(());
+    }
+
+    let first_parent_out = run_checked(
+        runner,
+        "git",
+        &["--no-replace-objects", "rev-list", "--first-parent", old_base_sha.as_str()],
+        repo_root,
+    )?;
+    let base_first_parents: BTreeSet<FullGitSha> =
+        parse_commit_sha_lines(&first_parent_out)?.into_iter().collect();
+    if !base_first_parents.contains(old_base_sha) {
+        return Err(format!(
+            "`git rev-list --first-parent {old_base_sha}` did not include `{base_label}` (`{old_base_sha}`)"
+        ));
+    }
+
+    let head_first_parent_out = run_checked(
+        runner,
+        "git",
+        &["--no-replace-objects", "rev-list", "--first-parent", "--parents", &range],
+        repo_root,
+    )?;
+    let head_first_parent_chain = parse_rev_list_parents_lines(
+        &head_first_parent_out,
+        1,
+        "git rev-list --first-parent --parents",
+    )?;
+    let Some((_, last_parents)) = head_first_parent_chain.last() else {
+        return Err(format!(
+            "`git rev-list --first-parent --parents {range}` returned no commits despite merges in range"
+        ));
+    };
+    if last_parents[0] != *old_base_sha {
+        return Err(format!(
+            "target-base foxtrot in `{range}`: `{base_label}` (`{old_base_sha}`) does not lie on the first-parent chain of `{fetched_head_sha}` (chain ends at first parent `{}`); keep `{base_label}` as first parent `[{base_label}, feature_head]` (if a joined prerequisite already landed on `{base_label}` by fast-forward, replay the feature commits onto `{base_label}`)",
+            last_parents[0],
+        ));
+    }
 
     for (commit, parents) in &merges {
-        for (i, parent_a) in parents.iter().enumerate() {
-            for (j, parent_b) in parents.iter().enumerate() {
-                if i != j && is_git_ancestor(runner, repo_root, parent_a, parent_b)? {
+        if *commit == *fetched_head_sha && parents.len() != 2 {
+            return Err(format!(
+                "merge commit HEAD `{commit}` has {} parents; expected exact 2-parent merge commit `[{base_label}, feature_head]`",
+                parents.len(),
+            ));
+        }
+        for (idx_a, parent_a) in parents.iter().enumerate() {
+            for (idx_b, parent_b) in parents.iter().enumerate() {
+                if idx_a != idx_b && is_git_ancestor(runner, repo_root, parent_a, parent_b)? {
                     return Err(format!(
-                        "redundant merge commit `{commit}`: parent `{parent_a}` is already an ancestor of parent `{parent_b}`"
+                        "redundant merge commit `{commit}`: parent `{parent_a}` is already an ancestor of parent `{parent_b}`",
                     ));
                 }
             }
         }
-        if *commit == *fetched_head_sha && parents[0] != *old_base_sha {
+        for extra_parent in &parents[1..] {
+            if base_first_parents.contains(extra_parent) {
+                return Err(format!(
+                    "target-base foxtrot merge commit `{commit}` pulls target-base ancestor `{extra_parent}` (on first-parent of `{base_label}` `{old_base_sha}`) in as non-first parent; keep `{base_label}` as first parent `[{base_label}, feature_head]` (if a joined prerequisite already landed on `{base_label}` by fast-forward, replay the feature commits onto `{base_label}`)",
+                ));
+            }
+        }
+        if *commit == *fetched_head_sha {
+            if parents[0] != *old_base_sha {
+                return Err(format!(
+                    "merge commit HEAD `{fetched_head_sha}` has first parent `{}`, expected `{base_label}` (`{old_base_sha}`); avoid foxtrot or unlanded queue merges, or reset to `{base_label}` and re-merge",
+                    parents[0],
+                ));
+            }
+        } else if base_first_parents.contains(&parents[0]) {
             return Err(format!(
-                "merge commit HEAD `{fetched_head_sha}` has first parent `{}`, expected `{base_label}` (`{old_base_sha}`); avoid foxtrot merges or reset to `{base_label}` and re-merge",
+                "stacked, chained-queue, or buried target-base merge commit `{commit}` merges target-base ancestor `{}` as first parent below HEAD `{fetched_head_sha}`; discard stale or unlanded queue merges and create a single `[{base_label}, feature_head]` merge at HEAD instead",
                 parents[0],
             ));
         }
@@ -1339,7 +1926,7 @@ fn verify_ancestor_builds_passing(
     old_base_sha: &FullGitSha,
     fetched_head_sha: &FullGitSha,
     head_passing_checks: &BTreeSet<String>,
-) -> Result<(), String> {
+) -> Result<AncestorVerificationSummary, String> {
     let range = format!("{old_base_sha}..{fetched_head_sha}");
     let rev_list_out =
         run_checked(runner, "git", &["--no-replace-objects", "rev-list", &range], repo_root)?;
@@ -1354,25 +1941,33 @@ fn verify_ancestor_builds_passing(
         }
     }
 
+    let mut summary = AncestorVerificationSummary::default();
     for (ancestor, superseded) in &ancestors {
-        let check_runs_endpoint = format!("repos/{repo_nwo}/commits/{ancestor}/check-runs");
+        let check_runs_endpoint =
+            format!("repos/{repo_nwo}/commits/{ancestor}/check-runs?per_page=100");
         let check_runs_json = run_checked(
             runner,
             "gh",
-            &["api", "--hostname", "github.com", &check_runs_endpoint],
+            &["api", "--paginate", "--hostname", "github.com", &check_runs_endpoint],
             repo_root,
         )?;
-        let status_endpoint = format!("repos/{repo_nwo}/commits/{ancestor}/status");
+        let status_endpoint = format!("repos/{repo_nwo}/commits/{ancestor}/status?per_page=100");
         let status_json = run_checked(
             runner,
             "gh",
-            &["api", "--hostname", "github.com", &status_endpoint],
+            &["api", "--paginate", "--hostname", "github.com", &status_endpoint],
             repo_root,
         )?;
-        let _ =
+        let outcome =
             validate_ancestor_commit_checks(ancestor, &check_runs_json, &status_json, *superseded)?;
+        summary.checked += 1;
+        match outcome {
+            AncestorCheckOutcome::Green => summary.green += 1,
+            AncestorCheckOutcome::SupersededOrSkippedOnly => summary.superseded_or_skipped += 1,
+            AncestorCheckOutcome::ZeroChecks => summary.zero_check += 1,
+        }
     }
-    Ok(())
+    Ok(summary)
 }
 
 pub(crate) mod pre_push_gate {
@@ -1384,17 +1979,19 @@ pub(crate) mod pre_push_gate {
     };
 
     use super::{
-        CommandRunner, ObservedPrePushRefs, build_bound_push_args, format_redacted_args,
-        parse_pre_push_ls_remote, redact_urls_in_text, run_checked,
+        CommandRunner, ObservedPrePushRefs, VERIFIED_REMOTE_SLOT, build_bound_push_args,
+        format_redacted_args, parse_pre_push_ls_remote, redact_urls_in_text,
+        run_checked_with_verified_remote, run_with_verified_remote,
     };
 
     /// Sealed single-use witness proving the remote base ref, PR head ref, and
     /// (for same-repository PRs) PR branch ref matched their verified commit
     /// SHAs in one `git ls-remote` check right before pushing with explicit
     /// `--force-with-lease`, `--porcelain`, `--no-follow-tags`, and
-    /// `<SHA>^{commit}` bindings.
+    /// `<SHA>^{commit}` bindings through the verified single-rewrite remote.
     pub(crate) struct VerifiedPrePushRefs<'a> {
         repo_root: &'a Path,
+        verified_url: String,
         base_label: String,
         base_refspec: String,
         push_args: Vec<String>,
@@ -1413,11 +2010,12 @@ pub(crate) mod pre_push_gate {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "authorization binds verified base, PR head, and optional PR branch SHAs"
+        reason = "authorization binds verified URL, base, PR head, and optional PR branch SHAs"
     )]
     fn authorize_pre_push_refs<'a>(
         repo_root: &'a Path,
         remote: &GitRemoteName,
+        verified_url: &str,
         base_branch: &GitBranchName,
         head_branch: &GitBranchName,
         is_cross_repository: bool,
@@ -1479,24 +2077,31 @@ pub(crate) mod pre_push_gate {
 
         let base_refspec = format!("{expected_head_sha}^{{commit}}:{base_ref}");
         let push_args = build_bound_push_args(
-            remote.as_str(),
+            VERIFIED_REMOTE_SLOT,
             base_branch,
             expected_base_sha,
             head_branch,
             expected_head_sha,
             is_cross_repository,
         );
-        Ok(VerifiedPrePushRefs { repo_root, base_label, base_refspec, push_args })
+        Ok(VerifiedPrePushRefs {
+            repo_root,
+            verified_url: verified_url.to_owned(),
+            base_label,
+            base_refspec,
+            push_args,
+        })
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "pre-push verification queries and binds base, PR head, and optional PR branch refs"
+        reason = "pre-push verification queries and binds verified URL, base, PR head, and optional PR branch refs"
     )]
     pub(crate) fn verify_remote_refs_before_push<'a>(
         runner: &mut impl CommandRunner,
         repo_root: &'a Path,
         remote: &GitRemoteName,
+        verified_url: &str,
         base_branch: &GitBranchName,
         head_branch: &GitBranchName,
         is_cross_repository: bool,
@@ -1508,16 +2113,17 @@ pub(crate) mod pre_push_gate {
         let pr_head_ref = format!("refs/pull/{pr_number}/head");
         let pr_branch_ref =
             if is_cross_repository { None } else { Some(format!("refs/heads/{head_branch}")) };
-        let mut ls_args = vec!["ls-remote", remote.as_str(), &base_ref, &pr_head_ref];
+        let mut ls_args = vec!["ls-remote", VERIFIED_REMOTE_SLOT, &base_ref, &pr_head_ref];
         if let Some(branch_ref) = pr_branch_ref.as_deref() {
             ls_args.push(branch_ref);
         }
-        let out = run_checked(runner, "git", &ls_args, repo_root)?;
+        let out = run_checked_with_verified_remote(runner, repo_root, verified_url, &ls_args)?;
         let observed =
             parse_pre_push_ls_remote(&out, &base_ref, &pr_head_ref, pr_branch_ref.as_deref())?;
         authorize_pre_push_refs(
             repo_root,
             remote,
+            verified_url,
             base_branch,
             head_branch,
             is_cross_repository,
@@ -1530,9 +2136,9 @@ pub(crate) mod pre_push_gate {
 
     impl VerifiedPrePushRefs<'_> {
         pub(crate) fn push(self, runner: &mut impl CommandRunner) -> Result<(), String> {
-            let Self { repo_root, base_label, base_refspec, push_args } = self;
+            let Self { repo_root, verified_url, base_label, base_refspec, push_args } = self;
             let arg_refs: Vec<&str> = push_args.iter().map(String::as_str).collect();
-            let output = runner.run("git", &arg_refs, repo_root)?;
+            let output = run_with_verified_remote(runner, repo_root, &verified_url, &arg_refs)?;
             if !output.success() {
                 let stdout = output.stdout.trim();
                 let stderr = output.stderr.trim();
@@ -1562,21 +2168,423 @@ fn sync_local_checkout_if_on_clean_base(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
     remote: &GitRemoteName,
+    verified_url: &str,
     base_branch: &GitBranchName,
     new_head_sha: &FullGitSha,
 ) -> Result<bool, String> {
-    drop(run_checked(runner, "git", &["fetch", "--prune", remote.as_str()], repo_root)?);
+    let refspec = format!("+refs/heads/{base_branch}:refs/remotes/{remote}/{base_branch}");
+    drop(run_checked_with_verified_remote(
+        runner,
+        repo_root,
+        verified_url,
+        &["fetch", "--no-tags", VERIFIED_REMOTE_SLOT, &refspec],
+    )?);
     let branch_out =
         runner.run("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], repo_root)?;
     if !branch_out.success() || branch_out.stdout.trim() != base_branch.as_str() {
         return Ok(false);
     }
-    let status_out = run_checked(runner, "git", &["status", "--porcelain"], repo_root)?;
+    let status_out = run_checked(
+        runner,
+        "git",
+        &["status", "--porcelain", "--untracked-files=normal"],
+        repo_root,
+    )?;
     if !status_out.trim().is_empty() {
         return Ok(false);
     }
     drop(run_checked(runner, "git", &["merge", "--ff-only", new_head_sha.as_str()], repo_root)?);
     Ok(true)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorktreeListEntry {
+    path: PathBuf,
+    head_sha: Option<FullGitSha>,
+    branch_ref: Option<String>,
+}
+
+fn parse_worktree_list_porcelain(raw: &str) -> Vec<WorktreeListEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<WorktreeListEntry> = None;
+    for line in raw.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some(WorktreeListEntry {
+                path: PathBuf::from(path),
+                head_sha: None,
+                branch_ref: None,
+            });
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(sha) = line.strip_prefix("HEAD ") {
+                entry.head_sha = FullGitSha::try_new(sha.trim().to_ascii_lowercase()).ok();
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                entry.branch_ref = Some(branch.trim().to_owned());
+            }
+        }
+    }
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn dir_size_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path).into_iter().flatten().flatten() {
+                stack.push(entry.path());
+            }
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn normalized_worktree_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Fail-soft post-merge inspection reporting now-removable local merged branch,
+/// linked worktrees, and their `target/` + `xtask/target/` disk footprint.
+///
+/// Only clean linked worktrees (never `repo_root`, never any worktree on
+/// `base_branch`, never dirty worktrees, and never branches with unmerged
+/// commits beyond `new_head_sha`) are reported as removable.
+pub(crate) fn inspect_post_merge_cleanup(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    base_branch: &GitBranchName,
+    head_branch: &GitBranchName,
+    is_cross_repository: bool,
+    new_head_sha: &FullGitSha,
+) -> PostMergeCleanupReport {
+    let mut report = PostMergeCleanupReport::default();
+    let same_repo_feature = !is_cross_repository && head_branch != base_branch;
+    let head_ref = format!("refs/heads/{head_branch}");
+    let base_ref = format!("refs/heads/{base_branch}");
+    if same_repo_feature
+        && let Ok(out) =
+            runner.run("git", &["rev-parse", "--verify", "--quiet", &head_ref], repo_root)
+        && out.success()
+        && let Ok(branch_sha) = FullGitSha::try_new(out.stdout.trim().to_ascii_lowercase())
+        && (branch_sha == *new_head_sha
+            || is_git_ancestor(runner, repo_root, &branch_sha, new_head_sha).is_ok_and(|ok| ok))
+    {
+        report.removable_branch = Some(head_branch.clone());
+    }
+
+    let normalized_root = normalized_worktree_path(repo_root);
+    if let Ok(wt_out) = runner.run("git", &["worktree", "list", "--porcelain"], repo_root)
+        && wt_out.success()
+    {
+        for entry in parse_worktree_list_porcelain(&wt_out.stdout).into_iter().skip(1) {
+            if normalized_worktree_path(&entry.path) == normalized_root
+                || entry.branch_ref.as_deref() == Some(&base_ref)
+            {
+                continue;
+            }
+            let Some(wt_head) = &entry.head_sha else {
+                continue;
+            };
+            let matches_feature_branch =
+                same_repo_feature && entry.branch_ref.as_deref() == Some(&head_ref);
+            let matches_detached_head = entry.branch_ref.is_none() && wt_head == new_head_sha;
+            if !(matches_feature_branch || matches_detached_head) {
+                continue;
+            }
+            let head_is_merged = wt_head == new_head_sha
+                || is_git_ancestor(runner, repo_root, wt_head, new_head_sha).is_ok_and(|ok| ok);
+            if !head_is_merged {
+                continue;
+            }
+            if let Ok(status_out) = runner.run(
+                "git",
+                &["status", "--porcelain", "--untracked-files=normal"],
+                &entry.path,
+            ) && status_out.success()
+                && status_out.stdout.trim().is_empty()
+            {
+                let target_bytes = dir_size_bytes(&entry.path.join("target"))
+                    .saturating_add(dir_size_bytes(&entry.path.join("xtask").join("target")));
+                report
+                    .removable_worktrees
+                    .push(RemovableMergedWorktree { path: entry.path, target_bytes });
+            }
+        }
+    }
+    report
+}
+
+/// Request to prepare or refresh a single `[X, F]` integration candidate commit
+/// without mutating the working tree or rebasing `F`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrepareCandidateRequest {
+    /// Any target commit SHA `X` (such as `origin/main` or a prior PR's queue commit `Q1`).
+    pub(crate) target_sha: FullGitSha,
+    /// Human-readable label for `X` used in the canonical merge subject (`Merge <branch> onto <label>`).
+    pub(crate) target_label: String,
+    /// Feature branch head SHA `F`.
+    pub(crate) feature_head_sha: FullGitSha,
+    /// Feature branch name used in the canonical merge subject.
+    pub(crate) head_branch: GitBranchName,
+    /// Required `plan.yaml` task ID emitted as a `Task:` trailer so the generated
+    /// integration merge commit satisfies `cargo xtask commit-msg --candidate`.
+    pub(crate) task_id: TaskId,
+}
+
+/// Result of preparing a single `[X, F]` integration candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrepareCandidateOutcome {
+    /// `F` already contains `X`; no merge commit is needed and `F` is the candidate.
+    FeatureAlreadyContainsTarget { candidate_sha: FullGitSha },
+    /// `X` already contains `F`; feature is already integrated and no merge commit should be created.
+    TargetAlreadyContainsFeature { target_sha: FullGitSha },
+    /// Created a new non-destructive merge commit `C` with parents `[X, F]`.
+    MergeCommitCreated { candidate_sha: FullGitSha },
+    /// Merging `X` and `F` conflicted; stopped naming the exact conflicting files.
+    Conflict { conflicting_files: Vec<String> },
+}
+
+/// Parse conflicting file paths from `git merge-tree --write-tree --name-only -z`
+/// exit-1 stdout (`<tree-oid>\0<file1>\0<file2>\0\0<informational messages...>`).
+pub(crate) fn parse_merge_tree_conflicts(raw_stdout: &str) -> Result<Vec<String>, String> {
+    let header_and_paths = raw_stdout.split_once("\0\0").map_or(raw_stdout, |(before, _)| before);
+    let mut parts = header_and_paths.split('\0');
+    let raw_tree = parts.next().unwrap_or("");
+    drop(parse_fetched_sha(raw_tree, "merge-tree conflict tree")?);
+    let files: BTreeSet<String> =
+        parts.filter(|path| !path.is_empty()).map(str::to_owned).collect();
+    if files.is_empty() {
+        return Err(
+            "`git merge-tree` reported conflicts but listed no conflicting files".to_owned()
+        );
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn read_max_commit_timestamp(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    sha_a: &FullGitSha,
+    sha_b: &FullGitSha,
+) -> Result<i64, String> {
+    let out = run_checked(
+        runner,
+        "git",
+        &[
+            "--no-replace-objects",
+            "show",
+            "-s",
+            "--encoding=UTF-8",
+            "--no-show-signature",
+            "--format=%ct",
+            sha_a.as_str(),
+            sha_b.as_str(),
+        ],
+        repo_root,
+    )?;
+    let mut max_ts: Option<i64> = None;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ts = trimmed
+            .parse::<i64>()
+            .map_err(|err| format!("invalid commit timestamp `{trimmed}`: {err}"))?;
+        max_ts = Some(max_ts.map_or(ts, |prev| prev.max(ts)));
+    }
+    max_ts.ok_or_else(|| "failed to read parent commit timestamps".to_owned())
+}
+
+fn current_unix_timestamp() -> i64 {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "xtask CLI helper timestamps new integration merge commits in UTC"
+    )]
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+fn load_plan_task_ids_from_git_tree(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    tree_ref: &str,
+) -> Result<BTreeSet<TaskId>, String> {
+    let plan_spec = format!("{tree_ref}:plan.yaml");
+    let plan_yaml =
+        run_checked(runner, "git", &["--no-replace-objects", "show", &plan_spec], repo_root)?;
+    let mut ids = BTreeSet::new();
+    crate::commit_msg::parse_task_ids_from_manifest(&plan_spec, &plan_yaml, &mut ids)?;
+    let archive_entry = run_checked(
+        runner,
+        "git",
+        &[
+            "--no-replace-objects",
+            "ls-tree",
+            "--name-only",
+            tree_ref,
+            "--",
+            "docs/plan-archive.yaml",
+        ],
+        repo_root,
+    )?;
+    if !archive_entry.trim().is_empty() {
+        let archive_spec = format!("{tree_ref}:docs/plan-archive.yaml");
+        let archive_yaml = run_checked(
+            runner,
+            "git",
+            &["--no-replace-objects", "show", &archive_spec],
+            repo_root,
+        )?;
+        crate::commit_msg::parse_task_ids_from_manifest(&archive_spec, &archive_yaml, &mut ids)?;
+    }
+    Ok(ids)
+}
+
+fn verify_task_id_in_git_tree(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    tree_ref: &str,
+    task_id: &TaskId,
+) -> Result<BTreeSet<TaskId>, String> {
+    let valid_tasks = load_plan_task_ids_from_git_tree(runner, repo_root, tree_ref)?;
+    if !valid_tasks.contains(task_id) {
+        return Err(format!(
+            "task `{}` is not listed in `{tree_ref}:plan.yaml` or `{tree_ref}:docs/plan-archive.yaml`",
+            task_id.as_str(),
+        ));
+    }
+    Ok(valid_tasks)
+}
+
+fn commit_integration_tree(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    tree_sha: &FullGitSha,
+    target_sha: &FullGitSha,
+    feature_head_sha: &FullGitSha,
+    message: &str,
+) -> Result<FullGitSha, String> {
+    let max_parent_ts = read_max_commit_timestamp(runner, repo_root, target_sha, feature_head_sha)?;
+    let commit_ts = max_parent_ts.saturating_add(1).max(current_unix_timestamp());
+    let git_date = format!("@{commit_ts} +0000");
+    let commit_out = runner.run_with_env(
+        "git",
+        &[
+            "commit-tree",
+            tree_sha.as_str(),
+            "-p",
+            target_sha.as_str(),
+            "-p",
+            feature_head_sha.as_str(),
+            "-m",
+            message,
+        ],
+        repo_root,
+        &[("GIT_AUTHOR_DATE", &git_date), ("GIT_COMMITTER_DATE", &git_date)],
+    )?;
+    let commit_stdout = check_command_output(
+        "git",
+        &[
+            "commit-tree",
+            tree_sha.as_str(),
+            "-p",
+            target_sha.as_str(),
+            "-p",
+            feature_head_sha.as_str(),
+        ],
+        commit_out,
+    )?;
+    parse_fetched_sha(&commit_stdout, "integration merge commit")
+}
+
+/// Prepare a single `[X, F]` integration candidate commit for any target commit
+/// `X` (`origin/<base>` or a preceding PR's queue commit `Q1`) using
+/// `git merge-tree --write-tree --name-only -z` + `git commit-tree` without
+/// mutating the working tree or rebasing `F`.
+pub(crate) fn prepare_integration_candidate(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    req: &PrepareCandidateRequest,
+) -> Result<PrepareCandidateOutcome, String> {
+    if is_git_ancestor(runner, repo_root, &req.feature_head_sha, &req.target_sha)? {
+        return Ok(PrepareCandidateOutcome::TargetAlreadyContainsFeature {
+            target_sha: req.target_sha.clone(),
+        });
+    }
+    if is_git_ancestor(runner, repo_root, &req.target_sha, &req.feature_head_sha)? {
+        drop(verify_task_id_in_git_tree(
+            runner,
+            repo_root,
+            req.feature_head_sha.as_str(),
+            &req.task_id,
+        )?);
+        return Ok(PrepareCandidateOutcome::FeatureAlreadyContainsTarget {
+            candidate_sha: req.feature_head_sha.clone(),
+        });
+    }
+
+    let merge_tree = runner.run(
+        "git",
+        &[
+            "--no-replace-objects",
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            req.target_sha.as_str(),
+            req.feature_head_sha.as_str(),
+        ],
+        repo_root,
+    )?;
+
+    match merge_tree.status_code {
+        Some(0) => {
+            let tree_raw = merge_tree.stdout.split('\0').next().unwrap_or("");
+            let tree_sha = parse_fetched_sha(tree_raw, "merge-tree result")?;
+            let valid_tasks =
+                verify_task_id_in_git_tree(runner, repo_root, tree_sha.as_str(), &req.task_id)?;
+            let message = format!(
+                "Merge {} onto {}\n\nTask: {}",
+                req.head_branch,
+                req.target_label,
+                req.task_id.as_str(),
+            );
+            crate::commit_msg::validate_candidate_commit_message(
+                req.feature_head_sha.as_str(),
+                true,
+                &message,
+                &valid_tasks,
+            )?;
+            let candidate_sha = commit_integration_tree(
+                runner,
+                repo_root,
+                &tree_sha,
+                &req.target_sha,
+                &req.feature_head_sha,
+                &message,
+            )?;
+            Ok(PrepareCandidateOutcome::MergeCommitCreated { candidate_sha })
+        }
+        Some(1) => {
+            let conflicting_files = parse_merge_tree_conflicts(&merge_tree.stdout)?;
+            Ok(PrepareCandidateOutcome::Conflict { conflicting_files })
+        }
+        _ => Err(format!(
+            "`git merge-tree` failed: {}",
+            redact_urls_in_text(merge_tree.stderr.trim()),
+        )),
+    }
 }
 
 #[cfg(test)]

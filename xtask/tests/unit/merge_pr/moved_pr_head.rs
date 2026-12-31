@@ -15,17 +15,19 @@ struct MovingHead {
 impl CommandRunner for MovingHead {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
         match (program, args) {
-            ("gh", ["api", "--hostname", "github.com", BASE_STATUS_API]) => self.head = OTHER_SHA,
+            ("gh", ["api", "--paginate", "--hostname", "github.com", BASE_STATUS_API]) => {
+                self.head = OTHER_SHA;
+            }
             (
                 "git",
                 [
                     "ls-remote",
-                    "origin",
+                    remote,
                     "refs/heads/main",
                     "refs/pull/12/head",
                     "refs/heads/dkubb/add/feature",
                 ],
-            ) => {
+            ) if remote.starts_with("__symbiote_verified_") => {
                 return Ok(ok_out(&format!(
                     "{BASE_SHA}\trefs/heads/main\n{}\trefs/pull/12/head\n{}\trefs/heads/dkubb/add/feature\n",
                     self.head, self.head
@@ -46,6 +48,16 @@ impl CommandRunner for MovingHead {
     ) -> Result<CommandOutput, String> {
         self.run(program, args, cwd)
     }
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args, cwd)
+    }
 }
 
 #[test]
@@ -62,10 +74,15 @@ fn refuses_to_push_a_head_replaced_during_ancestor_checks() -> Result<(), String
         ("git", &["--no-replace-objects", "rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
         (
             "gh",
-            &["api", "--hostname", "github.com", BASE_CHECK_RUNS_API],
+            &["api", "--paginate", "--hostname", "github.com", BASE_CHECK_RUNS_API],
             ok_out(PASSING_CHECK_RUNS_JSON),
         ),
-        ("gh", &["api", "--hostname", "github.com", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)),
+        (
+            "gh",
+            &["api", "--paginate", "--hostname", "github.com", BASE_STATUS_API],
+            ok_out(PASSING_STATUS_JSON),
+        ),
+        ("gh", &view, ok_out(&pr)),
     ];
     steps.extend(tail);
     let mut runner = MovingHead { script: MockRunner::new(steps), head: HEAD_SHA, pushed: false };
@@ -116,6 +133,16 @@ fn arguments_of_push() -> Vec<String> {
         ) -> Result<CommandOutput, String> {
             self.run(program, args, cwd)
         }
+
+        fn run_with_env(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            _envs: &[(&str, &str)],
+        ) -> Result<CommandOutput, String> {
+            self.run(program, args, cwd)
+        }
     }
 
     let pr = valid_pr_json(12, "main", "dkubb/add/feature", HEAD_SHA, "");
@@ -129,14 +156,15 @@ fn arguments_of_push() -> Vec<String> {
     steps.push(("git", &["--no-replace-objects", "rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)));
     steps.push((
         "gh",
-        &["api", "--hostname", "github.com", BASE_CHECK_RUNS_API],
+        &["api", "--paginate", "--hostname", "github.com", BASE_CHECK_RUNS_API],
         ok_out(PASSING_CHECK_RUNS_JSON),
     ));
     steps.push((
         "gh",
-        &["api", "--hostname", "github.com", BASE_STATUS_API],
+        &["api", "--paginate", "--hostname", "github.com", BASE_STATUS_API],
         ok_out(PASSING_STATUS_JSON),
     ));
+    steps.push(("gh", &view, ok_out(&pr)));
     let script = MovingHead { script: MockRunner::new(steps), head: HEAD_SHA, pushed: false };
     let mut runner = RecordPush(script, Vec::new());
     drop(run_with_runner(Path::new("."), &s(&["12"]), &mut runner));
@@ -170,7 +198,10 @@ fn the_push_names_the_base_that_was_checked() {
     );
     assert!(push.contains(&base_refspec), "expected peel-to-commit base refspec: {push:?}");
     assert!(push.contains(&head_refspec), "expected peel-to-commit PR branch refspec: {push:?}");
-    assert!(push.iter().any(|arg| arg == "origin"), "expected remote `origin` in {push:?}");
+    assert!(
+        push.iter().any(|arg| arg.starts_with("__symbiote_verified_")),
+        "expected bound verified remote alias in {push:?}"
+    );
 }
 
 mod real_git_cases {
@@ -206,14 +237,40 @@ mod real_git_cases {
             cwd: &Path,
             timeout: Duration,
         ) -> Result<CommandOutput, String> {
-            let output = NullStdinCommand::new(program, GateKind::LocalHelper)
+            Self::run_inner(program, args, cwd, timeout, &[])
+        }
+
+        fn run_with_env(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            envs: &[(&str, &str)],
+        ) -> Result<CommandOutput, String> {
+            Self::run_inner(program, args, cwd, GateKind::LocalHelper.timeout().as_duration(), envs)
+        }
+    }
+
+    impl IsolatedGitRunner {
+        fn run_inner(
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            timeout: Duration,
+            envs: &[(&str, &str)],
+        ) -> Result<CommandOutput, String> {
+            let mut cmd = NullStdinCommand::new(program, GateKind::LocalHelper)
                 .args(args)
                 .current_dir(cwd)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_NO_REPLACE_OBJECTS", "1")
-                .env("GIT_GRAFT_FILE", "/dev/null")
-                .run_output_with_timeout(&format!("failed to spawn `{program}`"), timeout)?;
+                .env("GIT_GRAFT_FILE", "/dev/null");
+            for (key, value) in envs {
+                cmd = cmd.env(key, value);
+            }
+            let output =
+                cmd.run_output_with_timeout(&format!("failed to spawn `{program}`"), timeout)?;
             Ok(CommandOutput {
                 status_code: output.status.code(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -343,10 +400,12 @@ mod real_git_cases {
         let mut runner = IsolatedGitRunner;
 
         // Pass ls-remote while remote main is still at base_sha.
+        let bare_target = fx.bare.to_string_lossy().into_owned();
         let verified = verify_remote_refs_before_push(
             &mut runner,
             &fx.clone,
             &remote,
+            &bare_target,
             &base_br,
             &head_br,
             false,
@@ -373,6 +432,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &bare_target,
             &base_br,
             &head_br,
             false,
@@ -451,10 +511,12 @@ mod real_git_cases {
             &["tag", "-a", "v-unchecked", "-m", "unchecked tag", fx.head_sha.as_str()],
         )?);
 
+        let bare_target = fx.bare.to_string_lossy().into_owned();
         let verified = verify_remote_refs_before_push(
             &mut runner,
             &fx.clone,
             &remote,
+            &bare_target,
             &base_br,
             &head_br,
             false,
@@ -553,9 +615,17 @@ mod real_git_cases {
         let pr = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
         let mut runner = IsolatedGitRunner;
 
+        let mirror_bare = fx.root.path().join("mirror.git");
+        drop(run_git(
+            &fx.clone,
+            &["clone", "--bare", &bare_target, &mirror_bare.to_string_lossy()],
+        )?);
+        let mirror_target = mirror_bare.to_string_lossy().into_owned();
+
         // With explicit matching `remote.origin.pushurl == remote.origin.url` and an active
-        // `url.<evil>.pushInsteadOf = <good>`, pushing via remote name `origin` suppresses
-        // `pushInsteadOf` (whereas passing a raw URL would have redirected to `evil_bare`).
+        // `url.<evil>.pushInsteadOf = <good>`, pushing via the single-rewrite verified remote
+        // alias suppresses BOTH `pushInsteadOf` AND any later `insteadOf` or `remote set-url`
+        // mutation to a mirror repository between `ls-remote` and `push`.
         drop(run_git(
             &fx.clone,
             &["config", &format!("url.{evil_target}.pushInsteadOf"), &bare_target],
@@ -565,6 +635,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &bare_target,
             &base_br,
             &head_br,
             false,
@@ -572,11 +643,53 @@ mod real_git_cases {
             &fx.base_sha,
             &fx.head_sha,
         )?;
+        // Add a separately tracked local ref under `refs/remotes/origin/` (absent from BOTH A and B)
+        // to prove post-push sync fetches ONLY `refs/heads/main` from verified A and never prunes
+        // unrelated tracking refs on custom-refspec remotes.
+        drop(run_git(
+            &fx.clone,
+            &["update-ref", "refs/remotes/origin/custom-pr-ref", fx.base_sha.as_str()],
+        )?);
+        // Mutate `origin` to an identical mirror AND add chained `insteadOf` after `ls-remote`!
+        drop(run_git(&fx.clone, &["remote", "set-url", "origin", &mirror_target])?);
+        drop(run_git(&fx.clone, &["remote", "set-url", "--push", "origin", &mirror_target])?);
+        drop(run_git(
+            &fx.clone,
+            &["config", &format!("url.{mirror_target}.insteadOf"), &bare_target],
+        )?);
         verified.push(&mut runner)?;
         assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.head_sha.as_str());
+        assert_eq!(
+            run_git(&mirror_bare, &["rev-parse", "refs/heads/main"])?,
+            fx.base_sha.as_str(),
+            "mirror repo must remain untouched after post-ls-remote origin mutation"
+        );
         assert!(
             run_git(&evil_bare, &["rev-parse", "--verify", "refs/heads/main"]).is_err(),
-            "evil bare repo must remain untouched when pushing through verified remote name"
+            "evil bare repo must remain untouched when pushing through verified remote binding"
+        );
+        // Post-push sync MUST fetch only the verified base ref from A, updating
+        // `refs/remotes/origin/main` to `head_sha` while preserving custom tracking refs!
+        drop(run_git(&fx.clone, &["checkout", "main"])?);
+        let synced = crate::merge_pr::sync_local_checkout_if_on_clean_base(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &bare_target,
+            &base_br,
+            &fx.head_sha,
+        )?;
+        assert!(synced);
+        assert_eq!(run_git(&fx.clone, &["rev-parse", "HEAD"])?, fx.head_sha.as_str());
+        assert_eq!(
+            run_git(&fx.clone, &["rev-parse", "refs/remotes/origin/main"])?,
+            fx.head_sha.as_str(),
+            "post-push fetch must update refs/remotes/origin/main from verified A, not mutated mirror B"
+        );
+        assert_eq!(
+            run_git(&fx.clone, &["rev-parse", "refs/remotes/origin/custom-pr-ref"])?,
+            fx.base_sha.as_str(),
+            "post-push fetch must not prune unrelated tracking refs outside the verified base ref"
         );
         Ok(())
     }
@@ -606,11 +719,13 @@ mod real_git_cases {
             &["update-ref", "refs/heads/x\u{0085}/refs/heads/main", fx.other_sha.as_str()],
         )?);
 
+        let bare_target = fx.bare.to_string_lossy().into_owned();
         // 1. Atomic PR-branch lease: if PR branch moves after ls-remote, push fails atomically leaving main untouched.
         let verified_before_pr_move = verify_remote_refs_before_push(
             &mut runner,
             &fx.clone,
             &remote,
+            &bare_target,
             &base_br,
             &head_br,
             false,
@@ -641,6 +756,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &bare_target,
             &base_br,
             &head_br,
             false,
@@ -658,6 +774,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &bare_target,
             &base_br,
             &head_br,
             true,

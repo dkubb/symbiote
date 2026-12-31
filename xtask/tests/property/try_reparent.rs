@@ -50,6 +50,16 @@ impl CommandRunner for ScriptedRunner {
     ) -> Result<CommandOutput, String> {
         self.run(program, args, cwd)
     }
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args, cwd)
+    }
 }
 
 fn ok_out(stdout: &str) -> ScriptedReply {

@@ -1,6 +1,7 @@
 use super::{
     BASE_CHECK_RUNS_API, BASE_SHA, BASE_STATUS_API, EMPTY_STATUS_JSON, FEATURE_CHECK_RUNS_API,
-    FEATURE_SHA, FEATURE_STATUS_API, HEAD_SHA, MockRunner, MockStep, PASSING_CHECK_RUNS_JSON,
+    FEATURE_SHA, FEATURE_STATUS_API, GIT_REV_LIST_FIRST_PARENT_BASE,
+    GIT_REV_LIST_FIRST_PARENT_RANGE, HEAD_SHA, MockRunner, MockStep, PASSING_CHECK_RUNS_JSON,
     PASSING_STATUS_JSON, Path, RANGE_BASE_HEAD, err_out, merge_ff_prefix, ok_out, run_with_runner,
     s, valid_pr_json,
 };
@@ -19,6 +20,12 @@ fn is_accepted_with(feature_checks: &str) -> bool {
             &["--no-replace-objects", "rev-list", "--merges", "--parents", RANGE_BASE_HEAD],
             ok_out(&parents),
         ),
+        ("git", GIT_REV_LIST_FIRST_PARENT_BASE, ok_out(&format!("{BASE_SHA}\n"))),
+        (
+            "git",
+            GIT_REV_LIST_FIRST_PARENT_RANGE,
+            ok_out(&format!("{HEAD_SHA} {BASE_SHA} {FEATURE_SHA}\n")),
+        ),
         (
             "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, FEATURE_SHA],
@@ -32,16 +39,24 @@ fn is_accepted_with(feature_checks: &str) -> bool {
         ("git", &["--no-replace-objects", "rev-list", RANGE_BASE_HEAD], ok_out(&commits)),
         (
             "gh",
-            &["api", "--hostname", "github.com", BASE_CHECK_RUNS_API],
+            &["api", "--paginate", "--hostname", "github.com", BASE_CHECK_RUNS_API],
             ok_out(PASSING_CHECK_RUNS_JSON),
         ),
-        ("gh", &["api", "--hostname", "github.com", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)),
         (
             "gh",
-            &["api", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
+            &["api", "--paginate", "--hostname", "github.com", BASE_STATUS_API],
+            ok_out(PASSING_STATUS_JSON),
+        ),
+        (
+            "gh",
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
             ok_out(feature_checks),
         ),
-        ("gh", &["api", "--hostname", "github.com", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "gh",
+            &["api", "--paginate", "--hostname", "github.com", FEATURE_STATUS_API],
+            ok_out(EMPTY_STATUS_JSON),
+        ),
     ];
     steps.extend(tail);
     run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut MockRunner::new(steps)).is_ok()

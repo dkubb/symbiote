@@ -89,6 +89,16 @@ impl CommandRunner for ScriptedRunner {
         self.recorded_timeouts.push(Some(timeout));
         self.pop_expected(program, args)
     }
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args, cwd)
+    }
 }
 
 fn ok_step(prog: &str, args: &[&str], stdout: impl Into<String>) -> ScriptStep {
