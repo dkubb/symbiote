@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -214,6 +215,34 @@ proptest! {
 
         let broken = "fn broken( {";
         prop_assert!(extract_exported_helper_ensures(broken).is_err());
+    }
+
+    #[test]
+    fn methods_are_listed_under_the_name_of_their_type(
+        ty in "[A-Z][a-z]{2,6}Type",
+        method in "size_[a-z]{2,6}",
+        limit in 1_u32..5000,
+    ) {
+        let clause = format!("out <= {limit}");
+        let inherent = format!(
+            "impl<R> paths::{ty}<R, {{ {limit} }}> {{ pub fn {method}() ensures {clause} {{}} }}"
+        );
+        let free = format!("pub fn {method}() ensures out == 0 {{}}");
+        let skipped = format!(
+            "impl<R> Display for {ty}<R> {{ pub fn {method}() {{}} }} impl [u8] {{}} impl Missing; "
+        );
+        let source = format!("verus! {{ {skipped} {inherent} {free} impl MissingAtEnd }}");
+        let expected = BTreeMap::from([
+            (format!("{ty}::{method}"), clause),
+            (method.clone(), "out == 0".to_owned()),
+        ]);
+        prop_assert_eq!(extract_exported_helper_ensures(&source), Ok(expected));
+
+        let twice = format!("verus! {{ {inherent} {inherent} }}");
+        prop_assert_eq!(
+            extract_exported_helper_ensures(&twice),
+            Err(format!("two exported helpers have the name `{ty}::{method}`"))
+        );
     }
 }
 

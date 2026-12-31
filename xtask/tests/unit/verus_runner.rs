@@ -600,6 +600,18 @@ fn core_helper_ensures_manifest_matches_repo_and_detects_deletion_or_weakening()
     ];
     assert_eq!(super::verify_exported_helper_ensures(&dir.path, &expected), Ok(()));
 
+    // Methods count as helpers too, also in a generic impl block.
+    dir.write(
+        "src/method.rs",
+        "verin::verus! {\n    impl<T> Holder<T> {\n        pub fn size(&self) -> (out: u8)\n            ensures out <= 10,\n        { 1 }\n    }\n}\n",
+    )?;
+    let method = super::ExportedHelperEnsures {
+        rel_path: "src/method.rs",
+        fn_name: "Holder::size",
+        ensures: "out <= 10",
+    };
+    assert_eq!(super::verify_exported_helper_ensures(&dir.path, &[method]), Ok(()));
+
     // Weakened ensures clause fails closed.
     dir.write(
         "src/proofs.rs",
@@ -1052,4 +1064,57 @@ fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), Str
     );
 
     Ok(())
+}
+
+#[test]
+fn extracts_qualified_inherent_methods_after_impl_header_braces() {
+    let source = r#"
+        verin::verus! {
+            impl<R: Fn()> paths::PathText<R, { 4096 }> {
+                pub fn as_str(&self) -> (out: &str)
+                    ensures out@ == self@,
+                { self.raw.as_str() }
+            }
+            impl Other {
+                pub(crate) fn as_str(&self) -> (out: &str)
+                    ensures out@.len() == 1,
+                { "a" }
+            }
+            impl<R> Display for PathText<R, { 4096 }> {
+                fn fmt(&self) -> (out: bool)
+                    ensures out,
+                { true }
+            }
+            impl [u8] {
+                pub fn ignored(&self) {}
+            }
+            impl Missing;
+            pub fn as_str() -> (out: &str)
+                ensures out@.len() == 0,
+            { "" }
+            impl MissingAtEnd
+        }
+    "#;
+    assert_eq!(
+        super::extract_exported_helper_ensures(source),
+        Ok(std::collections::BTreeMap::from([
+            ("PathText::as_str".to_owned(), "out @ == self @".to_owned()),
+            ("Other::as_str".to_owned(), "out @. len () == 1".to_owned()),
+            ("as_str".to_owned(), "out @. len () == 0".to_owned()),
+        ])),
+    );
+}
+
+#[test]
+fn refuses_two_exported_helpers_of_the_same_name() {
+    for source in [
+        "verus! { impl P<A, 1> { pub fn f() {} } impl P<B, 2> { pub fn f() {} } }",
+        "verus! { pub fn f() {} pub fn f() {} }",
+    ] {
+        let expected = if source.contains("impl") { "P::f" } else { "f" };
+        assert_eq!(
+            super::extract_exported_helper_ensures(source),
+            Err(format!("two exported helpers have the name `{expected}`")),
+        );
+    }
 }
