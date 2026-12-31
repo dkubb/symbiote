@@ -92,6 +92,10 @@ mod http_headers {
 
             let headers_with_key = HttpHeaders::for_gemini_json_request(Some(api_key.clone()));
             assert_eq!(headers_with_key.len(), 2);
+            assert_eq!(
+                headers_with_key.as_slice(),
+                &[HttpHeader::content_type_json(), HttpHeader::gemini_api_key(api_key.clone())]
+            );
             let header_dbg = format!("{:?}", headers_with_key[1]);
             assert!(!header_dbg.contains("AIza-secret-header-val"));
             assert!(header_dbg.contains("<redacted>"));
