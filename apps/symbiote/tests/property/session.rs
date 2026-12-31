@@ -752,12 +752,12 @@ mod complete_session_surface {
                     CliExitCode::Failure,
                 ),
                 (
-                    AppError::Interrupted { resumability: BudgetStopResumability::Resumable },
+                    AppError::Interrupted { resumability: crate::InterruptResumability::Clean(BudgetStopResumability::Resumable) },
                     CliErrorKind::Interrupted,
                     CliExitCode::Interrupted,
                 ),
                 (
-                    AppError::Interrupted { resumability: BudgetStopResumability::Transient },
+                    AppError::Interrupted { resumability: crate::InterruptResumability::Clean(BudgetStopResumability::Transient) },
                     CliErrorKind::Interrupted,
                     CliExitCode::Interrupted,
                 ),

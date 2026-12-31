@@ -42,6 +42,7 @@ use crate::status::{
     ContextLogTailHealth, EventLogTailHealth, OpenReadOnlyRegularError, open_readonly_regular_file,
 };
 
+pub(crate) use self::execution::can_retry_automatically;
 pub use self::fresh_state::{
     ArtifactsDirFreshState, ContextLogFreshState, EventLogFreshState, FreshStartDecision,
     FreshStateDirObservation, PlanBindingsFreshState, SymbioteTempFileKind, classify_fresh_start,

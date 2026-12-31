@@ -163,8 +163,16 @@ mod app_error {
                 limit: crate::cli::MaxBlockedPolls::const_new::<10>(),
                 resumability: BudgetStopResumability::Transient,
             },
-            AppError::Interrupted { resumability: BudgetStopResumability::Resumable },
-            AppError::Interrupted { resumability: BudgetStopResumability::Transient },
+            AppError::Interrupted {
+                resumability: crate::InterruptResumability::Clean(
+                    BudgetStopResumability::Resumable,
+                ),
+            },
+            AppError::Interrupted {
+                resumability: crate::InterruptResumability::Clean(
+                    BudgetStopResumability::Transient,
+                ),
+            },
             AppError::from(symbiote_plan::CompileError::EmptySubgraph {
                 filter: symbiote_plan::PlanFilter::Runnable,
             }),
@@ -250,7 +258,11 @@ mod app_error {
                     CliErrorKind::BlockedPollBudgetExceeded,
                 ),
                 (
-                    AppError::Interrupted { resumability: BudgetStopResumability::Resumable },
+                    AppError::Interrupted {
+                        resumability: crate::InterruptResumability::Clean(
+                            BudgetStopResumability::Resumable,
+                        ),
+                    },
                     CliErrorKind::Interrupted,
                 ),
                 (
@@ -394,7 +406,9 @@ mod app_error {
             for resumability in
                 [BudgetStopResumability::Resumable, BudgetStopResumability::Transient]
             {
-                let err = AppError::Interrupted { resumability };
+                let err = AppError::Interrupted {
+                    resumability: crate::InterruptResumability::Clean(resumability),
+                };
                 assert_eq!(err.cli_exit_code(), CliExitCode::Interrupted);
                 assert_eq!(err.exit_code(), EXIT_CODE_INTERRUPTED);
             }

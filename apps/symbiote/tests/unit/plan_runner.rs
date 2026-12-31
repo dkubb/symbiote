@@ -617,7 +617,7 @@ mod format_fact_progress_ndjson {
         let checked = (|| -> Option<()> {
             let golden_lines: Vec<&str> =
                 include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().collect();
-            assert_eq!(golden_lines.len(), 27);
+            assert_eq!(golden_lines.len(), 30);
 
             let e19 = symbiote_event_log::EventId::try_new(1, 19).ok()?;
             let in_doubt = InDoubtJobList::try_new(vec![InDoubtJobSummary {
@@ -641,8 +641,20 @@ mod format_fact_progress_ndjson {
                 format_completed_ndjson(symbiote_kernel::SessionId::const_new::<1>(), 4, 0, 6),
                 format_halted_ndjson(crate::session::HaltKind::Stuck),
                 format_in_doubt_halted_ndjson(&in_doubt),
+                crate::format_interrupted_ndjson(
+                    &crate::InterruptResumability::Clean(BudgetStopResumability::Resumable),
+                    &[in_doubt[0].job_id],
+                ),
+                crate::format_interrupted_ndjson(
+                    &crate::InterruptResumability::Clean(BudgetStopResumability::Transient),
+                    &[],
+                ),
+                crate::format_interrupted_ndjson(
+                    &crate::InterruptResumability::ReconcileRequired,
+                    &[in_doubt[0].job_id],
+                ),
             ];
-            for (rendered, expected) in actual.iter().zip(&golden_lines[18..24]) {
+            for (rendered, expected) in actual.iter().zip(&golden_lines[18..27]) {
                 assert_eq!(rendered, expected);
                 let parsed: Value = serde_json::from_str(rendered).ok()?;
                 assert_eq!(parsed["format_version"], 1);
@@ -829,7 +841,7 @@ tasks:
     }
 }
 
-mod execute_plan_with_spawner_and_clock {
+pub(super) mod execute_plan_with_spawner_and_clock {
     use std::thread::sleep;
 
     use super::*;
@@ -6971,6 +6983,44 @@ tasks:
         Some((compiled, coord))
     }
 
+    pub(crate) fn check_explicit_policy(raw: u64) {
+        use symbiote_kernel::{JobId, RetrySafetyEvidence, RetryWitnessId, SessionId};
+        let tmp = TempPlanDir::new("explicit-policy").expect("directory");
+        let (compiled, mut coord) = setup_in_doubt_plan_coord(
+            &tmp,
+            "task.yaml",
+            "tasks:\n- id: T-1\n  title: Golden task\n  status: pending\n",
+            SessionId::const_new::<1>(),
+        )
+        .expect("job in doubt");
+        fs::write(
+            tmp.path.join("plan_bindings.json"),
+            include_str!("../fixtures/plan_bindings_v1.json"),
+        )
+        .expect("bindings");
+        let plan = super::super::load_persisted_status_plan(&tmp.path).expect("status plan");
+        let job = JobId::const_new::<1>();
+        let evidence = RetrySafetyEvidence::explicit_policy(
+            RetryWitnessId::try_from_u64(raw).expect("witness"),
+        );
+        coord.record_retry_evidence(job, evidence).expect("partial reconciliation");
+
+        let (_, disposition) =
+            crate::status::classify_offline_status_disposition(coord.view(), &plan)
+                .expect("status");
+        let recovery =
+            super::super::execution::step_synthetic_in_doubt_recovery_dyn(&mut coord, &compiled);
+
+        assert_eq!(disposition, crate::StatusDisposition::InDoubt);
+        assert_eq!(recovery, Ok(None));
+    }
+
+    /// Bound to `spec/features/app.feature` (`@APP-59`).
+    #[test]
+    fn leaves_explicit_policy_evidence_for_reconciliation() {
+        check_explicit_policy(1);
+    }
+
     #[test]
     fn classifies_external_and_synthetic_in_doubt_budget_stops() {
         use symbiote_kernel::SessionId;
@@ -8973,6 +9023,21 @@ mod worktree_provenance {
             );
 
             write_synthetic_git_head(&wt_dir, &c2)?;
+            let mut lost = super::super::execution::WorktreeProvenanceTracker::new(
+                &state_dir,
+                &mut artifacts,
+                steps.as_slice(),
+                restored.clone(),
+            );
+            lost.on_progressed_fact(coord.view(), &Fact::JobInDoubt { job: j1, causes: vec![] })
+                .ok()?;
+            drop(lost);
+            let still_open = super::super::execution::active_worktree_starts(
+                &crate::provenance::DurableProvenanceIndex::load(&state_dir).ok()?,
+                &artifacts,
+            );
+            assert_eq!(still_open, restored, "an earlier program may still commit");
+
             let mut resumed = super::super::execution::WorktreeProvenanceTracker::new(
                 &state_dir,
                 &mut artifacts,
@@ -9444,8 +9509,9 @@ mod worktree_provenance {
 #[path = "../support/gate_stop.rs"]
 pub(super) mod gate_stop;
 
-mod streaming_telemetry_and_interrupt {
+pub(super) mod streaming_telemetry_and_interrupt {
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use core::time::Duration;
     use std::sync::Arc;
 
     use symbiote_adapter_cli::{
@@ -9453,7 +9519,9 @@ mod streaming_telemetry_and_interrupt {
     };
     use symbiote_adapter_llm::{CostMicros, TokenCount, TokenUsage};
     use symbiote_kernel::JobId;
-    use symbiote_runtime::{CoordinatorSteeringState, ManualClock, SteeringGuidance};
+    use symbiote_runtime::{
+        ClockPort as _, CoordinatorSteeringState, ManualClock, SteeringGuidance,
+    };
 
     use super::*;
     use crate::{
@@ -9597,7 +9665,7 @@ mod streaming_telemetry_and_interrupt {
             assert_eq!(steering_val["guidance"], json!("focus on failing unit tests"));
 
             let interrupted_val: Value = serde_json::from_str(&format_interrupted_ndjson(
-                BudgetStopResumability::Resumable,
+                &crate::InterruptResumability::Clean(BudgetStopResumability::Resumable),
                 &[JobId::const_new::<2>(), JobId::const_new::<5>()],
             ))
             .ok()?;
@@ -9697,14 +9765,18 @@ mod streaming_telemetry_and_interrupt {
             );
             assert_eq!(
                 transient_err,
-                Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient })
+                Err(AppError::Interrupted {
+                    resumability: crate::InterruptResumability::Clean(
+                        BudgetStopResumability::Transient
+                    )
+                })
             );
             assert!(transient_killed.load(Ordering::Acquire));
             assert!(transient_lines.iter().any(|l| l.contains("\"event\":\"steering_applied\"")));
             assert!(transient_lines.iter().any(|l| l.contains("\"steering_state\":\"running\"")));
             assert!(transient_lines.iter().any(|l| l.contains("\"event\":\"interrupted\"")));
 
-            // A durable interrupt returns Resumable and persists cancellation.
+            // A durable interrupt returns Resumable without requesting cancellation.
             let mut durable_opts = opts;
             durable_opts.state_dir = Some(tmp.state_dir("durable-interrupt")?);
             let durable_killed = Arc::new(AtomicBool::new(false));
@@ -9728,12 +9800,389 @@ mod streaming_telemetry_and_interrupt {
             );
             assert_eq!(
                 durable_err,
-                Err(AppError::Interrupted { resumability: BudgetStopResumability::Resumable })
+                Err(AppError::Interrupted {
+                    resumability: crate::InterruptResumability::Clean(
+                        BudgetStopResumability::Resumable
+                    )
+                })
             );
             assert!(durable_killed.load(Ordering::Acquire));
+            let log = symbiote_runtime::FileEventLogStore::load_snapshot_readonly(
+                durable_opts.state_dir.as_ref()?.as_str(),
+            )
+            .ok()?;
+            assert!(
+                log.accepted.iter().any(|event| matches!(
+                    event.payload(),
+                    symbiote_kernel::Fact::JobInDoubt { .. }
+                ))
+            );
+            assert!(!log.accepted.iter().any(|event| matches!(
+                event.payload(),
+                symbiote_kernel::Fact::CancelRequested { .. }
+            )));
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum StopAfter {
+        Attempt(usize, CliExecutionMode),
+        Output,
+        Evidence(u64),
+        Prerequisite,
+        Never,
+        Oversleep,
+    }
+
+    #[derive(Clone)]
+    struct LateStop<'a> {
+        attempts: &'a AtomicUsize,
+        stop: StopAfter,
+        clock: &'a ManualClock,
+    }
+
+    impl ProcessSpawner for LateStop<'_> {
+        type Handle = Self;
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self, ProcessError> {
+            let mut handle = self.clone();
+            if spec.args.as_slice().join(" ").contains("T-FAST") {
+                handle.stop = StopAfter::Prerequisite;
+            }
+            Ok(handle)
+        }
+    }
+
+    impl SpawnedProcess for LateStop<'_> {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            if matches!(self.stop, StopAfter::Prerequisite) && self.clock.now().as_millis() > 0 {
+                return Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, agy_ok("ready"), "")));
+            }
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            let count = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+            if let StopAfter::Attempt(n, _) = self.stop {
+                let _ = self.clock.advance_millis(230);
+                if n == count {
+                    return Ok(());
+                }
+            }
+            Err(ProcessError::NoScriptedResponse)
+        }
+
+        fn poll_stop_status(&mut self) -> symbiote_adapter_cli::ProcessStopStatus {
+            use symbiote_adapter_cli::ProcessStopStatus;
+            if matches!(self.stop, StopAfter::Attempt(n, _) if n == self.attempts.load(Ordering::Relaxed))
+                && let ProcessStopStatus::ConfirmedWithOutput { termination, .. } =
+                    gate_stop::confirmed()
+            {
+                return ProcessStopStatus::ConfirmedStopped(termination);
+            }
+            ProcessStopStatus::StillRunning
+        }
+
+        fn poll_stop_status_after_kill_exhaustion(
+            &mut self,
+        ) -> symbiote_adapter_cli::ProcessStopStatus {
+            use symbiote_adapter_cli::ProcessStopStatus;
+            let elapsed = self.clock.now().as_millis();
+            if matches!(self.stop, StopAfter::Evidence(at) if elapsed >= at)
+                && let ProcessStopStatus::ConfirmedWithOutput { termination, .. } =
+                    gate_stop::confirmed()
+            {
+                return ProcessStopStatus::ConfirmedStopped(termination);
+            }
+            if matches!(self.stop, StopAfter::Output) && elapsed >= 1_550 {
+                let mut status = gate_stop::confirmed();
+                if let ProcessStopStatus::ConfirmedWithOutput { output, .. } = &mut status {
+                    *output = ProcessOutput::new(ProcessExit::SUCCESS, agy_ok("late"), "");
+                }
+                return status;
+            }
+            ProcessStopStatus::StillRunning
+        }
+
+        fn adopt_orphan_on_drop(&self) -> bool {
+            false
+        }
+    }
+
+    pub(crate) fn check_signal_drain(stop: StopAfter, poll: u16) {
+        let tmp = TempPlanDir::new("late-stop").expect("directory");
+        let git = tmp.path.join("repo/.git");
+        fs::create_dir_all(&git).expect("repo");
+        let oid = "a".repeat(40);
+        fs::write(git.join("HEAD"), &oid).expect("HEAD");
+        let path = tmp
+            .write_plan(
+                "plan.yaml",
+                "tasks:\n- id: T-1\n  title: Stop\n  status: pending\n  git_worktree_path: repo\n",
+            )
+            .expect("plan");
+        let mut opts = base_options(path);
+        opts.poll_ms = poll.to_string().parse().expect("interval");
+        if let StopAfter::Attempt(_, mode) = stop {
+            opts.worker_mode = mode;
+        }
+        let flag = AtomicBool::new(false);
+        let state = tmp.state_dir("session").expect("state");
+        opts.state_dir = Some(state.clone());
+        let attempts = AtomicUsize::new(0);
+        let clock = ManualClock::new();
+        let mut waits = 0;
+        let mut lines = Vec::new();
+
+        let result = execute_plan_with_spawner_clock_and_interrupt(
+            &opts,
+            LateStop { attempts: &attempts, stop, clock: &clock },
+            &clock,
+            &flag,
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(50));
+                let _ = clock.advance(delay);
+                if matches!(stop, StopAfter::Oversleep) {
+                    let _ = clock.advance_millis(2_000);
+                }
+                waits += 1;
+                assert!(waits <= 31);
+            },
+            |line| {
+                let value: Value = serde_json::from_str(line).expect("progress");
+                if value["event"] == "job_running" {
+                    flag.store(true, Ordering::Release);
+                }
+                lines.push(value);
+            },
+        );
+
+        let error = result.expect_err("interruption");
+        assert_eq!(error.cli_exit_code(), crate::CliExitCode::Interrupted);
+        let last = lines.last().expect("interrupted line");
+        assert_eq!(last["event"], "interrupted");
+        assert_eq!(last["cancelled_job_ids"], json!([1]));
+        let status = crate::inspect_session_status(&state).expect("status");
+        if let StopAfter::Attempt(confirm_at, _) = stop {
+            assert_eq!(attempts.load(Ordering::Relaxed), confirm_at);
+            assert_eq!(waits, confirm_at - 2);
+        } else {
+            assert_eq!(attempts.load(Ordering::Relaxed), 17);
+            assert_eq!(waits, 31);
+        }
+        if matches!(stop, StopAfter::Attempt(..) | StopAfter::Evidence(_)) {
+            if opts.worker_mode == CliExecutionMode::WorkspaceWrite {
+                assert_eq!(last["resumability"], "reconcile_required");
+                assert_eq!(status.disposition, crate::StatusDisposition::InDoubt);
+                let message = error.to_string();
+                assert!(message.contains("sym reconcile before --resume"), "{message}");
+                assert!(!message.contains("cleanly"));
+                assert!(!message.contains("still be running"));
+                return;
+            }
+            assert_eq!(last["resumability"], "resumable");
+            assert_eq!(
+                error.to_string(),
+                "session interrupted cleanly; pass --resume with --state-dir to continue"
+            );
+            assert_eq!(status.disposition, crate::StatusDisposition::Active);
+            assert!(lines.iter().any(|line| line["event"] == "retry_evidence_recorded"));
+            assert!(matches!(&status.jobs[0].worktree_commits,
+                crate::provenance::WorktreeCommitProvenance::Resolved { span, .. }
+                if span.end_commit.as_ref().map(crate::provenance::GitCommitOid::as_str) == Some(oid.as_str())
+            ));
+        } else if matches!(stop, StopAfter::Output) {
+            assert_eq!(last["resumability"], "resumable");
+            assert_eq!(status.disposition, crate::StatusDisposition::Completed);
+            assert!(lines.iter().any(|line| line["event"] == "job_succeeded"));
+        } else {
+            assert_eq!(last["resumability"], "reconcile_required");
+            let message = error.to_string();
+            assert!(message.contains("may still be running"), "{message}");
+            assert!(message.contains("job=1 (T-1)"), "{message}");
+            assert!(message.contains("before sym reconcile"), "{message}");
+            assert!(!message.contains("cleanly"));
+            assert_eq!(status.disposition, crate::StatusDisposition::InDoubt);
+        }
+    }
+
+    /// Bound to `spec/features/app.feature` (`@APP-57`, `@APP-58`).
+    #[test]
+    fn waits_for_a_late_stop_and_warns_when_confirmation_never_arrives() {
+        check_signal_drain(StopAfter::Attempt(17, CliExecutionMode::ReadOnly), 50);
+        check_signal_drain(StopAfter::Attempt(4, CliExecutionMode::WorkspaceWrite), 10);
+        check_signal_drain(StopAfter::Oversleep, 50);
+        check_signal_drain(StopAfter::Output, 50);
+        check_signal_drain(StopAfter::Evidence(1_550), 1);
+        check_signal_drain(StopAfter::Never, 60_000);
+    }
+
+    pub(crate) fn check_ready_jobs(tasks: usize) {
+        use core::fmt::Write as _;
+
+        let tmp = TempPlanDir::new("interrupt-progress").expect("directory");
+        let mut yaml = String::from(
+            "tasks:\n- id: T-FAST\n  title: First\n  status: pending\n- id: T-SLOW\n  title: Second\n  status: pending\n",
+        );
+        for index in 0..tasks {
+            writeln!(
+                yaml,
+                "- id: T-{index}\n  title: Fix\n  status: pending\n  depends_on: [T-FAST]"
+            )
+            .expect("task");
+        }
+        let mut opts = base_options(tmp.write_plan("plan.yaml", &yaml).expect("plan"));
+        opts.state_dir = Some(tmp.state_dir("session").expect("state"));
+        opts.poll_ms = PollIntervalMs::const_new::<50>();
+        let flag = AtomicBool::new(false);
+        let attempts = AtomicUsize::new(0);
+        let clock = ManualClock::new();
+        let mut waits = 0;
+        let mut created = 0;
+        let mut evidence = None;
+
+        // The fast worker finishes after the first 50 ms poll. Its sibling
+        // needs another 749 ms after the stop retries.
+        let result = execute_plan_with_spawner_clock_and_interrupt(
+            &opts,
+            LateStop { attempts: &attempts, stop: StopAfter::Evidence(799), clock: &clock },
+            &clock,
+            &flag,
+            |delay| {
+                if flag.load(Ordering::Acquire) {
+                    assert_eq!(delay, Duration::from_millis(50));
+                    waits += 1;
+                    assert!(waits <= 31);
+                }
+                let _ = clock.advance(delay);
+            },
+            |line| {
+                let value: Value = serde_json::from_str(line).expect("progress");
+                if value["event"] == "job_succeeded" && value["job_id"] == 2 {
+                    flag.store(true, Ordering::Release);
+                } else if flag.load(Ordering::Acquire) && value["event"] == "job_created" {
+                    created += 1;
+                } else if value["event"] == "retry_evidence_recorded" {
+                    evidence = value["job_id"].as_u64();
+                }
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err(AppError::Interrupted {
+                resumability: crate::InterruptResumability::Clean(
+                    BudgetStopResumability::Resumable
+                ),
+            })
+        );
+        assert_eq!(created, tasks);
+        assert_eq!(attempts.load(Ordering::Relaxed), 17);
+        assert_eq!(waits, 15);
+        assert_eq!(evidence, Some(3));
+    }
+
+    #[test]
+    fn saves_late_evidence_when_many_jobs_become_ready_at_the_signal() {
+        check_ready_jobs(50);
+    }
+
+    pub(crate) fn check_advancing_limit(initial_waits: usize) {
+        use super::super::execution::{InterruptPoll, drain_interrupt};
+
+        // One tick short of the guard, blocking again must use exactly
+        // the remaining waits and one final poll. At the guard it must stop.
+        for (advances, expected_waits, expected_polls) in
+            [(9_999, 31, 9_999 + 32), (10_000, initial_waits, 10_000 + initial_waits)]
+        {
+            let advancing = initial_waits..initial_waits + advances;
+            let mut polls = 0;
+            let mut waits = 0;
+
+            let result = drain_interrupt(
+                || {
+                    let advanced = advancing.contains(&polls);
+                    polls += 1;
+                    assert!(polls <= expected_polls);
+                    Ok(if advanced { InterruptPoll::Advanced } else { InterruptPoll::Blocked })
+                },
+                &mut |kind, delay| {
+                    assert_eq!(kind, symbiote_runtime::DrainWaitKind::WorkerDrain);
+                    assert_eq!(delay, Duration::from_millis(50));
+                    waits += 1;
+                },
+            );
+
+            assert_eq!(result, Ok(()));
+            assert_eq!(polls, expected_polls);
+            assert_eq!(waits, expected_waits);
+        }
+    }
+
+    #[test]
+    fn limits_advancing_ticks_independently_of_waits() {
+        check_advancing_limit(0);
+        check_advancing_limit(31);
+    }
+
+    pub(crate) fn check_transient_interrupt(stop: StopAfter, poll: u16, message: &str) {
+        let tmp = TempPlanDir::new("interrupt-transient").expect("directory");
+        let plan = "tasks:\n- id: T-1\n  title: Stop\n  status: pending\n";
+        let mut opts = base_options(tmp.write_plan("plan.yaml", plan).expect("plan"));
+        opts.worker_mode = CliExecutionMode::WorkspaceWrite;
+        opts.poll_ms = poll.to_string().parse().expect("interval");
+        let flag = AtomicBool::new(false);
+        let attempts = AtomicUsize::new(0);
+        let clock = ManualClock::new();
+        let mut last = Value::Null;
+        let mut waits = 0;
+
+        let result = execute_plan_with_spawner_clock_and_interrupt(
+            &opts,
+            LateStop { attempts: &attempts, stop, clock: &clock },
+            &clock,
+            &flag,
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(50));
+                waits += 1;
+                assert!(waits <= 31);
+                let _ = clock.advance(delay);
+            },
+            |line| {
+                last = serde_json::from_str(line).expect("progress");
+                if last["event"] == "job_running" {
+                    flag.store(true, Ordering::Release);
+                }
+            },
+        );
+
+        let error = result.expect_err("interruption");
+        assert_eq!(error.cli_exit_code(), crate::CliExitCode::Interrupted);
+        assert_eq!(error.to_string(), message);
+        assert_eq!(
+            last,
+            json!({
+                "format_version": 1, "event": "interrupted",
+                "resumability": "transient", "cancelled_job_ids": [1],
+            })
+        );
+        assert_eq!(waits, if matches!(stop, StopAfter::Never) { 31 } else { 0 });
+    }
+
+    #[test]
+    fn reports_transient_doubt_and_warns_only_for_unconfirmed_stops() {
+        check_transient_interrupt(
+            StopAfter::Attempt(2, CliExecutionMode::WorkspaceWrite),
+            50,
+            "session interrupted with jobs in doubt",
+        );
+        check_transient_interrupt(
+            StopAfter::Never,
+            1,
+            "session interrupted. A program may still be running for job=1 (T-1). Check that each program has stopped",
+        );
     }
 
     #[test]
@@ -9788,18 +10237,14 @@ mod streaming_telemetry_and_interrupt {
                 symbiote_runtime::NoopContextSink,
             );
             let session_id = symbiote_kernel::SessionId::const_new::<1>();
-            let init_ctx =
-                symbiote_context::Context::try_new(vec!["plan:pre-cancel".to_owned()]).ok()?;
-            drop(
-                coord
-                    .start_session(
-                        session_id,
-                        compiled.workflow().clone(),
-                        init_ctx,
-                        symbiote_petri::GuardTag::const_new::<1>(),
-                    )
-                    .ok()?,
-            );
+            coord
+                .start_session(
+                    session_id,
+                    compiled.workflow().clone(),
+                    symbiote_context::Context::empty(),
+                    symbiote_petri::GuardTag::const_new::<1>(),
+                )
+                .ok()?;
             // Step until the job is Submitted (tick 1: Create, tick 2: Submit).
             for _ in 0..3 {
                 drop(coord.tick().ok()?);
@@ -9830,7 +10275,11 @@ mod streaming_telemetry_and_interrupt {
             );
             assert_eq!(
                 err,
-                Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient })
+                Err(AppError::Interrupted {
+                    resumability: crate::InterruptResumability::Clean(
+                        BudgetStopResumability::Transient
+                    )
+                })
             );
             assert!(killed.load(Ordering::Acquire));
             assert_eq!(coord.steering_state(), CoordinatorSteeringState::Paused);
@@ -11700,10 +12149,7 @@ pub(super) mod failure_retries {
         use symbiote_runtime::{FileEventLogStore, ManualClock};
 
         // T-A holds the only slot at the signal, so T-B has yet to start.
-        let mut opts = fixture(
-            dir,
-            "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n",
-        )?;
+        let mut opts = fixture(dir, PARALLEL)?;
         opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
         opts.max_blocked_polls = MaxBlockedPolls::const_new::<3>();
         let clock = ManualClock::new();
@@ -11721,19 +12167,30 @@ pub(super) mod failure_retries {
         );
         assert_eq!(
             stopped,
-            Err(AppError::Interrupted { resumability: BudgetStopResumability::Resumable })
+            Err(AppError::Interrupted {
+                resumability: crate::InterruptResumability::Clean(
+                    BudgetStopResumability::Resumable
+                )
+            })
         );
         let log = FileEventLogStore::load_snapshot_readonly(dir.join("state")).expect("event log");
-        assert!(!log.accepted.iter().any(|e| matches!(e.payload(), Fact::AdmissionsPaused { .. })));
+        assert!(!log.accepted.iter().any(|e| matches!(
+            e.payload(),
+            Fact::AdmissionsPaused { .. } | Fact::CancelRequested { .. } | Fact::JobFailed { .. }
+        )));
 
         opts.resume = ResumeMode::Resume;
         let mut runner = FakeProcessRunner::new();
         runner.push_stdout(agy_ok("second"));
+        runner.push_stdout(agy_ok("first"));
         let resumed = run(&opts, &mut runner, &mut Vec::new());
-        // The stopped T-A stays cancelled and still prevents the end of the plan.
-        assert_eq!(resumed, Err(AppError::SessionHalted(HaltKind::Idle)));
-        assert_eq!(runner.recorded().len(), 1);
+        let Ok(PlanExecutionOutput::Executed(summary)) = resumed else {
+            return Err(io::Error::other(format!("resume: {resumed:?}")));
+        };
+        assert_eq!(runner.recorded().len(), 2);
         assert!(runner.recorded()[0].args.as_slice().join(" ").contains("T-B"));
+        assert!(runner.recorded()[1].args.as_slice().join(" ").contains("T-A"));
+        assert_eq!(&summary.final_context.items()[1..], ["first", "second"]);
         Ok(())
     }
 
@@ -12223,7 +12680,7 @@ pub(super) mod failure_retries {
         assert_eq!(failures, [0, 30_000, 150_000]);
         // The first replacement has task fields that synthetic retries do not have.
         let golden: Vec<_> =
-            include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().skip(24).collect();
+            include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().skip(27).collect();
         assert_eq!(notices.len(), 5);
         assert_eq!(
             [notices[0].to_string(), notices[1].to_string(), notices[4].to_string()],
@@ -12289,7 +12746,11 @@ pub(super) mod failure_retries {
         } else {
             assert!(matches!(
                 stopped,
-                Ok(Err(AppError::Interrupted { resumability: BudgetStopResumability::Resumable }))
+                Ok(Err(AppError::Interrupted {
+                    resumability: crate::InterruptResumability::Clean(
+                        BudgetStopResumability::Resumable
+                    )
+                }))
             ));
         }
         assert!(clock.now().as_millis() < stop_ms + 50);
@@ -12321,7 +12782,7 @@ pub(super) mod failure_retries {
     }
 
     #[test]
-    fn resumes_a_task_that_had_not_started_at_the_signal() -> io::Result<()> {
+    fn resumes_the_queued_task_and_retries_the_interrupted_task() -> io::Result<()> {
         check_resume_after_signal(&TempPlanDir::new("signal-resume")?.path, 1)
     }
 
@@ -12336,6 +12797,82 @@ pub(super) mod failure_retries {
     fn resumes_after_a_signal_or_crash_during_a_pause_without_spending_a_try() -> io::Result<()> {
         check_stopped_wait(&TempPlanDir::new("signal")?.path, 101, false)?;
         check_stopped_wait(&TempPlanDir::new("crash")?.path, 37_500, true)
+    }
+
+    pub(crate) fn check_interrupted_provenance(dir: &Path, oid: &str) -> io::Result<()> {
+        let git = dir.join("repo/.git");
+        fs::create_dir_all(&git)?;
+        fs::write(git.join("HEAD"), format!("{oid}\n"))?;
+        let opts = fixture(dir, &format!("{SINGLE}  git_worktree_path: repo\n"))?;
+        let log = dir.join("state").join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
+        let flag = AtomicBool::new(false);
+        // The spawn failure is already queued when the signal arrives.
+        let mut runner = FakeProcessRunner::new();
+        runner.push_error(ProcessError::IoFailed("spawn failed".to_owned()));
+        let result = symbiote::execute_plan_with_spawner_clock_and_interrupt(
+            &opts,
+            SyncRunnerSpawner(&mut runner),
+            ManualClock::new(),
+            &flag,
+            |_| {},
+            |line| {
+                if line.contains("\"event\":\"job_submitted\"") {
+                    fs::remove_file(&log).expect("started worktree span");
+                    fs::create_dir(&log).expect("block provenance append");
+                    flag.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(
+            matches!(result, Err(AppError::Io { operation: "open provenance log for append", .. })),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reports_a_provenance_error_while_draining_a_finished_job() -> io::Result<()> {
+        check_interrupted_provenance(&TempPlanDir::new("signal-span")?.path, &"1".repeat(40))
+    }
+
+    pub(crate) fn check_unsynced_interruption(dir: &Path, at: &str) -> io::Result<()> {
+        let opts = fixture(dir, SINGLE)?;
+        let interrupt = AtomicBool::new(false);
+        let in_doubt = std::rc::Rc::new(core::cell::Cell::new(false));
+        let fail_evidence = std::rc::Rc::clone(&in_doubt);
+        let sync = std::rc::Rc::new(move |file: &fs::File| {
+            if fail_evidence.get() {
+                return Err(io::Error::other("cannot sync evidence"));
+            }
+            file.sync_data()
+        });
+        let result = symbiote_runtime::sync_probe::with_sync(sync, || {
+            symbiote::execute_plan_with_spawner_clock_and_interrupt(
+                &opts,
+                HangingSpawner,
+                ManualClock::new(),
+                &interrupt,
+                |_| {},
+                |line| {
+                    let value: Value = serde_json::from_str(line).expect("progress");
+                    if value["event"] == at {
+                        interrupt.store(true, Ordering::Release);
+                    }
+                    if value["event"] == "job_in_doubt" {
+                        in_doubt.set(true);
+                    }
+                    assert_ne!(value["event"], "retry_evidence_recorded");
+                },
+            )
+        });
+        assert!(in_doubt.get());
+        assert!(matches!(result, Err(AppError::Runtime(_))), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn reports_a_drain_error_when_retry_evidence_cannot_be_saved() -> io::Result<()> {
+        check_unsynced_interruption(&TempPlanDir::new("signal-sync")?.path, "job_running")
     }
 
     pub(crate) fn check_unsynced_retry(dir: &Path, delta: &str, on_resume: bool) -> io::Result<()> {
@@ -12468,7 +13005,11 @@ pub(super) mod failure_retries {
             if stop {
                 assert_eq!(
                     result,
-                    Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient })
+                    Err(AppError::Interrupted {
+                        resumability: crate::InterruptResumability::Clean(
+                            BudgetStopResumability::Transient
+                        )
+                    })
                 );
                 assert_eq!(starts, [("T-A", 0), ("T-B", 0)]);
                 // The split is job 1, followed by T-A and T-B.

@@ -287,15 +287,10 @@ impl fmt::Display for HaltKindDetail {
     }
 }
 
-struct InDoubtJobListDisplay<'a>(&'a InDoubtJobList);
+struct JobNames<'a>(&'a InDoubtJobList);
 
-impl fmt::Display for InDoubtJobListDisplay<'_> {
+impl fmt::Display for JobNames<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "session halted with {} unowned in-doubt job(s) requiring operator reconciliation:",
-            self.0.len()
-        )?;
         for (idx, job) in self.0.iter().enumerate() {
             let sep = if idx == 0 { " " } else { ", " };
             match &job.task_id {
@@ -317,17 +312,44 @@ impl fmt::Display for InDoubtJobListDisplay<'_> {
     }
 }
 
-struct InterruptedDisplay(BudgetStopResumability);
+/// What the operator must do after an interrupted run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterruptResumability {
+    /// No admitted Job requires operator intervention.
+    Clean(BudgetStopResumability),
+    /// A stopped Job in a durable run needs operator evidence.
+    ReconcileRequired,
+    /// These Jobs in a durable run have not reported a confirmed stop.
+    StopUnconfirmed(InDoubtJobList),
+    /// A stopped Job is in doubt and there is no saved session.
+    TransientInDoubt,
+    /// These Jobs have not confirmed a stop and there is no saved session.
+    TransientStopUnconfirmed(InDoubtJobList),
+}
 
-impl fmt::Display for InterruptedDisplay {
+impl fmt::Display for InterruptResumability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            BudgetStopResumability::Resumable => f.write_str(
+        match self {
+            Self::Clean(BudgetStopResumability::Resumable) => f.write_str(
                 "session interrupted cleanly; pass --resume with --state-dir to continue",
             ),
-            BudgetStopResumability::Transient => {
+            Self::Clean(BudgetStopResumability::Transient) => {
                 f.write_str("session interrupted cleanly by operator signal")
             }
+            Self::ReconcileRequired => f.write_str(
+                "session interrupted with jobs in doubt. Run sym reconcile before --resume",
+            ),
+            Self::TransientInDoubt => f.write_str("session interrupted with jobs in doubt"),
+            Self::TransientStopUnconfirmed(jobs) => write!(
+                f,
+                "session interrupted. A program may still be running for{}. Check that each program has stopped",
+                JobNames(jobs)
+            ),
+            Self::StopUnconfirmed(jobs) => write!(
+                f,
+                "session interrupted. A program may still be running for{}. Check that each program has stopped before sym reconcile, then use --resume",
+                JobNames(jobs)
+            ),
         }
     }
 }
@@ -360,7 +382,7 @@ pub enum AppError {
     #[error("session halted without completing ({})", HaltKindDetail(*.0))]
     SessionHalted(HaltKind),
     /// `Session` halted because only unowned external `InDoubt` `Job`s remain admitted.
-    #[error("{}", InDoubtJobListDisplay(.0))]
+    #[error("session halted with {} unowned in-doubt job(s) requiring operator reconciliation:{}", .0.len(), JobNames(.0))]
     JobsInDoubt(InDoubtJobList),
     /// `Session` exhausted its [`MaxTicks`] budget without completing.
     #[error("session exceeded tick budget of {} ticks", .limit.into_inner())]
@@ -381,11 +403,11 @@ pub enum AppError {
         /// Whether durable `--state-dir` persistence allows resuming this stop.
         resumability: BudgetStopResumability,
     },
-    /// `Session` was interrupted cleanly by an operator signal (`SIGINT` or `SIGTERM`).
-    #[error("{}", InterruptedDisplay(*.resumability))]
+    /// An operator signal interrupted the `Session` (`SIGINT` or `SIGTERM`).
+    #[error("{resumability}")]
     Interrupted {
-        /// Whether durable `--state-dir` persistence allows resuming after clean drain.
-        resumability: BudgetStopResumability,
+        /// What the operator must check before continuing.
+        resumability: InterruptResumability,
     },
     /// Parsing a `dag-chart` `plan.yaml` file into a `TaskGraph` failed.
     #[error("plan parse error: {0}")]
@@ -437,7 +459,7 @@ pub enum CliErrorKind {
     /// Consecutive blocked-poll budget exhausted (`exit 1` transient, `exit 3` resumable).
     #[verin(wire = "blocked_poll_budget_exceeded")]
     BlockedPollBudgetExceeded,
-    /// Operator signal (`SIGINT` or `SIGTERM`) triggered clean drain (`exit 130`).
+    /// Operator signal (`SIGINT` or `SIGTERM`) interrupted the run (`exit 130`).
     #[verin(wire = "interrupted")]
     Interrupted,
     /// Plan YAML parse failure (`exit 1`).
@@ -473,7 +495,7 @@ pub enum CliExitCode {
     /// Stranded `InDoubt` session requiring `sym reconcile` (`4`).
     #[verin(wire = "in_doubt")]
     InDoubt,
-    /// Clean operator interrupt via `SIGINT` or `SIGTERM` (`130`).
+    /// Operator interrupt via `SIGINT` or `SIGTERM` (`130`).
     #[verin(wire = "interrupted")]
     Interrupted,
 }
@@ -494,7 +516,7 @@ verin::verus! {
     /// Process exit code returned when stranded `InDoubt` jobs require `sym reconcile` (`4`).
     pub const EXIT_CODE_IN_DOUBT: u8 = 4;
 
-    /// Process exit code returned on clean operator interrupt (`130`, `128 + SIGINT`).
+    /// Process exit code returned on operator interrupt (`130`, `128 + SIGINT`).
     pub const EXIT_CODE_INTERRUPTED: u8 = 130;
 
     /// Formal proof that every CLI process exit code is pairwise distinct and
@@ -620,7 +642,7 @@ impl AppError {
     /// - [`CliExitCode::Usage`] (`2`): CLI usage / parse error (`AppError::Parse`)
     /// - [`CliExitCode::ResumableStop`] (`3`): resumable persisted `--state-dir` budget stop
     /// - [`CliExitCode::InDoubt`] (`4`): stranded in-doubt session requiring `sym reconcile`
-    /// - [`CliExitCode::Interrupted`] (`130`): clean operator interrupt via `SIGINT` or `SIGTERM`
+    /// - [`CliExitCode::Interrupted`] (`130`): operator interrupt via `SIGINT` or `SIGTERM`
     /// - [`CliExitCode::Failure`] (`1`): permanent failure (including transient in-memory budget stops)
     #[inline]
     #[must_use]

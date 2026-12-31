@@ -40,7 +40,8 @@ fn write_line_and_flush(writer: &mut dyn io::Write, text: &str) -> io::Result<()
 /// - `Err(err)` reports a best-effort error to `stderr` (plain text or versioned JSON matching
 ///   `format`, ignoring `BrokenPipe` or other stderr I/O errors) and returns
 ///   `ExitCode::from(err.cli_exit_code())` (`2` for CLI parse/usage errors, `3` for resumable
-///   budget stops, `4` for stranded in-doubt sessions, `1` for all other permanent failures).
+///   budget stops, `4` for stranded in-doubt sessions, `130` for interruptions,
+///   `1` for all other permanent failures).
 pub(crate) fn emit_cli_result(
     result: Result<String, AppError>,
     format: OutputFormat,
@@ -69,8 +70,8 @@ pub(crate) fn emit_cli_result(
 ///
 /// Installs a safe process-wide `SIGINT`/`SIGTERM` handler wired to a
 /// cooperative [`AtomicBool`] flag so `run-plan` stops new submissions for this
-/// run, cancels in-flight worker process groups, and exits with status `130`
-/// without changing the saved admission state.
+/// run, waits a bounded time for workers to stop, and exits with status `130`
+/// without requesting cancellation or changing the saved admission state.
 pub fn run_main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let format = requested_output_format_os(raw_args.iter().cloned());

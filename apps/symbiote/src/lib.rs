@@ -424,9 +424,9 @@ pub use crate::session::{
     AppError, BudgetStopResumability, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,
     CAP_TESTS, CAP_VERIFY, CliErrorKind, CliExitCode, DEFAULT_SESSION_CAPACITY, EXIT_CODE_FAILURE,
     EXIT_CODE_IN_DOUBT, EXIT_CODE_INTERRUPTED, EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_SUCCESS,
-    EXIT_CODE_USAGE, EventCount, HaltKind, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT,
-    PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError, SessionSummary,
-    build_cli_provider_config, build_starter_catalog, build_starter_workflow,
+    EXIT_CODE_USAGE, EventCount, HaltKind, InterruptResumability, MAX_SCOPE_ROLLUPS,
+    PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError,
+    SessionSummary, build_cli_provider_config, build_starter_catalog, build_starter_workflow,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
 };
 pub use symbiote_babl_runner::{

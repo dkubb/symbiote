@@ -159,6 +159,38 @@ same file. Symbiote reuses each recorded result and its output.
 After each done claim, all commands run in order until one fails.
 A failure feeds the next try, up to `--max-task-tries` (1 to 8, default 3).
 
+### Stopping a plan
+
+SIGINT and SIGTERM stop new submissions. Symbiote waits for workers and
+gates to stop, saves complete answers and exits with status 130. A signal
+does not request cancellation or spend a try. A worker failure that `sym`
+observed before the signal still counts, as does a timeout. A failure
+discovered only while stopping the worker leaves the Job in doubt. A complete
+HTTP response counts, also one that reports an error.
+A finished gate command counts if it failed or was the last command. If a
+signal ended it, the Job stays in doubt.
+An interrupted gate never starts another command.
+
+While a stop is pending, Symbiote waits up to 31 times for 50 ms each,
+regardless of `--poll-ms`. Stop attempts and progress take additional time.
+Symbiote checks for results and retry evidence after the last wait.
+
+The last `interrupted` NDJSON line lists the signalled Jobs in
+`cancelled_job_ids`. Its `resumability` field tells you how to continue.
+
+- `resumable` means you can use `--resume` with the same `--state-dir`.
+    A stopped read-only worker can supply evidence for an automatic retry.
+- `transient` means the run had no state directory. Check that any program
+    named in a warning has stopped before starting the work again.
+- `reconcile_required` means you must run `sym reconcile` before `--resume`.
+    If the message warns that a program may still be running, check that
+    each named program has stopped **before** you reconcile. Otherwise two
+    workers could write to the same worktree.
+
+If a crash interrupted `sym reconcile`, finish it with `sym reconcile`.
+Neither `sym status` nor `--resume` treats its partial decision as permission
+to repeat the work.
+
 ### Plan task time limits
 
 Each try has a hard limit of `PT1H` by default. At `PT30M`, `sym` reports

@@ -14,7 +14,7 @@ use symbiote_runtime::{CoordinatorSteeringState, SteeringGuidance};
 
 use crate::cli::TaskTimeout;
 use crate::format::CliOutputFormatVersion;
-use crate::session::{BudgetStopResumability, HaltKind};
+use crate::session::{HaltKind, InterruptResumability};
 
 use super::gate_worker::StopNotice;
 use super::routing::compiled_binding_for_job;
@@ -692,17 +692,26 @@ pub fn format_process_containment_ndjson(tier: ContainmentTier) -> String {
     .to_string()
 }
 
-/// Format an operator signal interrupt notification after clean in-flight cancellation.
+/// Format a signal notification. The wire field `cancelled_job_ids` lists the
+/// Jobs signalled to stop, including those without a cancellation request.
 #[must_use]
 pub fn format_interrupted_ndjson(
-    resumability: BudgetStopResumability,
+    resumability: &InterruptResumability,
     cancelled_job_ids: &[JobId],
 ) -> String {
+    let resumability = match resumability {
+        InterruptResumability::Clean(mode) => mode.as_str(),
+        InterruptResumability::TransientInDoubt
+        | InterruptResumability::TransientStopUnconfirmed(_) => "transient",
+        InterruptResumability::ReconcileRequired | InterruptResumability::StopUnconfirmed(_) => {
+            "reconcile_required"
+        }
+    };
     let cancelled: Vec<u64> = cancelled_job_ids.iter().map(|job| job.as_u64()).collect();
     json!({
         "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
         "event": "interrupted",
-        "resumability": resumability.as_str(),
+        "resumability": resumability,
         "cancelled_job_ids": cancelled,
     })
     .to_string()

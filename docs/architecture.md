@@ -385,6 +385,28 @@ against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
     pre-terminal phase holds one admission unit so `RetryJob` genuinely frees a
     capacity unit). `ReportSuccess` requires `JobPhase::Running`; an `InDoubt`
     `Job` must pass through `ReconcileRunning` first.
+    SIGINT and SIGTERM stop `run-plan` without requesting cancellation.
+    The drain allows 16 waits for stop retries and 15 for late output.
+    Each wait is 50 ms, independent of `--poll-ms`. Only a blocked poll with
+    a signalled program still outstanding spends a wait. Stop attempts can
+    take additional time. The drain reads reports even after the last wait.
+    A separate limit of 10,000 advancing ticks bounds continuous progress.
+    A confirmed interruption closes the worktree commit span. The span of a
+    `Job` in doubt from an earlier run stays open, since its program may still
+    commit. A worker
+    failure that `sym` observed before the signal stands. A reached deadline
+    takes precedence over a complete answer. Otherwise, a worker failure
+    discovered only during the stop leaves the `Job` in doubt. A complete HTTP
+    response counts, also one that reports an error.
+    A valid answer includes a final CLI response of `not done`.
+    On resume, a synthetic `Job` can supply its own retry evidence. A read-only
+    CLI worker supplies `TypedSemantics` evidence after a confirmed stop without
+    a valid result. Only current evidence of that kind permits automatic retry.
+    Finish an incomplete `ExplicitPolicy` decision with `sym reconcile`.
+    A cancellation request always forbids a retry. For unresolved work the
+    `interrupted` NDJSON line reports `reconcile_required` in a durable run.
+    Without a state directory it always reports `transient`. In either case,
+    check that each program named in a stop warning has stopped.
 - **Verus primary, Lean sparing:** Core domain types, bounds, and state-machine
     laws are proved directly in Rust via `verin` and Verus; sparing Lean models
     are reserved for cross-cutting edge laws where needed.

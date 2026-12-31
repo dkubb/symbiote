@@ -1,7 +1,7 @@
 //! `run-plan` that gets a signal to stop at a random progress line of a random plan.
 //!
 //! Some of its programs never end by themselves, and some runs are also killed while they still
-//! clean up after the signal. The rules do not say if the plan can go on later:
+//! clean up after the signal. The resume checks live in `interrupt.rs`.
 //! - no program starts after the signal;
 //! - each program that would run on is stopped when `run-plan` returns;
 //! - `run-plan` says that it was interrupted, unless the plan had ended by then, and that is its
@@ -159,7 +159,8 @@ fn run_seed(seed: u64) -> Result<Drained, String> {
 #[test]
 fn signals_come_at_many_points_of_a_session() {
     let mut all = Drained::default();
-    for seed in 0..60 {
+    // Only a kill before the read-only worker's evidence can strand its Job.
+    for seed in 0..120 {
         let result = run_seed(seed);
         assert!(result.is_ok(), "{result:?}");
         let one = result.unwrap_or_default();

@@ -263,12 +263,12 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then workspace-write with capacity 2 fails closed with a configuration error naming the colliding Tasks and working directory
       And read-only with capacity 2, workspace-write with capacity 1, dependency-ordered Tasks sharing a directory, and concurrent Tasks with distinct worktrees are admitted cleanly
 
-  Rule: Plain --resume inherits persisted capacity, budget stops reject exit code 3 with external InDoubt Jobs, and status aligns synthetic recovery
+  Rule: Plain --resume inherits persisted capacity and budget stops require all Jobs in doubt to be recoverable for exit code 3
 
     @APP-28
-    Scenario: Plain --resume restores persisted capacity, rejects resumable exit code 3 when external InDoubt Jobs remain, and agrees with status on synthetic recovery and damaged bindings
+    Scenario: Plain --resume restores persisted capacity, rejects exit code 3 for Jobs that need reconciliation, and agrees with status on synthetic recovery and damaged bindings
       Given a durable run-plan Session started with explicit capacity 3 and a parallel TaskGraph alongside a Session interrupted on a synthetic PlanFork Job
-      When two external Jobs become InDoubt while one Job remains Created and plain run-plan --resume runs without --capacity
+      When two external Jobs become InDoubt without retry evidence while one Job remains Created and plain run-plan --resume runs without --capacity
       Then plain run-plan --resume restores persisted capacity 3, submits the Created Job in agreement with sym status "active", and exits with code 4 instead of resumable code 3 because unowned external InDoubt Jobs remain
       And with a free place, run-plan waits for another try of a failed Task and exits with code 4 only when no more work can proceed
       And resuming with an explicit mismatched --capacity fails closed without mutating the state directory
@@ -367,7 +367,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then sym status text and JSON outputs survive CLI exit and surface the persisted reconciliation rationale alongside the derived witness ID for the retried Job and without a witness ID for the cancelled Job
       And deleting or tampering with the persisted reconciliation rationale artifact causes sym status to report unavailable reconciliation provenance and classify the Session disposition as "corrupt", and run-plan --resume refuses that Session without writing
 
-  Rule: run-plan streams per-worker telemetry NDJSON and handles SIGINT and SIGTERM with clean in-flight cancellation
+  Rule: run-plan streams per-worker telemetry NDJSON and stops workers on SIGINT and SIGTERM
 
     @APP-38
     Scenario: run-plan streams worker telemetry and drains workers on SIGINT or SIGTERM without changing admission steering
@@ -376,9 +376,10 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then emitted telemetry and steering NDJSON lines carry format_version 1 with job identifier, elapsed milliseconds, observed bytes, and optional token and cost fields without breaking existing golden fixtures
       And CLI run commands disclose the active process containment tier and observe unconfirmed abandoned-run soft limits
       When a live sym run-plan process with Running admissions and an in-flight worker receives SIGINT or SIGTERM
-      Then sym starts no new Jobs and confirms that the in-flight worker process group has stopped
+      Then sym starts no new Jobs and waits for the in-flight worker process group to stop
       And sym reports steering_state "running" and the interruption in NDJSON and exits with status 130
-      And the Session EventLog contains no AdmissionsPaused Fact from the signal
+      And sym closes the telemetry of each stopped worker and records neither a pause nor a cancellation request for the signal
+      And an earlier cancellation request still applies
       When the operator invokes run-plan with --resume
       Then ready Jobs can start, including a replacement for a Task that had failed
 
@@ -557,6 +558,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       And run-plan reports that it was interrupted, unless its plan had ended before
       And sym status reads the Session and does not report it as corrupt
       And after a kill, sym reconcile settles each Job that is in doubt
+      And after a clean stop the plan can finish on resume, with reconciliation where needed
 
   Rule: A Job keeps its place until the worker's processes have stopped
 
@@ -609,3 +611,55 @@ Feature: Symbiote composition root and CLI/session policy binary
       And raw NUL bytes and literal backslash-zero sequences stay distinct in the rendered prompt while zero NUL bytes reach process arguments
       And plan_bindings.json keeps the original decoded task description unchanged so an existing Session resumes without plan drift against the same plan
       And a description whose encoded prompt exceeds the prompt byte limit fails closed before any PlanTask runs
+
+  Rule: A signal that stops run-plan uses none of the tries of a task
+
+    @APP-55
+    Scenario: Resume repeats synthetic work and work with current evidence from typed semantics
+      Given a signal stopped one or more Jobs without a cancellation request
+      When a synthetic Job or a Job with current retry evidence from typed semantics is in doubt
+      Then sym status reports an active Session and run-plan retries the Job on resume
+      And run-plan supplies its own evidence only for synthetic work
+
+    @APP-56
+    Scenario: Work that may have changed the workspace needs reconciliation
+      Given a signal stopped a writing worker or a gate without a cancellation request
+      When the stop is confirmed without a result
+      Then the Job remains in doubt without retry evidence
+      And sym reconcile must authorize a retry before run-plan repeats the work
+
+    @APP-57
+    Scenario: A signal allows a fixed number of waits for late stops and output
+      Given a worker that needs several attempts to stop or time to drain its output
+      When run-plan receives a signal
+      Then it waits only when nothing advances and a signalled Job has not settled
+      And it allows 16 waits for stop retries and 15 for the output grace period
+      And each wait is 50 ms regardless of the normal poll interval
+      And slow stops, newly ready Jobs and refused reports spend none of those waits
+      And it reads reports and retry evidence even after the last wait
+      And it saves the result or retry evidence and closes the worktree commit span of each stopped Job
+      And a timeout still sends work to its gates
+      But it stops after 10000 advancing ticks even if reports keep arriving
+
+    @APP-58
+    Scenario: The final interruption message tells the operator what to check
+      Given a signal that stops run-plan with a state directory
+      When all admitted Jobs have settled or can recover automatically
+      Then run-plan reports a clean interruption
+      When a Job in doubt needs operator evidence
+      Then the message calls for sym reconcile before --resume
+      When a Job has not settled by the limit
+      Then the message names each such Job and warns that its program may still be running
+      And it calls for a check before sym reconcile
+      And the interrupted line reports whether reconciliation is required
+      When run-plan has no state directory
+      Then the interrupted line reports transient even for a Job in doubt
+      And neither the message nor the line suggests reconciliation or resume
+      But the message still names each unsettled Job and warns that its program may still be running
+
+    @APP-59
+    Scenario: Only reconciliation can finish an explicit retry decision
+      Given sym reconcile recorded explicit policy evidence for a Job in doubt
+      When the writer stops before recording the retry
+      Then sym status still reports the doubt and run-plan does not repeat the Job
+      And the operator must finish with sym reconcile

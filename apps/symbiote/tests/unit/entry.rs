@@ -233,7 +233,11 @@ mod emit_cli_result {
         }
         assert_eq!(
             emit_cli_result(
-                Err(AppError::Interrupted { resumability: BudgetStopResumability::Resumable }),
+                Err(AppError::Interrupted {
+                    resumability: crate::InterruptResumability::Clean(
+                        BudgetStopResumability::Resumable
+                    )
+                }),
                 OutputFormat::Json,
                 &mut normal_out,
                 &mut normal_err,
@@ -242,7 +246,11 @@ mod emit_cli_result {
         );
         assert_eq!(
             emit_cli_result(
-                Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient }),
+                Err(AppError::Interrupted {
+                    resumability: crate::InterruptResumability::Clean(
+                        BudgetStopResumability::Transient
+                    )
+                }),
                 OutputFormat::Text,
                 &mut normal_out,
                 &mut normal_err,

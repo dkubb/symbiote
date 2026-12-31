@@ -1,8 +1,8 @@
 //! `run-plan` that gets a signal to stop at one of its progress lines, and is then resumed.
 //!
-//! `sym` answers the signal with "session interrupted cleanly; pass --resume with --state-dir to
-//! continue". So without another signal the plan must come to its end, by a resume, or by
-//! `sym reconcile` and a resume if the first one asks for that.
+//! `sym` answers the signal with what to do next: resume, reconcile a job in doubt first, or check
+//! a program that may still be running. So without another signal the plan must come to its end, by
+//! a resume, or by `sym reconcile` and a resume if the first one asks for that.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
-use symbiote::AppError;
+use symbiote::{AppError, StatusDisposition};
 use symbiote_kernel::JobId;
 use symbiote_runtime::sync_probe::with_sync;
 
@@ -199,21 +199,53 @@ fn interrupted() -> &'static [Interrupted] {
 fn a_resume_goes_on_after_a_signal_between_jobs() {
     for case in interrupted() {
         let idle = matches!(case.running, Running::None | Running::BetweenTasks);
-        // The known flaw may only stop a plan. It must not hide another end.
-        let known_flaw = !idle && case.end == Resume::Stopped;
-        assert!(
-            case.end == DONE || known_flaw,
-            "a resume goes wrong after a signal at line {}: {case:?}",
-            case.line
-        );
+        if idle {
+            assert_eq!(case.end, DONE, "signal between jobs at line {}", case.line);
+        }
     }
 }
 
-/// Known flaw: `T-BUG-SIGNAL-ENDS-RUNNING-TASKS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/app.feature` (`@APP-55`).
 #[test]
-#[should_panic(expected = "a job that a signal stopped is never tried again")]
 fn a_resume_tries_a_job_again_that_a_signal_stopped() {
     for case in interrupted() {
-        assert!(case.end == DONE, "a job that a signal stopped is never tried again: {case:?}");
+        assert_eq!(case.end, DONE, "signal at line {}", case.line);
     }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-55`, `@APP-56`).
+#[test]
+fn only_a_read_only_task_restarts_without_reconciliation() -> Result<(), String> {
+    for (mode, expected) in
+        [("read-only", StatusDisposition::Active), ("workspace-write", StatusDisposition::InDoubt)]
+    {
+        let scratch = ScratchDir::new("interrupt-task")?;
+        let mut session = new_session(&scratch, build_seeded_plan(PLAN_SEED, false))?;
+        let settings = [("worker_mode", Some(mode)), ("capacity", Some("1"))].into();
+        let flag = Arc::clone(&session.ports.interrupt);
+        let mut task = None;
+        let mut see = |line: &str| match serde_json::from_str(line) {
+            Ok(Progress::JobCreated { job_id, step_kind: StepKind::Task }) if task.is_none() => {
+                task = Some(job_id);
+            }
+            Ok(Progress::JobSubmitted { job_id }) if Some(job_id) == task => {
+                flag.store(true, Ordering::Release);
+            }
+            _ => {}
+        };
+
+        let stopped = session.run_with(&settings, false, usize::MAX, &mut see)?;
+
+        assert!(matches!(stopped, Some(Err(AppError::Interrupted { .. }))), "{mode} {stopped:?}");
+        assert_eq!(session.status()?.0, expected);
+        flag.store(false, Ordering::Release);
+        if expected == StatusDisposition::InDoubt {
+            let starts = session.starts();
+            assert_eq!(resume(&mut session, &settings)?, Resume::Stopped);
+            assert_eq!(session.starts(), starts);
+            assert!(reconcile(&session, &session.state_dir)?);
+        }
+        assert_eq!(resume(&mut session, &settings)?, DONE);
+    }
+    Ok(())
 }

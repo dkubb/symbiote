@@ -2817,8 +2817,8 @@ mod complete_a3_leaves {
                         format_in_doubt_halted_ndjson(&InDoubtJobList::default()),
                         format_process_containment_ndjson(ContainmentTier::FullContainment),
                         format_process_containment_ndjson(ContainmentTier::ProcessGroupOnly),
-                        format_interrupted_ndjson(BudgetStopResumability::Resumable, &[job]),
-                        format_interrupted_ndjson(BudgetStopResumability::Transient, &[]),
+                        format_interrupted_ndjson(&crate::InterruptResumability::Clean(BudgetStopResumability::Resumable), &[job]),
+                        format_interrupted_ndjson(&crate::InterruptResumability::Clean(BudgetStopResumability::Transient), &[]),
                     ] {
                         prop_assert!(!line.contains('\n'));
                         prop_assert!(serde_json::from_str::<serde_json::Value>(&line).is_ok());
@@ -5194,6 +5194,107 @@ mod complete_execution_and_runner {
         #![proptest_config(ProptestConfig::with_cases(12))]
 
         #[test]
+        fn limits_the_wait_for_confirmation(attempt in 3usize..=17, poll in 1u16..=50) {
+            use super::super::tests::streaming_telemetry_and_interrupt::{check_signal_drain, StopAfter};
+            for mode in [CliExecutionMode::ReadOnly, CliExecutionMode::WorkspaceWrite] {
+                check_signal_drain(StopAfter::Attempt(attempt, mode), poll);
+            }
+            check_signal_drain(StopAfter::Oversleep, poll);
+            check_signal_drain(StopAfter::Output, poll);
+            check_signal_drain(StopAfter::Evidence(1_550), poll);
+            check_signal_drain(StopAfter::Never, poll);
+        }
+
+        #[test]
+        fn saves_late_evidence_despite_newly_ready_jobs(tasks in 40usize..=60) {
+            super::super::tests::streaming_telemetry_and_interrupt::check_ready_jobs(tasks);
+        }
+
+        #[test]
+        fn limits_advancing_ticks_independently_of_waits(blocked in 0usize..=31) {
+            super::super::tests::streaming_telemetry_and_interrupt::check_advancing_limit(blocked);
+        }
+
+        #[test]
+        fn reports_transient_doubt_without_recovery_instructions(poll in 1u16..=60_000) {
+            use super::super::tests::streaming_telemetry_and_interrupt::{check_transient_interrupt, StopAfter};
+            check_transient_interrupt(
+                StopAfter::Attempt(2, CliExecutionMode::WorkspaceWrite), poll,
+                "session interrupted with jobs in doubt",
+            );
+            check_transient_interrupt(
+                StopAfter::Never, poll,
+                "session interrupted. A program may still be running for job=1 (T-1). Check that each program has stopped",
+            );
+        }
+
+        #[test]
+        fn leaves_explicit_policy_evidence_for_reconciliation(witness in 1u64..10000) {
+            super::super::tests::execute_plan_with_spawner_and_clock::check_explicit_policy(witness);
+        }
+
+        #[test]
+        fn interrupted_task_supplies_evidence_only_in_read_only_mode(
+            running in any::<bool>(),
+            elapsed in 1u64..1000,
+        ) {
+            use crate::{StatusDisposition, inspect_session_status};
+
+            let tmp = PropPlanDir::new().expect("create directory");
+            let path = tmp.0.join("plan.yaml");
+            fs::write(&path, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n").expect("write plan");
+            let mut opts = base_plan_options(path.to_str().expect("path").parse().expect("plan path"));
+            let at = if running { "job_running" } else { "job_submitted" };
+            for (mode, expected) in [
+                (CliExecutionMode::ReadOnly, StatusDisposition::Active),
+                (CliExecutionMode::WorkspaceWrite, StatusDisposition::InDoubt),
+            ] {
+                opts.worker_mode = mode;
+                let dir = tmp.0.join(format!("{mode:?}"));
+                let state = StateDirPath::try_new(dir.to_string_lossy().into_owned()).expect("state dir");
+                opts.state_dir = Some(state.clone());
+                let clock = ManualClock::new();
+                let flag = AtomicBool::new(false);
+                let mut drain = Vec::new();
+                let result = crate::execute_plan_with_spawner_clock_and_interrupt(
+                    &opts, NeverExitSpawner, &clock, &flag, |_| {},
+                    |line| {
+                        let event: serde_json::Value = serde_json::from_str(line).expect("progress JSON");
+                        if event["event"] == at {
+                            let _ = clock.advance_millis(elapsed);
+                            flag.store(true, Ordering::Release);
+                        }
+                        if flag.load(Ordering::Acquire) {
+                            drain.push(event["event"].as_str().expect("event").to_owned());
+                        }
+                    },
+                );
+                let resumability = if mode == CliExecutionMode::ReadOnly {
+                    crate::InterruptResumability::Clean(crate::BudgetStopResumability::Resumable)
+                } else {
+                    crate::InterruptResumability::ReconcileRequired
+                };
+                prop_assert_eq!(result, Err(AppError::Interrupted { resumability }));
+                let mut events = vec![at, "steering_applied"];
+                if !running {
+                    events.push("job_running");
+                }
+                events.extend(["job_in_doubt", "worker_telemetry"]);
+                if mode == CliExecutionMode::ReadOnly {
+                    events.push("retry_evidence_recorded");
+                }
+                events.push("interrupted");
+                prop_assert_eq!(drain, events);
+                let log = symbiote_runtime::FileEventLogStore::load_snapshot_readonly(state.as_str())
+                    .expect("event log");
+                prop_assert!(!log.accepted.iter().any(|event| matches!(
+                    event.payload(), symbiote_kernel::Fact::CancelRequested { .. }
+                )), "a signal must not request cancellation");
+                prop_assert_eq!(inspect_session_status(&state).expect("status").disposition, expected);
+            }
+        }
+
+        #[test]
         fn task_timeout_warns_once_and_stops_at_the_exact_limit(
             seconds in 1u16..=59,
             poll in 100u16..=60_000,
@@ -5590,13 +5691,10 @@ tasks:
                                         }
                                     },
                                 );
-                                let is_ic_int = matches!(
-                                    ic_res,
-                                    Err(AppError::Interrupted {
-                                        resumability: crate::session::BudgetStopResumability::Resumable
-                                    })
-                                );
-                                prop_assert!(is_ic_int);
+                                // The previous writer left no evidence that the program stopped.
+                                prop_assert_eq!(ic_res, Err(AppError::Interrupted {
+                                    resumability: crate::InterruptResumability::ReconcileRequired,
+                                }));
                                 let expected = if pre_cancel { "paused" } else { "running" };
                                 prop_assert_eq!(steering, Some(serde_json::json!(expected)));
                             }
@@ -5687,7 +5785,7 @@ tasks:
                     let int_tr_res = run_ports(&opts_int_tr, FakeProcessRunner::new(), true);
                     let is_tr_int = matches!(
                         int_tr_res,
-                        Err(AppError::Interrupted { resumability: crate::session::BudgetStopResumability::Transient })
+                        Err(AppError::Interrupted { resumability: crate::InterruptResumability::Clean(crate::session::BudgetStopResumability::Transient) })
                     );
                     prop_assert!(is_tr_int);
 
@@ -5698,7 +5796,7 @@ tasks:
                         let int_dur_res = run_ports(&opts_int_dur, FakeProcessRunner::new(), true);
                         let is_dur_int = matches!(
                             int_dur_res,
-                            Err(AppError::Interrupted { resumability: crate::session::BudgetStopResumability::Resumable })
+                            Err(AppError::Interrupted { resumability: crate::InterruptResumability::Clean(crate::session::BudgetStopResumability::Resumable) })
                         );
                         prop_assert!(is_dur_int);
 
@@ -5707,7 +5805,7 @@ tasks:
                         opts_int_res.resume = ResumeMode::Resume;
                         let int_res2 = run_ports(&opts_int_res, FakeProcessRunner::new(), true);
                         prop_assert_eq!(int_res2, Err(AppError::Interrupted {
-                            resumability: crate::session::BudgetStopResumability::Resumable
+                            resumability: crate::InterruptResumability::Clean(crate::session::BudgetStopResumability::Resumable)
                         }));
                     }
 
@@ -6190,6 +6288,18 @@ tasks:
                         )
                         .is_err()
                     );
+                    // A job of an earlier run stays open when it is in doubt, so nothing is stored.
+                    let job = JobId::const_new::<1>();
+                    let mut reloaded = WorktreeProvenanceTracker::new(
+                        &prov_dir,
+                        &mut toggle_art,
+                        sw_steps.as_slice(),
+                        BTreeMap::from([(job, oid.clone())]),
+                    );
+                    let in_doubt = Fact::JobInDoubt { job, causes: Vec::new() };
+                    prop_assert!(
+                        reloaded.on_progressed_fact(sw_coord.view(), &in_doubt).is_ok()
+                    );
 
                     // Mark external JobId(1) InDoubt -> covers unrecoverable_in_doubt_at_budget Some (L312-L315),
                     // classify_budget_stop Stranded via unrecoverable (L477-L478),
@@ -6615,6 +6725,17 @@ mod failure_retries {
         #[test]
         fn resumes_tasks_that_had_not_started_at_a_signal(ms in 1u64..=60_000) {
             super::super::tests::failure_retries::check_resume_after_signal(&PropPlanDir::new()?.0, ms)?;
+        }
+
+        #[test]
+        fn reports_a_provenance_error_while_draining_a_finished_job(oid in "[0-9a-f]{40}") {
+            super::super::tests::failure_retries::check_interrupted_provenance(&PropPlanDir::new()?.0, &oid)?;
+        }
+
+        #[test]
+        fn reports_a_drain_error_if_retry_evidence_cannot_be_saved(running in any::<bool>()) {
+            let at = if running { "job_running" } else { "job_submitted" };
+            super::super::tests::failure_retries::check_unsynced_interruption(&PropPlanDir::new()?.0, at)?;
         }
 
         #[test]

@@ -22,6 +22,9 @@
 {"accepted_events":6,"blocked_polls":0,"event":"completed","format_version":1,"session_id":1,"ticks":4}
 {"event":"halted","format_version":1,"halt_kind":"stuck"}
 {"event":"halted","format_version":1,"halt_kind":"in_doubt","in_doubt_jobs":[{"job_id":1,"scope_id":1,"task_id":"T-1","transition_id":1}]}
+{"cancelled_job_ids":[1],"event":"interrupted","format_version":1,"resumability":"resumable"}
+{"cancelled_job_ids":[],"event":"interrupted","format_version":1,"resumability":"transient"}
+{"cancelled_job_ids":[1],"event":"interrupted","format_version":1,"resumability":"reconcile_required"}
 {"delay_ms":30000,"diagnostic":"local CLI provider reported an error","event":"retry_wait","failure_class":"provider_error","format_version":1,"job_id":1,"reason":"capability_error","retry_at_epoch_ms":1700000030000,"task_id":"T-A"}
 {"attempt":2,"depth":5,"diagnostic":"target capability returned a runtime error","event":"job_retried","event_id":"1:4","format_version":1,"max_tries":3,"reason":"capability_error","replacement_job_id":2,"superseded_job_id":1,"task_id":"T-A"}
 {"attempts":3,"diagnostic":"local CLI provider output lacked assistant text","event":"retry_limit_reached","failure_class":"missing_assistant_text","format_version":1,"job_id":3,"max_tries":3,"reason":"validation_rejected","task_id":"T-A"}

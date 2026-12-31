@@ -5,7 +5,10 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use symbiote_adapter_cli::{ProcessSpawner, UnconfirmedStop, WorkerProgressTelemetry};
+use symbiote_adapter_cli::{
+    MAX_STOPPING_KILL_ATTEMPTS, POST_EXIT_STREAM_DRAIN_GRACE_MS, ProcessSpawner, UnconfirmedStop,
+    WorkerProgressTelemetry,
+};
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
@@ -32,9 +35,9 @@ use crate::provenance::{
     load_worktree_commit_span, probe_git_head_oid, record_worktree_commit_provenance,
 };
 use crate::session::{
-    AppError, BudgetStopResumability, HaltKind, ScopeRollupList, build_starter_catalog,
-    checked_context, checked_event_count, derive_final_context, starter_catalog_ids,
-    store_err_to_app,
+    AppError, BudgetStopResumability, HaltKind, InterruptResumability, ScopeRollupList,
+    build_starter_catalog, checked_context, checked_event_count, derive_final_context,
+    starter_catalog_ids, store_err_to_app,
 };
 
 use super::gate_worker::{PlanGateWorkerPort, StopNotice};
@@ -67,6 +70,8 @@ pub(super) struct WorktreeProvenanceTracker<'a> {
     artifacts: &'a mut dyn ArtifactStore,
     workdirs_by_transition: BTreeMap<TransitionId, &'a Path>,
     active_starts: BTreeMap<JobId, GitCommitOid>,
+    /// Jobs of an earlier run. Nothing confirms that their programs have stopped.
+    reloaded: BTreeSet<JobId>,
     pending_start: Option<(JobId, GitCommitOid)>,
 }
 
@@ -84,7 +89,15 @@ impl<'a> WorktreeProvenanceTracker<'a> {
                     workdirs_by_transition.insert(*transition_id, Path::new(working_dir.as_str()));
             }
         }
-        Self { state_dir, artifacts, workdirs_by_transition, active_starts, pending_start: None }
+        let reloaded = active_starts.keys().copied().collect();
+        Self {
+            state_dir,
+            artifacts,
+            workdirs_by_transition,
+            active_starts,
+            reloaded,
+            pending_start: None,
+        }
     }
 
     fn workdir_for_job(&self, view: ExecutionView<'_>, job_id: JobId) -> Option<&'a Path> {
@@ -139,9 +152,12 @@ impl<'a> WorktreeProvenanceTracker<'a> {
                     drop(self.active_starts.insert(*job, start_commit));
                 }
             }
+            // An old program may still commit, so the span stays open.
+            Fact::JobInDoubt { job, .. } if self.reloaded.contains(job) => {}
             Fact::JobSucceeded { job, .. }
             | Fact::JobFailed { job, .. }
-            | Fact::JobCancelled { job, .. } => {
+            | Fact::JobCancelled { job, .. }
+            | Fact::JobInDoubt { job, .. } => {
                 if let Some((start_commit, end_commit)) = self
                     .active_starts
                     .remove(job)
@@ -230,10 +246,22 @@ pub(super) fn classify_terminal_view(
 }
 
 pub(super) struct AdmittedJobClassification {
-    synthetic_in_doubt: Option<(JobId, Option<EventId>)>,
+    recoverable_in_doubt: Option<(JobId, Option<EventId>)>,
     external_in_doubt: Vec<InDoubtJobSummary>,
     in_flight_jobs: Vec<InDoubtJobSummary>,
-    in_flight_cancel_requested: BTreeSet<JobId>,
+}
+
+/// A policy witness belongs to a reconciliation that must finish under operator control.
+pub(crate) fn can_retry_automatically(
+    view: ExecutionView<'_>,
+    job: JobId,
+    synthetic: bool,
+) -> bool {
+    view.current_retry_evidence(job).last().map_or(synthetic, |&id| {
+        view.retry_evidence(job, id).is_some_and(|evidence| {
+            evidence.kind() == symbiote_kernel::RetrySafetyKind::TypedSemantics
+        })
+    })
 }
 
 pub(super) fn classify_admitted_jobs(
@@ -253,10 +281,9 @@ pub(super) fn classify_admitted_jobs(
         }
     }
 
-    let mut synthetic_in_doubt = None;
+    let mut recoverable_in_doubt = None;
     let mut external_in_doubt = Vec::new();
     let mut in_flight_jobs = Vec::new();
-    let mut in_flight_cancel_requested = BTreeSet::new();
 
     for (job_id, record) in job_ids.into_iter().filter_map(|id| view.job(id).map(|rec| (id, rec))) {
         if !record.phase().is_admitted() {
@@ -270,10 +297,10 @@ pub(super) fn classify_admitted_jobs(
         );
         if record.phase() == JobPhase::InDoubt {
             let is_synthetic = binding.is_some_and(|b| b.kind().is_synthetic());
-            if is_synthetic && !record.is_cancel_requested() {
-                synthetic_in_doubt = synthetic_in_doubt.or_else(|| {
-                    Some((job_id, view.current_retry_evidence(job_id).last().copied()))
-                });
+            if !record.is_cancel_requested() && can_retry_automatically(view, job_id, is_synthetic)
+            {
+                let evidence = view.current_retry_evidence(job_id).last().copied();
+                recoverable_in_doubt = recoverable_in_doubt.or(Some((job_id, evidence)));
             } else {
                 external_in_doubt.push(InDoubtJobSummary {
                     job_id,
@@ -283,9 +310,6 @@ pub(super) fn classify_admitted_jobs(
                 });
             }
         } else {
-            if record.is_cancel_requested() {
-                let _ = in_flight_cancel_requested.insert(job_id);
-            }
             in_flight_jobs.push(InDoubtJobSummary {
                 job_id,
                 scope_id: record.scope,
@@ -295,12 +319,7 @@ pub(super) fn classify_admitted_jobs(
         }
     }
 
-    AdmittedJobClassification {
-        synthetic_in_doubt,
-        external_in_doubt,
-        in_flight_jobs,
-        in_flight_cancel_requested,
-    }
+    AdmittedJobClassification { recoverable_in_doubt, external_in_doubt, in_flight_jobs }
 }
 
 pub(super) fn unrecoverable_in_doubt_at_budget(
@@ -314,7 +333,7 @@ pub(super) fn unrecoverable_in_doubt_at_budget(
         return None;
     }
     let admitted = classify_admitted_jobs(view, compiled);
-    if admitted.synthetic_in_doubt.is_some() || !admitted.in_flight_jobs.is_empty() {
+    if admitted.recoverable_in_doubt.is_some() || !admitted.in_flight_jobs.is_empty() {
         return None;
     }
     Some(InDoubtJobList::from_proven_bounded(admitted.external_in_doubt))
@@ -325,7 +344,7 @@ pub(super) fn step_synthetic_in_doubt_recovery_dyn(
     compiled: &CompiledPlan,
 ) -> Result<Option<Accepted<Fact>>, AppError> {
     let admitted = classify_admitted_jobs(coord.view(), compiled);
-    let Some((job_id, existing_evidence)) = admitted.synthetic_in_doubt else {
+    let Some((job_id, existing_evidence)) = admitted.recoverable_in_doubt else {
         return Ok(None);
     };
     let res = if let Some(evidence_event) = existing_evidence {
@@ -364,7 +383,7 @@ mod budget_quiescence {
     verin::verus! {
         /// Sealed quiescence proof witness certifying durable persistence,
         /// zero in-flight `Job`s (`Submitted`, `Running`, `CancelObserved`),
-        /// and zero unowned external `InDoubt` `Job`s before admitting a
+        /// and zero `InDoubt` `Job`s that need reconciliation before admitting a
         /// resumable budget stop (`exit 3`).
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(crate) struct QuiescenceProofWitness {
@@ -384,7 +403,7 @@ mod budget_quiescence {
         impl VerifiedBudgetStop {
             /// Classify a non-terminal budget stop into a proof-carrying
             /// [`VerifiedBudgetStop`], returning `None` whenever durable
-            /// execution still has in-flight or unowned external `InDoubt`
+            /// execution still has in-flight or unrecoverable `InDoubt`
             /// `Job`s that must halt with `exit 4` instead of `exit 3`.
             #[inline]
             #[must_use]
@@ -445,7 +464,7 @@ pub(super) use self::budget_quiescence::VerifiedBudgetStop;
 /// [`VerifiedBudgetStop::Resumable`] carries a sealed [`QuiescenceProofWitness`]
 /// constructible only when durable `--state-dir` persistence is configured,
 /// zero `Submitted`, `Running`, or `CancelObserved` `Job`s remain in flight,
-/// and zero unowned external `InDoubt` `Job`s remain admitted.
+/// and no `InDoubt` `Job` needs operator reconciliation.
 pub(super) enum BudgetStopDisposition {
     Completed,
     Halted(HaltKind),
@@ -644,7 +663,6 @@ trait PlanCoordinatorOps: SyntheticInDoubtRecoveryOps {
     fn policy(&self) -> SchedulerPolicy<CausalFifoRanker>;
     fn steering_state(&self) -> symbiote_kernel::CoordinatorSteeringState;
     fn pending_guidance_len(&self) -> usize;
-    fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError>;
     fn tick_with_mode(&mut self, tick_mode: TickMode) -> Result<TickOutcome, RuntimeError>;
     fn send_cancel(&mut self, job_id: JobId, signal: symbiote_runtime::CancelSignal);
     fn task_timeout(&self) -> TaskTimeout;
@@ -702,10 +720,6 @@ where
 
     fn pending_guidance_len(&self) -> usize {
         Self::pending_guidance(self).len()
-    }
-
-    fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError> {
-        Self::request_cancel(self, job_id)
     }
 
     fn tick_with_mode(&mut self, tick_mode: TickMode) -> Result<TickOutcome, RuntimeError> {
@@ -1038,7 +1052,8 @@ fn emit_progressed_fact_dyn(
     let completed_job = match accepted.payload() {
         Fact::JobSucceeded { job, .. }
         | Fact::JobFailed { job, .. }
-        | Fact::JobCancelled { job, .. } => Some(*job),
+        | Fact::JobCancelled { job, .. }
+        | Fact::JobInDoubt { job, .. } => Some(*job),
         _ => None,
     };
     let completed_telemetry = completed_job.and_then(|job| coord.completed_job_telemetry(job));
@@ -1073,25 +1088,62 @@ fn emit_progressed_fact_dyn(
     }
 }
 
-fn plan_interrupt_cancellations(admitted: &AdmittedJobClassification) -> Vec<(JobId, bool)> {
-    admitted
-        .in_flight_jobs
-        .iter()
-        .map(|job| (job.job_id, admitted.in_flight_cancel_requested.contains(&job.job_id)))
-        .collect()
-}
-
 fn finish_interrupt_emission(
     persistence: StatePersistenceMode,
-    cancelled_job_ids: &[JobId],
+    admitted: AdmittedJobClassification,
+    signalled: &[JobId],
     progress: &mut dyn FnMut(&str),
 ) -> AppError {
-    let resumability = match persistence {
-        StatePersistenceMode::Durable => BudgetStopResumability::Resumable,
-        StatePersistenceMode::Transient => BudgetStopResumability::Transient,
+    let resumability = if !admitted.in_flight_jobs.is_empty() {
+        let jobs = InDoubtJobList::from_proven_bounded(admitted.in_flight_jobs);
+        match persistence {
+            StatePersistenceMode::Durable => InterruptResumability::StopUnconfirmed(jobs),
+            StatePersistenceMode::Transient => {
+                InterruptResumability::TransientStopUnconfirmed(jobs)
+            }
+        }
+    } else if !admitted.external_in_doubt.is_empty() {
+        match persistence {
+            StatePersistenceMode::Durable => InterruptResumability::ReconcileRequired,
+            StatePersistenceMode::Transient => InterruptResumability::TransientInDoubt,
+        }
+    } else {
+        InterruptResumability::Clean(match persistence {
+            StatePersistenceMode::Durable => BudgetStopResumability::Resumable,
+            StatePersistenceMode::Transient => BudgetStopResumability::Transient,
+        })
     };
-    progress(&format_interrupted_ndjson(resumability, cancelled_job_ids));
+    progress(&format_interrupted_ndjson(&resumability, signalled));
     AppError::Interrupted { resumability }
+}
+
+pub(super) enum InterruptPoll {
+    Advanced,
+    Blocked,
+    Settled,
+}
+
+/// Stop attempts can take longer than a wait. Count only blocked waits,
+/// with a separate guard against a continuous stream of reports.
+pub(super) fn drain_interrupt(
+    mut poll: impl FnMut() -> Result<InterruptPoll, AppError>,
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
+) -> Result<(), AppError> {
+    let interval = u64::from(crate::cli::DEFAULT_POLL_INTERVAL_MS);
+    let mut waits =
+        u64::from(MAX_STOPPING_KILL_ATTEMPTS) + POST_EXIT_STREAM_DRAIN_GRACE_MS.div_ceil(interval);
+    let mut advances = 0;
+    while advances < crate::cli::MAX_SESSION_TICKS {
+        match poll()? {
+            InterruptPoll::Advanced => advances += 1,
+            InterruptPoll::Blocked if waits > 0 => {
+                wait(DrainWaitKind::WorkerDrain, Duration::from_millis(interval));
+                waits -= 1;
+            }
+            InterruptPoll::Blocked | InterruptPoll::Settled => break,
+        }
+    }
+    Ok(())
 }
 
 fn handle_interrupt_dyn(
@@ -1100,6 +1152,7 @@ fn handle_interrupt_dyn(
     persistence: StatePersistenceMode,
     mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
     telemetry: &mut TelemetryEmissionTracker,
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<AppError, AppError> {
     // DrainOnly blocks submissions until this run exits. A saved pause would
@@ -1110,58 +1163,56 @@ fn handle_interrupt_dyn(
         None,
     ));
     let admitted = classify_admitted_jobs(coord.view(), params.compiled);
-    let actions = plan_interrupt_cancellations(&admitted);
-    let mut cancelled_job_ids = Vec::with_capacity(actions.len());
-    actions
-        .into_iter()
-        .try_for_each(|(job_id, already_requested)| {
-            cancelled_job_ids.push(job_id);
-            if already_requested {
-                let signal = coord.view().cancel_requested_event(job_id).map_or(
-                    symbiote_runtime::CancelSignal::FenceRetired,
-                    symbiote_runtime::CancelSignal::Requested,
-                );
-                coord.send_cancel(job_id, signal);
-                Ok(())
-            } else {
-                coord.request_cancel(job_id).map_err(AppError::from).map(|accepted| {
-                    progress(&format_fact_progress_ndjson(&accepted, params.compiled));
-                })
-            }
-        })
-        .and_then(|()| {
-            let drain_cap = cancelled_job_ids.len().saturating_mul(3).saturating_add(4);
-            let mut draining = true;
-            (0..drain_cap).try_for_each(|_| {
-                if !draining {
-                    return Ok(());
-                }
-                coord.tick_with_mode(TickMode::DrainOnly).map_err(AppError::from).and_then(
-                    |outcome| {
-                        let TickOutcome::Progressed(accepted) = outcome else {
-                            draining = false;
-                            return Ok(());
-                        };
-                        WorktreeProvenanceTracker::on_progressed_fact_opt(
-                            worktree_tracker.as_deref_mut(),
-                            coord.view(),
-                            accepted.payload(),
-                        )
-                        .map(|()| {
-                            emit_progressed_fact_dyn(
-                                &accepted,
-                                params.compiled,
-                                coord,
-                                telemetry,
-                                None,
-                                progress,
-                            );
-                        })
-                    },
-                )
+    let mut signalled = Vec::with_capacity(admitted.in_flight_jobs.len());
+    for job in admitted.in_flight_jobs {
+        let signal = coord.view().cancel_requested_event(job.job_id).map_or(
+            symbiote_runtime::CancelSignal::Interrupted,
+            symbiote_runtime::CancelSignal::Requested,
+        );
+        coord.send_cancel(job.job_id, signal);
+        signalled.push(job.job_id);
+    }
+
+    let poll = || {
+        let outcome = coord.tick_with_mode(TickMode::DrainOnly)?;
+        if let TickOutcome::Progressed(accepted) = &outcome {
+            WorktreeProvenanceTracker::on_progressed_fact_opt(
+                worktree_tracker.as_deref_mut(),
+                coord.view(),
+                accepted.payload(),
+            )?;
+            emit_progressed_fact_dyn(accepted, params.compiled, coord, telemetry, None, progress);
+        }
+        // Evidence can follow InDoubt, even after the last wait.
+        if tick_advanced(&outcome, progress) {
+            return Ok(InterruptPoll::Advanced);
+        }
+        let pending = signalled.iter().any(|&job| {
+            coord.view().job(job).is_some_and(|record| {
+                record.phase().is_admitted() && record.phase() != JobPhase::InDoubt
             })
-        })
-        .map(|()| finish_interrupt_emission(persistence, &cancelled_job_ids, progress))
+        });
+        Ok(if pending { InterruptPoll::Blocked } else { InterruptPoll::Settled })
+    };
+    drain_interrupt(poll, wait)?;
+    let remaining = classify_admitted_jobs(coord.view(), params.compiled);
+    Ok(finish_interrupt_emission(persistence, remaining, &signalled, progress))
+}
+
+/// A refused or dropped report also advances the queue. Emit its notice
+/// and keep polling so that later reports can settle.
+fn tick_advanced(outcome: &TickOutcome, progress: &mut dyn FnMut(&str)) -> bool {
+    match outcome {
+        TickOutcome::Progressed(_) => {}
+        TickOutcome::ReportRefused { id, reason } => {
+            progress(&format_report_refused_ndjson(*id, &reason.to_string()));
+        }
+        TickOutcome::ReportDropped { job, cause } => {
+            progress(&format_report_dropped_ndjson(*job, cause));
+        }
+        _ => return false,
+    }
+    true
 }
 
 pub(super) fn check_normal_in_doubt_halt(
@@ -1170,7 +1221,7 @@ pub(super) fn check_normal_in_doubt_halt(
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), AppError> {
     let admitted = classify_admitted_jobs(view, compiled);
-    if admitted.synthetic_in_doubt.is_none()
+    if admitted.recoverable_in_doubt.is_none()
         && admitted.in_flight_jobs.is_empty()
         && !admitted.external_in_doubt.is_empty()
     {
@@ -1198,21 +1249,12 @@ pub(super) fn apply_tick_outcome(
     let blocked_limit = params.max_blocked_polls.as_usize();
     let poll_duration = Duration::from_millis(params.poll_ms.as_u64());
     match outcome {
-        TickOutcome::Progressed(_) => {
+        TickOutcome::Progressed(_)
+        | TickOutcome::ReportRefused { .. }
+        | TickOutcome::ReportDropped { .. } => {
+            tick_advanced(&outcome, progress);
             counts.ticks += 1;
             *consecutive_blocked = 0;
-            Ok(None)
-        }
-        TickOutcome::ReportRefused { id, reason } => {
-            counts.ticks += 1;
-            *consecutive_blocked = 0;
-            progress(&format_report_refused_ndjson(id, &reason.to_string()));
-            Ok(None)
-        }
-        TickOutcome::ReportDropped { job, cause } => {
-            counts.ticks += 1;
-            *consecutive_blocked = 0;
-            progress(&format_report_dropped_ndjson(job, &cause));
             Ok(None)
         }
         TickOutcome::Blocked(_) => {
@@ -1490,6 +1532,7 @@ fn drive_plan_coordinator_loop_dyn(
                 persistence,
                 worktree_tracker,
                 telemetry,
+                wait,
                 progress,
             )
             .and_then(Err);

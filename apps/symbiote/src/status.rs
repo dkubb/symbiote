@@ -698,16 +698,20 @@ fn classify_status_disposition(
             let has_orphanable_in_flight =
                 jobs.iter().any(|job| matches!(job.phase, JobPhase::Submitted | JobPhase::Running));
             let has_cancel_observed = jobs.iter().any(|job| job.phase == JobPhase::CancelObserved);
-            let has_recoverable_synthetic = jobs.iter().any(|job| {
+            let has_recoverable_job = jobs.iter().any(|job| {
                 job.cancel_state == CancelRequestState::None
                     && matches!(
                         job.phase,
                         JobPhase::InDoubt | JobPhase::Submitted | JobPhase::Running
                     )
-                    && plan.is_synthetic_step(job.scope, job.transition, job.capability)
+                    && crate::plan_runner::can_retry_automatically(
+                        view,
+                        job.job_id,
+                        plan.is_synthetic_step(job.scope, job.transition, job.capability),
+                    )
             });
             let has_resumable_admitted = has_cancel_observed
-                || has_recoverable_synthetic
+                || has_recoverable_job
                 || (writer_lock == WriterLockState::Active && has_orphanable_in_flight);
             if (has_in_doubt || has_orphanable_in_flight) && !has_resumable_admitted {
                 StatusDisposition::InDoubt

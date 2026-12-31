@@ -110,8 +110,8 @@ mod emit_cli_result_props {
                     resumability: BudgetStopResumability::Transient,
                 },
                 5 => AppError::JobsInDoubt(InDoubtJobList::default()),
-                6 => AppError::Interrupted { resumability: BudgetStopResumability::Resumable },
-                7 => AppError::Interrupted { resumability: BudgetStopResumability::Transient },
+                6 => AppError::Interrupted { resumability: crate::InterruptResumability::Clean(BudgetStopResumability::Resumable) },
+                7 => AppError::Interrupted { resumability: crate::InterruptResumability::Clean(BudgetStopResumability::Transient) },
                 _ => AppError::MissingConfig("OPENRESPONSES_MODEL"),
             };
             let expected_code = match err_case {

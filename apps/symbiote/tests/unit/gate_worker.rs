@@ -948,6 +948,7 @@ pub(super) fn check_delayed_stop(attempt: u8, look: u8) {
     }
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-56`).
 #[test]
 fn releases_the_gate_only_when_a_retry_or_later_status_confirms_the_stop() {
     check_delayed_stop(2, 3);
