@@ -2055,3 +2055,8 @@ tasks:
   git_branch: dkubb/add/tests-of-own-package
   git_base_revision: '0386714e433cf8f77a81322752128484c5d5640f'
   git_head_revision: 69b700c7cb0de9447f9db4e98bae605e67009dca
+- id: T-BUG-WORKER-CAN-CHANGE-ITS-GATE
+  title: Refuse gate arguments that name a file the worker can change
+  description: 'Maturity: publishable. Tier 1 (a worker can pass its own gate without doing the work). Broken promise: @APP-42 in spec/features/app.feature says run-plan refuses a gate whose path argument resolves inside a provider-writable working directory. validate_immutable_gate_command in apps/symbiote/src/plan_runner/gates.rs checks only absolute arguments and those that start with ./, ../ or ~/. So it refuses `sh ./scripts/check.sh` but accepts `sh scripts/check.sh` and `sh check.sh`. In a real run with --worker-mode workspace-write a worker replaced the script with `exit 0` and run-plan reported success. Repro: rejects_a_gate_script_named_without_a_leading_dot in apps/symbiote/tests/integration/gate_loop.rs (remove should_panic with the fix). Minimal scope: resolve each relative argument, and the value after `=`, against every protected directory and refuse it if it names an existing file there, for --gate-cmd and --gate-spec. Keep words that only match a directory, such as `cargo xtask gate`, `cargo test` and `cargo doc`. The error names the argument and tells the user to move the file outside the worktree and give its absolute path. Pass cargo xtask ci, cargo xtask coverage, and cargo xtask commit-msg.'
+  status: pending
+  assignee: https://github.com/dkubb
