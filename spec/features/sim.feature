@@ -589,6 +589,8 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then a group with no members or only single-thread Z or X members counts as dead
       And a group with any living member, or multi-thread Linux Z or X, counts as alive
       And valid rows for other groups or vanished processes do not change the verdict
+      And Linux treats group 4294967295 as a vanished process if the thread count and state are valid
       And changing the row order does not change the probe result
-      And any row with zero threads, a wrong dialect modifier, or broken format returns a probe error
+      And Linux rejects group -1, other groups above 2147483647, and zero threads for a process that has not vanished
+      And any row with a wrong dialect modifier or broken format returns a probe error
       And empty output, a missing line ending, a timeout, or a helper error fails closed beside living members

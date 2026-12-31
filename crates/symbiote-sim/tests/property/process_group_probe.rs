@@ -398,12 +398,10 @@ mod classify_ps_process_group_probe {
             exit_code in prop_oneof![Just(Some(0)), Just(Some(1)), Just(None), any::<i32>().prop_map(Some)],
             target_raw in 1u32..=4u32,
             trailing_newline in prop_oneof![Just(true), Just(true), Just(true), Just(false)],
-            rows in proptest::collection::vec(
-                prop_oneof![
+            rows in proptest::collection::vec({
+                let ordinary = prop_oneof![
                     Just(String::new()),
                     Just("   \t ".to_owned()),
-                    Just("-1 Z".to_owned()),
-                    Just("-1 1 Z".to_owned()),
                     Just("0 S".to_owned()),
                     Just("0 1 S".to_owned()),
                     (1u32..=4u32, prop_oneof![
@@ -432,23 +430,26 @@ mod classify_ps_process_group_probe {
                         Just("42\u{00a0}S".to_owned()),
                         Just("-1 999".to_owned()),
                     ],
-                ],
-                0..=8,
-            ),
+                ];
+                prop_oneof![
+                    7 => ordinary.prop_map(|line| (line, None)),
+                    1 => Just(("-1 Z".to_owned(), Some(PsDialect::BsdTwoColumn))),
+                    1 => (0u32..=2).prop_map(|nlwp| {
+                        (format!("4294967295 {nlwp} X"), Some(PsDialect::LinuxNlwp))
+                    }),
+                ]
+            }, 0..=8),
         ) {
             let Some(target) = ProbePgid::try_from_u32(target_raw) else {
                 return Err(TestCaseError::fail("target_raw must be valid ProbePgid"));
             };
-            let build = |list: &[String]| -> String {
-                if list.is_empty() {
-                    String::new()
-                } else if trailing_newline {
-                    let mut s = list.join("\n");
-                    s.push('\n');
-                    s
-                } else {
-                    list.join("\n")
+            let build = |list: &[(String, Option<PsDialect>)]| -> String {
+                let mut output =
+                    list.iter().map(|(line, _)| line.as_str()).collect::<Vec<_>>().join("\n");
+                if trailing_newline && !list.is_empty() {
+                    output.push('\n');
                 }
+                output
             };
             let forward = build(&rows);
             let mut reversed_rows = rows.clone();
@@ -476,7 +477,12 @@ mod classify_ps_process_group_probe {
                 );
             } else {
                 let (mut saw_valid, mut saw_malformed, mut saw_live) = (false, false, false);
-                for line in &rows {
+                for (line, vanished_in) in &rows {
+                    if let Some(vanished_in) = vanished_in {
+                        saw_valid |= *vanished_in == dialect;
+                        saw_malformed |= *vanished_in != dialect;
+                        continue;
+                    }
                     let parts: Vec<&str> =
                         line.split([' ', '\t']).filter(|s| !s.is_empty()).collect();
                     if parts.is_empty() {
@@ -521,10 +527,6 @@ mod classify_ps_process_group_probe {
                             st
                         }
                     };
-                    if parts[0] == "-1" {
-                        saw_valid = true;
-                        continue;
-                    }
                     let pg_opt = parts[0]
                         .bytes()
                         .all(|b| b.is_ascii_digit())
@@ -568,6 +570,7 @@ mod classify_ps_process_group_probe {
                 format!("{target_raw} Xl\n"),
                 format!("+{target_raw} S\n"),
                 "2147483648 S\n".to_owned(),
+                "4294967295 X\n".to_owned(),
                 format!("{target_raw}\u{00a0}S\n"),
             ];
             for raw in &bsd_bad {
@@ -590,11 +593,25 @@ mod classify_ps_process_group_probe {
                 format!("{target_raw} 1 SX\n"),
                 format!("+{target_raw} 1 S\n"),
                 "2147483648 1 S\n".to_owned(),
+                "-1 1 X\n".to_owned(),
+                "4294967294 1 X\n".to_owned(),
+                "4294967296 1 X\n".to_owned(),
             ];
             for raw in &linux_bad {
                 prop_assert_eq!(
                     classify_ps_process_group_probe(PsDialect::LinuxNlwp, Some(0), raw, target),
                     Err(OracleError::StateMismatch { field: "process_group_probe_malformed_output" })
+                );
+            }
+            // The row of a vanished process hides neither an ended nor a living group.
+            for (row, expected) in [
+                ("0 1 S".to_owned(), ProcessGroupProbeStatus::Dead),
+                (format!("{target_raw} 1 S"), ProcessGroupProbeStatus::Alive),
+            ] {
+                let table = format!("{row}\n4294967295 1 X+\n");
+                prop_assert_eq!(
+                    classify_ps_process_group_probe(PsDialect::LinuxNlwp, Some(0), &table, target),
+                    Ok(expected)
                 );
             }
             // Negative control: Linux multi-threaded Zsl and Xl with nlwp > 1 MUST be Alive.

@@ -472,7 +472,7 @@ mod classify_ps_process_group_probe {
             classify_ps_process_group_probe(
                 PsDialect::LinuxNlwp,
                 Some(0),
-                "42 1 Z\n42 3 Xl\n",
+                "42 1 Z\n4294967295 1 X+\n42 3 Xl\n",
                 target,
             ),
             Ok(ProcessGroupProbeStatus::Alive)
@@ -480,7 +480,9 @@ mod classify_ps_process_group_probe {
         for dead in [
             "1 1 Ss\n42 1 Z\n",
             "42 1 Z+\n42 1 X\n",
-            "0 1 I<\n-1 1 Z\n99 4 Ssl+\n",
+            "0 1 I<\n4294967295 1 Z\n99 4 Ssl+\n",
+            "4294967295 1 X+\n",
+            "4294967295 0 X\n",
             "2147483647 2 Zsl\n",
         ] {
             assert_eq!(
@@ -509,7 +511,12 @@ mod classify_ps_process_group_probe {
             "+42 1 S\n",              // plus-prefixed PGID
             "2147483648 1 S\n",       // PGID > MAX_PROBE_PGID
             "42\u{00a0}1\u{00a0}S\n", // non-ASCII NBSP
-            "-1 0 Z\n",               // zero threads even for -1 PGID
+            "-1 1 X\n",               // signed PGID on Linux
+            "4294967294 1 X\n",       // just below the vanished PGID
+            "4294967296 1 X\n",       // just above the vanished PGID
+            "4294967295 +0 X\n",      // invalid nlwp on a vanished row
+            "4294967295 0 XA\n",      // invalid stat on a vanished row
+            "4294967295 0 X extra\n", // extra column on a vanished row
         ] {
             assert_eq!(
                 classify_ps_process_group_probe(PsDialect::LinuxNlwp, Some(0), bad, target),

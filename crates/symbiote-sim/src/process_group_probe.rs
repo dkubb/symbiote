@@ -14,12 +14,17 @@
 //!     On Linux `ps` reports `Zsl` when a process's main thread has exited while
 //!     worker threads still run, so a `Z` or `X` process counts as ended **only**
 //!     when `nlwp == 1` and counts as live whenever `nlwp > 1`.
+//!     A process that vanishes during the scan usually appears as `4294967295 1 X+`.
+//!     In a very rare race with `exec` in another thread, that row can belong to a
+//!     process that still lives; `ps` output does not tell the two apart.
 //! - On Linux systems mounting `/proc` with `hidepid=1` or `hidepid=2`, `ps` can
 //!   observe only processes visible to the caller's credentials; groups owned by
 //!   other users are outside this probe's visibility boundary.
+//! - Both dialects ignore well-formed rows of group `0` (kernel threads) and of
+//!   vanished processes: group `-1` on macOS/BSD, group `4294967295` on Linux.
 //! - Non-zero exit, spawn/helper failure, timeout, empty output, unterminated
-//!   non-empty output, non-ASCII whitespace, out-of-range PGIDs, or any malformed
-//!   row fail closed.
+//!   non-empty output, non-ASCII whitespace, any other PGID outside
+//!   `1..=2_147_483_647`, or any malformed row fail closed.
 
 use core::num::NonZeroU32;
 
@@ -30,6 +35,9 @@ use crate::oracle::OracleError;
 
 /// Maximum valid signed POSIX process-group identifier (`i32::MAX as u32`).
 pub const MAX_PROBE_PGID: u32 = i32::MAX as u32;
+
+// procps-ng's pr_pgid prints the -1 from Linux's do_task_stat with %u.
+const LINUX_VANISHED_PGID: &str = "4294967295";
 
 /// Bounded Unix process-group identifier (`1..=2_147_483_647`) for simulator probes.
 ///
@@ -142,7 +150,7 @@ verin::verus! {
     pub enum PsRowObservation {
         /// Valid row belonging to the target process group with classified member state.
         TargetMember(PsMemberState),
-        /// Valid row belonging to another process group, kernel thread (`0`), or vanished process (`-1`).
+        /// Valid row belonging to another process group, kernel thread (`0`), or vanished process.
         OtherRow,
         /// Non-empty row that failed column, PGID, thread-count, or `stat` validation.
         Malformed,
@@ -313,9 +321,10 @@ verin::verus! {
 
     /// Spec classifier combining a Linux `ps` `stat` state with the `nlwp` thread count.
     ///
-    /// Zero threads is malformed (`None`). A process with leading `Z` or `X` counts
-    /// as ended if and only if `nlwp == 1`; multi-threaded processes (`nlwp > 1`,
-    /// such as Linux `Zsl` when only the main thread exited) remain live.
+    /// For a process that has not vanished, zero threads is malformed (`None`).
+    /// A process with leading `Z` or `X` counts as ended if and only if `nlwp == 1`.
+    /// Multi-threaded processes (`nlwp > 1`), such as Linux `Zsl` when only the
+    /// main thread exited, remain live.
     pub open spec fn spec_classify_linux_nlwp_member(
         stat_state: PsMemberState,
         nlwp: u32,
@@ -392,7 +401,8 @@ verin::verus! {
         }
     }
 
-    /// Combine a Linux `ps` `stat` classification with the process `nlwp` thread count.
+    /// Combine a Linux `ps` `stat` classification with the `nlwp` thread count of a
+    /// process that has not vanished.
     ///
     /// Returns `None` when `nlwp == 0`, `Some(PsMemberState::Ended)` only when
     /// `stat_state == PsMemberState::Ended && nlwp == 1`, and `Some(PsMemberState::Live)`
@@ -431,7 +441,7 @@ verin::verus! {
 
     /// Formal proof that Linux multi-threaded zombie leaders (`nlwp > 1`, e.g. `Zsl`)
     /// count as live, single-threaded `Z`/`X` (`nlwp == 1`) count as ended, and
-    /// `nlwp == 0` fails closed.
+    /// `nlwp == 0` fails closed for a process that has not vanished.
     pub proof fn lemma_linux_nlwp_multithreaded_zombie_is_live(
         stat_state: PsMemberState,
         nlwp: u32,
@@ -670,6 +680,9 @@ fn parse_ps_row(
             let Some(state) = classify_ps_stat_bytes(dialect, stat_token.as_bytes()) else {
                 return Some(PsRowObservation::Malformed);
             };
+            if pgid_token == "-1" {
+                return Some(PsRowObservation::OtherRow);
+            }
             state
         }
         PsDialect::LinuxNlwp => {
@@ -688,15 +701,15 @@ fn parse_ps_row(
             let Some(stat_state) = classify_ps_stat_bytes(dialect, stat_token.as_bytes()) else {
                 return Some(PsRowObservation::Malformed);
             };
+            if pgid_token == LINUX_VANISHED_PGID {
+                return Some(PsRowObservation::OtherRow);
+            }
             let Some(state) = classify_linux_nlwp_member(stat_state, nlwp) else {
                 return Some(PsRowObservation::Malformed);
             };
             state
         }
     };
-    if pgid_token == "-1" {
-        return Some(PsRowObservation::OtherRow);
-    }
     let Some(row_pgid) = parse_ascii_decimal_u32(pgid_token) else {
         return Some(PsRowObservation::Malformed);
     };
