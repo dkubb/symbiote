@@ -428,33 +428,241 @@ impl Drop for OwnedTempDir {
 }
 
 /// Runs the built `xtask` as `cargo xtask` does in another checkout that shares the build
-/// directory. That checkout breaks the rule against Python.
+/// directory. That checkout breaks the rule against Python. Placing the fixture beneath a
+/// `target` subdirectory prevents `check_no_python` from scanning it even if `TMPDIR` lies
+/// inside the repository checkout.
 fn check_other_checkout() -> std::io::Result<std::process::Output> {
-    let dir = std::env::temp_dir().join(format!("xtask-other-checkout-{}", std::process::id()));
+    let temp = OwnedTempDir::new("other-checkout").map_err(std::io::Error::other)?;
+    let dir = temp.path.join("target/other-checkout");
     std::fs::create_dir_all(dir.join("xtask"))?;
     std::fs::write(dir.join("broken.py"), "print()\n")?;
-    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+    Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["verify", "--check", "check_no_python"])
         .env("CARGO_MANIFEST_DIR", dir.join("xtask"))
         .current_dir(&dir)
-        .output();
-    drop(std::fs::remove_dir_all(&dir));
-    output
+        .output()
 }
 
 /// Cargo does not build `xtask` again for another checkout with the same build directory. The
-/// checks must then look at that checkout or refuse to run.
-///
-/// Known flaw: `T-BUG-XTASK-CHECKS-OTHER-CHECKOUT`. Remove `should_panic` with the fix.
+/// binary must refuse to run with actionable guidance naming both checkouts.
 #[test]
-#[should_panic(expected = "xtask passed a checkout that it did not look at")]
 fn checks_do_not_pass_for_another_checkout() {
     let output = check_other_checkout();
     assert!(output.is_ok(), "setup: {output:?}");
+    if let Ok(output) = output {
+        assert!(!output.status.success(), "xtask passed a checkout that it did not look at");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("CARGO_TARGET_DIR")
+                && stderr.contains("cargo clean --manifest-path xtask/Cargo.toml -p xtask"),
+            "expected actionable mismatch guidance, got: {stderr}"
+        );
+    }
+}
+
+/// Even when another checkout contains `.git` and `xtask/Cargo.toml` and passes `check_no_python`,
+/// invoking an `xtask` binary compiled from a different checkout via `CARGO_MANIFEST_DIR` must
+/// refuse fail-closed. Invoking the binary directly without `CARGO_MANIFEST_DIR` checks the
+/// caller's marked checkout root (catching defects there), and invoking via a symlink to the
+/// compiled manifest directory or from a subdirectory of the compiled checkout succeeds.
+#[cfg(unix)]
+#[test]
+fn xtask_binary_refuses_mismatched_checkout_with_markers_and_accepts_symlink_or_unset_env()
+-> Result<(), String> {
+    let live_manifest_dir = live_repo_root()?.join("xtask");
+    let base = OwnedTempDir::new("checkout-guard")?;
+    let other_checkout = base.path.join("other-checkout");
+    std::fs::create_dir_all(other_checkout.join("xtask"))
+        .map_err(|err| format!("failed to create other checkout: {err}"))?;
+    std::fs::write(other_checkout.join(".git"), "gitdir: /tmp/fake\n")
+        .map_err(|err| format!("failed to write .git marker: {err}"))?;
+    std::fs::write(other_checkout.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
+        .map_err(|err| format!("failed to write xtask manifest: {err}"))?;
+
+    // Place `bad.py` under a `target` subdirectory so `hygiene.rs` skips it if
+    // `TMPDIR` points inside the live repository checkout.
+    let dirty_checkout = base.path.join("target/dirty-checkout");
+    std::fs::create_dir_all(&dirty_checkout)
+        .map_err(|err| format!("failed to create dirty checkout: {err}"))?;
+    std::fs::write(dirty_checkout.join(".git"), "gitdir: /tmp/fake-dirty\n")
+        .map_err(|err| format!("failed to write dirty .git marker: {err}"))?;
+    std::fs::write(dirty_checkout.join("bad.py"), "print(1)\n")
+        .map_err(|err| format!("failed to write bad.py: {err}"))?;
+
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env("CARGO_MANIFEST_DIR", other_checkout.join("xtask"))
+        .current_dir(&other_checkout)
+        .output()
+        .map_err(|err| format!("failed to run mismatched xtask: {err}"))?;
+
+    let unset_dirty = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env_remove("CARGO_MANIFEST_DIR")
+        .current_dir(&dirty_checkout)
+        .output()
+        .map_err(|err| format!("failed to run xtask in dirty checkout: {err}"))?;
+
+    // Place the manifest symlink under a `target` subdirectory so `check_no_python`
+    // never traverses into it even if `TMPDIR` lies inside the live checkout.
+    let symlink_manifest = base.path.join("target/same-xtask-symlink");
+    std::os::unix::fs::symlink(&live_manifest_dir, &symlink_manifest)
+        .map_err(|err| format!("failed to create manifest symlink: {err}"))?;
+    let symlink_ok = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env("CARGO_MANIFEST_DIR", &symlink_manifest)
+        .output()
+        .map_err(|err| format!("failed to run symlinked xtask: {err}"))?;
+
+    let unset_inside_ok = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env_remove("CARGO_MANIFEST_DIR")
+        .current_dir(&live_manifest_dir)
+        .output()
+        .map_err(|err| format!("failed to run xtask inside compiled checkout: {err}"))?;
+
     assert!(
-        output.is_ok_and(|output| !output.status.success()),
-        "xtask passed a checkout that it did not look at"
+        !mismatch.status.success(),
+        "expected mismatched checkout with .git markers to refuse fail-closed"
     );
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        mismatch_stderr.contains("other-checkout")
+            && mismatch_stderr.contains("CARGO_TARGET_DIR")
+            && mismatch_stderr.contains("cargo clean --manifest-path xtask/Cargo.toml -p xtask"),
+        "unexpected mismatch stderr: {mismatch_stderr}"
+    );
+    assert!(
+        !unset_dirty.status.success(),
+        "expected unset CARGO_MANIFEST_DIR in marked fixture with bad.py to fail"
+    );
+    let dirty_stderr = String::from_utf8_lossy(&unset_dirty.stderr);
+    assert!(
+        dirty_stderr.contains("bad.py"),
+        "expected diagnostic to name fixture bad.py (proving cwd was checked), got: {dirty_stderr}"
+    );
+    assert!(
+        symlink_ok.status.success(),
+        "expected symlinked same manifest dir to pass: stderr={}",
+        String::from_utf8_lossy(&symlink_ok.stderr)
+    );
+    assert!(
+        unset_inside_ok.status.success(),
+        "expected direct invocation inside compiled checkout without CARGO_MANIFEST_DIR to pass: stderr={}",
+        String::from_utf8_lossy(&unset_inside_ok.stderr)
+    );
+    Ok(())
+}
+
+/// Invoking `xtask` from another checkout's subdirectory must refuse fail-closed
+/// for both unset and matching `CARGO_MANIFEST_DIR`.
+#[cfg(unix)]
+#[test]
+fn xtask_binary_refuses_other_checkout_subdir_for_unset_and_matching_manifest_dir()
+-> Result<(), String> {
+    let live_manifest_dir = live_repo_root()?.join("xtask");
+    let base = OwnedTempDir::new("other-subdir-guard")?;
+    let other_checkout = base.path.join("other-checkout");
+    let other_subdir = other_checkout.join("crates");
+    std::fs::create_dir_all(&other_subdir)
+        .map_err(|err| format!("failed to create other checkout subdir: {err}"))?;
+    std::fs::write(other_checkout.join(".git"), "gitdir: /tmp/fake\n")
+        .map_err(|err| format!("failed to write .git marker: {err}"))?;
+
+    let outside_subdir = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env_remove("CARGO_MANIFEST_DIR")
+        .current_dir(&other_subdir)
+        .output()
+        .map_err(|err| format!("failed to run xtask in outside subdir: {err}"))?;
+    assert!(
+        !outside_subdir.status.success(),
+        "expected unset CARGO_MANIFEST_DIR inside another checkout's subdir to refuse fail-closed"
+    );
+    let outside_stderr = String::from_utf8_lossy(&outside_subdir.stderr);
+    assert!(
+        outside_stderr.contains("inside another checkout rather than at its root")
+            && outside_stderr.contains("other-checkout")
+            && outside_stderr.contains("Change into the target checkout root"),
+        "unexpected outside subdir stderr: {outside_stderr}"
+    );
+
+    let matching_outside_subdir = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env("CARGO_MANIFEST_DIR", &live_manifest_dir)
+        .current_dir(&other_subdir)
+        .output()
+        .map_err(|err| format!("failed to run matching xtask in outside subdir: {err}"))?;
+    assert!(
+        !matching_outside_subdir.status.success(),
+        "expected matching CARGO_MANIFEST_DIR inside another checkout's subdir to refuse fail-closed"
+    );
+    let matching_outside_stderr = String::from_utf8_lossy(&matching_outside_subdir.stderr);
+    assert!(
+        matching_outside_stderr.contains("inside another checkout rather than at its root")
+            && matching_outside_stderr.contains("other-checkout")
+            && matching_outside_stderr.contains("Change into the target checkout root"),
+        "unexpected matching outside subdir stderr: {matching_outside_stderr}"
+    );
+    Ok(())
+}
+
+/// Invoking `xtask` from a subdirectory inside a nested worktree beneath the
+/// compiled checkout must refuse fail-closed for both unset and matching
+/// `CARGO_MANIFEST_DIR` instead of silently checking the outer compiled checkout.
+#[cfg(unix)]
+#[test]
+fn xtask_binary_refuses_nested_worktree_subdir_when_manifest_dir_unset() -> Result<(), String> {
+    let compiled_root = live_repo_root()?;
+    let target_dir = compiled_root.join("target");
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|err| format!("failed to ensure target dir for nested fixture: {err}"))?;
+    let nested_base = OwnedTempDir::new_in(&target_dir, "nested-worktree")?;
+    let nested_worktree = nested_base.path.join(".worktrees/b");
+    let nested_subdir = nested_worktree.join("crates");
+    std::fs::create_dir_all(&nested_subdir)
+        .map_err(|err| format!("failed to create nested worktree subdir: {err}"))?;
+    std::fs::write(nested_worktree.join(".git"), "gitdir: /tmp/fake-nested\n")
+        .map_err(|err| format!("failed to write nested .git marker: {err}"))?;
+
+    let nested_subdir_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env_remove("CARGO_MANIFEST_DIR")
+        .current_dir(&nested_subdir)
+        .output()
+        .map_err(|err| format!("failed to run xtask in nested worktree subdir: {err}"))?;
+
+    assert!(
+        !nested_subdir_out.status.success(),
+        "expected unset CARGO_MANIFEST_DIR inside a nested worktree subdir to refuse fail-closed"
+    );
+    let nested_stderr = String::from_utf8_lossy(&nested_subdir_out.stderr);
+    assert!(
+        nested_stderr.contains("inside another checkout rather than at its root")
+            && nested_stderr.contains(".worktrees/b/crates")
+            && nested_stderr.contains("Change into the target checkout root"),
+        "unexpected nested worktree subdir stderr: {nested_stderr}"
+    );
+
+    let nested_matching_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env("CARGO_MANIFEST_DIR", compiled_root.join("xtask"))
+        .current_dir(&nested_subdir)
+        .output()
+        .map_err(|err| format!("failed to run matching xtask in nested worktree subdir: {err}"))?;
+
+    assert!(
+        !nested_matching_out.status.success(),
+        "expected matching CARGO_MANIFEST_DIR inside a nested worktree subdir to refuse fail-closed"
+    );
+    let nested_matching_stderr = String::from_utf8_lossy(&nested_matching_out.stderr);
+    assert!(
+        nested_matching_stderr.contains("inside another checkout rather than at its root")
+            && nested_matching_stderr.contains(".worktrees/b/crates")
+            && nested_matching_stderr.contains("Change into the target checkout root"),
+        "unexpected matching nested worktree subdir stderr: {nested_matching_stderr}"
+    );
+    Ok(())
 }
 
 fn check_absent_marker(path: &std::path::Path, err: &std::io::Error) -> Result<(), String> {

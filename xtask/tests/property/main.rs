@@ -340,19 +340,45 @@ Zero escapes: `#![forbid(unsafe_code)]`, `#[coverage(off)]`, `admit(`, `assume(`
     #[test]
     fn resolve_repo_root_in_uses_checkout_markers_or_manifest_parent(
         repo_name in "[a-z][a-z0-9_-]{0,12}",
+        other_name in "[a-z][a-z0-9_-]{0,12}",
         label in "[a-z]{1,8}",
     ) {
-        let fallback = PathBuf::from("/fallback").join(repo_name);
-        let manifest_dir = fallback.join("xtask");
+        let compiled_checkout = crate::tests::TestTempDir::new(&format!("prop-compiled-{repo_name}"))
+            .map_err(TestCaseError::fail)?;
+        compiled_checkout
+            .write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")
+            .map_err(TestCaseError::fail)?;
+        let compiled_subdir = compiled_checkout.path.join("crates/sub");
+        std::fs::create_dir_all(&compiled_subdir)
+            .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+        let manifest_dir = compiled_checkout.path.join("xtask");
+        let canonical_compiled = std::fs::canonicalize(&compiled_checkout.path)
+            .map_err(|err| TestCaseError::fail(format!("canonicalize failed: {err}")))?;
+
+        let other_checkout = crate::tests::TestTempDir::new(&format!("prop-other-{other_name}"))
+            .map_err(TestCaseError::fail)?;
+        other_checkout
+            .write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")
+            .map_err(TestCaseError::fail)?;
+        let other_subdir = other_checkout.path.join("crates/other");
+        std::fs::create_dir_all(&other_subdir)
+            .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+        let other_manifest_dir = other_checkout.path.join("xtask");
 
         let with_git = crate::tests::TestTempDir::new(&format!("prop-git-{label}"))
             .map_err(TestCaseError::fail)?;
         with_git
             .write(".git", "gitdir: ../main/.git/worktrees/linked\n")
             .map_err(TestCaseError::fail)?;
+        let canonical_with_git = std::fs::canonicalize(&with_git.path)
+            .map_err(|err| TestCaseError::fail(format!("canonicalize failed: {err}")))?;
         prop_assert_eq!(
-            resolve_repo_root_in(Some(&with_git.path), &manifest_dir),
-            Ok(with_git.path.clone())
+            resolve_repo_root_in(Some(&with_git.path), None, &manifest_dir),
+            Ok(canonical_with_git.clone())
+        );
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&with_git.path), Some(&manifest_dir), &manifest_dir),
+            Ok(canonical_with_git.clone())
         );
 
         let with_xtask = crate::tests::TestTempDir::new(&format!("prop-xtask-{label}"))
@@ -360,20 +386,405 @@ Zero escapes: `#![forbid(unsafe_code)]`, `#[coverage(off)]`, `admit(`, `assume(`
         with_xtask
             .write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")
             .map_err(TestCaseError::fail)?;
+        let canonical_with_xtask = std::fs::canonicalize(&with_xtask.path)
+            .map_err(|err| TestCaseError::fail(format!("canonicalize failed: {err}")))?;
         prop_assert_eq!(
-            resolve_repo_root_in(Some(&with_xtask.path), &manifest_dir),
-            Ok(with_xtask.path.clone())
+            resolve_repo_root_in(Some(&with_xtask.path), None, &manifest_dir),
+            Ok(canonical_with_xtask.clone())
         );
 
+        // Inside compiled checkout resolves to canonical compiled root for both Unset and MatchesCompiled.
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&compiled_subdir), None, &manifest_dir),
+            Ok(canonical_compiled.clone())
+        );
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&compiled_subdir), Some(&manifest_dir), &manifest_dir),
+            Ok(canonical_compiled.clone())
+        );
+
+        // Unmarked compiled parent directory does not classify as InsideCompiledCheckout.
+        let unmarked_compiled =
+            crate::tests::TestTempDir::new(&format!("prop-unmarked-{label}"))
+                .map_err(TestCaseError::fail)?;
+        let unmarked_manifest = unmarked_compiled.path.join("xtask");
+        let unmarked_subdir = unmarked_compiled.path.join("crates/sub");
+        std::fs::create_dir_all(&unmarked_manifest)
+            .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+        std::fs::create_dir_all(&unmarked_subdir)
+            .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+        let canonical_unmarked = std::fs::canonicalize(&unmarked_compiled.path)
+            .map_err(|err| TestCaseError::fail(format!("canonicalize failed: {err}")))?;
+        let unmarked_has_ancestor =
+            super::any_ancestor_has_checkout_root_markers(canonical_unmarked.ancestors().skip(1))
+                .map_err(TestCaseError::fail)?;
+        if unmarked_has_ancestor {
+            prop_assert!(
+                resolve_repo_root_in(Some(&unmarked_subdir), None, &unmarked_manifest)
+                    .as_ref()
+                    .is_err_and(|msg| msg.contains("inside another checkout rather than at its root"))
+            );
+            prop_assert!(
+                resolve_repo_root_in(
+                    Some(&unmarked_subdir),
+                    Some(&unmarked_manifest),
+                    &unmarked_manifest,
+                )
+                .as_ref()
+                .is_err_and(|msg| msg.contains("inside another checkout rather than at its root"))
+            );
+        } else {
+            prop_assert!(
+                resolve_repo_root_in(Some(&unmarked_subdir), None, &unmarked_manifest)
+                    .as_ref()
+                    .is_err_and(|msg| msg.contains("CARGO_MANIFEST_DIR is unset")
+                        && msg.contains("outside any checkout"))
+            );
+            prop_assert_eq!(
+                resolve_repo_root_in(
+                    Some(&unmarked_subdir),
+                    Some(&unmarked_manifest),
+                    &unmarked_manifest,
+                ),
+                Ok(canonical_unmarked)
+            );
+        }
+
+        // Subdirectories of other or nested checkouts refuse for both Unset and MatchesCompiled,
+        // while outside-any-checkout refuses when Unset and uses canonical compiled root when MatchesCompiled.
         let empty = crate::tests::TestTempDir::new(&format!("prop-empty-{label}"))
             .map_err(TestCaseError::fail)?;
-        prop_assert_eq!(
-            resolve_repo_root_in(Some(&empty.path), &manifest_dir),
-            Ok(fallback.clone())
-        );
-        prop_assert!(resolve_repo_root_in(Some(&empty.path), Path::new("/")).is_err());
+        let missing_cwd = empty.path.join("nonexistent-cwd");
+        let nested_git_root = compiled_checkout.path.join(".worktrees/b");
+        let nested_git_subdir = nested_git_root.join("crates");
+        std::fs::create_dir_all(&nested_git_subdir)
+            .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+        compiled_checkout
+            .write(".worktrees/b/.git", "gitdir: ../../../.git/worktrees/b\n")
+            .map_err(TestCaseError::fail)?;
+        let nested_xtask_subdir = compiled_checkout.path.join("target/b/crates");
+        std::fs::create_dir_all(&nested_xtask_subdir)
+            .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+        compiled_checkout
+            .write("target/b/xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")
+            .map_err(TestCaseError::fail)?;
 
-        prop_assert_eq!(resolve_repo_root_in(None, &manifest_dir), Ok(fallback));
-        prop_assert!(resolve_repo_root_in(None, Path::new("/")).is_err());
+        let canonical_nested_git_root = std::fs::canonicalize(&nested_git_root)
+            .map_err(|err| TestCaseError::fail(format!("canonicalize failed: {err}")))?;
+        prop_assert!(
+            resolve_repo_root_in(Some(&nested_git_subdir), None, &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("inside another checkout rather than at its root")
+                    && msg.contains("Change into the target checkout root"))
+        );
+        prop_assert!(
+            resolve_repo_root_in(Some(&nested_git_subdir), Some(&manifest_dir), &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("inside another checkout rather than at its root")
+                    && msg.contains("Change into the target checkout root"))
+        );
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&nested_git_root), None, &manifest_dir),
+            Ok(canonical_nested_git_root)
+        );
+        prop_assert!(resolve_repo_root_in(Some(&nested_xtask_subdir), None, &manifest_dir).is_err());
+        prop_assert!(
+            resolve_repo_root_in(Some(&nested_xtask_subdir), Some(&manifest_dir), &manifest_dir)
+                .is_err()
+        );
+        prop_assert!(
+            resolve_repo_root_in(Some(&other_subdir), None, &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("inside another checkout rather than at its root"))
+        );
+        prop_assert!(
+            resolve_repo_root_in(Some(&other_subdir), Some(&manifest_dir), &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("inside another checkout rather than at its root"))
+        );
+        let fs_root = canonical_compiled
+            .ancestors()
+            .last()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| TestCaseError::fail("compiled root has no filesystem root"))?;
+        let canonical_fs_root = std::fs::canonicalize(&fs_root)
+            .map_err(|err| TestCaseError::fail(format!("canonicalize failed: {err}")))?;
+        let fs_root_is_marked =
+            super::has_checkout_root_markers(&fs_root).map_err(TestCaseError::fail)?;
+        if fs_root_is_marked {
+            prop_assert_eq!(
+                resolve_repo_root_in(Some(&fs_root), None, &manifest_dir),
+                Ok(canonical_fs_root.clone())
+            );
+            prop_assert_eq!(
+                resolve_repo_root_in(Some(&fs_root), Some(&manifest_dir), &manifest_dir),
+                Ok(canonical_fs_root)
+            );
+        } else {
+            prop_assert!(
+                resolve_repo_root_in(Some(&fs_root), None, &manifest_dir).as_ref().is_err_and(
+                    |msg| msg.contains("CARGO_MANIFEST_DIR is unset")
+                        && msg.contains("outside any checkout")
+                )
+            );
+            prop_assert!(resolve_repo_root_in(Some(&fs_root), None, &fs_root).is_err());
+            prop_assert_eq!(
+                resolve_repo_root_in(Some(&fs_root), Some(&manifest_dir), &manifest_dir),
+                Ok(canonical_compiled.clone())
+            );
+            prop_assert!(resolve_repo_root_in(Some(&fs_root), Some(&fs_root), &fs_root).is_err());
+        }
+        prop_assert_eq!(
+            resolve_repo_root_from(&fs_root),
+            Err("xtask manifest has no parent repository directory".to_owned())
+        );
+        prop_assert!(resolve_repo_root_in(Some(&empty.path), None, &manifest_dir).is_err());
+        prop_assert!(resolve_repo_root_in(Some(&empty.path), None, &fs_root).is_err());
+        prop_assert!(
+            resolve_repo_root_in(Some(&missing_cwd), None, &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("cannot canonicalize current directory"))
+        );
+        prop_assert!(
+            resolve_repo_root_in(None, None, &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("current directory is unavailable"))
+        );
+
+        let empty_canonical = std::fs::canonicalize(&empty.path)
+            .map_err(|err| TestCaseError::fail(format!("canonicalize failed: {err}")))?;
+        let empty_has_checkout_ancestor =
+            super::any_ancestor_has_checkout_root_markers(empty_canonical.ancestors().skip(1))
+                .map_err(TestCaseError::fail)?;
+        if empty_has_checkout_ancestor {
+            prop_assert!(
+                resolve_repo_root_in(Some(&empty.path), Some(&manifest_dir), &manifest_dir)
+                    .as_ref()
+                    .is_err_and(|msg| msg.contains("inside another checkout rather than at its root"))
+            );
+        } else {
+            prop_assert_eq!(
+                resolve_repo_root_in(Some(&empty.path), Some(&manifest_dir), &manifest_dir),
+                Ok(canonical_compiled.clone())
+            );
+        }
+        prop_assert!(
+            resolve_repo_root_in(None, Some(&manifest_dir), &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("current directory is unavailable"))
+        );
+        prop_assert!(
+            resolve_repo_root_in(Some(&missing_cwd), Some(&manifest_dir), &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("cannot canonicalize current directory"))
+        );
+
+        // Marker lookup treats NotADirectory and non-file `xtask/Cargo.toml` as absent,
+        // while propagating non-NotFound/NotADirectory I/O errors fail-closed.
+        let not_a_dir = compiled_checkout.path.join("not-a-dir");
+        compiled_checkout
+            .write("not-a-dir/xtask", "regular file blocking xtask/Cargo.toml\n")
+            .map_err(TestCaseError::fail)?;
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&not_a_dir), Some(&manifest_dir), &manifest_dir),
+            Ok(canonical_compiled.clone())
+        );
+        let dir_as_manifest = compiled_checkout.path.join("manifest-dir");
+        std::fs::create_dir_all(dir_as_manifest.join("xtask/Cargo.toml"))
+            .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&dir_as_manifest), Some(&manifest_dir), &manifest_dir),
+            Ok(canonical_compiled)
+        );
+        prop_assert!(
+            resolve_repo_root_in(Some(Path::new("bad\0dir")), None, &manifest_dir)
+                .as_ref()
+                .is_err_and(|msg| msg.contains("cannot canonicalize current directory"))
+        );
+        prop_assert!(
+            super::has_checkout_root_markers(Path::new("bad\0dir"))
+                .as_ref()
+                .is_err_and(|msg| msg.contains("cannot inspect checkout marker"))
+        );
+
+        #[cfg(unix)]
+        {
+            // Place self-referential symlink loops under `target/` so `check_no_python`
+            // never encounters ELOOP when `TMPDIR` lies inside the checkout.
+            let broken_root = compiled_checkout.path.join("target/broken-marker");
+            let broken_sub = broken_root.join("sub");
+            let broken_xtask = broken_root.join("xtask");
+            std::fs::create_dir_all(&broken_xtask)
+                .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+            std::fs::create_dir_all(&broken_sub)
+                .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+            std::os::unix::fs::symlink("Cargo.toml", broken_xtask.join("Cargo.toml"))
+                .map_err(|err| TestCaseError::fail(format!("symlink failed: {err}")))?;
+            prop_assert!(
+                resolve_repo_root_in(Some(&broken_root), None, &manifest_dir)
+                    .as_ref()
+                    .is_err_and(|msg| msg.contains("cannot inspect checkout marker"))
+            );
+            prop_assert!(
+                resolve_repo_root_in(Some(&broken_sub), None, &manifest_dir)
+                    .as_ref()
+                    .is_err_and(|msg| msg.contains("cannot inspect checkout marker"))
+            );
+            prop_assert!(
+                resolve_repo_root_in(Some(&broken_sub), None, &broken_xtask)
+                    .as_ref()
+                    .is_err_and(|msg| msg.contains("cannot inspect checkout marker"))
+            );
+        }
+
+        // Trusted-base binary copied out of a deleted worktree succeeds from a marked
+        // checkout root when CARGO_MANIFEST_DIR is unset, while non-root or set-env calls
+        // still fail closed when a manifest path is missing.
+        let missing_manifest = empty.path.join("missing/xtask");
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&with_git.path), None, &missing_manifest),
+            Ok(canonical_with_git)
+        );
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&with_xtask.path), None, &missing_manifest),
+            Ok(canonical_with_xtask.clone())
+        );
+        let missing_str = missing_manifest.display().to_string();
+        prop_assert!(
+            resolve_repo_root_in(Some(&empty.path), None, &missing_manifest).as_ref().is_err_and(
+                |msg| msg.contains(&missing_str)
+                    && msg.contains("outlived its build checkout")
+                    && msg.contains(
+                        "Change into the target checkout root before running `xtask` directly"
+                    )
+            )
+        );
+        prop_assert!(
+            resolve_repo_root_in(Some(&empty.path), Some(&missing_manifest), &missing_manifest)
+                .is_err()
+        );
+        prop_assert!(
+            resolve_repo_root_in(Some(&empty.path), Some(&missing_manifest), &manifest_dir)
+                .is_err()
+        );
+        let stale_err = resolve_repo_root_in(
+            Some(&with_git.path),
+            Some(&manifest_dir),
+            &missing_manifest,
+        );
+        let manifest_str = manifest_dir.display().to_string();
+        prop_assert!(
+            stale_err.as_ref().is_err_and(|msg| msg.contains(&missing_str)
+                && msg.contains(&manifest_str)
+                && msg.contains("CARGO_TARGET_DIR")
+                && msg.contains("cargo clean --manifest-path xtask/Cargo.toml -p xtask"))
+        );
+
+        // Mismatched runtime CARGO_MANIFEST_DIR fails closed with or without checkout markers.
+        let mismatch_git =
+            resolve_repo_root_in(Some(&with_git.path), Some(&other_manifest_dir), &manifest_dir);
+        prop_assert!(
+            mismatch_git.as_ref().is_err_and(|msg| msg.contains("CARGO_TARGET_DIR")
+                && msg.contains("cargo clean --manifest-path xtask/Cargo.toml -p xtask")
+                && msg.contains(&repo_name))
+        );
+        let mismatch_empty =
+            resolve_repo_root_in(Some(&empty.path), Some(&other_manifest_dir), &manifest_dir);
+        prop_assert!(mismatch_empty.is_err());
+        prop_assert!(
+            resolve_repo_root_in(Some(&with_git.path), Some(&other_manifest_dir), &fs_root)
+                .is_err()
+        );
+        prop_assert!(
+            resolve_repo_root_in(Some(&with_git.path), Some(&fs_root), &manifest_dir).is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let with_xtask_subdir = with_xtask.path.join("crates");
+            std::fs::create_dir_all(&with_xtask_subdir)
+                .map_err(|err| TestCaseError::fail(format!("create_dir_all failed: {err}")))?;
+            let alias_holder = crate::tests::TestTempDir::new(&format!("prop-alias-{label}"))
+                .map_err(TestCaseError::fail)?;
+            let alias_manifest = alias_holder.path.join("xtask");
+            std::os::unix::fs::symlink(canonical_with_xtask.join("xtask"), &alias_manifest)
+                .map_err(|err| TestCaseError::fail(format!("symlink failed: {err}")))?;
+
+            // Forward symlink direction.
+            prop_assert_eq!(
+                resolve_repo_root_in(
+                    Some(&with_xtask_subdir),
+                    Some(&alias_manifest),
+                    &with_xtask.path.join("xtask"),
+                ),
+                Ok(canonical_with_xtask.clone())
+            );
+            // Reverse symlink direction resolves to canonical real checkout, not symlink parent.
+            prop_assert_eq!(
+                resolve_repo_root_in(
+                    Some(&with_xtask_subdir),
+                    Some(&with_xtask.path.join("xtask")),
+                    &alias_manifest,
+                ),
+                Ok(canonical_with_xtask)
+            );
+        }
+
+        let manifest_statuses = [
+            super::RuntimeManifestStatus::Unset,
+            super::RuntimeManifestStatus::MatchesCompiled,
+            super::RuntimeManifestStatus::DiffersFromCompiled,
+        ];
+        let current_states = [
+            super::CurrentDirCheckout::CheckoutRoot,
+            super::CurrentDirCheckout::InsideCompiledCheckout,
+            super::CurrentDirCheckout::InsideOtherCheckout,
+            super::CurrentDirCheckout::OutsideAnyCheckout,
+        ];
+        for runtime_manifest in manifest_statuses {
+            for current_dir in current_states {
+                let decision = super::decide_repo_root(runtime_manifest, current_dir);
+                let expected = match (runtime_manifest, current_dir) {
+                    (super::RuntimeManifestStatus::DiffersFromCompiled, _) => {
+                        super::RepoRootDecision::RefuseMismatchedCheckout
+                    }
+                    (
+                        super::RuntimeManifestStatus::Unset
+                        | super::RuntimeManifestStatus::MatchesCompiled,
+                        super::CurrentDirCheckout::CheckoutRoot,
+                    ) => super::RepoRootDecision::UseCurrentDir,
+                    (
+                        super::RuntimeManifestStatus::Unset
+                        | super::RuntimeManifestStatus::MatchesCompiled,
+                        super::CurrentDirCheckout::InsideOtherCheckout,
+                    )
+                    | (
+                        super::RuntimeManifestStatus::Unset,
+                        super::CurrentDirCheckout::OutsideAnyCheckout,
+                    ) => super::RepoRootDecision::RefuseOutsideCheckout,
+                    (
+                        super::RuntimeManifestStatus::Unset,
+                        super::CurrentDirCheckout::InsideCompiledCheckout,
+                    )
+                    | (
+                        super::RuntimeManifestStatus::MatchesCompiled,
+                        super::CurrentDirCheckout::InsideCompiledCheckout
+                        | super::CurrentDirCheckout::OutsideAnyCheckout,
+                    ) => super::RepoRootDecision::UseCompiledManifestParent,
+                };
+                prop_assert_eq!(decision, expected);
+                prop_assert_eq!(
+                    decision == super::RepoRootDecision::RefuseMismatchedCheckout,
+                    runtime_manifest == super::RuntimeManifestStatus::DiffersFromCompiled
+                );
+                prop_assert_eq!(
+                    decision == super::RepoRootDecision::RefuseOutsideCheckout,
+                    runtime_manifest != super::RuntimeManifestStatus::DiffersFromCompiled
+                        && (current_dir == super::CurrentDirCheckout::InsideOtherCheckout
+                            || (runtime_manifest == super::RuntimeManifestStatus::Unset
+                                && current_dir == super::CurrentDirCheckout::OutsideAnyCheckout))
+                );
+            }
+        }
     }
 }

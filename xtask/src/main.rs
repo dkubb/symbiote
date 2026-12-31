@@ -20,6 +20,8 @@ mod verify_checks;
 mod verus_runner;
 
 use std::env;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -161,6 +163,209 @@ verin::verus! {
             )
         }
     }
+
+    /// Observed relationship between fail-closed canonicalized runtime
+    /// `CARGO_MANIFEST_DIR` and the canonicalized compile-time manifest
+    /// directory baked into `xtask`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RuntimeManifestStatus {
+        /// Runtime `CARGO_MANIFEST_DIR` is not set in the process environment.
+        Unset,
+        /// Both manifest directories canonicalize successfully and resolve to
+        /// the same directory.
+        MatchesCompiled,
+        /// Both manifest directories canonicalize successfully and resolve to
+        /// different directories.
+        DiffersFromCompiled,
+    }
+
+    /// Observed checkout location of the process current directory relative to
+    /// root markers and the canonical compiled checkout root.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CurrentDirCheckout {
+        /// The current directory holds `.git` or `xtask/Cargo.toml`.
+        CheckoutRoot,
+        /// The current directory lacks root markers, its canonical path lies
+        /// inside the canonical compiled checkout root (which itself holds root
+        /// markers), and no intermediate directory below the compiled root is
+        /// itself a checkout root.
+        InsideCompiledCheckout,
+        /// The current directory lacks root markers, and a strict ancestor
+        /// (either outside the compiled checkout root or nested inside it)
+        /// holds `.git` or `xtask/Cargo.toml`.
+        InsideOtherCheckout,
+        /// The canonical current directory lacks root markers in both itself
+        /// and every ancestor.
+        OutsideAnyCheckout,
+    }
+
+    /// Fail-closed repository root decision for `xtask`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RepoRootDecision {
+        /// Refuse to run because the binary was compiled from another checkout
+        /// than runtime `CARGO_MANIFEST_DIR`.
+        RefuseMismatchedCheckout,
+        /// Refuse to run because the current directory is inside another or
+        /// nested checkout rather than at its root, or because runtime
+        /// `CARGO_MANIFEST_DIR` is unset outside any checkout root and outside
+        /// the compiled checkout.
+        RefuseOutsideCheckout,
+        /// Check the caller's current directory checkout root.
+        UseCurrentDir,
+        /// Use the canonical parent directory of the canonical compile-time
+        /// manifest directory.
+        UseCompiledManifestParent,
+    }
+
+    /// Specification decision for how `xtask` resolves its repository root.
+    spec fn spec_decide_repo_root(
+        runtime_manifest: RuntimeManifestStatus,
+        current_dir: CurrentDirCheckout,
+    ) -> RepoRootDecision {
+        match runtime_manifest {
+            RuntimeManifestStatus::DiffersFromCompiled => {
+                RepoRootDecision::RefuseMismatchedCheckout
+            }
+            RuntimeManifestStatus::Unset => match current_dir {
+                CurrentDirCheckout::CheckoutRoot => RepoRootDecision::UseCurrentDir,
+                CurrentDirCheckout::InsideCompiledCheckout => {
+                    RepoRootDecision::UseCompiledManifestParent
+                }
+                CurrentDirCheckout::InsideOtherCheckout
+                | CurrentDirCheckout::OutsideAnyCheckout => {
+                    RepoRootDecision::RefuseOutsideCheckout
+                }
+            },
+            RuntimeManifestStatus::MatchesCompiled => match current_dir {
+                CurrentDirCheckout::CheckoutRoot => RepoRootDecision::UseCurrentDir,
+                CurrentDirCheckout::InsideOtherCheckout => {
+                    RepoRootDecision::RefuseOutsideCheckout
+                }
+                CurrentDirCheckout::InsideCompiledCheckout
+                | CurrentDirCheckout::OutsideAnyCheckout => {
+                    RepoRootDecision::UseCompiledManifestParent
+                }
+            },
+        }
+    }
+
+    /// Decide how `xtask` resolves its repository root, refusing fail-closed
+    /// when runtime `CARGO_MANIFEST_DIR` differs from the compiled checkout,
+    /// when the current directory is a subdirectory of another or nested
+    /// checkout, or when runtime `CARGO_MANIFEST_DIR` is unset outside any
+    /// checkout root and outside the compiled checkout.
+    #[inline]
+    #[must_use]
+    const fn decide_repo_root(
+        runtime_manifest: RuntimeManifestStatus,
+        current_dir: CurrentDirCheckout,
+    ) -> (out: RepoRootDecision)
+        ensures
+            out == spec_decide_repo_root(runtime_manifest, current_dir),
+            (out == RepoRootDecision::RefuseMismatchedCheckout)
+                <==> (runtime_manifest == RuntimeManifestStatus::DiffersFromCompiled),
+            (out == RepoRootDecision::RefuseOutsideCheckout)
+                <==> (runtime_manifest != RuntimeManifestStatus::DiffersFromCompiled
+                    && (current_dir == CurrentDirCheckout::InsideOtherCheckout
+                        || (runtime_manifest == RuntimeManifestStatus::Unset
+                            && current_dir == CurrentDirCheckout::OutsideAnyCheckout))),
+            (out == RepoRootDecision::UseCurrentDir)
+                <==> (runtime_manifest != RuntimeManifestStatus::DiffersFromCompiled
+                    && current_dir == CurrentDirCheckout::CheckoutRoot),
+            (out == RepoRootDecision::UseCompiledManifestParent)
+                <==> ((runtime_manifest == RuntimeManifestStatus::Unset
+                    && current_dir == CurrentDirCheckout::InsideCompiledCheckout)
+                    || (runtime_manifest == RuntimeManifestStatus::MatchesCompiled
+                        && (current_dir == CurrentDirCheckout::InsideCompiledCheckout
+                            || current_dir == CurrentDirCheckout::OutsideAnyCheckout))),
+    {
+        match runtime_manifest {
+            RuntimeManifestStatus::DiffersFromCompiled => {
+                RepoRootDecision::RefuseMismatchedCheckout
+            }
+            RuntimeManifestStatus::Unset => match current_dir {
+                CurrentDirCheckout::CheckoutRoot => RepoRootDecision::UseCurrentDir,
+                CurrentDirCheckout::InsideCompiledCheckout => {
+                    RepoRootDecision::UseCompiledManifestParent
+                }
+                CurrentDirCheckout::InsideOtherCheckout
+                | CurrentDirCheckout::OutsideAnyCheckout => {
+                    RepoRootDecision::RefuseOutsideCheckout
+                }
+            },
+            RuntimeManifestStatus::MatchesCompiled => match current_dir {
+                CurrentDirCheckout::CheckoutRoot => RepoRootDecision::UseCurrentDir,
+                CurrentDirCheckout::InsideOtherCheckout => {
+                    RepoRootDecision::RefuseOutsideCheckout
+                }
+                CurrentDirCheckout::InsideCompiledCheckout
+                | CurrentDirCheckout::OutsideAnyCheckout => {
+                    RepoRootDecision::UseCompiledManifestParent
+                }
+            },
+        }
+    }
+
+    /// Prove that a mismatched runtime `CARGO_MANIFEST_DIR` always refuses to
+    /// run regardless of the current working directory.
+    proof fn lemma_mismatched_runtime_manifest_always_refuses(
+        current_dir: CurrentDirCheckout,
+    )
+        ensures
+            spec_decide_repo_root(RuntimeManifestStatus::DiffersFromCompiled, current_dir)
+                == RepoRootDecision::RefuseMismatchedCheckout,
+    {
+    }
+
+    /// Prove that a subdirectory of another or nested checkout always refuses
+    /// fail-closed regardless of runtime `CARGO_MANIFEST_DIR`.
+    proof fn lemma_inside_other_checkout_always_refuses(
+        runtime_manifest: RuntimeManifestStatus,
+    )
+        ensures
+            !matches!(
+                spec_decide_repo_root(runtime_manifest, CurrentDirCheckout::InsideOtherCheckout),
+                RepoRootDecision::UseCurrentDir | RepoRootDecision::UseCompiledManifestParent
+            ),
+    {
+    }
+
+    /// Prove that an unset runtime `CARGO_MANIFEST_DIR` outside a checkout root
+    /// and outside the compiled checkout refuses fail-closed instead of falling
+    /// back to the compiled checkout.
+    proof fn lemma_unset_runtime_manifest_outside_compiled_checkout_refuses(
+        current_dir: CurrentDirCheckout,
+    )
+        requires
+            matches!(
+                current_dir,
+                CurrentDirCheckout::InsideOtherCheckout | CurrentDirCheckout::OutsideAnyCheckout
+            ),
+        ensures
+            spec_decide_repo_root(RuntimeManifestStatus::Unset, current_dir)
+                == RepoRootDecision::RefuseOutsideCheckout,
+    {
+    }
+
+    /// Prove that selecting a repository root requires a compatible runtime
+    /// manifest, a current directory not inside another checkout, and either an
+    /// explicit checkout root, a subdirectory inside the compiled checkout, or
+    /// an explicit matching runtime `CARGO_MANIFEST_DIR` outside any checkout.
+    proof fn lemma_repo_root_selection_requires_compatible_manifest(
+        runtime_manifest: RuntimeManifestStatus,
+        current_dir: CurrentDirCheckout,
+    )
+        ensures
+            matches!(
+                spec_decide_repo_root(runtime_manifest, current_dir),
+                RepoRootDecision::UseCurrentDir | RepoRootDecision::UseCompiledManifestParent
+            )
+                <==> (runtime_manifest != RuntimeManifestStatus::DiffersFromCompiled
+                    && current_dir != CurrentDirCheckout::InsideOtherCheckout
+                    && !(runtime_manifest == RuntimeManifestStatus::Unset
+                        && current_dir == CurrentDirCheckout::OutsideAnyCheckout)),
+    {
+    }
 }
 
 pub(crate) fn is_valid_xtask_command(raw: &str) -> bool {
@@ -247,21 +452,162 @@ fn print_usage() {
     }
 }
 
-fn resolve_repo_root() -> Result<PathBuf, String> {
-    resolve_repo_root_in(env::current_dir().ok().as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))
+pub(crate) fn resolve_repo_root() -> Result<PathBuf, String> {
+    let runtime_manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    resolve_repo_root_in(
+        env::current_dir().ok().as_deref(),
+        runtime_manifest_dir.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
+
+fn checkout_label(manifest_dir: &Path) -> &Path {
+    manifest_dir.parent().unwrap_or(manifest_dir)
+}
+
+fn canonicalize_manifest_dir(label: &str, path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path).map_err(|err| {
+        format!("cannot canonicalize {label} manifest directory `{}`: {err}", path.display())
+    })
+}
+
+fn check_absent_marker(path: &Path, err: &io::Error) -> Result<(), String> {
+    if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) {
+        Ok(())
+    } else {
+        Err(format!("cannot inspect checkout marker `{}`: {err}", path.display()))
+    }
+}
+
+fn has_checkout_root_markers(dir: &Path) -> Result<bool, String> {
+    let git_path = dir.join(".git");
+    match fs::symlink_metadata(&git_path) {
+        Ok(_) => return Ok(true),
+        Err(err) => check_absent_marker(&git_path, &err)?,
+    }
+    let manifest_path = dir.join("xtask/Cargo.toml");
+    match fs::metadata(&manifest_path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(err) => {
+            check_absent_marker(&manifest_path, &err)?;
+            Ok(false)
+        }
+    }
+}
+
+fn any_ancestor_has_checkout_root_markers<'a>(
+    ancestors: impl Iterator<Item = &'a Path>,
+) -> Result<bool, String> {
+    for ancestor in ancestors {
+        if has_checkout_root_markers(ancestor)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn classify_non_root_current_dir(
+    canonical_dir: &Path,
+    compiled_root: Option<&Path>,
+) -> Result<CurrentDirCheckout, String> {
+    let marked_compiled_root = match compiled_root {
+        Some(root) if has_checkout_root_markers(root)? => Some(root),
+        _ => None,
+    };
+    let has_other_root = any_ancestor_has_checkout_root_markers(
+        canonical_dir
+            .ancestors()
+            .take_while(|ancestor| marked_compiled_root != Some(*ancestor))
+            .skip(1),
+    )?;
+    if has_other_root {
+        Ok(CurrentDirCheckout::InsideOtherCheckout)
+    } else if marked_compiled_root.is_some_and(|root| canonical_dir.starts_with(root)) {
+        Ok(CurrentDirCheckout::InsideCompiledCheckout)
+    } else {
+        Ok(CurrentDirCheckout::OutsideAnyCheckout)
+    }
 }
 
 fn resolve_repo_root_in(
     current_dir: Option<&Path>,
-    manifest_dir: &Path,
+    runtime_manifest_dir: Option<&Path>,
+    compiled_manifest_dir: &Path,
 ) -> Result<PathBuf, String> {
-    // A gate built at the base can run from the root of a different worktree.
-    if let Some(root) = current_dir
-        && (root.join(".git").exists() || root.join("xtask/Cargo.toml").is_file())
-    {
-        return Ok(root.to_path_buf());
+    let current_dir = current_dir.ok_or_else(|| {
+        "current directory is unavailable. Change into the target checkout root before invoking `xtask` or `cargo xtask`.".to_owned()
+    })?;
+    let canonical_current_dir = fs::canonicalize(current_dir).map_err(|err| {
+        format!(
+            "cannot canonicalize current directory `{}`: {err}. Change into the target checkout root before invoking `xtask` or `cargo xtask`.",
+            current_dir.display(),
+        )
+    })?;
+    let current_is_root = has_checkout_root_markers(&canonical_current_dir)?;
+    let (compiled_canonical, runtime_status, runtime_canonical) = match runtime_manifest_dir {
+        // A trusted-base binary copied out of a temporary worktree can run
+        // from another checkout's root even after its build tree is gone.
+        None if current_is_root => (PathBuf::new(), RuntimeManifestStatus::Unset, PathBuf::new()),
+        None => {
+            let compiled = fs::canonicalize(compiled_manifest_dir).map_err(|err| {
+                format!(
+                    "cannot canonicalize compiled xtask manifest directory `{}`: {err}. The xtask binary may have outlived its build checkout. Change into the target checkout root before running `xtask` directly.",
+                    compiled_manifest_dir.display(),
+                )
+            })?;
+            (compiled, RuntimeManifestStatus::Unset, PathBuf::new())
+        }
+        Some(runtime_dir) => {
+            let compiled = fs::canonicalize(compiled_manifest_dir).map_err(|err| {
+                format!(
+                    "cannot canonicalize compiled xtask manifest directory `{}` while runtime CARGO_MANIFEST_DIR is `{}`: {err}. The xtask binary may have outlived a deleted checkout. Use a separate CARGO_TARGET_DIR per checkout or force a rebuild with `cargo clean --manifest-path xtask/Cargo.toml -p xtask` before running checks.",
+                    compiled_manifest_dir.display(),
+                    runtime_dir.display(),
+                )
+            })?;
+            let runtime = canonicalize_manifest_dir("runtime CARGO_MANIFEST_DIR", runtime_dir)?;
+            let status = if runtime == compiled {
+                RuntimeManifestStatus::MatchesCompiled
+            } else {
+                RuntimeManifestStatus::DiffersFromCompiled
+            };
+            (compiled, status, runtime)
+        }
+    };
+    let current_checkout_status = if current_is_root {
+        CurrentDirCheckout::CheckoutRoot
+    } else {
+        classify_non_root_current_dir(&canonical_current_dir, compiled_canonical.parent())?
+    };
+
+    match decide_repo_root(runtime_status, current_checkout_status) {
+        RepoRootDecision::RefuseMismatchedCheckout => Err(format!(
+            "xtask binary was built for checkout `{}` (manifest `{}`), not `{}` (manifest `{}`). Use a separate CARGO_TARGET_DIR per checkout or force a rebuild with `cargo clean --manifest-path xtask/Cargo.toml -p xtask` before running checks.",
+            checkout_label(&compiled_canonical).display(),
+            compiled_canonical.display(),
+            checkout_label(&runtime_canonical).display(),
+            runtime_canonical.display(),
+        )),
+        RepoRootDecision::RefuseOutsideCheckout => {
+            if current_checkout_status == CurrentDirCheckout::InsideOtherCheckout {
+                Err(format!(
+                    "xtask binary was built for checkout `{}` (manifest `{}`), and current directory `{}` is inside another checkout rather than at its root. Change into the target checkout root before invoking `xtask` or `cargo xtask`.",
+                    checkout_label(&compiled_canonical).display(),
+                    compiled_canonical.display(),
+                    current_dir.display(),
+                ))
+            } else {
+                Err(format!(
+                    "xtask binary was built for checkout `{}` (manifest `{}`), and CARGO_MANIFEST_DIR is unset while current directory `{}` is outside any checkout. Change into the target checkout root before invoking `xtask` or `cargo xtask`.",
+                    checkout_label(&compiled_canonical).display(),
+                    compiled_canonical.display(),
+                    current_dir.display(),
+                ))
+            }
+        }
+        RepoRootDecision::UseCurrentDir => Ok(canonical_current_dir),
+        RepoRootDecision::UseCompiledManifestParent => resolve_repo_root_from(&compiled_canonical),
     }
-    resolve_repo_root_from(manifest_dir)
 }
 
 fn resolve_repo_root_from(manifest_dir: &Path) -> Result<PathBuf, String> {
