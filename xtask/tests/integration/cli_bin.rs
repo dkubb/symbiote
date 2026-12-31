@@ -1780,7 +1780,12 @@ fn checkouts_in_ci() -> Result<(usize, usize), String> {
                 .and_then(|w| w.get(&Yaml::String("ref".to_owned())))
                 .and_then(Yaml::as_str)
                 .unwrap_or_default();
-            if checkout_ref.contains("github.event.pull_request.head.sha") {
+            let expected = if job_id == "merge-conflict" {
+                "${{ github.event.pull_request.head.sha }}"
+            } else {
+                "${{ github.event.pull_request.head.sha || github.sha }}"
+            };
+            if checkout_ref == expected {
                 named += 1;
             }
         }
@@ -1788,14 +1793,12 @@ fn checkouts_in_ci() -> Result<(usize, usize), String> {
     Ok((all, named))
 }
 
-/// Reproducer for `T-BUG-CI-TESTS-MERGE-OF-GITHUB`: every gate/build checkout
-/// in `.github/workflows/ci.yml` should explicitly name
-/// `github.event.pull_request.head.sha` (excluding trusted `main` fail-fast watchers).
+/// Every gate/build checkout must explicitly name the pull request head.
+/// Trusted `main` fail-fast watchers are exempt.
 #[test]
-#[should_panic(expected = "CI does not name the commit that it tests")]
 fn ci_tests_the_head_commit_of_a_pull_request() {
     let checkouts = checkouts_in_ci();
-    assert!(matches!(checkouts, Ok((4.., _))), "setup: {checkouts:?}");
+    assert!(matches!(checkouts, Ok((5, _))), "setup: {checkouts:?}");
     assert!(
         checkouts.is_ok_and(|(all, named)| all == named),
         "CI does not name the commit that it tests"

@@ -272,6 +272,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - name: Verify GitHub Actions lockfile
         uses: github/gh-actions-lock@verify/v0.5.1
@@ -361,6 +362,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install Rust 1.100.1
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -411,6 +414,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install nightly-2026-12-09 (llvm-tools-preview)
         uses: dtolnay/rust-toolchain@v1
         with:
