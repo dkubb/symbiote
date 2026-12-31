@@ -101,7 +101,8 @@ pub use crate::watch::{
     WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
     WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchProbeCadence, WatchRepoPath,
     WatchReport, WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
-    allows_harness_retry, bounded_output_split_budgets, execute_watch_dyn,
+    allows_harness_retry, bounded_output_split_budgets, default_scratch_dir_under,
+    default_signal_log_path, default_watch_scratch_dir, execute_watch_dyn,
     execute_watch_with_ports, format_bounded_pass_output, has_dst_finished_window_receipt,
     load_signal_log, map_watch_scratch_lock_error, next_harness_failure_streak,
     parse_and_replay_signal_log, parse_dst_cov_reading, parse_dst_failure_line,
@@ -109,5 +110,5 @@ pub use crate::watch::{
     parse_dst_finished_window_receipt_line, parse_surviving_mutant_witness,
     plan_build_cache_action, plan_round_robin_selection, repair_and_load_signal_log,
     resolve_common_git_dir, resolve_default_signal_log_path, resolve_signal_log_path,
-    seed_window_for_pass_signal, watch_artifacts_dir,
+    scratch_dir_key, seed_window_for_pass_signal, watch_artifacts_dir,
 };

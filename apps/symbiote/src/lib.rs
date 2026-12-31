@@ -463,6 +463,7 @@ pub use symbiote_babl_runner::{
     WatchPassRecord, WatchProbeCadence, WatchRepoPath, WatchReport, WatchScratchDir,
     WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs, allows_harness_retry,
     append_signals_jsonl, bounded_output_split_budgets, decode_babl_f_signal_log_str,
+    default_scratch_dir_under, default_signal_log_path, default_watch_scratch_dir,
     execute_babl_f_backtest_with_ports, execute_babl_f_decide, execute_babl_f_propose,
     execute_babl_f_report, execute_babl_f_with_ports, execute_review_with_runner,
     execute_review_with_runner_and_default_preferences, execute_watch_with_ports,
@@ -474,7 +475,7 @@ pub use symbiote_babl_runner::{
     parse_event_id_arg, parse_human_verdict_arg, parse_pack_manifest, parse_preferences_markdown,
     parse_surviving_mutant_witness, plan_build_cache_action, resolve_common_git_dir,
     resolve_default_signal_log_path, resolve_pack_paths, resolve_pinned_range,
-    resolve_signal_log_path, watch_artifacts_dir,
+    resolve_signal_log_path, scratch_dir_key, watch_artifacts_dir,
 };
 pub use symbiote_plan::{MaxTaskTries, TaskAttempt, TaskTryNumber};
 pub use symbiote_runtime::{LogDigestStatus, LogIntegrity, LogTailHealth};

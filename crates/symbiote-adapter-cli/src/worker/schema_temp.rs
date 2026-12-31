@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use symbiote_runtime::TempIdPort;
 
-use crate::provider::{CliArg, CliProviderKind};
+use crate::provider::{CliProviderKind, OutputSchemaPath};
 #[cfg(unix)]
 use crate::runner::{Answer, Reads, ask};
 
@@ -211,7 +211,7 @@ pub(super) fn sweep_stale_schema_dirs(base: &Path, current_pid: u32) {
 pub(super) struct CodexSchemaTempFile {
     pub(super) dir: PathBuf,
     pub(super) file: PathBuf,
-    arg: CliArg,
+    arg: OutputSchemaPath,
 }
 
 impl CodexSchemaTempFile {
@@ -301,12 +301,12 @@ impl CodexSchemaTempFile {
             )
         })?;
         let mut file_created = false;
-        let write_result = (|| -> io::Result<CliArg> {
+        let write_result = (|| -> io::Result<OutputSchemaPath> {
             let mut handle = open_writer(&file)?;
             file_created = true;
             handle.write_all(schema_json.as_bytes())?;
             handle.flush()?;
-            CliArg::try_new(raw_path.to_owned())
+            OutputSchemaPath::try_new(raw_path.to_owned())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
         })();
 
@@ -321,7 +321,7 @@ impl CodexSchemaTempFile {
         }
     }
 
-    pub(super) const fn arg(&self) -> &CliArg {
+    pub(super) const fn arg(&self) -> &OutputSchemaPath {
         &self.arg
     }
 }

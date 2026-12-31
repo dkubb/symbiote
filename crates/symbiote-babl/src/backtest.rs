@@ -5,6 +5,7 @@ use alloc::format;
 use alloc::string::String;
 
 use symbiote_event_log::EventId;
+use symbiote_kernel::PathText;
 
 use crate::domain::{
     ClaimStatus, GitOid, PreventionLayer, RuleId, SignalSource, SignalSummary, WorkStratum,
@@ -132,10 +133,11 @@ pub enum BurndownGateStatus {
     ProtectedBranchForbidden,
 }
 
-/// Bounded single-line candidate detector specification (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CandidateSpec(String);
+/// Role for [`CandidateSpec`].
+pub enum CandidateSpecification {}
+
+/// Bounded single-line candidate detector specification, such as a pattern or the path of a rule file (`1..=4096` safe single-line UTF-8 bytes).
+pub type CandidateSpec = PathText<CandidateSpecification, 4096>;
 
 /// Bounded line count of a candidate detector specification (`0..=100_000`).
 #[verin::domain(0..=100_000)]

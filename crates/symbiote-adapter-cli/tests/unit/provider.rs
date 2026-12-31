@@ -7,8 +7,8 @@ use verin::ClosedSet;
 
 use super::{
     BuiltInOption, CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind,
-    ExtraCliArgs, MAX_EXTRA_CLI_ARGS, build_command_spec, build_command_spec_with_output_schema,
-    extract_cli_assistant_text,
+    ExtraCliArgs, MAX_EXTRA_CLI_ARGS, OutputSchemaPath, build_command_spec,
+    build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 use crate::env_policy::{
     ChildEnvPolicy, ChildEnvPolicyError, EnvVarName, OperationalEnvVarName, SecretEnvVarName,
@@ -138,7 +138,7 @@ mod extra_cli_args {
         #[test]
         fn every_option_of_a_built_command_is_refused_as_an_extra_argument() {
             let prompt = PromptText::from_str("hi").expect("prompt");
-            let schema = CliArg::from_str("/tmp/schema.json").expect("path");
+            let schema = OutputSchemaPath::from_str("/tmp/schema.json").expect("path");
             let advice = |name: &str| match name {
                 "--sandbox" | "--mode" => "`CliProviderConfig.execution_mode`",
                 "--model" => "`CliProviderConfig.model`",
@@ -968,7 +968,7 @@ mod build_command_spec {
                 symbiote_provider_contract::MAX_PROMPT_BYTES
             );
 
-            let schema_path_res = CliArg::from_str("/tmp/symbiote-schema.json");
+            let schema_path_res = OutputSchemaPath::from_str("/tmp/symbiote-schema.json");
             assert!(schema_path_res.is_ok());
             if let Ok(schema_path) = schema_path_res {
                 let codex_with_schema =

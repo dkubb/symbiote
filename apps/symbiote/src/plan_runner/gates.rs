@@ -8,7 +8,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use symbiote_adapter_cli::{CliTimeoutSecs, CommandArgs, ProcessExit, ProgramName, WorkingDir};
-use symbiote_kernel::ArtifactDigest;
+use symbiote_kernel::{ArtifactDigest, PathText};
 use symbiote_plan::{MaxTaskTries, TaskAttempt, TaskId};
 
 use crate::session::AppError;
@@ -73,15 +73,17 @@ impl GateSpecFormatVersion {
     pub const CURRENT: Self = Self::const_new::<1>();
 }
 
-/// Validated non-empty path to an external `--gate-spec` manifest file (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GateSpecPath(String);
+/// Role for [`GateSpecPath`].
+pub enum GateSpecFile {}
 
-/// Validated non-empty `--gate-cmd` command line (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GateCommandLine(String);
+/// Validated non-empty path to an external `--gate-spec` manifest file (`1..=4096` safe single-line UTF-8 bytes).
+pub type GateSpecPath = PathText<GateSpecFile, 4096>;
+
+/// Role for [`GateCommandLine`].
+pub enum GateCommand {}
+
+/// Validated non-empty `--gate-cmd` command line (`1..=4096` safe single-line UTF-8 bytes).
+pub type GateCommandLine = PathText<GateCommand, 4096>;
 
 /// One immutable external verification gate command executed directly by Symbiote.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

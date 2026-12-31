@@ -71,10 +71,10 @@ pub(crate) struct VerusObligationFloor {
 /// Enforced as `verified >= floor` so parallel additions pass cleanly while
 /// proof deletions or regressions fail `cargo xtask verus` closed.
 pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
-    VerusObligationFloor { package: "symbiote", min_verified: 610, routing_min_verified: None },
+    VerusObligationFloor { package: "symbiote", min_verified: 583, routing_min_verified: None },
     VerusObligationFloor {
         package: "symbiote-adapter-cli",
-        min_verified: 724,
+        min_verified: 706,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -89,12 +89,12 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-babl",
-        min_verified: 598,
+        min_verified: 589,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-babl-runner",
-        min_verified: 881,
+        min_verified: 818,
         routing_min_verified: None,
     },
     VerusObligationFloor {

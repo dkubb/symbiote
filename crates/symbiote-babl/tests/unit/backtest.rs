@@ -184,6 +184,8 @@ fn detector_kind_methods_and_footprint_bounds_hold() -> Result<(), String> {
     assert_eq!(spec.as_str(), "clippy::unwrap_used");
     assert!(CandidateSpec::try_new(String::from("   ")).is_err());
     assert!(CandidateSpec::try_new(String::from("a\nb")).is_err());
+    assert!(CandidateSpec::try_new(String::from("rules/Überprüfung.yml")).is_ok());
+    assert!(CandidateSpec::try_new(String::from("rules/\u{fffd}.yml")).is_err());
 
     let lines = FootprintLines::try_new(MAX_FOOTPRINT_LINES).map_err(|e| format!("{e:?}"))?;
     assert_eq!(lines.as_u32(), MAX_FOOTPRINT_LINES);

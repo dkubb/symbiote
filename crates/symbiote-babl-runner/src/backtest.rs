@@ -44,8 +44,9 @@ use crate::error::RunnerError;
 use crate::review::SignalLogPath;
 use crate::types::{OutputFormat, PlanPath};
 use crate::watch::{
-    CommonGitDir, WatchRepoPath, WatchScratchDir, resolve_common_git_dir,
-    run_git_command_with_program, run_git_output_with_program,
+    CommonGitDir, WatchRepoPath, WatchScratchDir, default_scratch_dir_under,
+    default_signal_log_path, resolve_common_git_dir, run_git_command_with_program,
+    run_git_output_with_program,
 };
 
 /// Subdirectory name under the system temporary directory holding per-repository `sym babl-f backtest` scratch roots.
@@ -2192,12 +2193,12 @@ pub fn detector_command_spec(
                 static_command_arg!("--message-format=json"),
                 static_command_arg!("--"),
                 static_command_arg!("-D"),
-                CommandArg::from_domain(candidate),
+                CommandArg::from(candidate),
             ]),
         ),
         CandidateDetectorKind::AstGrepRule => {
             let (rule_flag, rule_arg) = if is_yaml_rule_path(spec) {
-                (static_command_arg!("--rule"), CommandArg::from_domain(candidate))
+                (static_command_arg!("--rule"), CommandArg::from(candidate))
             } else {
                 (
                     static_command_arg!("--inline-rules"),
@@ -2232,7 +2233,7 @@ pub fn detector_command_spec(
                         static_command_arg!("xtask"),
                         static_command_arg!("verify"),
                         static_command_arg!("--check"),
-                        CommandArg::from_domain(candidate),
+                        CommandArg::from(candidate),
                     ]),
                 )
             }
@@ -2242,7 +2243,7 @@ pub fn detector_command_spec(
             CommandArgs::from_validated_array([
                 static_command_arg!("test"),
                 static_command_arg!("--workspace"),
-                CommandArg::from_domain(candidate),
+                CommandArg::from(candidate),
             ]),
         ),
     };
@@ -2278,7 +2279,7 @@ pub fn autofix_command_spec(
                 static_command_arg!("-A"),
                 static_command_arg!("warnings"),
                 static_command_arg!("--force-warn"),
-                CommandArg::from_domain(candidate),
+                CommandArg::from(candidate),
             ]),
         ),
         AutofixToolKind::AstGrepRewrite => (
@@ -2286,7 +2287,7 @@ pub fn autofix_command_spec(
             CommandArgs::from_validated_array([
                 static_command_arg!("scan"),
                 static_command_arg!("--rule"),
-                CommandArg::from_domain(candidate),
+                CommandArg::from(candidate),
                 static_command_arg!("--update-all"),
                 static_command_arg!("."),
             ]),
@@ -2317,10 +2318,13 @@ fn resolve_backtest_scratch_dir(
         let temp_dir = temp_id.temp_dir();
         let derived = match common_git_dir {
             Some(common) => {
-                common.default_scratch_dir_under(&temp_dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)?
+                default_scratch_dir_under(common, &temp_dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)?
             }
-            None => resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?
-                .default_scratch_dir_under(&temp_dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)?,
+            None => default_scratch_dir_under(
+                &resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?,
+                &temp_dir,
+                BACKTEST_SCRATCH_ROOT_DIR_NAME,
+            )?,
         };
         PathBuf::from(derived.as_str())
     };
@@ -3030,7 +3034,7 @@ fn format_burndown_task_description_arg(
         static_command_arg!("Apply ratified "),
         detector_kind_command_arg(detector_kind),
         static_command_arg!(" candidate `"),
-        CommandArg::from_domain(candidate),
+        CommandArg::from(candidate),
         static_command_arg!("` from fix commit "),
         crate::types::git_oid_command_arg(fix_commit),
     ])
@@ -3057,7 +3061,7 @@ fn dag_chart_add_command_spec_validated(
         program: programs.dag_chart.clone(),
         args: CommandArgs::from_validated_array([
             static_command_arg!("--file"),
-            CommandArg::from_domain(plan_file),
+            CommandArg::from(plan_file),
             static_command_arg!("add"),
             static_command_arg!("--title"),
             title,
@@ -3079,7 +3083,7 @@ fn dag_chart_show_command_spec_validated(
         program: programs.dag_chart.clone(),
         args: CommandArgs::from_validated_array([
             static_command_arg!("--file"),
-            CommandArg::from_domain(plan_file),
+            CommandArg::from(plan_file),
             static_command_arg!("show"),
             task_id,
         ]),
@@ -3908,7 +3912,7 @@ fn resolve_backtest_signal_log(
         return Ok((None, explicit.clone()));
     }
     let common = resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?;
-    let log = common.default_signal_log_path()?;
+    let log = default_signal_log_path(&common)?;
     Ok((Some(common), log))
 }
 

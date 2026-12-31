@@ -7,6 +7,7 @@ use std::io;
 
 use symbiote_adapter_cli::CommandArg;
 use symbiote_babl::GitOid;
+use symbiote_kernel::PathText;
 use symbiote_runtime::LogTailHealth;
 use symbiote_runtime::sync_probe::truncate_and_sync_file;
 #[cfg(verus_keep_ghost)]
@@ -14,10 +15,11 @@ use vstd::prelude::{View, int};
 
 use crate::error::RunnerError;
 
-/// Validated non-empty path to a `dag-chart` `plan.yaml` file (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PlanPath(String);
+/// Role for [`PlanPath`].
+pub enum PlanFile {}
+
+/// Validated non-empty path to a `dag-chart` `plan.yaml` file (`1..=4096` safe single-line UTF-8 bytes).
+pub type PlanPath = PathText<PlanFile, 4096>;
 
 /// Convert a validated lowercase hexadecimal [`GitOid`] into a NUL-free [`CommandArg`].
 #[must_use]

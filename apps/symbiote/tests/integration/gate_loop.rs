@@ -1235,7 +1235,7 @@ fn places_that_refuse_a_directory(name: &str) -> Result<Vec<&'static str>, Box<d
     let mut refused = Vec::new();
     for (place, args) in cases {
         let words: Vec<&str> = core::iter::once("run-plan").chain(args).collect();
-        // A dry run takes no state directory, so there it is enough to read the options.
+        // A dry run takes no state directory. The next test runs a plan with one.
         let accepted = parse_run_plan(&words)
             .is_ok_and(|opts| opts.state_dir.is_some() || run_dummy_gate_plan(&opts).is_ok());
         if !accepted {
@@ -1245,12 +1245,8 @@ fn places_that_refuse_a_directory(name: &str) -> Result<Vec<&'static str>, Box<d
     Ok(refused)
 }
 
-/// Bound to `spec/features/plan.feature` (`@PLAN-01`).
-/// Known flaw: `T-BUG-PATHS-REFUSE-NON-ASCII-LETTERS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-26`).
 #[test]
-#[should_panic(
-    expected = "refused `Müller`: [\"plan\", \"worktree\", \"state directory\", \"gate file\"]"
-)]
 fn accepts_directories_with_letters_of_every_language() {
     let plain = places_that_refuse_a_directory("Mueller");
     assert!(plain.as_ref().is_ok_and(Vec::is_empty), "setup failed: {plain:?}");
@@ -1258,4 +1254,58 @@ fn accepts_directories_with_letters_of_every_language() {
     assert!(checked.is_ok(), "setup failed: {checked:?}");
     let refused = checked.unwrap_or_default();
     assert!(refused.is_empty(), "refused `Müller`: {refused:?}");
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-26`).
+#[test]
+fn runs_and_resumes_a_plan_below_a_directory_with_letters_of_every_language()
+-> Result<(), Box<dyn Error>> {
+    let root = OwnedTempDir::new("named-state")?;
+    let named = root.path().join("Müller");
+    let work = named.join("Straße");
+    fs::create_dir_all(&work)?;
+    let plan = work.join("plan.yaml");
+    fs::write(
+        &plan,
+        format!(
+            "tasks:\n- id: T-A\n  title: Build\n  status: pending\n  git_worktree_path: {}\n",
+            work.display()
+        ),
+    )?;
+    let state = named.join("state");
+    let words = [
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--state-dir",
+        state.to_str().ok_or("utf8")?,
+        "--gate-cmd",
+        "cargo test",
+    ];
+    let run = |more: &[&str]| -> Result<(String, usize, usize), Box<dyn Error>> {
+        let opts = parse_run_plan(&[&words[..], more].concat())?;
+        let (mut work_prompts, mut gate_invocations) = (Vec::new(), Vec::new());
+        let spawner = ScriptedGateAndProvider {
+            work_outcomes: VecDeque::from([(1, "built".to_owned())]),
+            gate_results: VecDeque::from([Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                "ok".to_owned(),
+                String::new(),
+            ))]),
+            work_prompts: &mut work_prompts,
+            gate_invocations: &mut gate_invocations,
+        };
+        let output = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {})?;
+        let PlanExecutionOutput::Executed(summary) = output else {
+            return Err("expected Executed".into());
+        };
+        Ok((format!("{:?}", summary.final_context), work_prompts.len(), gate_invocations.len()))
+    };
+
+    let (first, worked, checked) = run(&[])?;
+    assert_eq!((worked, checked), (1, 1), "{first}");
+    // The saved session has all results, so a resume finds it and starts nothing.
+    let (second, worked, checked) = run(&["--resume"])?;
+    assert_eq!((worked, checked), (0, 0), "{second}");
+    assert_eq!(second, first);
+    Ok(())
 }
