@@ -353,6 +353,29 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     )
 }
 
+const SHARED_TARGET_OVERRIDE_ENVS: &[&str] = &[
+    "CARGO_LLVM_COV_TARGET_DIR",
+    "CARGO_LLVM_COV_BUILD_DIR",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
+];
+
+fn lookup_env_override(extra_envs: &[(OsString, OsString)], key: &str) -> Option<OsString> {
+    extra_envs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .or_else(|| env::var_os(key))
+}
+
+fn has_shared_target_override(extra_envs: &[(OsString, OsString)]) -> bool {
+    SHARED_TARGET_OVERRIDE_ENVS
+        .iter()
+        .any(|key| lookup_env_override(extra_envs, key).is_some_and(|v| !v.is_empty()))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper bundling target coverage execution parameters without an extra one-off struct"
@@ -431,7 +454,11 @@ fn run_with_cargo(
     )?;
 
     let xtask_manifest = repo_root.join("xtask/Cargo.toml");
-    let xtask_gate = if xtask_manifest.is_file() {
+    // Skip standalone `xtask` cleanup when workspace already failed under a shared
+    // target/build override so `xtask` never deletes the workspace's retained profiles.
+    let xtask_gate = if xtask_manifest.is_file()
+        && !(workspace_gate.is_err() && has_shared_target_override(extra_envs))
+    {
         let xtask_has_property_binary = manifest_declares_property_test_binary(&xtask_manifest)?;
         run_target_suites(
             repo_root,

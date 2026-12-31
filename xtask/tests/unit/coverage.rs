@@ -630,7 +630,8 @@ mod subprocess_tests {
     use std::thread;
 
     use super::super::{
-        CoverageSuite, WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR, build_command_specs_with,
+        CoverageSuite, SHARED_TARGET_OVERRIDE_ENVS, WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR,
+        build_command_specs_with, has_shared_target_override, lookup_env_override,
         run_command_spec, run_command_stdout, run_with_cargo,
     };
     use super::{CoverageAxis, sample_json};
@@ -1463,6 +1464,71 @@ esac
         };
         assert_eq!(run_command_spec(&dir.path, &spec), Ok(()));
         assert_eq!(run_command_stdout(&dir.path, &spec)?, "eof\n");
+        Ok(())
+    }
+
+    fn clear_target_override_envs(envs: &mut Vec<(OsString, OsString)>) {
+        for &key in SHARED_TARGET_OVERRIDE_ENVS {
+            envs.push((OsString::from(key), OsString::new()));
+        }
+    }
+
+    #[test]
+    fn detects_shared_target_and_build_override_envs() {
+        let overrides = vec![
+            (OsString::from("CARGO_TARGET_DIR"), OsString::from("/tmp/override-a")),
+            (OsString::from("CARGO_TARGET_DIR"), OsString::from("/tmp/override-b")),
+        ];
+        assert_eq!(
+            lookup_env_override(&overrides, "CARGO_TARGET_DIR"),
+            Some(OsString::from("/tmp/override-b"))
+        );
+        assert_eq!(lookup_env_override(&[], "SYMBIOTE_UNSET_COV_ENV_FOR_TEST"), None);
+
+        let mut cleared = Vec::new();
+        clear_target_override_envs(&mut cleared);
+        assert!(!has_shared_target_override(&cleared));
+
+        for &key in SHARED_TARGET_OVERRIDE_ENVS {
+            let mut with_one = cleared.clone();
+            with_one.push((OsString::from(key), OsString::from("/tmp/shared")));
+            assert!(has_shared_target_override(&with_one), "expected override for {key}");
+        }
+    }
+
+    #[test]
+    fn skips_xtask_cleanup_after_workspace_miss_under_shared_target_override() -> Result<(), String>
+    {
+        let full_json = sample_json((200, 200, 0), (30, 30), (150, 150), (24, 24, 0));
+        let miss_json = sample_json((100, 99, 1), (20, 20), (80, 80), (12, 12, 0));
+        let dir = TestTempDir::new("shared-override-skip")?;
+        let (repo_dir, cargo_path, log_path, json_path) = install_fake_cargo(&dir, &full_json)?;
+        fs::create_dir_all(repo_dir.join("xtask"))
+            .map_err(|err| format!("failed to create xtask dir: {err}"))?;
+        fs::write(repo_dir.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
+            .map_err(|err| format!("failed to write xtask/Cargo.toml: {err}"))?;
+        let miss_file = dir.write_file("miss.json", &miss_json)?;
+        let mut shared_miss_envs = base_envs(&log_path, &miss_file, "ok");
+        shared_miss_envs.push((
+            OsString::from("FAKE_CARGO_XTASK_JSON_FILE"),
+            json_path.as_os_str().to_os_string(),
+        ));
+        clear_target_override_envs(&mut shared_miss_envs);
+        shared_miss_envs.push((OsString::from("CARGO_LLVM_COV_TARGET_DIR"), OsString::from(".")));
+        let mut shared_out = Vec::new();
+        let shared_err = run_with_cargo(
+            &repo_dir,
+            &[],
+            Some(OsStr::new("nightly-2026-12-10")),
+            cargo_path.as_os_str(),
+            &shared_miss_envs,
+            &mut shared_out,
+        );
+        assert!(shared_err.as_ref().is_err_and(|m| m.contains("workspace coverage gate failed")));
+        let shared_log = fs::read_to_string(&log_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", log_path.display()))?;
+        assert_eq!(shared_log.lines().count(), 3);
+        assert!(!shared_log.contains("xtask/Cargo.toml"));
         Ok(())
     }
 }

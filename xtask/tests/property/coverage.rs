@@ -14,12 +14,13 @@ use super::test_support::{
 use super::{
     CoverageConfig, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageSuite,
     CoverageToolchain, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, LlvmCovAxisDto,
-    WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP, WORKSPACE_PROPERTY_COVERAGE_FLOOR,
-    WORKSPACE_PROPERTY_COVERAGE_SLACK_CAP, XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP,
-    XTASK_PROPERTY_COVERAGE_FLOOR, XTASK_PROPERTY_COVERAGE_SLACK_CAP, append_uncovered_files,
-    decode_report_stdout, parse_args, parse_axis_dto, parse_llvm_cov_report,
-    resolve_coverage_toolchain, resolve_coverage_toolchain_with, run, run_command_stdout,
-    run_with_cargo, workspace_floor_for_suite, xtask_floor_for_suite,
+    SHARED_TARGET_OVERRIDE_ENVS, WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP,
+    WORKSPACE_PROPERTY_COVERAGE_FLOOR, WORKSPACE_PROPERTY_COVERAGE_SLACK_CAP, XTASK_COVERAGE_FLOOR,
+    XTASK_COVERAGE_SLACK_CAP, XTASK_PROPERTY_COVERAGE_FLOOR, XTASK_PROPERTY_COVERAGE_SLACK_CAP,
+    append_uncovered_files, decode_report_stdout, has_shared_target_override, lookup_env_override,
+    parse_args, parse_axis_dto, parse_llvm_cov_report, resolve_coverage_toolchain,
+    resolve_coverage_toolchain_with, run, run_command_stdout, run_with_cargo,
+    workspace_floor_for_suite, xtask_floor_for_suite,
 };
 use crate::domain::{AxisCounts, CoverageAxis};
 
@@ -369,10 +370,41 @@ proptest! {
                 );
             }
 
-            // 2) Repo WITH xtask/Cargo.toml -> Ok + x_clean/x_nextest/x_report/x_bad_json/2nd write failures
+            // 2) Repo WITH xtask/Cargo.toml -> Ok + shared-override skip + x_clean/x_nextest/x_report/x_bad_json/2nd write failures
             prop_assert!(fs::create_dir_all(tmp.join("xtask")).is_ok());
             prop_assert!(fs::write(tmp.join("xtask/Cargo.toml"), "[package]\nname=\"xtask\"\n").is_ok());
             prop_assert!(run_with_cargo(&tmp, &[], None, script.as_os_str(), &[], &mut buf).is_ok());
+            let env_pair = [(OsString::from("CARGO_TARGET_DIR"), OsString::from("/ov"))];
+            prop_assert_eq!(
+                lookup_env_override(&env_pair, "CARGO_TARGET_DIR"),
+                Some(OsString::from("/ov"))
+            );
+            prop_assert_eq!(
+                lookup_env_override(&[], "SYMBIOTE_UNSET_COV_ENV_FOR_TEST"),
+                None
+            );
+            let clean_env: Vec<(OsString, OsString)> = SHARED_TARGET_OVERRIDE_ENVS
+                .iter()
+                .map(|&k| (OsString::from(k), OsString::new()))
+                .collect();
+            prop_assert!(!has_shared_target_override(&clean_env));
+            for &key in SHARED_TARGET_OVERRIDE_ENVS {
+                let mut with_one = clean_env.clone();
+                with_one.push((OsString::from(key), OsString::from("/tmp/shared")));
+                prop_assert!(has_shared_target_override(&with_one));
+            }
+            let mut shared_ws_miss_env = clean_env.clone();
+            shared_ws_miss_env.push((OsString::from("FAIL_STEP"), OsString::from("ws_miss")));
+            shared_ws_miss_env
+                .push((OsString::from("CARGO_LLVM_COV_TARGET_DIR"), OsString::from(".")));
+            prop_assert!(fs::write(&args_log, "").is_ok());
+            prop_assert!(
+                run_with_cargo(&tmp, &[], None, script.as_os_str(), &shared_ws_miss_env, &mut buf)
+                    .is_err()
+            );
+            let skipped_xtask =
+                fs::read_to_string(&args_log).is_ok_and(|s| !s.contains("xtask/Cargo.toml"));
+            prop_assert!(skipped_xtask);
             let mut fail_w2 = FailOnReport { fail_on: 2, calls: 0 };
             prop_assert!(
                 run_with_cargo(&tmp, &[], None, script.as_os_str(), &[], &mut fail_w2).is_err()
