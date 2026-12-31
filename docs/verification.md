@@ -153,6 +153,34 @@ or nested checkout refuses fail-closed for both unset and matching
 
 ### Workspace checks
 
+- **Exported Verus postconditions:** `cargo xtask verify` and
+    `cargo xtask verify --check check_ensures_clauses` compare
+    `xtask/ensures-snapshot.txt` with the `ensures`, `default_ensures`, and
+    `returns` clauses, including `ensures` in atomic specifications, in
+    every Rust source file under the `src/`
+    directories of `symbiote-petri`, `symbiote-event-log`, `symbiote-context`,
+    `symbiote-kernel`, and `symbiote-scheduler`. The snapshot covers any
+    `pub` or `pub(...)` function or inherent method, including exec, proof,
+    spec, const, and async functions, and all trait and trait-impl methods.
+    It includes declarations in `verus!` and `verus_!` blocks and modules
+    at any depth. The snapshot skips private free functions and inherent
+    methods, `requires` clauses, and clauses on constants and statics. It
+    does not detect changes to the rest of a signature, the bodies of spec
+    functions used by a clause, or the values of constants used by a clause.
+    It reads the source without evaluating `cfg`, so it cannot tell when
+    `cfg` hides an item from Verus. It skips clauses written with
+    `verus_spec` attributes, in other macros, or in `macro_rules` bodies, and
+    items inside function bodies or the blocks of constants and statics, such
+    as `const _: () = { ... }`. An entry names a type without its path and
+    generic arguments. If two such types share a method name and only one
+    method has a clause, the snapshot does not show when the clause moves to
+    the other method. If both have a clause, the check refuses them.
+    The proof minimums are the second line of defence when Verus no longer
+    sees an item.
+    `cargo xtask verus` runs the same check before starting Verus. For an
+    intentional change, run `cargo xtask verify --write-ensures` and review
+    the diff. Regeneration writes only the snapshot. A weaker or removed
+    clause removes a guarantee.
 - **Unit, integration, and `xtask` suites:** `cargo xtask test` runs all
     non-doc test binaries through `cargo nextest run` using
     `.config/nextest.toml` for the workspace and `xtask/.config/nextest.toml`

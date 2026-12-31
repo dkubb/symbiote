@@ -198,7 +198,9 @@ organized into tiered verification commands:
     - `cargo xtask docs` — lint Markdown documents with `mado`.
     - `cargo xtask verify` — enforce `#![forbid(unsafe_code)]`, no-Python,
         Tier 0 isolation, Verus zero-escape hygiene, port parity, Gherkin tag
-        parity, plan/archive provenance, and documentation path checks.
+        parity, plan/archive provenance, documentation path checks, and the
+        Verus ensures snapshot. Use `--check <NAME>` to run one check or
+        `--write-ensures` to regenerate the snapshot for diff review.
     - `cargo xtask preferences` — print the prose union of deterministic tool
         rules and residual preferences (optionally filtered by `--stratum`).
 - **PR and milestone gates:**
@@ -208,7 +210,8 @@ organized into tiered verification commands:
     - `cargo xtask verus` — run Verus formal verification across every
         Verus-enabled package listed in
         [docs/verification.md](docs/verification.md) with per-package
-        verified-obligation minimum floors and core `ensures` snapshot checks.
+        verified-obligation minimum floors. It checks the ensures snapshot
+        before starting Verus.
     - `cargo xtask coverage --suite both` (or `--fixed` and `--property`
         separately) — run 4-axis LLVM-cov coverage (regions, functions, lines,
         branches) at strict 100.00% independently for fixed and property test

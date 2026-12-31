@@ -372,26 +372,26 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus",
-            "verification results:: 169 verified, 0 errors\n"
+            "verification results:: 201 verified, 0 errors\n"
         ),
-        Ok((169, 169))
+        Ok((201, 201))
     );
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus,serde",
-            "verification results:: 176 verified, 0 errors\n"
+            "verification results:: 208 verified, 0 errors\n"
         ),
-        Ok((176, 169))
+        Ok((208, 201))
     );
     // Multi-target package (`apps/symbiote`: lib + thin bins) sums verified counts.
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote",
             "verus",
-            "verification results:: 583 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
+            "verification results:: 593 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
         ),
-        Ok((583, 583))
+        Ok((593, 593))
     );
     assert_eq!(
         super::check_verus_obligation_floor(
@@ -401,7 +401,7 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         ),
         Ok((818, 818))
     );
-    // Feature-sensitive floor (`symbiote-atlas` with `routing` requires >= 223).
+    // Feature-sensitive floor (`symbiote-atlas` with `routing` requires >= 233).
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-atlas",
@@ -414,22 +414,22 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         super::check_verus_obligation_floor(
             "symbiote-atlas",
             "verus,serde,routing",
-            "verification results:: 223 verified, 0 errors\n"
+            "verification results:: 233 verified, 0 errors\n"
         ),
-        Ok((223, 223))
+        Ok((233, 233))
     );
-    assert_eq!(super::required_verus_obligation_floor("symbiote-petri", "verus,routing"), Ok(169));
+    assert_eq!(super::required_verus_obligation_floor("symbiote-petri", "verus,routing"), Ok(201));
 
     // Dropping below the floor fails closed.
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus",
-            "verification results:: 168 verified, 0 errors\n",
+            "verification results:: 200 verified, 0 errors\n",
         )
         .as_ref()
         .is_err_and(
-            |m| m.contains("verified-obligation regression") && m.contains("168 < floor 169")
+            |m| m.contains("verified-obligation regression") && m.contains("200 < floor 201")
         )
     );
     assert!(
@@ -439,7 +439,7 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
             "verification results:: 59 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("59 < floor 223"))
+        .is_err_and(|m| m.contains("59 < floor 233"))
     );
 
     // Missing Verus summary output fails closed.
@@ -519,23 +519,23 @@ fn enforces_symbiote_plan_verus_obligation_floor_at_341() {
 }
 
 #[test]
-fn enforces_xtask_verus_obligation_floor_at_1030() {
+fn enforces_xtask_verus_obligation_floor() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "xtask",
             "verus",
-            "verification results:: 1030 verified, 0 errors\n",
+            "verification results:: 1084 verified, 0 errors\n",
         ),
-        Ok((1030, 1030))
+        Ok((1084, 1084))
     );
     assert!(
         super::check_verus_obligation_floor(
             "xtask",
             "verus",
-            "verification results:: 1029 verified, 0 errors\n",
+            "verification results:: 1083 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("1029 < floor 1030"))
+        .is_err_and(|m| m.contains("1083 < floor 1084"))
     );
 }
 
@@ -564,61 +564,31 @@ fn verus_obligation_floors_cover_every_discovered_workspace_package_and_xtask() 
     Ok(())
 }
 
-/// A helper that is not in the manifest can lose its `ensures` clause unnoticed.
-///
-/// Known flaw: `T-BUG-WEAKENED-ENSURES-PASS-UNNOTICED`.
 #[test]
-#[should_panic(expected = "without a snapshot")]
-fn core_helper_ensures_manifest_lists_every_exported_helper() {
-    let repo_root = repo_root_dir().unwrap();
-    let mut missing = Vec::new();
-    for package in ["petri", "event-log", "context", "kernel", "scheduler"] {
-        let mut dirs = vec![format!("crates/symbiote-{package}/src")];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(repo_root.join(&dir)).unwrap() {
-                let entry = entry.unwrap();
-                let rel_path = format!("{dir}/{}", entry.file_name().to_str().unwrap());
-                if entry.path().is_dir() {
-                    dirs.push(rel_path);
-                    continue;
-                }
-                let source = std::fs::read_to_string(entry.path()).unwrap();
-                for (fn_name, ensures) in super::extract_exported_helper_ensures(&source).unwrap() {
-                    let listed = super::CORE_HELPER_ENSURES_MANIFEST
-                        .iter()
-                        .any(|item| item.rel_path == rel_path && item.fn_name == fn_name);
-                    if !ensures.is_empty() && !listed {
-                        missing.push(format!("{rel_path}: {fn_name}"));
-                    }
-                }
-            }
-        }
-    }
-    missing.sort();
-    assert!(missing.is_empty(), "{} without a snapshot:\n{}", missing.len(), missing.join("\n"));
+fn core_helper_ensures_snapshot_lists_every_exported_helper() -> Result<(), String> {
+    crate::verify_checks::check_ensures_clauses(&repo_root_dir()?)
 }
 
 #[test]
-fn core_helper_ensures_manifest_matches_repo_and_detects_deletion_or_weakening()
--> Result<(), String> {
-    let repo_root = repo_root_dir()?;
+fn ensures_snapshot_reports_all_source_changes() -> Result<(), String> {
+    use crate::verify_checks::check_ensures_clauses;
 
-    // Live repo verification across all 5 core crates.
-    assert_eq!(super::verify_core_helper_ensures_manifest(&repo_root), Ok(()));
+    let dir = VerusTempDir::new("ensures-changes")?;
+    let path = "crates/symbiote-petri/src/proofs.rs";
+    let nested = "crates/symbiote-context/src/target/method.rs";
+    let snapshot = "xtask/ensures-snapshot.txt";
+    let write = ["--write-ensures".to_owned()];
+    let check = ["--check".to_owned(), "check_ensures_clauses".to_owned()];
+    let guidance = "Run `cargo xtask verify --write-ensures` and review the diff. A weaker or removed clause removes a guarantee.";
 
-    // Synthetic fixture covering match/if/else/decreases/opens_invariants, non-fn pub items,
-    // non-verus macros, extra helpers, deletion, and weakening.
-    let dir = VerusTempDir::new("ensures-manifest")?;
     dir.write(
-        "src/proofs.rs",
+        path,
         concat!(
             "macro_rules! other { () => {}; }\n",
             "other!();\n",
             "verin::verus! {\n",
             "    pub struct Ignored;\n",
-            "    pub {} \n",
             "    pub(crate) const IGNORED_CONST: u8 = 1;\n",
-            "    pub fn ();\n",
             "    pub open spec fn ignored_spec(x: int) -> bool { x >= 0 }\n",
             "    pub fn no_ident_guard() -> (out: bool)\n",
             "        ensures\n",
@@ -626,96 +596,152 @@ fn core_helper_ensures_manifest_matches_repo_and_detects_deletion_or_weakening()
             "            match out { true => true, false => false },\n",
             "        decreases 0int,\n",
             "        opens_invariants none,\n",
-            "    {\n",
-            "        true\n",
-            "    }\n",
+            "    { true }\n",
             "    pub(crate) const fn bounded(x: u8) -> (out: u8)\n",
-            "        ensures\n",
-            "            out == x,\n",
-            "            out <= 10,\n",
-            "    {\n",
-            "        x\n",
-            "    }\n",
+            "        ensures out == x, out <= 10,\n",
+            "    { x }\n",
+            "    pub fn hidden() -> (out: bool) ensures out { true }\n",
+            "    pub fn removed() -> (out: bool) ensures out { true }\n",
+            "    pub fn returning() -> bool returns true { true }\n",
             "    pub fn extra_helper() -> bool { true }\n",
             "    pub fn trailing_bodiless_decl() -> bool;\n",
             "}\n",
         ),
     )?;
-    let expected = [
-        super::ExportedHelperEnsures {
-            rel_path: "src/proofs.rs",
-            fn_name: "no_ident_guard",
-            ensures: "if out {true} else {false} , match out {true => true , false => false}",
-        },
-        super::ExportedHelperEnsures {
-            rel_path: "src/proofs.rs",
-            fn_name: "bounded",
-            ensures: "out == x , out <= 10",
-        },
-    ];
-    assert_eq!(super::verify_exported_helper_ensures(&dir.path, &expected), Ok(()));
+    let method = r#"verin::verus! {
+        impl<T> Holder<T> {
+            pub fn size(&self) -> (out: u8) ensures out <= 10, { 1 }
+            pub fn label(&self) ensures r"a
+b" == r"a
+b" {}
+        }
+    }"#;
+    dir.write("crates/symbiote-petri/src/notes.txt", "not Rust")?;
+    dir.write("xtask/Cargo.toml", "untouched")?;
+    let missing = crate::run_verify(&dir.path, &check).expect_err("snapshot is missing");
+    assert!(missing.contains("verify check `check_ensures_clauses` failed:"));
+    assert!(missing.contains(snapshot));
+    assert!(missing.contains(guidance));
 
-    // Methods count as helpers too, also in a generic impl block.
+    let baseline = format!(
+        "{path} bounded\n  ensures out == x , out <= 10\n{path} hidden\n  ensures out\n{path} no_ident_guard\n  ensures if out {{ true }} else {{ false }} , match out {{ true => true , false => false }}\n{path} removed\n  ensures out\n{path} returning\n  returns true\n"
+    );
+    crate::run_verify(&dir.path, &write)?;
+    let snapshot_file = dir.path.join(snapshot);
+    assert_eq!(fs::read_to_string(&snapshot_file).unwrap(), baseline);
+    assert_eq!(crate::run_verify(&dir.path, &check), Ok(()));
+
+    dir.write(nested, method)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".", dir.path.join("crates/symbiote-context/src/cycle"))
+        .map_err(|err| err.to_string())?;
     dir.write(
-        "src/method.rs",
-        "verin::verus! {\n    impl<T> Holder<T> {\n        pub fn size(&self) -> (out: u8)\n            ensures out <= 10,\n        { 1 }\n    }\n}\n",
+        path,
+        "verus! {
+            pub(crate) const fn bounded(x: u8) -> (out: u8) ensures out <= 10 { x }
+            fn hidden() -> (out: bool) ensures out { true }
+            pub fn no_ident_guard() -> bool { true }
+            pub fn new_helper() -> (out: bool) ensures out { true }
+            pub fn returning() -> bool ensures true { true }
+        }",
     )?;
-    let method = super::ExportedHelperEnsures {
-        rel_path: "src/method.rs",
-        fn_name: "Holder::size",
-        ensures: "out <= 10",
-    };
-    assert_eq!(super::verify_exported_helper_ensures(&dir.path, &[method]), Ok(()));
-
-    // Weakened ensures clause fails closed.
-    dir.write(
-        "src/proofs.rs",
-        "verin::verus! {\n    pub(crate) const fn bounded(x: u8) -> (out: u8)\n        ensures out <= 10,\n    { x }\n}\n",
-    )?;
-    assert!(
-        super::verify_exported_helper_ensures(&dir.path, &expected[1..])
-            .as_ref()
-            .is_err_and(|m| m.contains("weakened or modified `ensures` clause"))
+    let error = check_ensures_clauses(&dir.path).expect_err("changed source");
+    assert_eq!(
+        error,
+        format!(
+            "`{snapshot}` differs from source:\n\
+             changed postconditions for `bounded` in `{path}`:\n  expected: ensures out == x , out <= 10\n  actual:   ensures out <= 10\n\
+             removed postconditions for `hidden` in `{path}`\n\
+             removed postconditions for `no_ident_guard` in `{path}`\n\
+             removed postconditions for `removed` in `{path}`\n\
+             changed postconditions for `returning` in `{path}`:\n  expected: returns true\n  actual:   ensures true\n\
+             new postconditions for `Holder::label` in `{nested}`\n\
+             new postconditions for `Holder::size` in `{nested}`\n\
+             new postconditions for `new_helper` in `{path}`\n{guidance}"
+        )
     );
+    assert_eq!(super::run_verus(&dir.path), Err(error));
 
-    // Deleted ensures clause fails closed.
-    dir.write(
-        "src/proofs.rs",
-        "verin::verus! {\n    pub(crate) const fn bounded(x: u8) -> u8 { x }\n}\n",
-    )?;
-    assert!(
-        super::verify_exported_helper_ensures(&dir.path, &expected[1..])
-            .as_ref()
-            .is_err_and(|m| m.contains("weakened or modified `ensures` clause"))
+    crate::run_verify(&dir.path, &write)?;
+    let generated = fs::read_to_string(&snapshot_file).unwrap();
+    assert_eq!(
+        generated,
+        format!(
+            "{nested} Holder::label\n  {}\n{nested} Holder::size\n  ensures out <= 10\n{path} bounded\n  ensures out <= 10\n{path} new_helper\n  ensures out\n{path} returning\n  ensures true\n",
+            r#"\"ensures r\"a\nb\" == r\"a\nb\"""#,
+        )
     );
+    crate::run_verify(&dir.path, &write)?;
+    assert_eq!(fs::read_to_string(&snapshot_file).unwrap(), generated);
+    assert_eq!(fs::read_to_string(dir.path.join("xtask/Cargo.toml")).unwrap(), "untouched");
+    assert_eq!(crate::run_verify(&dir.path, &check), Ok(()));
 
-    // Deleted helper function fails closed.
-    dir.write("src/proofs.rs", "verin::verus! {}\n")?;
+    Ok(())
+}
+
+#[test]
+fn ensures_snapshot_rejects_damaged_or_duplicate_entries_and_write_failures() -> Result<(), String>
+{
+    use crate::verify_checks::{check_ensures_clauses, write_ensures_snapshot};
+
+    let dir = VerusTempDir::new("ensures-damaged")?;
+    let snapshot = "xtask/ensures-snapshot.txt";
+    let path = "crates/symbiote-kernel/src/proofs.rs";
+    let key = format!("{path} helper");
+    let entry = format!("{key}\n  ensures true\n");
+    assert!(write_ensures_snapshot(&dir.path).is_err_and(|err| err.contains("failed to write")));
+    dir.write(path, "verus! { pub fn helper() ensures true {} }")?;
+
+    for (text, want) in [
+        ("stray line\n".to_owned(), "invalid entry"),
+        ("invalid header\n  ensures true\n".to_owned(), "invalid entry"),
+        ("file.txt helper\n  ensures true\n".to_owned(), "invalid entry"),
+        (format!("{path} \n  ensures true\n"), "invalid entry"),
+        (format!("{key}\nno indent\n"), "invalid entry"),
+        (format!("{key}\n  \n"), "invalid entry"),
+        (format!("{entry}stray line\n"), "invalid entry at line 3 of"),
+        (
+            format!("{entry}{entry}"),
+            "duplicate entry for `helper` in `crates/symbiote-kernel/src/proofs.rs` at line 3 of",
+        ),
+        (entry.trim_end().to_owned(), "generated order or format"),
+    ] {
+        dir.write(snapshot, &text)?;
+        let error = check_ensures_clauses(&dir.path).expect_err("damaged snapshot");
+        assert!(error.contains(want), "{error}");
+        assert!(error.contains(snapshot), "{error}");
+        assert!(error.contains("cargo xtask verify --write-ensures"), "{error}");
+    }
+
+    dir.write(snapshot, &entry)?;
+    dir.write(path, "fn broken( {")?;
     assert!(
-        super::verify_exported_helper_ensures(&dir.path, &expected[1..])
-            .as_ref()
-            .is_err_and(|m| m.contains("missing exported verified helper `bounded`"))
+        check_ensures_clauses(&dir.path)
+            .is_err_and(|err| err.contains("failed to parse Rust source") && err.contains(path))
     );
-
-    // Invalid Rust syntax and missing source file fail closed.
-    dir.write("src/proofs.rs", "fn broken( {")?;
+    dir.write(path, "mod inner { verus_! { pub fn () {} } }")?;
+    let parse_error =
+        format!("in `{path}`: failed to parse `verus_!` at line 1: expected identifier");
+    assert_eq!(check_ensures_clauses(&dir.path), Err(parse_error.clone()));
+    assert_eq!(write_ensures_snapshot(&dir.path), Err(parse_error));
+    assert_eq!(fs::read_to_string(dir.path.join(snapshot)).unwrap(), entry);
+    fs::write(dir.path.join(path), [0xff]).map_err(|err| err.to_string())?;
     assert!(
-        super::verify_exported_helper_ensures(&dir.path, &expected[1..])
-            .as_ref()
-            .is_err_and(|m| m.contains("failed to parse Rust source"))
+        check_ensures_clauses(&dir.path)
+            .is_err_and(|err| err.contains("failed to read") && err.contains(path))
     );
-
-    let missing_file = [super::ExportedHelperEnsures {
-        rel_path: "src/absent.rs",
-        fn_name: "bounded",
-        ensures: "out == x",
-    }];
+    fs::remove_file(dir.path.join(path)).map_err(|err| err.to_string())?;
+    let missing_source = check_ensures_clauses(&dir.path).expect_err("removed source file");
+    assert!(missing_source.contains(&format!("removed postconditions for `helper` in `{path}`")));
+    dir.write("crates/symbiote-context/src", "not a directory")?;
     assert!(
-        super::verify_exported_helper_ensures(&dir.path, &missing_file)
-            .as_ref()
-            .is_err_and(|m| m.contains("failed to read"))
+        check_ensures_clauses(&dir.path).is_err_and(|err| err.contains("failed to read directory"))
     );
-
+    assert!(
+        write_ensures_snapshot(&dir.path)
+            .is_err_and(|err| err.contains("failed to read directory"))
+    );
+    assert_eq!(fs::read_to_string(dir.path.join(snapshot)).unwrap(), entry);
     Ok(())
 }
 
@@ -858,17 +884,19 @@ fn run_verus_with_executes_packages_xtask_and_handles_all_failure_modes() -> Res
     use std::ffi::OsStr;
 
     let empty = VerusTempDir::new("run-verus-empty")?;
-    // Public `run_verus` fails immediately on missing core helper files without spawning Verus.
+    // Public `run_verus` fails immediately on a missing ensures snapshot without spawning Verus.
     assert!(super::run_verus(&empty.path).is_err());
 
+    empty.write("xtask/ensures-snapshot.txt", "")?;
     // Empty workspace with no Verus packages prints notice and returns Ok.
     assert_eq!(
-        super::run_verus_with(&empty.path, &[], None, "cargo-verus", OsStr::new("cargo"), None),
+        super::run_verus_with(&empty.path, None, "cargo-verus", OsStr::new("cargo"), None),
         Ok(())
     );
 
     // Populated workspace with `symbiote-petri` + `xtask`, verified via fake `cargo-verus` in override dir.
     let dir = VerusTempDir::new("run-verus-ok")?;
+    dir.write("xtask/ensures-snapshot.txt", "")?;
     dir.write(".github/workflows/ci.yml", &sample_ci_yml("0.2026.12.06.d8ac11a"))?;
     dir.write(
         "crates/symbiote-petri/Cargo.toml",
@@ -892,7 +920,6 @@ fn run_verus_with_executes_packages_xtask_and_handles_all_failure_modes() -> Res
     assert_eq!(
         super::run_verus_with(
             &dir.path,
-            &[],
             Some(&verus_dir),
             "cargo-verus",
             OsStr::new("cargo"),
@@ -904,14 +931,14 @@ fn run_verus_with_executes_packages_xtask_and_handles_all_failure_modes() -> Res
     // Fallback PATH program branch (no override, no .tools).
     let fallback_str = fake_cargo_verus.to_str().ok_or("utf8")?;
     assert_eq!(
-        super::run_verus_with(&dir.path, &[], None, fallback_str, OsStr::new("cargo"), None),
+        super::run_verus_with(&dir.path, None, fallback_str, OsStr::new("cargo"), None),
         Ok(())
     );
 
     // Non-xtask-only path (xtask disabled).
     dir.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
     assert_eq!(
-        super::run_verus_with(&dir.path, &[], None, fallback_str, OsStr::new("cargo"), None),
+        super::run_verus_with(&dir.path, None, fallback_str, OsStr::new("cargo"), None),
         Ok(())
     );
     Ok(())
@@ -924,6 +951,7 @@ fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() 
     use std::ffi::OsStr;
 
     let dir = VerusTempDir::new("run-verus-errs")?;
+    dir.write("xtask/ensures-snapshot.txt", "")?;
     dir.write(".github/workflows/ci.yml", &sample_ci_yml("0.2026.12.06.d8ac11a"))?;
     dir.write(
         "crates/symbiote-petri/Cargo.toml",
@@ -935,7 +963,6 @@ fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() 
     // (stdout & stderr), and floor regression.
     let spawn_err = super::run_verus_with(
         &dir.path,
-        &[],
         None,
         "/nonexistent/symbiote-missing-cargo-verus",
         OsStr::new("cargo"),
@@ -948,7 +975,6 @@ fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() 
     assert!(
         super::run_verus_with(
             &dir.path,
-            &[],
             None,
             fail_exit.to_str().ok_or("utf8")?,
             OsStr::new("cargo"),
@@ -966,7 +992,6 @@ fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() 
     assert!(
         super::run_verus_with(
             &dir.path,
-            &[],
             None,
             trigger_stdout.to_str().ok_or("utf8")?,
             OsStr::new("cargo"),
@@ -984,7 +1009,6 @@ fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() 
     assert!(
         super::run_verus_with(
             &dir.path,
-            &[],
             None,
             trigger_stderr.to_str().ok_or("utf8")?,
             OsStr::new("cargo"),
@@ -1002,7 +1026,6 @@ fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() 
     assert!(
         super::run_verus_with(
             &dir.path,
-            &[],
             None,
             low_floor.to_str().ok_or("utf8")?,
             OsStr::new("cargo"),
@@ -1023,6 +1046,7 @@ fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), Str
 
     let empty = VerusTempDir::new("run-verus-err2-empty")?;
     let dir = VerusTempDir::new("run-verus-err2")?;
+    dir.write("xtask/ensures-snapshot.txt", "")?;
     dir.write(".github/workflows/ci.yml", &sample_ci_yml("0.2026.12.06.d8ac11a"))?;
     dir.write(
         "crates/symbiote-petri/Cargo.toml",
@@ -1043,7 +1067,6 @@ fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), Str
     assert!(
         super::run_verus_with(
             &dir.path,
-            &[],
             None,
             fallback_str,
             OsStr::new("/nonexistent/symbiote-missing-cargo"),
@@ -1062,7 +1085,6 @@ fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), Str
     assert!(
         super::run_verus_with(
             &dir.path,
-            &[],
             None,
             fallback_str,
             OsStr::new("/nonexistent/symbiote-missing-cargo"),
@@ -1076,7 +1098,6 @@ fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), Str
     assert!(
         super::run_verus_with(
             &dir.path,
-            &[],
             Some(&empty.path),
             fallback_str,
             OsStr::new("cargo"),
@@ -1088,19 +1109,18 @@ fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), Str
     // Bad xtask manifest propagates discover_xtask_verus_enabled error.
     dir.write("xtask/Cargo.toml", "[bad")?;
     assert!(
-        super::run_verus_with(&dir.path, &[], None, fallback_str, OsStr::new("cargo"), None)
-            .is_err()
+        super::run_verus_with(&dir.path, None, fallback_str, OsStr::new("cargo"), None).is_err()
     );
 
     // Bad crate manifest propagates discover_verus_packages error.
     dir.write("crates/symbiote-petri/Cargo.toml", "[bad")?;
     assert!(
-        super::run_verus_with(&dir.path, &[], None, fallback_str, OsStr::new("cargo"), None)
-            .is_err()
+        super::run_verus_with(&dir.path, None, fallback_str, OsStr::new("cargo"), None).is_err()
     );
 
     // Xtask-only (no workspace verus packages) triggers xtask run failure propagation.
     let xtask_only = VerusTempDir::new("run-verus-xtask-only")?;
+    xtask_only.write("xtask/ensures-snapshot.txt", "")?;
     xtask_only.write(".github/workflows/ci.yml", &sample_ci_yml("0.2026.12.06.d8ac11a"))?;
     xtask_only.write(
         "xtask/Cargo.toml",
@@ -1109,7 +1129,6 @@ fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), Str
     assert!(
         super::run_verus_with(
             &xtask_only.path,
-            &[],
             None,
             fail_exit.to_str().ok_or("utf8")?,
             OsStr::new("cargo"),
@@ -1143,33 +1162,189 @@ fn extracts_qualified_inherent_methods_after_impl_header_braces() {
             impl [u8] {
                 pub fn ignored(&self) {}
             }
-            impl Missing;
             pub fn as_str() -> (out: &str)
                 ensures out@.len() == 0,
             { "" }
-            impl MissingAtEnd
         }
     "#;
     assert_eq!(
         super::extract_exported_helper_ensures(source),
         Ok(std::collections::BTreeMap::from([
-            ("PathText::as_str".to_owned(), "out @ == self @".to_owned()),
-            ("Other::as_str".to_owned(), "out @. len () == 1".to_owned()),
-            ("as_str".to_owned(), "out @. len () == 0".to_owned()),
+            ("PathText::as_str".to_owned(), "ensures out @ == self @".to_owned()),
+            ("Other::as_str".to_owned(), "ensures out @ . len () == 1".to_owned()),
+            ("<PathText:Display>::fmt".to_owned(), "ensures out".to_owned()),
+            ("as_str".to_owned(), "ensures out @ . len () == 0".to_owned()),
         ])),
     );
 }
 
 #[test]
-fn refuses_two_exported_helpers_of_the_same_name() {
-    for source in [
-        "verus! { impl P<A, 1> { pub fn f() {} } impl P<B, 2> { pub fn f() {} } }",
-        "verus! { pub fn f() {} pub fn f() {} }",
+fn rejects_duplicate_postconditions_at_the_second_declaration() {
+    for (source, name, line) in [
+        (
+            "verus! { impl P<A, 1> { pub fn f() ensures true {} }\nimpl P<B, 2> { pub fn f() ensures true {} } }",
+            "P::f",
+            2,
+        ),
+        ("verus! { pub fn f() ensures true {}\npub fn f() ensures true {} }", "f", 2),
+        (
+            "verus! { pub trait T { fn f() ensures true;\nfn f() default_ensures true; } }",
+            "T::f",
+            2,
+        ),
+        ("verus! { pub fn f() ensures true {} }\nverus_! { pub fn f() ensures true {} }", "f", 2),
+        (
+            "#!/usr/bin/env rust-script\nverus! { mod nested { pub fn f() ensures true {} } }\nmod nested { verus! { pub fn f() ensures true {} } }",
+            "nested::f",
+            3,
+        ),
     ] {
-        let expected = if source.contains("impl") { "P::f" } else { "f" };
         assert_eq!(
             super::extract_exported_helper_ensures(source),
-            Err(format!("two exported helpers have the name `{expected}`")),
+            Err(format!(
+                "duplicate postconditions for `{name}` at line {line}: the snapshot needs one entry per name"
+            )),
         );
+    }
+}
+
+#[test]
+fn skips_functions_without_postconditions_even_when_names_repeat() {
+    let source = r"
+        #[cfg(unix)]
+        pub fn twin() {}
+        #[cfg(not(unix))]
+        pub fn twin() {}
+        impl Clone for P<A> { fn clone(&self) -> Self { todo!() } }
+        impl Clone for P<B> { fn clone(&self) -> Self { todo!() } }
+        verus! {
+            pub fn checked() requires true {}
+            pub fn checked() ensures true {}
+            pub fn checked() atomically (update) { requires true, } {}
+            pub trait T { fn f(); fn f(); }
+        }
+    ";
+    assert_eq!(
+        super::extract_exported_helper_ensures(source),
+        Ok(std::collections::BTreeMap::from([("checked".into(), "ensures true".into())])),
+    );
+}
+
+#[test]
+fn returns_each_kind_of_postcondition_with_its_keyword() {
+    let source = r"
+        verus! {
+            pub trait T {
+                fn defaulted() -> (out: bool) default_ensures out;
+                fn atomic() -> (out: bool) atomically (update) { ensures out, };
+                fn complete() -> (out: bool)
+                    atomically (update) { requires true, ensures #![auto] out, },
+                    ensures out,
+                    default_ensures out,
+                    returns out;
+            }
+        }
+    ";
+    assert_eq!(
+        super::extract_exported_helper_ensures(source),
+        Ok(std::collections::BTreeMap::from([
+            ("T::defaulted".into(), "default_ensures out".into()),
+            ("T::atomic".into(), "atomically { ensures out }".into()),
+            (
+                "T::complete".into(),
+                "atomically { ensures # ! [auto] out } ensures out default_ensures out returns out"
+                    .into(),
+            ),
+        ])),
+    );
+}
+
+#[test]
+fn returns_complete_clauses_under_qualified_names() {
+    let source = r"
+        mod external;
+        mod outer {
+            other! { pub fn ignored() ensures true {} }
+            verin::verus_! {
+                mod inner {
+                    pub proof fn lemma() ensures #![auto] true {}
+                    pub open spec fn one() -> int ensures true { 1 }
+                    pub(super) async fn declared() -> Foo<{ N }> returns 1;
+                    pub(in crate::outer) fn complete() -> (out: Foo<{ N }>)
+                        requires { let n = N; n > 0 },
+                        ensures
+                            { let n = N; n > 0 },
+                            forall|size: int| size > 0 ==> {
+                                let bytes = size;
+                                match out { Some(n) => n == bytes, None => false }
+                            },
+                            f.ensures(out),
+                            if N > 0 { true } else { false },
+                        returns make_foo(),
+                    {}
+                    fn private() ensures false {}
+                }
+                pub trait Contract {
+                    type Output;
+                    proof fn lemma() ensures true;
+                }
+                impl Contract for (u8, u8) {
+                    type Output = u8;
+                    proof fn lemma() ensures true {}
+                }
+                impl Holder {
+                    const X: u8 = 0;
+                    fn private() ensures false {}
+                }
+            }
+        }
+    ";
+
+    let clauses = super::extract_exported_helper_ensures(source);
+
+    assert_eq!(
+        clauses,
+        Ok(std::collections::BTreeMap::from([
+            ("outer::inner::lemma".into(), "ensures # ! [auto] true".into()),
+            ("outer::inner::one".into(), "ensures true".into()),
+            ("outer::inner::declared".into(), "returns 1".into()),
+            (
+                "outer::inner::complete".into(),
+                concat!(
+                    "ensures { let n = N ; n > 0 } , forall | size : int | size > 0 ==> ",
+                    "{ let bytes = size ; match out { Some (n) => n == bytes , None => false } } , ",
+                    "f . ensures (out) , if N > 0 { true } else { false } returns make_foo ()",
+                )
+                .into(),
+            ),
+            ("outer::Contract::lemma".into(), "ensures true".into()),
+            ("outer::<(u8,u8):Contract>::lemma".into(), "ensures true".into()),
+        ])),
+    );
+}
+
+#[test]
+fn rejects_unreadable_verus_blocks() {
+    for (source, name, line, diagnostic) in [
+        ("verus! { pub {} }", "verus", 1, "expected"),
+        ("verus! { pub fn (); }", "verus", 1, "expected identifier"),
+        ("verus! { impl Missing; }", "verus", 1, "expected"),
+        ("verus! { impl MissingAtEnd }", "verus", 1, "expected"),
+        (
+            "mod before;\n\nverin::verus! {\n    impl MissingAtEnd\n}",
+            "verus",
+            3,
+            "unexpected end of input",
+        ),
+        (
+            "#!/usr/bin/env rust-script\nmod before;\n\nverin::verus_! {\n    pub fn ();\n}",
+            "verus_",
+            5,
+            "expected identifier",
+        ),
+    ] {
+        let error = super::extract_exported_helper_ensures(source).unwrap_err();
+        assert!(error.contains(&format!("failed to parse `{name}!` at line {line}:")), "{error}");
+        assert!(error.contains(diagnostic), "{error}");
     }
 }

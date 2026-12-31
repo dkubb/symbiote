@@ -471,12 +471,14 @@ version = "0.0.0"
 dependencies = [
  "proc-macro2",
  "proptest",
+ "quote",
  "regex-lite",
  "serde",
  "serde_json",
  "syn 3.0.10",
  "toml",
  "verin",
+ "verus_syn",
  "vstd",
  "yaml-rust2",
 ]

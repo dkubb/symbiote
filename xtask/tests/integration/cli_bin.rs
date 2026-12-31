@@ -13,7 +13,10 @@ fn xtask_binary_prints_usage_when_invoked_without_arguments() -> Result<(), Stri
     assert!(!output.status.success(), "expected `xtask` with no args to exit non-zero");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Usage: cargo xtask <command>"), "unexpected stderr: {stderr}");
-    assert!(stderr.contains("verify [--check <NAME>]"), "missing verify usage: {stderr}");
+    assert!(
+        stderr.contains("verify [--check <NAME> | --write-ensures]"),
+        "missing verify usage: {stderr}"
+    );
     assert!(
         stderr.contains("gate [--base <REV>] [--level provisional|publishable|pre-push]"),
         "missing gate usage: {stderr}"
