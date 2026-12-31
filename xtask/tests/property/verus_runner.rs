@@ -520,32 +520,32 @@ proptest! {
                 .is_err()
             );
 
-            // Pin exact `xtask` floor witnesses (884 rejects, 885 accepts) independently
+            // Pin exact `xtask` floor witnesses (1029 rejects, 1030 accepts) independently
             // so lowering `xtask`'s floor fails this test immediately.
             prop_assert_eq!(
                 check_verus_obligation_floor(
                     "xtask",
                     "verus",
-                    "verification results:: 885 verified, 0 errors\n",
+                    "verification results:: 1030 verified, 0 errors\n",
                 ),
-                Ok((885, 885))
+                Ok((1030, 1030))
             );
             prop_assert!(
                 check_verus_obligation_floor(
                     "xtask",
                     "verus",
-                    "verification results:: 884 verified, 0 errors\n",
+                    "verification results:: 1029 verified, 0 errors\n",
                 )
                 .as_ref()
-                .is_err_and(|m| m.contains("884 < floor 885"))
+                .is_err_and(|m| m.contains("1029 < floor 1030"))
             );
 
-            // Passing floor for `symbiote-sim` (>= 154) but failing floor for `xtask` (884 < 885)
+            // Passing floor for `symbiote-sim` (>= 154) but failing floor for `xtask` (1029 < 1030)
             // covers `check_verus_obligation_floor` error inside `run_verus_command` AND
             // `run_verus_for_manifest` error propagation inside `run_verus_with`.
             write_exec(
                 &fake_verus,
-                "#!/bin/sh\nprintf 'verification results:: 884 verified, 0 errors\\n'\n",
+                "#!/bin/sh\nprintf 'verification results:: 1029 verified, 0 errors\\n'\n",
             )
             .map_err(TestCaseError::fail)?;
             prop_assert!(
@@ -558,13 +558,13 @@ proptest! {
                     Some(repo.join("target").as_os_str()),
                 )
                 .as_ref()
-                .is_err_and(|m| m.contains("884 < floor 885"))
+                .is_err_and(|m| m.contains("1029 < floor 1030"))
             );
 
-            // Exact floor boundary for `xtask` (885 >= 885) and `symbiote-sim` (>= 154) succeeds.
+            // Exact floor boundary for `xtask` (1030 >= 1030) and `symbiote-sim` (>= 154) succeeds.
             write_exec(
                 &fake_verus,
-                "#!/bin/sh\nprintf 'verification results:: 885 verified, 0 errors\\n'\n",
+                "#!/bin/sh\nprintf 'verification results:: 1030 verified, 0 errors\\n'\n",
             )
             .map_err(TestCaseError::fail)?;
             prop_assert!(

@@ -27,6 +27,10 @@ fn step_args_ok_or_fail(repo: &Path, _args: &[String]) -> Result<(), String> {
     step_ok_or_fail(repo)
 }
 
+fn step_exit_args_ok_or_fail(repo: &Path, _args: &[String]) -> Result<ExitCode, String> {
+    step_ok_or_fail(repo).map(|()| ExitCode::SUCCESS)
+}
+
 fn step_rti_ok(repo: &Path, _all: bool, _args: &[String]) -> Result<(), String> {
     step_ok_or_fail(repo)
 }
@@ -52,11 +56,12 @@ const STUB_HANDLERS: CommandHandlers = CommandHandlers {
     rti: step_rti_ok,
     primitive_audit: step_args_ok_or_fail,
     merge_pr: step_args_ok_or_fail,
+    ci_fail_fast: step_exit_args_ok_or_fail,
     try_reparent: step_args_ok_or_fail,
     preferences: step_args_ok_or_fail,
 };
 
-fn err_executor(cmd: TaskCommand, _repo: &Path, _args: &[String]) -> Result<(), String> {
+fn err_executor(cmd: TaskCommand, _repo: &Path, _args: &[String]) -> Result<ExitCode, String> {
     Err(format!("boom on {}", cmd.as_str()))
 }
 
@@ -91,10 +96,15 @@ proptest! {
             Ok(PathBuf::from("/a/b"))
         );
 
-        // run_cli: empty args, unknown cmd, repo_root error, executor Ok, executor Err
-        let ok_exec = |_cmd: TaskCommand, _repo: &Path, _args: &[String]| -> Result<(), String> {
-            Ok(())
-        };
+        // run_cli: empty args, unknown cmd, repo_root error, executor Ok, custom exit code, executor Err
+        let ok_exec =
+            |_cmd: TaskCommand, _repo: &Path, _args: &[String]| -> Result<ExitCode, String> {
+                Ok(ExitCode::SUCCESS)
+            };
+        let coded_exec =
+            |_cmd: TaskCommand, _repo: &Path, _args: &[String]| -> Result<ExitCode, String> {
+                Ok(ExitCode::from(2))
+            };
         prop_assert_eq!(run_cli(&[], Ok(PathBuf::from(".")), ok_exec), ExitCode::FAILURE);
         prop_assert_eq!(
             run_cli(std::slice::from_ref(&unknown_cmd), Ok(PathBuf::from(".")), ok_exec),
@@ -107,6 +117,10 @@ proptest! {
         prop_assert_eq!(
             run_cli(&["check".to_owned()], Ok(PathBuf::from(".")), ok_exec),
             ExitCode::SUCCESS
+        );
+        prop_assert_eq!(
+            run_cli(&["ci-fail-fast".to_owned()], Ok(PathBuf::from(".")), coded_exec),
+            ExitCode::from(2)
         );
         prop_assert_eq!(
             run_cli(&["check".to_owned()], Ok(PathBuf::from(".")), err_executor),

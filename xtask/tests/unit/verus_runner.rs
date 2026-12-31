@@ -498,23 +498,23 @@ fn enforces_symbiote_plan_verus_obligation_floor_at_342() {
 }
 
 #[test]
-fn enforces_xtask_verus_obligation_floor_at_885() {
+fn enforces_xtask_verus_obligation_floor_at_1030() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "xtask",
             "verus",
-            "verification results:: 885 verified, 0 errors\n",
+            "verification results:: 1030 verified, 0 errors\n",
         ),
-        Ok((885, 885))
+        Ok((1030, 1030))
     );
     assert!(
         super::check_verus_obligation_floor(
             "xtask",
             "verus",
-            "verification results:: 884 verified, 0 errors\n",
+            "verification results:: 1029 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("884 < floor 885"))
+        .is_err_and(|m| m.contains("1029 < floor 1030"))
     );
 }
 

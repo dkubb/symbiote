@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
+use std::time::Duration;
 
 use super::{
     CommandOutput, CommandRunner, MergePrArgs, ObservedPrePushRefs, PullRequestSnapshot,
     StatusCheck, SystemCommandRunner, encode_branch_path_segment, evaluate_pr_readiness,
     format_outcome, parse_args, parse_commit_sha_lines, parse_merge_parents_lines,
     parse_pr_snapshot, parse_pre_push_ls_remote, parse_required_checks_from_branch_rules, run,
-    run_and_print, run_with_runner, validate_ancestor_commit_checks,
+    run_and_print, run_checked_with_timeout, run_with_runner, validate_ancestor_commit_checks,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
@@ -77,6 +78,16 @@ impl CommandRunner for MockRunner {
         assert_eq!(program, expected_prog, "unexpected command program");
         assert_eq!(actual_args, expected_args, "unexpected command args for `{program}`");
         Ok(output)
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _timeout: Duration,
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args, cwd)
     }
 }
 
@@ -350,6 +361,174 @@ fn evaluate_pr_readiness_enforces_every_fail_closed_guard() -> Result<(), String
         .err()
         .ok_or("missing required check must fail")?;
     assert!(err.contains("Missing Gate"));
+    Ok(())
+}
+
+#[test]
+fn evaluate_pr_readiness_ignores_fail_fast_helpers_and_rejects_skipped_gates() -> Result<(), String>
+{
+    let base = make_snapshot()?;
+    let req = BTreeSet::from(["CI Gate".to_owned(), "Supply-Chain Gate".to_owned()]);
+    let main_branch = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+
+    // Green PR with skipped fail-fast helper checks passes and counts only actual passing checks.
+    let mut with_skipped_helpers = base.clone();
+    with_skipped_helpers.status_checks.push(StatusCheck::CheckRun {
+        name: "Fail-Fast Cancel (CI Gate)".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "SKIPPED".to_owned(),
+    });
+    assert_eq!(evaluate_pr_readiness(&with_skipped_helpers, Some(&main_branch), &req)?, 2);
+
+    // A PR with ONLY skipped or passing fail-fast helpers and zero passing gates must fail closed.
+    let mut only_skipped_helpers = base.clone();
+    only_skipped_helpers.status_checks = vec![StatusCheck::CheckRun {
+        name: "Fail-Fast Cancel (CI Gate)".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "SKIPPED".to_owned(),
+    }];
+    assert!(evaluate_pr_readiness(&only_skipped_helpers, None, &BTreeSet::new()).is_err());
+
+    let mut only_passing_helper = base.clone();
+    only_passing_helper.status_checks = vec![StatusCheck::CheckRun {
+        name: "Fail-Fast Cancel (CI Gate)".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "SUCCESS".to_owned(),
+    }];
+    assert!(evaluate_pr_readiness(&only_passing_helper, None, &BTreeSet::new()).is_err());
+
+    // A passing fail-fast helper alongside passing gates is ignored and never increments passed_count.
+    let mut with_passing_helper = base.clone();
+    with_passing_helper.status_checks.push(StatusCheck::CheckRun {
+        name: "Fail-Fast Cancel (CI Gate)".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "SUCCESS".to_owned(),
+    });
+    assert_eq!(evaluate_pr_readiness(&with_passing_helper, Some(&main_branch), &req)?, 2);
+
+    // Any non-helper SKIPPED check without a co-occurring pass (including lone Merge Conflict Gate) must fail closed.
+    let mut skipped_gate = base.clone();
+    skipped_gate.status_checks.push(StatusCheck::CheckRun {
+        name: "Other Gate".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "SKIPPED".to_owned(),
+    });
+    assert!(evaluate_pr_readiness(&skipped_gate, None, &req).is_err());
+
+    let mut skipped_merge_conflict = base.clone();
+    skipped_merge_conflict.status_checks.push(StatusCheck::CheckRun {
+        name: "Merge Conflict Gate".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "SKIPPED".to_owned(),
+    });
+    assert!(evaluate_pr_readiness(&skipped_merge_conflict, None, &req).is_err());
+
+    // A passing legacy StatusContext named "Merge Conflict Gate" MUST NOT satisfy
+    // a COMPLETED/SKIPPED Merge Conflict Gate CheckRun.
+    let mut legacy_context_mc = skipped_merge_conflict.clone();
+    legacy_context_mc.status_checks.push(StatusCheck::StatusContext {
+        context: "Merge Conflict Gate".to_owned(),
+        state: "SUCCESS".to_owned(),
+    });
+    assert!(evaluate_pr_readiness(&legacy_context_mc, None, &req).is_err());
+
+    // Co-occurring SKIPPED + SUCCESS for Merge Conflict Gate (e.g. after try-reparent --collapse)
+    // is accepted even when Merge Conflict Gate is required, while VerificationGate SKIPPED + SUCCESS stays rejected.
+    let mut collapsed_merge_conflict = skipped_merge_conflict;
+    collapsed_merge_conflict.status_checks.push(StatusCheck::CheckRun {
+        name: "Merge Conflict Gate".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "SUCCESS".to_owned(),
+    });
+    let mut req_with_mc = req.clone();
+    req_with_mc.insert("Merge Conflict Gate".to_owned());
+    assert_eq!(
+        evaluate_pr_readiness(&collapsed_merge_conflict, Some(&main_branch), &req_with_mc)?,
+        3
+    );
+
+    let mut skipped_ci_with_pass = base;
+    skipped_ci_with_pass.status_checks.push(StatusCheck::CheckRun {
+        name: "CI Gate".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "SKIPPED".to_owned(),
+    });
+    assert!(evaluate_pr_readiness(&skipped_ci_with_pass, None, &req).is_err());
+
+    // A fail-fast helper that is explicitly required must fail closed even on SUCCESS or SKIPPED.
+    let helper_req = BTreeSet::from(["Fail-Fast Cancel (CI Gate)".to_owned()]);
+    assert!(evaluate_pr_readiness(&with_skipped_helpers, None, &helper_req).is_err());
+    assert!(evaluate_pr_readiness(&with_passing_helper, None, &helper_req).is_err());
+    Ok(())
+}
+
+#[test]
+fn validate_ancestor_checks_accepts_cooccurring_or_superseded_merge_conflict_skipped()
+-> Result<(), String> {
+    let anc_sha = FullGitSha::try_new(BASE_SHA.to_owned()).map_err(|e| e.to_string())?;
+    let descendant_passing =
+        BTreeSet::from(["Merge Conflict Gate".to_owned(), "CI Gate".to_owned()]);
+
+    // Skipped fail-fast helpers are accepted on ancestors.
+    assert_eq!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"success"},{"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped"}]}"#,
+            EMPTY_STATUS_JSON,
+            None,
+        )?,
+        2
+    );
+    // Co-occurring SKIPPED + SUCCESS Merge Conflict Gate on an ancestor (collapsed what-if SHA) is accepted.
+    assert_eq!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"},{"name":"Merge Conflict Gate","status":"completed","conclusion":"success"}]}"#,
+            EMPTY_STATUS_JSON,
+            None,
+        )?,
+        2
+    );
+    // Merge Conflict Gate SKIPPED superseded by a passing descendant is accepted on an ancestor.
+    assert_eq!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"}]}"#,
+            EMPTY_STATUS_JSON,
+            Some(&descendant_passing),
+        )?,
+        1
+    );
+    // Lone unsuperseded Merge Conflict Gate SKIPPED without a co-occurring CheckRun pass fails closed,
+    // even when a passing legacy StatusContext with the same name exists on the commit.
+    assert!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"}]}"#,
+            r#"{"statuses":[{"context":"Merge Conflict Gate","state":"success"}]}"#,
+            None,
+        )
+        .is_err()
+    );
+    // Standard VerificationGate SKIPPED always fails closed even with a co-occurring pass or descendant.
+    assert!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"skipped"},{"name":"CI Gate","status":"completed","conclusion":"success"}]}"#,
+            EMPTY_STATUS_JSON,
+            Some(&descendant_passing),
+        )
+        .is_err()
+    );
+    assert!(
+        validate_ancestor_commit_checks(
+            &anc_sha,
+            r#"{"check_runs":[{"name":"Other Gate","status":"completed","conclusion":"skipped"}]}"#,
+            EMPTY_STATUS_JSON,
+            None,
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -692,6 +871,17 @@ fn system_command_runner_executes_real_command_and_reports_spawn_errors() -> Res
     let out = runner.run("git", &["--version"], Path::new("."))?;
     assert!(out.success());
     assert!(out.stdout.contains("git version"));
+    let bounded =
+        runner.run_with_timeout("git", &["--version"], Path::new("."), Duration::from_secs(5))?;
+    assert!(bounded.success());
+    let bounded_out = run_checked_with_timeout(
+        &mut runner,
+        "git",
+        &["--version"],
+        Path::new("."),
+        Duration::from_secs(5),
+    )?;
+    assert!(bounded_out.contains("git version"));
 
     #[cfg(unix)]
     {
@@ -708,6 +898,16 @@ fn system_command_runner_executes_real_command_and_reports_spawn_errors() -> Res
         .err()
         .ok_or("nonexistent binary should fail")?;
     assert!(err.contains("failed to spawn"));
+    let bounded_err = run_checked_with_timeout(
+        &mut runner,
+        "symbiote-definitely-nonexistent-binary-xyz",
+        &[],
+        Path::new("."),
+        Duration::from_secs(5),
+    )
+    .err()
+    .ok_or("nonexistent binary with timeout should fail")?;
+    assert!(bounded_err.contains("failed to spawn"));
     assert!(run(Path::new("."), &s(&[])).is_err());
     Ok(())
 }
@@ -1328,6 +1528,61 @@ fn run_with_runner_enforces_ancestor_ci_unchanged_base_and_error_paths() -> Resu
             .err()
             .ok_or("still-running ancestor build must fail")?;
     assert!(err.contains("in_progress"));
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_rejects_legacy_status_context_superseding_ancestor_check_run()
+-> Result<(), String> {
+    let pr_view_args: &[&str] = &[
+        "pr",
+        "view",
+        "12",
+        "--json",
+        "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+    ];
+    let legacy_mc_head_pr = format!(
+        r#"{{
+            "number": 12,
+            "url": "https://github.com/dkubb/symbiote/pull/12",
+            "state": "OPEN",
+            "isDraft": false,
+            "baseRefName": "main",
+            "headRefName": "dkubb/add/xtask-merge-pr",
+            "headRefOid": "{HEAD_SHA}",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "",
+            "statusCheckRollup": [
+                {{"__typename": "CheckRun", "name": "CI Gate", "status": "COMPLETED", "conclusion": "SUCCESS"}},
+                {{"__typename": "StatusContext", "context": "Merge Conflict Gate", "state": "SUCCESS"}}
+            ]
+        }}"#
+    );
+    let mut legacy_mc_steps = merge_ff_prefix(&legacy_mc_head_pr, pr_view_args);
+    let legacy_tail: Vec<MockStep<'_>> = vec![
+        ("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")),
+        ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(&format!("{HEAD_SHA}\n{FEATURE_SHA}\n"))),
+        ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(EMPTY_CHECK_RUNS_JSON)),
+        ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "gh",
+            &["api", FEATURE_CHECK_RUNS_API],
+            ok_out(
+                r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"}]}"#,
+            ),
+        ),
+        ("gh", &["api", FEATURE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+    ];
+    legacy_mc_steps.extend(legacy_tail);
+    let mut legacy_mc_runner = MockRunner::new(legacy_mc_steps);
+    let legacy_err =
+        run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut legacy_mc_runner)
+            .err()
+            .ok_or("legacy StatusContext must not supersede ancestor CheckRun")?;
+    legacy_mc_runner.assert_drained();
+    assert!(legacy_err.contains("ancestor commit"));
+    assert!(legacy_err.contains("Merge Conflict Gate"));
     Ok(())
 }
 

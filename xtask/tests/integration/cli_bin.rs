@@ -18,6 +18,7 @@ fn xtask_binary_prints_usage_when_invoked_without_arguments() -> Result<(), Stri
         stderr.contains("gate [--base <REV>] [--level provisional|publishable|pre-push]"),
         "missing gate usage: {stderr}"
     );
+    assert!(stderr.contains("ci-fail-fast --run-id <ID>"), "missing ci-fail-fast usage: {stderr}");
     Ok(())
 }
 
@@ -977,6 +978,9 @@ fn ci_workflow_jobs_need_merge_conflict_gate() -> Result<(), String> {
                 first_step_if, EXPECTED_CI_FAIL_FAST_IF,
                 "ci.yml job `ci` first step must fail closed when preflight or merge-conflict fails"
             );
+        } else if CLOSED_WATCHER_JOB_IDS.contains(&job_id) {
+            // Post-failure watcher jobs carry dedicated failure triggers verified in
+            // `ci_workflow_and_nextest_enforce_fail_fast_and_least_privilege_permissions`.
         } else {
             assert_eq!(
                 cond, EXPECTED_SKIP_ON_PREFLIGHT_IF,
@@ -1138,30 +1142,657 @@ fn ci_preflight_script_rejects_bad_commits_and_accepts_valid_commits() -> Result
     result
 }
 
-/// Counts the checkouts in the CI workflow, and those that name the head commit of the PR.
-fn checkouts_in_ci() -> std::io::Result<(usize, usize)> {
-    let ci = live_repo_root().map_err(std::io::Error::other)?.join(".github/workflows/ci.yml");
-    let text = std::fs::read_to_string(ci)?;
-    let steps: Vec<&str> =
-        text.split("- name:").filter(|step| step.contains("uses: actions/checkout@")).collect();
-    let named = steps.iter().filter(|step| {
-        let mut lines = step.lines().map(str::trim);
-        lines.any(|line| {
-            line.starts_with("ref:") && line.contains("github.event.pull_request.head.sha")
-        })
-    });
-    Ok((steps.len(), named.count()))
+const CLOSED_BUILD_JOB_IDS: [&str; 5] = ["merge-conflict", "preflight", "ci", "deny", "coverage"];
+const CLOSED_WATCHER_JOBS: [(&str, &str, &str); 3] = [
+    ("fail-fast-ci", "Fail-Fast Cancel (CI Gate)", "ci"),
+    ("fail-fast-deny", "Fail-Fast Cancel (Supply-Chain Gate)", "deny"),
+    ("fail-fast-coverage", "Fail-Fast Cancel (Coverage Gate)", "coverage"),
+];
+const CLOSED_WATCHER_JOB_IDS: [&str; 3] = ["fail-fast-ci", "fail-fast-deny", "fail-fast-coverage"];
+
+fn extract_permission_map(
+    perms: &yaml_rust2::yaml::Hash,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in perms {
+        let key = k.as_str().ok_or_else(|| "non-string permission key in ci.yml".to_owned())?;
+        let val = v.as_str().ok_or_else(|| format!("non-string permission value for `{key}`"))?;
+        map.insert(key.to_owned(), val.to_owned());
+    }
+    Ok(map)
 }
 
-/// Without a `ref`, a run for a PR gets a merge commit that GitHub makes from the PR and its base.
-/// Then a green run does not show that the head of the PR works by itself.
-///
-/// Known flaw: `T-BUG-CI-TESTS-MERGE-OF-GITHUB`. Remove `should_panic` with the fix.
+fn assert_fail_fast_watcher_job<'a>(
+    jobs: &'a yaml_rust2::yaml::Hash,
+    watcher_id: &str,
+    expected_name: &str,
+    gate_id: &str,
+) -> Result<&'a str, String> {
+    use std::collections::BTreeMap;
+    use yaml_rust2::Yaml;
+
+    let Some(Yaml::Hash(job_map)) = jobs.get(&Yaml::String(watcher_id.to_owned())) else {
+        return Err(format!("missing watcher job `{watcher_id}` in ci.yml"));
+    };
+    assert_eq!(
+        job_map.get(&Yaml::String("name".to_owned())).and_then(Yaml::as_str),
+        Some(expected_name),
+        "watcher `{watcher_id}` display name must match `FailFastHelperCheck`"
+    );
+    let needs_list: Vec<&str> = match job_map.get(&Yaml::String("needs".to_owned())) {
+        Some(Yaml::Array(arr)) => arr.iter().filter_map(Yaml::as_str).collect(),
+        _ => Vec::new(),
+    };
+    assert_eq!(needs_list, vec!["merge-conflict", "preflight", gate_id]);
+    let expected_if = if watcher_id == "fail-fast-ci" {
+        "always() && !cancelled() && (needs.merge-conflict.result == 'success' || needs.merge-conflict.result == 'skipped') && (needs.preflight.result == 'failure' || needs.ci.result == 'failure') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)".to_owned()
+    } else {
+        format!(
+            "always() && !cancelled() && needs.{gate_id}.result == 'failure' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+        )
+    };
+    assert_eq!(
+        job_map.get(&Yaml::String("if".to_owned())).and_then(Yaml::as_str),
+        Some(expected_if.as_str()),
+        "watcher `{watcher_id}` must match expected failure trigger"
+    );
+    let Some(Yaml::Hash(perms)) = job_map.get(&Yaml::String("permissions".to_owned())) else {
+        return Err(format!("watcher `{watcher_id}` must declare explicit `permissions`"));
+    };
+    assert_eq!(
+        extract_permission_map(perms)?,
+        BTreeMap::from([
+            ("actions".to_owned(), "write".to_owned()),
+            ("contents".to_owned(), "read".to_owned()),
+        ]),
+        "watcher `{watcher_id}` must declare exact least-privilege permissions"
+    );
+    assert_eq!(
+        job_map.get(&Yaml::String("timeout-minutes".to_owned())).and_then(Yaml::as_i64),
+        Some(8)
+    );
+
+    let Some(Yaml::Array(steps)) = job_map.get(&Yaml::String("steps".to_owned())) else {
+        return Err(format!("watcher `{watcher_id}` must declare `steps`"));
+    };
+    for step in steps {
+        let Some(step_map) = step.as_hash() else {
+            return Err(format!("watcher `{watcher_id}` contains non-mapping step"));
+        };
+        let uses = step_map
+            .get(&Yaml::String("uses".to_owned()))
+            .and_then(Yaml::as_str)
+            .unwrap_or_default();
+        assert!(
+            !uses.contains("rust-cache") && !uses.contains("actions/cache"),
+            "watcher `{watcher_id}` must not restore caches (`{uses}`)"
+        );
+    }
+    let checkout_ref = steps
+        .first()
+        .and_then(Yaml::as_hash)
+        .and_then(|s| s.get(&Yaml::String("with".to_owned())))
+        .and_then(Yaml::as_hash)
+        .and_then(|w| w.get(&Yaml::String("ref".to_owned())))
+        .and_then(Yaml::as_str);
+    assert_eq!(checkout_ref, Some("main"), "watcher `{watcher_id}` must check out trusted `main`");
+
+    let Some(Yaml::Hash(last_step)) = steps.last() else {
+        return Err(format!("watcher `{watcher_id}` must have a final fail-fast step"));
+    };
+    let Some(Yaml::Hash(step_env)) = last_step.get(&Yaml::String("env".to_owned())) else {
+        return Err(format!("watcher `{watcher_id}` final step must declare `env`"));
+    };
+    assert_eq!(
+        step_env.get(&Yaml::String("GH_TOKEN".to_owned())).and_then(Yaml::as_str),
+        Some("${{ secrets.GITHUB_TOKEN }}")
+    );
+    assert_eq!(
+        step_env.get(&Yaml::String("FAILED_SHA".to_owned())).and_then(Yaml::as_str),
+        Some("${{ github.event.pull_request.head.sha || github.sha }}")
+    );
+    let run_script =
+        last_step.get(&Yaml::String("run".to_owned())).and_then(Yaml::as_str).unwrap_or_default();
+    for required_fragment in [
+        "timeout -k 10 180 cargo build --locked --manifest-path xtask/Cargo.toml",
+        "cargo xtask ci-fail-fast",
+        r#"--repo "${GITHUB_REPOSITORY}""#,
+        r#"--run-id "${GITHUB_RUN_ID}""#,
+        r#"--sha "${FAILED_SHA}""#,
+        "--workflow ci.yml",
+        "rc != 0 && rc != 2",
+        r#"timeout -k 10 30 gh run cancel "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}""#,
+    ] {
+        assert!(
+            run_script.contains(required_fragment),
+            "watcher `{watcher_id}` script missing `{required_fragment}`"
+        );
+    }
+    Ok(run_script)
+}
+
+/// `.config/nextest.toml` and `.github/workflows/ci.yml` must enforce fail-fast across
+/// nextest, sibling CI jobs, and dependent commit builds with strictly read-only build
+/// jobs and isolated trusted cache-free post-failure cancellation watchers.
+#[test]
+fn ci_workflow_and_nextest_enforce_fail_fast_and_least_privilege_permissions() -> Result<(), String>
+{
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use yaml_rust2::{Yaml, YamlLoader};
+
+    let repo_root = live_repo_root()?;
+
+    let nextest_raw = std::fs::read_to_string(repo_root.join(".config/nextest.toml"))
+        .map_err(|err| format!("failed to read `.config/nextest.toml`: {err}"))?;
+    let nextest_doc: toml::Table = nextest_raw
+        .parse()
+        .map_err(|err| format!("failed to parse `.config/nextest.toml`: {err}"))?;
+    let profile = nextest_doc.get("profile").and_then(toml::Value::as_table);
+    let ci_fail_fast = profile
+        .and_then(|p| p.get("ci"))
+        .and_then(toml::Value::as_table)
+        .and_then(|ci| ci.get("fail-fast"))
+        .and_then(toml::Value::as_bool);
+    let dst_fail_fast = profile
+        .and_then(|p| p.get("dst"))
+        .and_then(toml::Value::as_table)
+        .and_then(|dst| dst.get("fail-fast"))
+        .and_then(toml::Value::as_bool);
+    assert_eq!(ci_fail_fast, Some(true), "expected `[profile.ci] fail-fast = true`");
+    assert_eq!(dst_fail_fast, Some(false), "expected `[profile.dst] fail-fast = false`");
+
+    let ci_path = repo_root.join(".github/workflows/ci.yml");
+    let content = std::fs::read_to_string(&ci_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", ci_path.display()))?;
+    let docs = YamlLoader::load_from_str(&content)
+        .map_err(|err| format!("failed to parse `{}`: {err}", ci_path.display()))?;
+    let [Yaml::Hash(root)] = docs.as_slice() else {
+        return Err(format!("expected a single YAML mapping in `{}`", ci_path.display()));
+    };
+
+    let expected_read_only = BTreeMap::from([("contents".to_owned(), "read".to_owned())]);
+    let Some(Yaml::Hash(top_perms)) = root.get(&Yaml::String("permissions".to_owned())) else {
+        return Err("missing top-level `permissions` in ci.yml".to_owned());
+    };
+    let top_perm_map = extract_permission_map(top_perms)?;
+    assert_eq!(
+        top_perm_map, expected_read_only,
+        "top-level workflow permissions must be exactly `{{ contents: read }}`"
+    );
+
+    let Some(Yaml::Hash(jobs)) = root.get(&Yaml::String("jobs".to_owned())) else {
+        return Err("missing `jobs` mapping in ci.yml".to_owned());
+    };
+    let actual_job_ids: BTreeSet<&str> = jobs
+        .keys()
+        .map(|k| k.as_str().ok_or_else(|| "non-string job id in ci.yml".to_owned()))
+        .collect::<Result<_, _>>()?;
+    let expected_job_ids: BTreeSet<&str> =
+        CLOSED_BUILD_JOB_IDS.into_iter().chain(CLOSED_WATCHER_JOB_IDS).collect();
+    assert_eq!(jobs.len(), 8, "ci.yml must declare exactly 8 closed jobs");
+    assert_eq!(actual_job_ids, expected_job_ids, "ci.yml job set drifted from closed allowlist");
+
+    for job_id in CLOSED_BUILD_JOB_IDS {
+        let Some(Yaml::Hash(job_map)) = jobs.get(&Yaml::String(job_id.to_owned())) else {
+            return Err(format!("missing build job `{job_id}` in ci.yml"));
+        };
+        let effective_perms = match job_map.get(&Yaml::String("permissions".to_owned())) {
+            None => top_perm_map.clone(),
+            Some(Yaml::Hash(perms)) => extract_permission_map(perms)?,
+            Some(other) => {
+                return Err(format!(
+                    "build job `{job_id}` declared non-mapping permissions `{other:?}`"
+                ));
+            }
+        };
+        assert_eq!(
+            effective_perms, expected_read_only,
+            "build job `{job_id}` must have exact permissions `{{ contents: read }}`"
+        );
+        let Some(Yaml::Array(steps)) = job_map.get(&Yaml::String("steps".to_owned())) else {
+            return Err(format!("build job `{job_id}` must declare `steps`"));
+        };
+        for step in steps {
+            let run_script = step
+                .as_hash()
+                .and_then(|m| m.get(&Yaml::String("run".to_owned())))
+                .and_then(Yaml::as_str)
+                .unwrap_or_default();
+            assert!(
+                !run_script.contains("ci-fail-fast") && !run_script.contains("gh run cancel"),
+                "build job `{job_id}` must not invoke inline cancellation"
+            );
+        }
+    }
+
+    let mut watcher_scripts = Vec::new();
+    for (watcher_id, expected_name, gate_id) in CLOSED_WATCHER_JOBS {
+        let script = assert_fail_fast_watcher_job(jobs, watcher_id, expected_name, gate_id)?;
+        watcher_scripts.push(script);
+    }
+    assert_eq!(
+        watcher_scripts[0], watcher_scripts[1],
+        "fail-fast-ci and fail-fast-deny scripts must be identical"
+    );
+    assert_eq!(
+        watcher_scripts[0], watcher_scripts[2],
+        "fail-fast-ci and fail-fast-coverage scripts must be identical"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_ci_fail_fast_stubs(
+    dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    drop(fs::remove_dir_all(dir));
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|err| format!("mkdir bin: {err}"))?;
+    fs::create_dir_all(dir.join("xtask")).map_err(|err| format!("mkdir xtask: {err}"))?;
+    fs::write(dir.join("xtask/Cargo.toml"), "[package]\nname = 'xtask'\nversion = '0.1.0'\n")
+        .map_err(|err| format!("write manifest: {err}"))?;
+
+    let timeout_stub = bin_dir.join("timeout");
+    fs::write(
+        &timeout_stub,
+        r#"#!/bin/sh
+set -eu
+grace=""
+if [ "${1:-}" = "-k" ]; then
+    grace="$2"
+    shift 2
+fi
+secs="$1"
+shift
+printf 'timeout|%s|%s|%s\n' "${grace}" "${secs}" "$*" >> "${STUB_LOG}"
+exec "$@"
+"#,
+    )
+    .map_err(|err| format!("write timeout stub: {err}"))?;
+    fs::set_permissions(&timeout_stub, fs::Permissions::from_mode(0o755))
+        .map_err(|err| format!("chmod timeout stub: {err}"))?;
+
+    let cargo_stub = bin_dir.join("cargo");
+    fs::write(
+        &cargo_stub,
+        r#"#!/bin/sh
+set -eu
+printf 'cargo|%s|%s|%s\n' "${GH_TOKEN:-}" "${FAILED_SHA:-}" "$*" >> "${STUB_LOG}"
+if [ "${1:-}" = "build" ] && [ "${FAIL_BUILD:-0}" = "1" ]; then
+    exit 1
+fi
+if [ "${1:-}" = "xtask" ] && [ "${XTASK_EXIT:-0}" != "0" ]; then
+    exit "${XTASK_EXIT}"
+fi
+exit 0
+"#,
+    )
+    .map_err(|err| format!("write cargo stub: {err}"))?;
+    fs::set_permissions(&cargo_stub, fs::Permissions::from_mode(0o755))
+        .map_err(|err| format!("chmod cargo stub: {err}"))?;
+
+    let gh_stub = bin_dir.join("gh");
+    fs::write(
+        &gh_stub,
+        r#"#!/bin/sh
+set -eu
+printf 'gh|%s|%s|%s\n' "${GH_TOKEN:-}" "${FAILED_SHA:-}" "$*" >> "${STUB_LOG}"
+case "$*" in
+    "api --paginate --slurp repos/dkubb/symbiote/actions/workflows/ci.yml/runs?status=in_progress&per_page=100")
+        printf '[{"total_count":2,"workflow_runs":[{"id":4242,"head_sha":"1111111111111111111111111111111111111111","status":"in_progress"},{"id":4243,"head_sha":"2222222222222222222222222222222222222222","status":"in_progress"}]}]\n'
+        ;;
+    "api --paginate --slurp repos/dkubb/symbiote/actions/workflows/ci.yml/runs?status="*)
+        printf '[{"total_count":0,"workflow_runs":[]}]\n'
+        ;;
+    "api repos/dkubb/symbiote/compare/1111111111111111111111111111111111111111...2222222222222222222222222222222222222222")
+        if [ "${FAIL_COMPARE:-0}" = "1" ]; then
+            printf 'HTTP 404: Not Found\n' >&2
+            exit 1
+        fi
+        printf '{"status":"ahead"}\n'
+        ;;
+    "api --paginate --slurp repos/dkubb/symbiote/actions/runs/4242/jobs?per_page=100")
+        if [ "${FAIL_JOBS:-0}" = "1" ]; then
+            printf 'HTTP 503: jobs unavailable\n' >&2
+            exit 1
+        fi
+        if [ "${ONLY_HELPERS_ACTIVE:-0}" = "1" ]; then
+            printf '[{"total_count":3,"jobs":[{"id":1,"name":"CI Gate","status":"completed"},{"id":2,"name":"Fail-Fast Cancel (CI Gate)","status":"in_progress"},{"id":3,"name":"Fail-Fast Cancel (Supply-Chain Gate)","status":"in_progress"}]}]\n'
+        else
+            printf '[{"total_count":2,"jobs":[{"id":1,"name":"Fail-Fast Cancel (CI Gate)","status":"in_progress"},{"id":2,"name":"Coverage Gate","status":"queued"}]}]\n'
+        fi
+        ;;
+esac
+exit 0
+"#,
+    )
+    .map_err(|err| format!("write gh stub: {err}"))?;
+    fs::set_permissions(&gh_stub, fs::Permissions::from_mode(0o755))
+        .map_err(|err| format!("chmod gh stub: {err}"))?;
+
+    Ok((bin_dir, dir.join("calls.log")))
+}
+
+/// Exercise all three fail-fast watcher shell scripts from `.github/workflows/ci.yml`
+/// against stubbed `cargo`/`gh` binaries (clean exit 0, Layer-3-only exit 2 without
+/// self-cancel override, Layer-2 exit 1 fallback, and build failure fallback).
+#[cfg(unix)]
+#[test]
+fn ci_fail_fast_watcher_script_exercises_exact_args_and_fallbacks() -> Result<(), String> {
+    use std::fs;
+    use std::path::Path;
+
+    use yaml_rust2::YamlLoader;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())?;
+    let content = fs::read_to_string(repo_root.join(".github/workflows/ci.yml"))
+        .map_err(|err| format!("failed to read ci.yml: {err}"))?;
+    let docs = YamlLoader::load_from_str(&content)
+        .map_err(|err| format!("failed to parse ci.yml: {err}"))?;
+
+    let dir = std::env::temp_dir().join(format!("xtask-ci-ff-script-{}", std::process::id()));
+    let (bin_dir, log_file) = write_ci_fail_fast_stubs(&dir)?;
+    let sha = "1111111111111111111111111111111111111111";
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let stub_path = format!("{}:{base_path}", bin_dir.display());
+
+    for watcher_id in CLOSED_WATCHER_JOB_IDS {
+        let script = docs[0]["jobs"][watcher_id]["steps"]
+            .as_vec()
+            .and_then(|steps| steps.last())
+            .and_then(|s| s["run"].as_str())
+            .ok_or_else(|| format!("missing `{watcher_id}` run script in ci.yml"))?;
+
+        let run_script_case = |fail_build: &str, xtask_exit: &str| -> Result<Vec<String>, String> {
+            drop(fs::remove_file(&log_file));
+            let out = Command::new("bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-o",
+                    "errexit",
+                    "-o",
+                    "errtrace",
+                    "-o",
+                    "nounset",
+                    "-o",
+                    "pipefail",
+                    "-c",
+                    script,
+                ])
+                .current_dir(&dir)
+                .env("PATH", &stub_path)
+                .env("STUB_LOG", &log_file)
+                .env("GH_TOKEN", "tok-123")
+                .env("FAILED_SHA", sha)
+                .env("GITHUB_REPOSITORY", "dkubb/symbiote")
+                .env("GITHUB_RUN_ID", "4242")
+                .env("FAIL_BUILD", fail_build)
+                .env("XTASK_EXIT", xtask_exit)
+                .output()
+                .map_err(|err| format!("bash run failed for `{watcher_id}`: {err}"))?;
+            assert!(
+                out.status.success(),
+                "watcher `{watcher_id}` failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let raw = fs::read_to_string(&log_file).map_err(|err| format!("read log: {err}"))?;
+            Ok(raw.lines().map(str::to_owned).collect())
+        };
+
+        let build_to =
+            "timeout|10|180|cargo build --locked --manifest-path xtask/Cargo.toml".to_owned();
+        let build_cmd =
+            format!("cargo|tok-123|{sha}|build --locked --manifest-path xtask/Cargo.toml");
+        let xtask_cmd = format!(
+            "cargo|tok-123|{sha}|xtask ci-fail-fast --repo dkubb/symbiote --run-id 4242 --sha {sha} --workflow ci.yml"
+        );
+        let cancel_to = "timeout|10|30|gh run cancel 4242 --repo dkubb/symbiote".to_owned();
+        let cancel_cmd = format!("gh|tok-123|{sha}|run cancel 4242 --repo dkubb/symbiote");
+
+        // Clean exit 0 and Layer-3-only exit 2: no fallback self-cancel.
+        assert_eq!(
+            run_script_case("0", "0")?,
+            vec![build_to.clone(), build_cmd.clone(), xtask_cmd.clone()]
+        );
+        assert_eq!(
+            run_script_case("0", "2")?,
+            vec![build_to.clone(), build_cmd.clone(), xtask_cmd.clone()]
+        );
+        // Build failure: bounded fallback self-cancel runs.
+        assert_eq!(
+            run_script_case("1", "0")?,
+            vec![build_to.clone(), build_cmd.clone(), cancel_to.clone(), cancel_cmd.clone()]
+        );
+        // Layer 2 / invocation failure (exit 1): bounded fallback self-cancel runs.
+        assert_eq!(
+            run_script_case("0", "1")?,
+            vec![build_to, build_cmd, xtask_cmd, cancel_to, cancel_cmd]
+        );
+    }
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// Exercise the compiled `xtask ci-fail-fast` binary against a stubbed `gh` to
+/// confirm Layer-3-first order, paginated forward + reconciliation sweeps,
+/// zero mutating calls in `--dry-run`, and exact exit code `2` when
+/// `SkipNoActiveSiblings` succeeds alongside a Layer 3 compare error.
+#[cfg(unix)]
+#[test]
+fn ci_fail_fast_binary_dry_run_paginates_without_cancelling() -> Result<(), String> {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("xtask-ci-ff-dryrun-{}", std::process::id()));
+    let (bin_dir, log_file) = write_ci_fail_fast_stubs(&dir)?;
+    let sha = "1111111111111111111111111111111111111111";
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let stub_path = format!("{}:{base_path}", bin_dir.display());
+
+    let bin_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "ci-fail-fast",
+            "--repo",
+            "dkubb/symbiote",
+            "--run-id",
+            "4242",
+            "--sha",
+            sha,
+            "--workflow",
+            "ci.yml",
+            "--dry-run",
+        ])
+        .env("PATH", &stub_path)
+        .env("STUB_LOG", &log_file)
+        .env("GH_TOKEN", "tok-123")
+        .env("FAILED_SHA", sha)
+        .output()
+        .map_err(|err| format!("xtask binary ci-fail-fast failed: {err}"))?;
+    assert!(bin_out.status.success(), "{}", String::from_utf8_lossy(&bin_out.stderr));
+    let bin_stdout = String::from_utf8_lossy(&bin_out.stdout);
+    assert!(bin_stdout.contains(
+        "ci-fail-fast (dry-run): repo=dkubb/symbiote workflow=ci.yml run=4242 sha=111111111"
+    ));
+    assert!(bin_stdout.contains("dependents (would cancel): 4243"));
+    assert!(bin_stdout.contains("self-run: would cancel run 4242"));
+    let gh_calls = fs::read_to_string(&log_file).map_err(|err| format!("read gh log: {err}"))?;
+    assert!(!gh_calls.contains("run cancel"), "dry-run must never cancel runs: {gh_calls}");
+    let gh_lines: Vec<&str> = gh_calls.lines().collect();
+    assert!(
+        gh_lines
+            .first()
+            .is_some_and(|line| line.contains("actions/workflows/ci.yml/runs?status=requested")),
+        "Layer 3 forward sweep must execute before Layer 2 jobs probe: {gh_lines:?}"
+    );
+    assert!(
+        gh_lines.last().is_some_and(|line| line.contains("runs/4242/jobs?per_page=100")),
+        "Layer 2 jobs probe must execute last after Layer 3 completes: {gh_lines:?}"
+    );
+    assert!(gh_calls.contains("--paginate --slurp"));
+
+    // Live run where only concurrent Fail-Fast Cancel watchers are active (SkipNoActiveSiblings)
+    // and Layer 3 compare returns 404: exits with code 2 and never calls `gh run cancel`.
+    drop(fs::remove_file(&log_file));
+    let partial_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "ci-fail-fast",
+            "--repo",
+            "dkubb/symbiote",
+            "--run-id",
+            "4242",
+            "--sha",
+            sha,
+            "--workflow",
+            "ci.yml",
+        ])
+        .env("PATH", &stub_path)
+        .env("STUB_LOG", &log_file)
+        .env("GH_TOKEN", "tok-123")
+        .env("FAILED_SHA", sha)
+        .env("ONLY_HELPERS_ACTIVE", "1")
+        .env("FAIL_COMPARE", "1")
+        .output()
+        .map_err(|err| format!("xtask binary ci-fail-fast partial run failed: {err}"))?;
+    assert_eq!(partial_out.status.code(), Some(2), "expected exit code 2 for Layer-3-only errors");
+    let partial_stdout = String::from_utf8_lossy(&partial_out.stdout);
+    assert!(partial_stdout.contains("self-run: skipped (no active sibling jobs)"));
+    let partial_calls =
+        fs::read_to_string(&log_file).map_err(|err| format!("read partial gh log: {err}"))?;
+    assert!(
+        !partial_calls.contains("run cancel"),
+        "SkipNoActiveSiblings with Layer 3 error must never self-cancel: {partial_calls}"
+    );
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// Exercise `xtask ci-fail-fast --dry-run` when the Layer 2 jobs probe fails
+/// to verify exit code `2`, zero mutating calls, and accurate dry-run stderr
+/// wording that never claims Layer 2 self-cancel ran.
+#[cfg(unix)]
+#[test]
+fn ci_fail_fast_binary_dry_run_probe_error_reports_without_claiming_cancel() -> Result<(), String> {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("xtask-ci-ff-dryprobe-{}", std::process::id()));
+    let (bin_dir, log_file) = write_ci_fail_fast_stubs(&dir)?;
+    let sha = "1111111111111111111111111111111111111111";
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let stub_path = format!("{}:{base_path}", bin_dir.display());
+
+    let dry_probe_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "ci-fail-fast",
+            "--repo",
+            "dkubb/symbiote",
+            "--run-id",
+            "4242",
+            "--sha",
+            sha,
+            "--workflow",
+            "ci.yml",
+            "--dry-run",
+        ])
+        .env("PATH", &stub_path)
+        .env("STUB_LOG", &log_file)
+        .env("GH_TOKEN", "tok-123")
+        .env("FAILED_SHA", sha)
+        .env("FAIL_JOBS", "1")
+        .output()
+        .map_err(|err| format!("xtask binary ci-fail-fast dry-run probe run failed: {err}"))?;
+    assert_eq!(dry_probe_out.status.code(), Some(2));
+    let dry_probe_stderr = String::from_utf8_lossy(&dry_probe_out.stderr);
+    assert!(
+        dry_probe_stderr.contains(
+            "dry-run evaluated Layer 2 without cancelling after Layer 2 jobs probe error"
+        ),
+        "unexpected dry-run probe stderr: {dry_probe_stderr}"
+    );
+    assert!(
+        !dry_probe_stderr.contains("completed Layer 2 self-cancel"),
+        "dry-run must not claim Layer 2 self-cancel ran: {dry_probe_stderr}"
+    );
+    let dry_probe_calls =
+        fs::read_to_string(&log_file).map_err(|err| format!("read dry probe gh log: {err}"))?;
+    assert!(
+        !dry_probe_calls.contains("run cancel"),
+        "dry-run probe failure must never cancel runs: {dry_probe_calls}"
+    );
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// Counts the gate/build checkouts in the CI workflow (excluding the exact 3
+/// closed trusted base-branch cancellation watchers), and how many name the
+/// head commit of the PR.
+fn checkouts_in_ci() -> Result<(usize, usize), String> {
+    use yaml_rust2::{Yaml, YamlLoader};
+
+    let ci = live_repo_root()?.join(".github/workflows/ci.yml");
+    let text = std::fs::read_to_string(&ci).map_err(|err| format!("read ci.yml: {err}"))?;
+    let docs = YamlLoader::load_from_str(&text).map_err(|err| format!("parse ci.yml: {err}"))?;
+    let Some(Yaml::Hash(jobs)) =
+        docs[0].as_hash().and_then(|r| r.get(&Yaml::String("jobs".to_owned())))
+    else {
+        return Err("missing `jobs` in ci.yml".to_owned());
+    };
+    let mut all = 0usize;
+    let mut named = 0usize;
+    for (job_key, job_val) in jobs {
+        let job_id = job_key.as_str().unwrap_or_default();
+        if CLOSED_WATCHER_JOB_IDS.contains(&job_id) {
+            continue;
+        }
+        let Some(steps) = job_val
+            .as_hash()
+            .and_then(|m| m.get(&Yaml::String("steps".to_owned())))
+            .and_then(Yaml::as_vec)
+        else {
+            continue;
+        };
+        for step in steps {
+            let Some(step_map) = step.as_hash() else {
+                continue;
+            };
+            let uses = step_map
+                .get(&Yaml::String("uses".to_owned()))
+                .and_then(Yaml::as_str)
+                .unwrap_or_default();
+            if !uses.starts_with("actions/checkout@") {
+                continue;
+            }
+            all += 1;
+            let checkout_ref = step_map
+                .get(&Yaml::String("with".to_owned()))
+                .and_then(Yaml::as_hash)
+                .and_then(|w| w.get(&Yaml::String("ref".to_owned())))
+                .and_then(Yaml::as_str)
+                .unwrap_or_default();
+            if checkout_ref.contains("github.event.pull_request.head.sha") {
+                named += 1;
+            }
+        }
+    }
+    Ok((all, named))
+}
+
+/// Reproducer for `T-BUG-CI-TESTS-MERGE-OF-GITHUB`: every gate/build checkout
+/// in `.github/workflows/ci.yml` should explicitly name
+/// `github.event.pull_request.head.sha` (excluding trusted `main` fail-fast watchers).
 #[test]
 #[should_panic(expected = "CI does not name the commit that it tests")]
 fn ci_tests_the_head_commit_of_a_pull_request() {
     let checkouts = checkouts_in_ci();
-    assert!(matches!(checkouts, Ok((1.., _))), "setup: {checkouts:?}");
+    assert!(matches!(checkouts, Ok((4.., _))), "setup: {checkouts:?}");
     assert!(
         checkouts.is_ok_and(|(all, named)| all == named),
         "CI does not name the commit that it tests"

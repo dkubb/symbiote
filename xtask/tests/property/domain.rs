@@ -591,6 +591,17 @@ proptest! {
             prop_assert_eq!(timeout.as_millis(), u64::from(raw) * 1_000);
             prop_assert_eq!(timeout.as_duration(), std::time::Duration::from_secs(u64::from(raw)));
         }
+        prop_assert_eq!(
+            super::GateKind::FailFastHelper.timeout().as_u16(),
+            super::FAIL_FAST_HELPER_TIMEOUT_SECS
+        );
+        prop_assert_eq!(super::FAIL_FAST_HELPER_TIMEOUT_SECS, 30);
+        prop_assert_eq!(super::FAIL_FAST_HELPER_TIMEOUT_MS, 30_000);
+        prop_assert_eq!(super::WATCHER_TIMEOUT_MINUTES, 8);
+        prop_assert_eq!(super::WATCHER_COLD_BUILD_RESERVE_SECS, 180);
+        prop_assert_eq!(super::WATCHER_TIMEOUT_KILL_GRACE_SECS, 10);
+        prop_assert_eq!(super::LAYER3_AGGREGATE_BUDGET_SECS, 120);
+        prop_assert_eq!(super::LAYER3_AGGREGATE_BUDGET_MS, 120_000);
         prop_assert!(super::GateKind::parse(&bad_stratum).is_err());
 
         // PrePushRefStatus & PrePushDecision
@@ -621,6 +632,185 @@ proptest! {
                     base == super::PrePushRefStatus::Matched
                         && pr_head == super::PrePushRefStatus::Matched
                 );
+            }
+        }
+
+        // RepoSlug
+        prop_assert_eq!(
+            format!("{}", super::InvalidRepoSlugError),
+            "invalid GitHub repository slug (expected `owner/repo`)"
+        );
+        if let Ok(slug) = super::RepoSlug::try_new("  my-org/my_repo.1 \n".to_owned()) {
+            prop_assert_eq!(slug.as_str(), "my-org/my_repo.1");
+            prop_assert_eq!(format!("{slug}"), "my-org/my_repo.1");
+            prop_assert_eq!("my-org/my_repo.1".parse::<super::RepoSlug>(), Ok(slug.clone()));
+            prop_assert_eq!(slug.into_inner(), "my-org/my_repo.1");
+        } else {
+            prop_assert!(false, "valid RepoSlug must succeed");
+        }
+        for bad_slug in [
+            "ab",
+            "noslash",
+            "/repo",
+            "owner/",
+            "-owner/repo",
+            "owner-/repo",
+            "own.er/repo",
+            "own_er/repo",
+            "owner/-repo",
+            "owner/.",
+            "owner/..",
+            "owner/a..b",
+            "../evil",
+            "owner/a/b",
+            "owner/repo?per_page=1#",
+            "owner/repo%2F",
+            "owner/repo\x07",
+        ] {
+            prop_assert!(super::RepoSlug::try_new(bad_slug.to_owned()).is_err());
+        }
+
+        // FailFastHelperCheck, WorkflowDispatchSkippedCheck, classify_check_run_*, and check decisions
+        for &helper in super::FailFastHelperCheck::members() {
+            prop_assert_eq!(super::FailFastHelperCheck::parse(helper.as_str()), Ok(helper));
+            prop_assert_eq!(
+                super::classify_check_run_role(helper.as_str()),
+                super::CheckRunRole::FailFastHelper
+            );
+        }
+        prop_assert!(super::FailFastHelperCheck::parse(&bad_stratum).is_err());
+        for &skipped in super::WorkflowDispatchSkippedCheck::members() {
+            prop_assert_eq!(
+                super::WorkflowDispatchSkippedCheck::parse(skipped.as_str()),
+                Ok(skipped)
+            );
+            prop_assert_eq!(
+                super::classify_check_run_role(skipped.as_str()),
+                super::CheckRunRole::PullRequestOnlyGate
+            );
+        }
+        prop_assert!(super::WorkflowDispatchSkippedCheck::parse(&bad_stratum).is_err());
+        prop_assert_eq!(
+            super::classify_check_run_role(&bad_stratum),
+            super::CheckRunRole::VerificationGate
+        );
+        prop_assert_eq!(
+            super::classify_check_run_outcome("IN_PROGRESS", ""),
+            super::CheckRunOutcomeClass::OtherNonPassing
+        );
+        prop_assert_eq!(
+            super::classify_check_run_outcome("COMPLETED", "SUCCESS"),
+            super::CheckRunOutcomeClass::CompletedSuccess
+        );
+        prop_assert_eq!(
+            super::classify_check_run_outcome("COMPLETED", "SKIPPED"),
+            super::CheckRunOutcomeClass::CompletedSkipped
+        );
+        prop_assert_eq!(
+            super::classify_check_run_outcome("COMPLETED", "CANCELLED"),
+            super::CheckRunOutcomeClass::CompletedCancelled
+        );
+        prop_assert_eq!(
+            super::classify_check_run_outcome("COMPLETED", "FAILURE"),
+            super::CheckRunOutcomeClass::OtherNonPassing
+        );
+        let outcomes = [
+            super::CheckRunOutcomeClass::CompletedSuccess,
+            super::CheckRunOutcomeClass::CompletedSkipped,
+            super::CheckRunOutcomeClass::CompletedCancelled,
+            super::CheckRunOutcomeClass::OtherNonPassing,
+        ];
+        let roles = [
+            super::CheckRunRole::VerificationGate,
+            super::CheckRunRole::PullRequestOnlyGate,
+            super::CheckRunRole::FailFastHelper,
+        ];
+        let scopes = [
+            super::HeadCheckScope::PullRequestHead,
+            super::HeadCheckScope::WorkflowDispatchWhatIf,
+        ];
+        for outcome in outcomes {
+            for role in roles {
+                for scope in scopes {
+                    for is_required in [false, true] {
+                        for has_same_name_passing in [false, true] {
+                            let decision = super::decide_head_check_run(
+                                outcome,
+                                role,
+                                scope,
+                                is_required,
+                                has_same_name_passing,
+                            );
+                            let expected = match (outcome, role) {
+                                (
+                                    super::CheckRunOutcomeClass::CompletedSuccess,
+                                    super::CheckRunRole::FailFastHelper,
+                                ) => {
+                                    if is_required {
+                                        super::HeadCheckRunDecision::Reject
+                                    } else {
+                                        super::HeadCheckRunDecision::Ignore
+                                    }
+                                }
+                                (super::CheckRunOutcomeClass::CompletedSuccess, _) => {
+                                    super::HeadCheckRunDecision::Pass
+                                }
+                                (
+                                    super::CheckRunOutcomeClass::CompletedSkipped,
+                                    super::CheckRunRole::FailFastHelper,
+                                ) if !is_required => super::HeadCheckRunDecision::Ignore,
+                                (
+                                    super::CheckRunOutcomeClass::CompletedSkipped,
+                                    super::CheckRunRole::PullRequestOnlyGate,
+                                ) if has_same_name_passing
+                                    || (scope == super::HeadCheckScope::WorkflowDispatchWhatIf
+                                        && !is_required) =>
+                                {
+                                    super::HeadCheckRunDecision::Ignore
+                                }
+                                _ => super::HeadCheckRunDecision::Reject,
+                            };
+                            prop_assert_eq!(decision, expected);
+                        }
+                    }
+                }
+                for has_same_name_passing in [false, true] {
+                    for superseded in [false, true] {
+                        let anc = super::decide_ancestor_check_run(
+                            outcome,
+                            role,
+                            has_same_name_passing,
+                            superseded,
+                        );
+                        let expected = match outcome {
+                            super::CheckRunOutcomeClass::CompletedSuccess => {
+                                super::AncestorCheckRunDecision::Accept
+                            }
+                            super::CheckRunOutcomeClass::CompletedSkipped => match role {
+                                super::CheckRunRole::FailFastHelper => {
+                                    super::AncestorCheckRunDecision::Accept
+                                }
+                                super::CheckRunRole::PullRequestOnlyGate
+                                    if has_same_name_passing || superseded =>
+                                {
+                                    super::AncestorCheckRunDecision::Accept
+                                }
+                                _ => super::AncestorCheckRunDecision::Reject,
+                            },
+                            super::CheckRunOutcomeClass::CompletedCancelled => match role {
+                                super::CheckRunRole::FailFastHelper => {
+                                    super::AncestorCheckRunDecision::Accept
+                                }
+                                _ if superseded => super::AncestorCheckRunDecision::Accept,
+                                _ => super::AncestorCheckRunDecision::Reject,
+                            },
+                            super::CheckRunOutcomeClass::OtherNonPassing => {
+                                super::AncestorCheckRunDecision::Reject
+                            }
+                        };
+                        prop_assert_eq!(anc, expected);
+                    }
+                }
             }
         }
     }
