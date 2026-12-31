@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v18"
+  version: "2026-12-v19"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -22,7 +22,7 @@ triggers:
 
 # Symbiote SDLC (`symbiote-sdlc`)
 
-Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v13`) and
+Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v14`) and
 `daas`. Portable rules live in `sdlc`. This SOP binds only Symbiote's crates,
 `dag-chart` and `plan.yaml` workflow, `verin`/Verus laws, and `cargo xtask`
 gates.
@@ -57,13 +57,16 @@ contradictions to Dan instead of choosing silently):
        unavailable or deferred checks.
     1. **Ambiguities & Parent Q&A**: questions asked, answers, and where each
        decision was folded into durable docs.
-    1. **SDLC Friction, Preferences & Lint Candidates**: observed friction,
-       candidate preferences, and Clippy or `xtask verify` ideas (or
-       `none observed`, never self-applied mid-task).
+    1. **SDLC Friction, Defect Telemetry, Preferences & Lint Candidates**:
+       observed friction, structured defect catches from this session
+       (`severity: S0|S1|S2|S3`, `caught_at`, `fixed_at` or `open (<T-BUG-ID>)`,
+       `shift_left_candidate` — or `none caught`), candidate preferences, and
+       Clippy or `xtask verify` ideas (or `none observed`, never self-applied
+       mid-task).
 
 ## Utilities and Local References
 
-Compose focused skills for their owned methods: `sdlc` (`2026-12-v13`), `daas`,
+Compose focused skills for their owned methods: `sdlc` (`2026-12-v14`), `daas`,
 `dag-chart`, `code-review`, `data-modelling`, `state-space-minimization`,
 `state-space-minimization-formal`, `asd-ste100`
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
@@ -148,10 +151,11 @@ Stratum (and one adjacent stratum if crossing a boundary):
 - Prioritize ready work using `sdlc` (`references/recursive-improvement.md` §1)
   and `spec/PREFERENCES.md` §4 (enforce the strict Bug vs. Missing Feature
   boundary, Symbiote's declarative Petri-net identity, current-featureset-first
-  discipline, and Dan-intent gate for new Tier 6 features; prioritize Tier 1
-  regressions/security/data-loss → Tier 2 feedback-loop tightening → Tier 3
-  representation/proof hardening → Tier 4 remaining bugs → Tier 5 refactoring
-  → Tier 6 features, with `atomic-changes` verb tie-breaker).
+  discipline, Dan-intent gate for new Tier 6 features, and four-signal
+  defect-convergence tracking; prioritize Tier 1 regressions/security/data-loss
+  → Tier 2 feedback-loop tightening → Tier 3 representation/proof hardening →
+  Tier 4 remaining bugs → Tier 5 refactoring → Tier 6 features, with
+  `atomic-changes` verb tie-breaker).
 - Funnel confirmed bugs in existing features and authorized work into
   `plan.yaml` via `dag-chart` locking
   ([`references/recursive-ratchet.md`](references/recursive-ratchet.md) §3) and
@@ -207,9 +211,11 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   mechanical gate; never edit `spec/PREFERENCES.md` inside a product PR). Keep
   checked-in docs describing only current `main` (`plan.yaml` holds planned
   work, Git holds history, and `docs/plan-archive.yaml` is a machine manifest
-  only). File confirmed bugs in existing features immediately in `plan.yaml`,
-  route unproposed feature ideas to Dan in `Outputs` §5, and escalate
-  cross-surface disagreements instead of bending one surface silently.
+  only). File confirmed post-merge or deferred bugs in existing features
+  immediately in `plan.yaml` (record pre-merge catches fixed in the current
+  task in `Outputs` §5), route unproposed feature ideas to Dan in `Outputs` §5,
+  and escalate cross-surface disagreements instead of bending one surface
+  silently.
 
 ### 4. Verify and shape history `[L1]`
 
@@ -269,7 +275,15 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   `enforcement_owner`, `Revisit when:`).
 - Confirmed bug fixes followed `Types -> Proofs -> Lints -> Tests -> Prose`,
   updated twins, queued `T-SWEEP-*` (or closed via `<fix-commit>~1` probe), and
-  escalated `>= 2` clusters to `T-ARCH-*` or `T-RATCHET-*`.
+  escalated `>= 2` clusters to `T-ARCH-*` or `T-RATCHET-*`. Every defect caught
+  in the session (pre-merge or post-merge) recorded `severity` (`S0`–`S3`),
+  `caught_at`, `fixed_at` (or `open (<T-BUG-ID>)`), and `shift_left_candidate`
+  in `Outputs` §5 (with `Severity`, `caught_at`, and `shift_left_candidate` on
+  new `T-BUG-*` entries and `fixed_at` at closure). Unit and property coverage
+  did not regress; DST coverage and canaries did not regress when run
+  (otherwise reported `not run`, except where
+  [`references/dst-hunt-loop.md`](references/dst-hunt-loop.md) §§ 2, 5 require
+  a canary or hunt `dst-cov` reading).
 - Non-trivial `publishable` PRs passed pre-finalization two-tier cross-model
   review (`recursive-ratchet.md` §4), zero `[WIP]` or `fixup!` commits,
   `cargo xtask commit-msg`, and `PRE_TREE == POST_TREE` normalization before

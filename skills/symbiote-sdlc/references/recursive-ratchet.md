@@ -1,12 +1,13 @@
 # Recursive SDLC Ratchet and Provenance
 
-Compose portable `sdlc` (`2026-12-v13`, `references/architectures.md` §11 and
-`references/recursive-improvement.md` §§ 1–8) for polling-first external signal
-plugins, three-tier service tooling, CI staging-artifact telemetry archiving,
-anti-self-grading, parent Q&A fold-back, reasoning provenance, `now`-only docs,
-constraint provenance, Work Strata, probe-first flag-and-fix promotion, cluster
-escalation, and two-tier adversarial review mechanics. This reference binds
-only Symbiote's local tools, `plan.yaml` rules, models, and crates.
+Compose portable `sdlc` (`2026-12-v14`, `references/architectures.md` §11 and
+`references/recursive-improvement.md` §§ 1–8) for four-signal defect-convergence
+tracking, polling-first external signal plugins, three-tier service tooling, CI
+staging-artifact telemetry archiving, anti-self-grading, parent Q&A fold-back,
+reasoning provenance, `now`-only docs, constraint provenance, Work Strata,
+probe-first flag-and-fix promotion, cluster escalation, and two-tier adversarial
+review mechanics. This reference binds only Symbiote's local tools, `plan.yaml`
+rules, models, and crates.
 
 ## 1. Product vs. SDLC separation and parent Q&A `[L4]`
 
@@ -146,14 +147,18 @@ qualifies):
   with `regex-review` → hand scanning). Audit `T-BUG-*` additions against
   `spec/PREFERENCES.md` §4 (confirm each cites an existing feature failing its
   intended contract rather than an unproposed capability or imperative-harness
-  stereotype). File out-of-scope **bugs** in existing features in `plan.yaml`,
+  stereotype, and records `Severity: S0|S1|S2|S3`, `caught_at`, and
+  `shift_left_candidate`). File out-of-scope **bugs** in existing features in
+  `plan.yaml`, log every pre-merge defect catch (`severity`, `caught_at`,
+  `fixed_at` or `open (<T-BUG-ID>)`, `shift_left_candidate`) in `Outputs` §5,
   and surface unproposed feature ideas to Dan in `Outputs` §5 instead of filing
-  them as `T-BUG-*`. When findings land only in trailing commits and an earlier
-  atomic prefix has zero findings, is independently shippable, and stays
-  unchanged when split, peel that clean prefix off into its own PR without
-  re-reviewing it ([`workflow-nets.md`](workflow-nets.md) §2). Fix unshared
-  findings and re-verify with the reporting lens/reviewer before Stage 3–4
-  publication and `cargo xtask merge-pr`.
+  them as `T-BUG-*`.
+  When findings land only in trailing commits and an earlier atomic prefix has
+  zero findings, is independently shippable, and stays unchanged when split,
+  peel that clean prefix off into its own PR without re-reviewing it
+  ([`workflow-nets.md`](workflow-nets.md) §2). Fix unshared findings and
+  re-verify with the reporting lens/reviewer before Stage 3–4 publication and
+  `cargo xtask merge-pr`.
 
 ## 5. Preferences union, lint automation, and `dylint`/`ast-grep` policy `[L4]`
 
@@ -199,9 +204,11 @@ qualifies):
   with fail-closed GitHub artifact pruning) are
   `planned (T-ARCH-EXTERNAL-EVENT-CONTRACT)` through
   `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
-- **Ratchet bindings**: register async `T-SWEEP-*` tasks on confirmed
-  production bugs, `T-ARCH-*`/`T-RATCHET-*` tasks on `>= 2` clusters or
-  post-milestone sweeps, validate candidate detectors in detached
+- **Ratchet bindings**: track all four defect-convergence signals per
+  `spec/PREFERENCES.md` §4 (`Outputs` §5, `plan.yaml`, `cargo xtask dst-canary`,
+  and `xtask` negative-control tests). Register async `T-SWEEP-*` tasks on
+  confirmed production bugs, `T-ARCH-*`/`T-RATCHET-*` tasks on `>= 2` clusters
+  or post-milestone sweeps, validate candidate detectors in detached
   `<fix-commit>~1` worktrees, graduate proven DST oracles into `verin`/Verus
   with compile/construction exit witnesses, and promote rules leftward along
   `spec/PREFERENCES.md` §1 (`Types -> Proofs -> Lints -> Tests -> Prose` —
