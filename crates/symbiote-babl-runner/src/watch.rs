@@ -106,16 +106,16 @@ verin::verus! {
     /// Default bounded DST seed count executed per commit (`25`).
     pub const DEFAULT_WATCH_DST_SEEDS: u32 = 25;
 
-    /// Default verification passes executed per commit (`2`: static verify and bounded DST).
+    /// Default initial verification pass budget per commit (`2`: static verify and bounded DST).
     pub const DEFAULT_WATCH_MAX_PASSES: u8 = 2;
 
-    /// Maximum verification passes executed per commit (`4`: verify, DST, coverage probe, mutants probe).
+    /// Maximum initial verification pass budget per commit (`4`: verify, DST, coverage probe, mutants probe).
     pub const MAX_WATCH_PASSES: u8 = 4;
 
     /// Maximum bounded poll cycles (`100_000`).
     pub const MAX_WATCH_CYCLES: u32 = 100_000;
 
-    /// Maximum exploration-window cadence for periodic coverage and mutation probes (`10_000`).
+    /// Maximum DST seed-window cadence for periodic coverage and mutation probes (`10_000`).
     pub const MAX_WATCH_PROBE_CADENCE: u16 = 10_000;
 
     /// Maximum per-cycle wall-clock exploration budget in milliseconds (`86_400_000`, 24 hours).
@@ -922,7 +922,7 @@ impl LockedWatchScratchDir {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SignalLogPath(String);
 
-/// Bounded verification pass count executed per commit (`1..=4`).
+/// Bounded initial verification pass budget per commit (`1..=4`).
 ///
 /// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
 /// `Option<WatchMaxPasses>` carries zero size overhead.
@@ -943,7 +943,12 @@ pub struct WatchMaxCycles(NonZeroU32);
 const _: () =
     assert!(core::mem::size_of::<Option<WatchMaxCycles>>() == core::mem::size_of::<u32>());
 
-/// Bounded positive exploration-window cadence (`1..=10_000`) for periodic probes.
+/// Bounded positive DST seed-window cadence (`1..=10_000`) for periodic probes.
+///
+/// Evaluated against the 1-based DST seed window scheduled in the current cycle
+/// (`completed_windows.saturating_add(1)`, clamping `u32::MAX` to itself), so
+/// retries of a harness-failed or timed-out sweep can repeat due probes without
+/// advancing the seed cursor.
 ///
 /// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
 /// `Option<WatchProbeCadence>` carries zero size overhead.
@@ -1208,7 +1213,7 @@ verin::verus! {
     }
 
     impl WatchMaxPasses {
-        /// Return the underlying pass count as `u8` (`1..=4`).
+        /// Return the underlying initial pass budget as `u8` (`1..=4`).
         #[inline]
         #[must_use]
         pub const fn as_u8(self) -> (out: u8)
@@ -1264,7 +1269,7 @@ verin::verus! {
     }
 
     impl WatchProbeCadence {
-        /// Return the underlying probe cadence in exploration windows (`1..=10_000`).
+        /// Return the underlying probe cadence in DST seed windows (`1..=10_000`).
         #[inline]
         #[must_use]
         pub const fn as_u16(self) -> (out: u16)
@@ -1854,6 +1859,278 @@ verin::verus! {
             }
         }
     }
+    /// Pure decision inputs for [`plan_cycle_passes_verified`].
+    pub(crate) struct CyclePassPlanInput {
+        pub(crate) exploration_mode: WatchExplorationMode,
+        pub(crate) max_passes: WatchMaxPasses,
+        pub(crate) dst_seeds: SeedCount,
+        pub(crate) cov_probe_every: Option<WatchProbeCadence>,
+        pub(crate) mutants_probe_every: Option<WatchProbeCadence>,
+        pub(crate) static_verified: bool,
+        pub(crate) next_seed: u64,
+        pub(crate) completed_windows: u32,
+        pub(crate) consecutive_harness_failures: u8,
+    }
+
+    /// Quantifier-free specification predicate for whether `passes` contains `target`.
+    pub open spec fn spec_passes_contain(
+        passes: Seq<WatchPassKind>,
+        target: WatchPassKind,
+    ) -> bool
+        decreases passes.len(),
+    {
+        if passes.len() == 0 {
+            false
+        } else {
+            passes.last() == target || spec_passes_contain(passes.drop_last(), target)
+        }
+    }
+
+    proof fn lemma_push_pass_membership(
+        passes: Seq<WatchPassKind>,
+        pushed: WatchPassKind,
+    )
+        ensures
+            spec_passes_contain(passes.push(pushed), WatchPassKind::StaticVerify)
+                <==> (pushed == WatchPassKind::StaticVerify
+                    || spec_passes_contain(passes, WatchPassKind::StaticVerify)),
+            spec_passes_contain(passes.push(pushed), WatchPassKind::DstSweep)
+                <==> (pushed == WatchPassKind::DstSweep
+                    || spec_passes_contain(passes, WatchPassKind::DstSweep)),
+            spec_passes_contain(passes.push(pushed), WatchPassKind::DstCovProbe)
+                <==> (pushed == WatchPassKind::DstCovProbe
+                    || spec_passes_contain(passes, WatchPassKind::DstCovProbe)),
+            spec_passes_contain(passes.push(pushed), WatchPassKind::DstMutantsProbe)
+                <==> (pushed == WatchPassKind::DstMutantsProbe
+                    || spec_passes_contain(passes, WatchPassKind::DstMutantsProbe)),
+    {
+        let next = passes.push(pushed);
+        assert(next.last() == pushed);
+        assert(next.drop_last() == passes);
+    }
+
+    /// Exact specification predicate for whether one watch cycle meets pass-budget and
+    /// seed-cursor eligibility to schedule a bounded DST sweep, prior to the
+    /// consecutive-harness-failure halt gate in `spec_cycle_passes`.
+    pub open spec fn spec_cycle_has_dst_pass(
+        max_passes: WatchMaxPasses,
+        next_seed: u64,
+    ) -> bool {
+        max_passes@ >= 2 && next_seed <= MAX_SEED_CURSOR
+    }
+
+    /// Exact specification predicate for whether one watch cycle schedules a coverage or
+    /// mutation probe under an optional periodic cadence.
+    pub open spec fn spec_cycle_probe_scheduled(
+        is_initial: bool,
+        has_dst: bool,
+        initial_budget_includes_probe: bool,
+        cadence: Option<WatchProbeCadence>,
+        window_idx: u32,
+    ) -> bool {
+        match cadence {
+            Some(c) => has_dst && window_idx > 0 && window_idx % (c@ as u32) == 0,
+            None => is_initial && initial_budget_includes_probe,
+        }
+    }
+
+    /// Exact ordered pass sequence scheduled for one watch cycle.
+    pub(crate) open spec fn spec_cycle_passes(input: &CyclePassPlanInput) -> Seq<WatchPassKind> {
+        if input.consecutive_harness_failures >= MAX_CONSECUTIVE_HARNESS_FAILURES {
+            Seq::empty()
+        } else {
+            let is_initial =
+                input.exploration_mode != WatchExplorationMode::Continuous
+                    || !input.static_verified;
+            let has_dst = spec_cycle_has_dst_pass(input.max_passes, input.next_seed);
+            let window_idx = if input.completed_windows == u32::MAX {
+                u32::MAX
+            } else {
+                (input.completed_windows + 1) as u32
+            };
+            let run_cov = spec_cycle_probe_scheduled(
+                is_initial,
+                has_dst,
+                input.max_passes@ >= 3,
+                input.cov_probe_every,
+                window_idx,
+            );
+            let run_mutants = spec_cycle_probe_scheduled(
+                is_initial,
+                has_dst,
+                input.max_passes@ == 4,
+                input.mutants_probe_every,
+                window_idx,
+            );
+            let s0: Seq<WatchPassKind> = Seq::empty();
+            let s1 = if is_initial { s0.push(WatchPassKind::StaticVerify) } else { s0 };
+            let s2 = if has_dst { s1.push(WatchPassKind::DstSweep) } else { s1 };
+            let s3 = if run_cov { s2.push(WatchPassKind::DstCovProbe) } else { s2 };
+            if run_mutants { s3.push(WatchPassKind::DstMutantsProbe) } else { s3 }
+        }
+    }
+
+    /// Formal proof derived from [`spec_cycle_passes`] that periodic probes never trigger
+    /// unless a bounded DST pass is also scheduled in the cycle (whether because
+    /// `max_passes == 1` or because `next_seed > MAX_SEED_CURSOR`).
+    pub(crate) proof fn lemma_periodic_probes_require_dst_pass(input: &CyclePassPlanInput)
+        ensures
+            spec_cycle_passes(input).len() <= 4,
+            input.consecutive_harness_failures >= MAX_CONSECUTIVE_HARNESS_FAILURES
+                ==> spec_cycle_passes(input).len() == 0,
+            input.cov_probe_every is Some
+                && spec_passes_contain(spec_cycle_passes(input), WatchPassKind::DstCovProbe)
+                ==> spec_passes_contain(spec_cycle_passes(input), WatchPassKind::DstSweep),
+            input.mutants_probe_every is Some
+                && spec_passes_contain(spec_cycle_passes(input), WatchPassKind::DstMutantsProbe)
+                ==> spec_passes_contain(spec_cycle_passes(input), WatchPassKind::DstSweep),
+            input.max_passes@ == 1 ==> (
+                !spec_passes_contain(spec_cycle_passes(input), WatchPassKind::DstSweep)
+                    && !spec_passes_contain(spec_cycle_passes(input), WatchPassKind::DstCovProbe)
+                    && !spec_passes_contain(
+                        spec_cycle_passes(input),
+                        WatchPassKind::DstMutantsProbe,
+                    )
+            ),
+            input.next_seed > MAX_SEED_CURSOR ==> (
+                !spec_passes_contain(spec_cycle_passes(input), WatchPassKind::DstSweep)
+                    && (input.cov_probe_every is Some
+                        ==> !spec_passes_contain(
+                            spec_cycle_passes(input),
+                            WatchPassKind::DstCovProbe,
+                        ))
+                    && (input.mutants_probe_every is Some
+                        ==> !spec_passes_contain(
+                            spec_cycle_passes(input),
+                            WatchPassKind::DstMutantsProbe,
+                        ))
+            ),
+    {
+        if input.consecutive_harness_failures < MAX_CONSECUTIVE_HARNESS_FAILURES {
+            let is_initial =
+                input.exploration_mode != WatchExplorationMode::Continuous
+                    || !input.static_verified;
+            let has_dst = spec_cycle_has_dst_pass(input.max_passes, input.next_seed);
+            let window_idx = if input.completed_windows == u32::MAX {
+                u32::MAX
+            } else {
+                (input.completed_windows + 1) as u32
+            };
+            let run_cov = spec_cycle_probe_scheduled(
+                is_initial,
+                has_dst,
+                input.max_passes@ >= 3,
+                input.cov_probe_every,
+                window_idx,
+            );
+            let run_mutants = spec_cycle_probe_scheduled(
+                is_initial,
+                has_dst,
+                input.max_passes@ == 4,
+                input.mutants_probe_every,
+                window_idx,
+            );
+            let s0: Seq<WatchPassKind> = Seq::empty();
+            let s1 = if is_initial {
+                lemma_push_pass_membership(s0, WatchPassKind::StaticVerify);
+                s0.push(WatchPassKind::StaticVerify)
+            } else {
+                s0
+            };
+            let s2 = if has_dst {
+                lemma_push_pass_membership(s1, WatchPassKind::DstSweep);
+                s1.push(WatchPassKind::DstSweep)
+            } else {
+                s1
+            };
+            let s3 = if run_cov {
+                lemma_push_pass_membership(s2, WatchPassKind::DstCovProbe);
+                s2.push(WatchPassKind::DstCovProbe)
+            } else {
+                s2
+            };
+            if run_mutants {
+                lemma_push_pass_membership(s3, WatchPassKind::DstMutantsProbe);
+            }
+        }
+    }
+
+    /// Verus-verified pass planner backing [`plan_cycle_passes`].
+    fn plan_cycle_passes_verified(input: &CyclePassPlanInput) -> (out: Vec<WatchPassKind>)
+        ensures
+            out@ == spec_cycle_passes(input),
+            out@.len() <= 4,
+            input.consecutive_harness_failures >= MAX_CONSECUTIVE_HARNESS_FAILURES
+                ==> out@.len() == 0,
+            input.cov_probe_every is Some
+                && spec_passes_contain(out@, WatchPassKind::DstCovProbe)
+                ==> spec_passes_contain(out@, WatchPassKind::DstSweep),
+            input.mutants_probe_every is Some
+                && spec_passes_contain(out@, WatchPassKind::DstMutantsProbe)
+                ==> spec_passes_contain(out@, WatchPassKind::DstSweep),
+            input.max_passes@ == 1 ==> (
+                !spec_passes_contain(out@, WatchPassKind::DstSweep)
+                    && !spec_passes_contain(out@, WatchPassKind::DstCovProbe)
+                    && !spec_passes_contain(out@, WatchPassKind::DstMutantsProbe)
+            ),
+            input.next_seed > MAX_SEED_CURSOR ==> (
+                !spec_passes_contain(out@, WatchPassKind::DstSweep)
+                    && (input.cov_probe_every is Some
+                        ==> !spec_passes_contain(out@, WatchPassKind::DstCovProbe))
+                    && (input.mutants_probe_every is Some
+                        ==> !spec_passes_contain(out@, WatchPassKind::DstMutantsProbe))
+            ),
+    {
+        if !allows_harness_retry(input.consecutive_harness_failures) {
+            let empty: Vec<WatchPassKind> = Vec::new();
+            #[cfg(verus_keep_ghost)]
+            proof {
+                lemma_periodic_probes_require_dst_pass(input);
+                assert(empty@ =~= spec_cycle_passes(input));
+            }
+            return empty;
+        }
+        let mut planned: Vec<WatchPassKind> = Vec::with_capacity(4);
+        let window_idx = if input.completed_windows == u32::MAX {
+            u32::MAX
+        } else {
+            input.completed_windows + 1
+        };
+        let is_initial = !input.exploration_mode.is_continuous() || !input.static_verified;
+        let has_dst = input.max_passes.includes_dst()
+            && SeedWindow::try_new(input.next_seed, input.dst_seeds).is_some();
+
+        if is_initial {
+            planned.push(WatchPassKind::StaticVerify);
+        }
+        if has_dst {
+            planned.push(WatchPassKind::DstSweep);
+        }
+
+        let run_cov = match input.cov_probe_every {
+            Some(cadence) => has_dst && cadence.triggers_on_window(window_idx),
+            None => is_initial && input.max_passes.includes_cov_probe(),
+        };
+        if run_cov {
+            planned.push(WatchPassKind::DstCovProbe);
+        }
+
+        let run_mutants = match input.mutants_probe_every {
+            Some(cadence) => has_dst && cadence.triggers_on_window(window_idx),
+            None => is_initial && input.max_passes.includes_mutants_probe(),
+        };
+        if run_mutants {
+            planned.push(WatchPassKind::DstMutantsProbe);
+        }
+
+        #[cfg(verus_keep_ghost)]
+        proof {
+            lemma_periodic_probes_require_dst_pass(input);
+            assert(planned@ =~= spec_cycle_passes(input));
+        }
+
+        planned
+    }
 }
 
 impl Default for WatchCycleLimit {
@@ -1992,15 +2269,26 @@ pub struct WatchOptions {
     pub pass_budget_secs: WatchPassBudgetSecs,
     /// Bounded DST seed count passed to `cargo xtask dst --profile bounded --seeds <N>`.
     pub dst_seeds: SeedCount,
-    /// Maximum verification passes executed per commit (`1..=4`).
+    /// Initial verification pass budget per commit (`1..=4`). Periodic probes can exceed
+    /// this budget when `max_passes >= 2` and a DST pass is scheduled, and each configured
+    /// periodic cadence (`cov_probe_every` or `mutants_probe_every`) replaces its
+    /// corresponding initial budget selection independently.
     pub max_passes: WatchMaxPasses,
     /// Cycle stop policy (`Once`, `Bounded`, or `UntilInterrupted`).
     pub cycle_limit: WatchCycleLimit,
     /// Idle exploration policy (`SinglePass` v0 default or `Continuous`).
     pub exploration_mode: WatchExplorationMode,
-    /// Optional periodic `dst-cov` plateau probe cadence in exploration windows.
+    /// Optional periodic `dst-cov` plateau probe cadence in DST seed windows, counting the
+    /// window scheduled in this cycle (`completed_windows.saturating_add(1)`, clamping
+    /// `u32::MAX` to itself). Runs only in cycles that schedule a DST pass, and retries of
+    /// a harness-failed or timed-out sweep can repeat due probes without advancing the
+    /// cursor.
     pub cov_probe_every: Option<WatchProbeCadence>,
-    /// Optional periodic diff-scoped `dst-mutants` probe cadence in exploration windows.
+    /// Optional periodic diff-scoped `dst-mutants` probe cadence in DST seed windows,
+    /// counting the window scheduled in this cycle (`completed_windows.saturating_add(1)`,
+    /// clamping `u32::MAX` to itself). Runs only in cycles that schedule a DST pass, and
+    /// retries of a harness-failed or timed-out sweep can repeat due probes without
+    /// advancing the cursor.
     pub mutants_probe_every: Option<WatchProbeCadence>,
     /// Optional total per-cycle wall-clock/compute budget in milliseconds.
     pub max_window_budget_ms: Option<WatchWindowBudgetMs>,
@@ -4010,44 +4298,25 @@ fn emit_pass_signal(
 }
 
 /// Plan the ordered sequence of verification and exploration passes for one watch cycle.
+///
+/// Periodic coverage and mutation probes (`cov_probe_every` and `mutants_probe_every`)
+/// are scheduled only in cycles that also schedule a [`WatchPassKind::DstSweep`] pass.
 #[must_use]
 pub fn plan_cycle_passes(
     options: &WatchOptions,
     state: &CommitExplorationState,
 ) -> Vec<WatchPassKind> {
-    if !allows_harness_retry(state.consecutive_harness_failures) {
-        return Vec::new();
-    }
-    let mut planned = Vec::with_capacity(4);
-    let window_idx = state.completed_windows.saturating_add(1);
-    let is_initial = !options.exploration_mode.is_continuous() || !state.static_verified;
-
-    if is_initial {
-        planned.push(WatchPassKind::StaticVerify);
-    }
-    if options.max_passes.includes_dst()
-        && SeedWindow::try_new(state.next_seed, options.dst_seeds).is_some()
-    {
-        planned.push(WatchPassKind::DstSweep);
-    }
-
-    let run_cov = match options.cov_probe_every {
-        Some(cadence) => cadence.triggers_on_window(window_idx),
-        None => is_initial && options.max_passes.includes_cov_probe(),
-    };
-    if run_cov {
-        planned.push(WatchPassKind::DstCovProbe);
-    }
-
-    let run_mutants = match options.mutants_probe_every {
-        Some(cadence) => cadence.triggers_on_window(window_idx),
-        None => is_initial && options.max_passes.includes_mutants_probe(),
-    };
-    if run_mutants {
-        planned.push(WatchPassKind::DstMutantsProbe);
-    }
-
-    planned
+    plan_cycle_passes_verified(&CyclePassPlanInput {
+        exploration_mode: options.exploration_mode,
+        max_passes: options.max_passes,
+        dst_seeds: options.dst_seeds,
+        cov_probe_every: options.cov_probe_every,
+        mutants_probe_every: options.mutants_probe_every,
+        static_verified: state.static_verified,
+        next_seed: state.next_seed,
+        completed_windows: state.completed_windows,
+        consecutive_harness_failures: state.consecutive_harness_failures,
+    })
 }
 
 /// One planned `sym watch` signal payload assembled from pass output.

@@ -57,14 +57,19 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       Then consecutive sweeps on S execute strictly non-overlapping start-seed and seed-count windows across restarts whenever every track finishes the requested window and persist only those executed window coordinates without derived axis offsets in FormatVersion 2 records
       And replaying legacy FormatVersion 1 continuous signal logs still restores the commit seed cursor while S2 begins cleanly from its own seed cursor without repeating covered windows for S
 
-  Rule: Periodic coverage plateau probes and diff-scoped mutation audits emit Observed signals with reproducible witnesses
+  Rule: Periodic coverage plateau probes and diff-scoped mutation audits require a scheduled DST seed-window pass and emit Observed signals with reproducible witnesses
 
     @WATCH-07
-    Scenario: Coverage plateau detection and surviving mutant discovery append typed Observed signals to the causal log
+    Scenario: Periodic coverage and mutant discovery probes run only with scheduled DST passes and append typed Observed signals to the causal log
       Given a watched commit evaluated with periodic coverage and diff-scoped mutation probe cadences
       When consecutive coverage probes stagnate with uncovered lines and the diff-scoped mutation audit reports a surviving mutant
       Then the signal log appends a coverage plateau Observed signal linked to the commit OID
       And the signal log appends a surviving mutant Observed signal carrying a reproducible surviving mutant witness that replays cleanly into SignalLog
+      And a periodic probe cadence N (accepted in 1..=10,000 and rejected outside that range) is due when completed DST seed windows + 1 (saturating at 4,294,967,295) is divisible by N (so cadence 2 first triggers on window 2)
+      And each configured periodic cadence (--cov-probe-every or --mutants-probe-every) replaces its corresponding initial budget selection independently (so on a fresh commit --continuous --max-passes 4 --cov-probe-every 2 runs verify, DST, and mutants on window 1 while deferring coverage until window 2)
+      And periodic coverage and mutation probes run only when a DST seed-window pass is scheduled in the cycle (seed cursor at or below 1,000,000,000 and max-passes at least 2), can exceed max-passes 2 when due alongside that DST pass, and are skipped when max-passes is 1 or the seed cursor reaches 1,000,000,001
+      And without a periodic cadence, initial budget selection applies in single-pass mode or on the first unverified cycle of a commit in continuous mode before static verification is recorded (max-passes 3 selects coverage, max-passes 4 adds mutation, and coverage always precedes mutation whenever both are scheduled) and still runs even when the seed cursor reaches 1,000,000,001
+      And retrying a harness-failed or timed-out DST sweep can repeat due periodic probes for the scheduled window without advancing the seed cursor
 
   Rule: Strict cycle window budgets and mid-exploration preemption bound compute and remove scratch worktrees cleanly
 

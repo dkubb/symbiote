@@ -4887,3 +4887,165 @@ mod parse_dst_failure_line {
         }
     }
 }
+
+mod plan_cycle_passes {
+    use super::*;
+
+    const EXPECTED_MAX_WATCH_PROBE_CADENCE: u16 = 10_000;
+    const EXPECTED_MAX_SEED_CURSOR: u64 = 1_000_000_000;
+    const EXPECTED_MAX_CONSECUTIVE_HARNESS_FAILURES: u8 = 3;
+
+    fn max_passes_strategy() -> impl Strategy<Value = WatchMaxPasses> {
+        prop_oneof![
+            Just(WatchMaxPasses::const_new::<1>()),
+            Just(WatchMaxPasses::const_new::<2>()),
+            Just(WatchMaxPasses::const_new::<3>()),
+            Just(WatchMaxPasses::const_new::<4>()),
+        ]
+    }
+
+    fn cadence_strategy() -> impl Strategy<Value = Option<u16>> {
+        prop_oneof![
+            2 => Just(None),
+            3 => (1u16..=4).prop_map(Some),
+            2 => (9_999u16..=EXPECTED_MAX_WATCH_PROBE_CADENCE).prop_map(Some),
+            2 => (1u16..=EXPECTED_MAX_WATCH_PROBE_CADENCE).prop_map(Some),
+        ]
+    }
+
+    fn cadences_and_windows_strategy() -> impl Strategy<Value = (Option<u16>, Option<u16>, u32)> {
+        (cadence_strategy(), cadence_strategy()).prop_flat_map(|(cov, mutants)| {
+            let cov_due = cov.map(|c| u32::from(c) - 1);
+            let mutants_due = mutants.map(|c| u32::from(c) - 1);
+            let window_strategy = match (cov_due, mutants_due) {
+                (Some(cd), Some(md)) => prop_oneof![
+                    2 => Just(cd),
+                    2 => Just(md),
+                    2 => 0u32..=6,
+                    1 => 9_998u32..=10_000,
+                    1 => Just(u32::MAX),
+                ]
+                .boxed(),
+                (Some(due), None) | (None, Some(due)) => prop_oneof![
+                    3 => Just(due),
+                    2 => 0u32..=6,
+                    1 => 9_998u32..=10_000,
+                    1 => Just(u32::MAX),
+                ]
+                .boxed(),
+                (None, None) => prop_oneof![
+                    3 => 0u32..=6,
+                    1 => 9_998u32..=10_000,
+                    1 => Just(u32::MAX),
+                ]
+                .boxed(),
+            };
+            (Just(cov), Just(mutants), window_strategy)
+        })
+    }
+
+    fn build_cadence(raw: Option<u16>) -> Result<Option<WatchProbeCadence>, TestCaseError> {
+        raw.map(|value| {
+            let nz = NonZeroU16::new(value)
+                .ok_or_else(|| TestCaseError::fail(format!("cadence {value} must be non-zero")))?;
+            WatchProbeCadence::try_new(nz).map_err(|err| {
+                TestCaseError::fail(format!("valid cadence {value} failed to construct: {err}"))
+            })
+        })
+        .transpose()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn periodic_probes_require_scheduled_dst_pass_and_match_oracle(
+            continuous in any::<bool>(),
+            max_passes in max_passes_strategy(),
+            static_verified in any::<bool>(),
+            next_seed in prop_oneof![
+                Just(0u64),
+                Just(10u64),
+                Just(EXPECTED_MAX_SEED_CURSOR),
+                Just(EXPECTED_MAX_SEED_CURSOR + 1),
+                Just(u64::MAX),
+            ],
+            (raw_cov_probe_every, raw_mutants_probe_every, completed_windows) in cadences_and_windows_strategy(),
+            consecutive_harness_failures in 0u8..=(EXPECTED_MAX_CONSECUTIVE_HARNESS_FAILURES + 1),
+        ) {
+            let raw_max_passes = max_passes.as_u8();
+            let cov_probe_every = build_cadence(raw_cov_probe_every)?;
+            let mutants_probe_every = build_cadence(raw_mutants_probe_every)?;
+            let Some(mut opts) = build_opts(None, None, max_passes, WatchCycleLimit::Once) else {
+                prop_assert!(false, "default watch options must construct");
+                return Ok(());
+            };
+            opts.exploration_mode = if continuous {
+                WatchExplorationMode::Continuous
+            } else {
+                WatchExplorationMode::SinglePass
+            };
+            opts.cov_probe_every = cov_probe_every;
+            opts.mutants_probe_every = mutants_probe_every;
+
+            let state = CommitExplorationState {
+                next_seed,
+                completed_windows,
+                consecutive_harness_failures,
+                last_cov_reading: None,
+                static_verified,
+                last_event_id: None,
+            };
+
+            let actual = plan_cycle_passes(&opts, &state);
+            let mut expected = Vec::new();
+            if consecutive_harness_failures < EXPECTED_MAX_CONSECUTIVE_HARNESS_FAILURES {
+                let is_initial = !continuous || !static_verified;
+                let has_dst = raw_max_passes >= 2 && next_seed <= EXPECTED_MAX_SEED_CURSOR;
+                let window_idx = completed_windows.saturating_add(1);
+                if is_initial {
+                    expected.push(WatchPassKind::StaticVerify);
+                }
+                if has_dst {
+                    expected.push(WatchPassKind::DstSweep);
+                }
+                let run_cov = match cov_probe_every {
+                    Some(c) => has_dst && window_idx.is_multiple_of(u32::from(c.as_u16())),
+                    None => is_initial && raw_max_passes >= 3,
+                };
+                if run_cov {
+                    expected.push(WatchPassKind::DstCovProbe);
+                }
+                let run_mutants = match mutants_probe_every {
+                    Some(c) => has_dst && window_idx.is_multiple_of(u32::from(c.as_u16())),
+                    None => is_initial && raw_max_passes == 4,
+                };
+                if run_mutants {
+                    expected.push(WatchPassKind::DstMutantsProbe);
+                }
+            }
+
+            prop_assert_eq!(&actual, &expected);
+            if cov_probe_every.is_some() && actual.contains(&WatchPassKind::DstCovProbe) {
+                prop_assert!(actual.contains(&WatchPassKind::DstSweep));
+            }
+            if mutants_probe_every.is_some() && actual.contains(&WatchPassKind::DstMutantsProbe) {
+                prop_assert!(actual.contains(&WatchPassKind::DstSweep));
+            }
+            if raw_max_passes == 1 {
+                prop_assert!(!actual.contains(&WatchPassKind::DstSweep));
+                prop_assert!(!actual.contains(&WatchPassKind::DstCovProbe));
+                prop_assert!(!actual.contains(&WatchPassKind::DstMutantsProbe));
+            }
+            if next_seed > EXPECTED_MAX_SEED_CURSOR {
+                prop_assert!(!actual.contains(&WatchPassKind::DstSweep));
+                if cov_probe_every.is_some() {
+                    prop_assert!(!actual.contains(&WatchPassKind::DstCovProbe));
+                }
+                if mutants_probe_every.is_some() {
+                    prop_assert!(!actual.contains(&WatchPassKind::DstMutantsProbe));
+                }
+            }
+        }
+    }
+}

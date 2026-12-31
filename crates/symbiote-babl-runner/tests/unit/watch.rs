@@ -6109,3 +6109,179 @@ mod parse_dst_failure_line {
         Ok(())
     }
 }
+
+mod plan_cycle_passes {
+    use super::*;
+
+    const EXPECTED_MAX_CONSECUTIVE_HARNESS_FAILURES: u8 = 3;
+    const EXPECTED_MAX_SEED_CURSOR: u64 = 1_000_000_000;
+
+    #[test]
+    fn skips_periodic_probes_without_dst_pass_and_preserves_scheduled_probe_cadences()
+    -> Result<(), String> {
+        let mut opts = make_watch_options(None, None).ok_or("watch options")?;
+        let fresh = CommitExplorationState::default();
+
+        // Single-pass max_passes=4 schedules all four passes on an unexhausted commit.
+        opts.max_passes = WatchMaxPasses::const_new::<4>();
+        assert_eq!(
+            plan_cycle_passes(&opts, &fresh),
+            vec![
+                WatchPassKind::StaticVerify,
+                WatchPassKind::DstSweep,
+                WatchPassKind::DstCovProbe,
+                WatchPassKind::DstMutantsProbe,
+            ]
+        );
+
+        // Single-pass max_passes=3 includes coverage probe but not mutants probe.
+        opts.max_passes = WatchMaxPasses::const_new::<3>();
+        assert_eq!(
+            plan_cycle_passes(&opts, &fresh),
+            vec![WatchPassKind::StaticVerify, WatchPassKind::DstSweep, WatchPassKind::DstCovProbe]
+        );
+
+        // Verify-only (--max-passes 1) skips DST and periodic probes on both first and later cycles.
+        opts.exploration_mode = WatchExplorationMode::Continuous;
+        opts.max_passes = WatchMaxPasses::const_new::<1>();
+        opts.cov_probe_every = Some(WatchProbeCadence::const_new::<1>());
+        opts.mutants_probe_every = Some(WatchProbeCadence::const_new::<1>());
+        assert_eq!(plan_cycle_passes(&opts, &fresh), vec![WatchPassKind::StaticVerify]);
+        let verified_idle =
+            CommitExplorationState { static_verified: true, ..CommitExplorationState::default() };
+        assert_eq!(plan_cycle_passes(&opts, &verified_idle), []);
+        opts.exploration_mode = WatchExplorationMode::SinglePass;
+        assert_eq!(plan_cycle_passes(&opts, &fresh), vec![WatchPassKind::StaticVerify]);
+
+        // Exhausted seed window space (1_000_000_001 and u64::MAX) skips DST and periodic probes.
+        opts.exploration_mode = WatchExplorationMode::Continuous;
+        opts.max_passes = WatchMaxPasses::const_new::<2>();
+        for exhausted_seed in [EXPECTED_MAX_SEED_CURSOR + 1, u64::MAX] {
+            let exhausted_fresh = CommitExplorationState {
+                next_seed: exhausted_seed,
+                completed_windows: 0,
+                static_verified: false,
+                ..CommitExplorationState::default()
+            };
+            assert_eq!(
+                plan_cycle_passes(&opts, &exhausted_fresh),
+                vec![WatchPassKind::StaticVerify]
+            );
+            let exhausted_verified = CommitExplorationState {
+                next_seed: exhausted_seed,
+                completed_windows: 1,
+                static_verified: true,
+                ..CommitExplorationState::default()
+            };
+            assert_eq!(plan_cycle_passes(&opts, &exhausted_verified), []);
+        }
+
+        // @WATCH-07 preserved: --max-passes 2 with periodic cadences schedules probes when DST runs.
+        opts.max_passes = WatchMaxPasses::const_new::<2>();
+        opts.cov_probe_every = Some(WatchProbeCadence::const_new::<1>());
+        opts.mutants_probe_every = Some(WatchProbeCadence::const_new::<2>());
+        assert_eq!(
+            plan_cycle_passes(&opts, &fresh),
+            vec![WatchPassKind::StaticVerify, WatchPassKind::DstSweep, WatchPassKind::DstCovProbe]
+        );
+        let after_window_1 = CommitExplorationState {
+            next_seed: 10,
+            completed_windows: 1,
+            static_verified: true,
+            ..CommitExplorationState::default()
+        };
+        assert_eq!(
+            plan_cycle_passes(&opts, &after_window_1),
+            vec![
+                WatchPassKind::DstSweep,
+                WatchPassKind::DstCovProbe,
+                WatchPassKind::DstMutantsProbe,
+            ]
+        );
+
+        // Non-matching cov cadence skips DstCovProbe while keeping DstSweep.
+        opts.cov_probe_every = Some(WatchProbeCadence::const_new::<2>());
+        assert_eq!(
+            plan_cycle_passes(&opts, &fresh),
+            vec![WatchPassKind::StaticVerify, WatchPassKind::DstSweep]
+        );
+
+        // Last valid seed cursor (1_000_000_000) and saturated completed_windows (u32::MAX).
+        let at_max_seed_and_window = CommitExplorationState {
+            next_seed: EXPECTED_MAX_SEED_CURSOR,
+            completed_windows: u32::MAX,
+            static_verified: true,
+            ..CommitExplorationState::default()
+        };
+        opts.cov_probe_every = Some(WatchProbeCadence::const_new::<1>());
+        opts.mutants_probe_every = Some(WatchProbeCadence::const_new::<2>());
+        assert_eq!(
+            plan_cycle_passes(&opts, &at_max_seed_and_window),
+            vec![WatchPassKind::DstSweep, WatchPassKind::DstCovProbe]
+        );
+
+        // Continuous mode without periodic cadences omits initial-only probes after static verification.
+        opts.max_passes = WatchMaxPasses::const_new::<4>();
+        opts.cov_probe_every = None;
+        opts.mutants_probe_every = None;
+        assert_eq!(plan_cycle_passes(&opts, &after_window_1), vec![WatchPassKind::DstSweep]);
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_cadence_replaces_only_its_own_initial_budget_probe() -> Result<(), String> {
+        let mut opts = make_watch_options(None, None).ok_or("watch options")?;
+        let fresh = CommitExplorationState::default();
+        opts.exploration_mode = WatchExplorationMode::Continuous;
+        opts.max_passes = WatchMaxPasses::const_new::<4>();
+
+        opts.cov_probe_every = Some(WatchProbeCadence::const_new::<2>());
+        opts.mutants_probe_every = None;
+        assert_eq!(
+            plan_cycle_passes(&opts, &fresh),
+            vec![
+                WatchPassKind::StaticVerify,
+                WatchPassKind::DstSweep,
+                WatchPassKind::DstMutantsProbe,
+            ]
+        );
+
+        opts.cov_probe_every = None;
+        opts.mutants_probe_every = Some(WatchProbeCadence::const_new::<2>());
+        assert_eq!(
+            plan_cycle_passes(&opts, &fresh),
+            vec![WatchPassKind::StaticVerify, WatchPassKind::DstSweep, WatchPassKind::DstCovProbe]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn harness_failure_limit_permits_second_retry_and_halts_on_third() -> Result<(), String> {
+        let mut opts = make_watch_options(None, None).ok_or("watch options")?;
+        opts.exploration_mode = WatchExplorationMode::Continuous;
+        opts.max_passes = WatchMaxPasses::const_new::<4>();
+        opts.cov_probe_every = Some(WatchProbeCadence::const_new::<1>());
+        opts.mutants_probe_every = Some(WatchProbeCadence::const_new::<1>());
+
+        let last_retry = CommitExplorationState {
+            consecutive_harness_failures: EXPECTED_MAX_CONSECUTIVE_HARNESS_FAILURES - 1,
+            static_verified: true,
+            ..CommitExplorationState::default()
+        };
+        assert_eq!(
+            plan_cycle_passes(&opts, &last_retry),
+            vec![
+                WatchPassKind::DstSweep,
+                WatchPassKind::DstCovProbe,
+                WatchPassKind::DstMutantsProbe,
+            ]
+        );
+
+        let halted = CommitExplorationState {
+            consecutive_harness_failures: EXPECTED_MAX_CONSECUTIVE_HARNESS_FAILURES,
+            ..CommitExplorationState::default()
+        };
+        assert_eq!(plan_cycle_passes(&opts, &halted), []);
+        Ok(())
+    }
+}

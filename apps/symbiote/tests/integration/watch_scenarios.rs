@@ -2410,9 +2410,8 @@ fn watch_14_failed_dst_sweep_over_limit_selects_round_robin_emits_overflow_notic
     assert_eq!(checked, Some(()));
 }
 
-/// Known flaw: `T-BUG-WATCH-REPEATS-PROBES-WITHOUT-DST`. Remove `should_panic` with the fix.
+// @WATCH-07
 #[test]
-#[should_panic(expected = "verify-only watch ran probes without a seed window")]
 fn verify_only_watch_skips_periodic_probes_without_seed_windows() {
     let root = temp_test_dir("verify-only");
     let scratch = root.join("scratch");
@@ -2423,6 +2422,8 @@ fn verify_only_watch_skips_periodic_probes_without_seed_windows() {
         "--max-cycles",
         "3",
         "--max-passes",
+        "1",
+        "--cov-probe-every",
         "1",
         "--mutants-probe-every",
         "1",
@@ -2453,7 +2454,18 @@ fn verify_only_watch_skips_periodic_probes_without_seed_windows() {
     );
     drop(fs::remove_dir_all(&root));
     assert!(report.is_ok(), "watch failed: {report:?}");
-    let passes =
-        runner.cargo_specs.iter().map(|(spec, _)| spec.args.as_slice()).collect::<Vec<_>>();
-    assert_eq!(passes.len(), 1, "verify-only watch ran probes without a seed window: {passes:?}");
+    let Ok(report) = report else {
+        return;
+    };
+    assert_eq!(report.cycles_executed, 3);
+    let passes = runner
+        .cargo_specs
+        .iter()
+        .map(|(spec, _)| spec.args.as_slice().iter().map(String::as_str).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        passes,
+        vec![vec!["xtask", "verify"]],
+        "verify-only watch ran unexpected passes without a seed window"
+    );
 }
