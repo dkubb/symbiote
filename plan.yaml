@@ -2046,3 +2046,12 @@ tasks:
   git_branch: dkubb/fix/gate-measures-workspace-features
   git_base_revision: 26b151716b85d7ae10fd8211ee95ac59b9911386
   git_head_revision: 135c502e19c5bf78b1fac33ec7e7f900137d5f60
+- id: T-TEST-COVER-PACKAGES-BY-THEIR-OWN-TESTS
+  title: Cover six packages completely by their own tests
+  description: 'Maturity: publishable. cargo xtask gate --level publishable measures a changed package with the tests of that package only, and the fixed and the property tests must each cover all its code. Six source files miss this, and CI hides it, because tests of other packages run that code: env_policy.rs in symbiote-adapter-cli, id.rs in symbiote-atlas, lib.rs in symbiote-context and domain.rs in symbiote-scheduler (property tests), transport/types.rs in symbiote-adapter-llm (fixed tests), and file_store.rs in symbiote-runtime (both). Whoever changes one of these files is refused for a gap that is not theirs. Add the missing tests without a change to other code.'
+  status: completed
+  assignee: https://github.com/dkubb
+  evidence: 'Written by GPT Sol through sym run-plan with a hidden gate, on the first try. The gate measured the fixed and the property suite of the six packages alone, with the features of the whole workspace and seed 0: seven gaps before, none after in regions, functions, lines and branches. Twelve deliberate errors in the covered code, one at a time, each fail a test of the suite in question. The property tests of symbiote-adapter-cli also cover everything in an almost empty environment. Before, one line was covered only if two variables of the caller had names where one is the start of the other.'
+  git_branch: dkubb/add/tests-of-own-package
+  git_base_revision: '0386714e433cf8f77a81322752128484c5d5640f'
+  git_head_revision: 69b700c7cb0de9447f9db4e98bae605e67009dca
