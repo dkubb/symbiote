@@ -1,6 +1,6 @@
 //! Non-blocking in-flight process state machine, liveness/deadline tracking, and second-ask handling.
 
-use symbiote_kernel::JobId;
+use symbiote_kernel::{JobId, RetrySafetyEvidence, RetryWitnessId};
 use symbiote_runtime::{CancelSignal, ClockPort, EpochMillis, MonotonicInstant, WorkerReport};
 
 use super::UnconfirmedCliStop;
@@ -12,6 +12,7 @@ use super::prepare::{
     AnswerFormat, FirstAsk, RenderedCliJob, synthetic_report, translate_cli_output,
 };
 use crate::answer_rule::{AnswerRule, RefusedAnswer};
+use crate::provider::CliExecutionMode;
 use crate::routing::SyntheticOutcome;
 use crate::run_limits::CliRunLimits;
 use crate::run_verdict::{RunVerdict, StoppedRun};
@@ -19,7 +20,8 @@ use crate::runner::{
     LivenessTimeoutSecs, ProcessError, ProcessOutput, ProcessStopStatus, SpawnedProcess,
 };
 
-pub(super) const MAX_STOPPING_KILL_ATTEMPTS: u16 = 16;
+/// Number of kill retries before the worker only polls for confirmation.
+pub const MAX_STOPPING_KILL_ATTEMPTS: u16 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum StopReason {
@@ -61,16 +63,22 @@ impl StopReason {
     }
 
     pub(super) const fn merge_cancel(&mut self, signal: CancelSignal) {
-        match self {
-            Self::Cancelled(held) => *held = held.merge(signal),
-            Self::TimedOut | Self::LivenessTimedOut { .. } | Self::PollFailure(_) => {}
+        if let Self::Cancelled(held) = self {
+            *held = held.merge(signal);
         }
     }
 
-    pub(super) fn into_confirmed_completion(self, job_id: JobId) -> CompletedCliJob {
+    pub(super) fn into_confirmed_completion(
+        self,
+        job_id: JobId,
+        mode: Option<CliExecutionMode>,
+    ) -> CompletedCliJob {
         let diagnostic = self.diagnostic();
         let failed = WorkerReport::Failed { job: job_id, reason: diagnostic.reason() };
         let (report, follow_up) = match self {
+            Self::Cancelled(CancelSignal::Interrupted) => {
+                return CompletedCliJob::interrupted(job_id, mode);
+            }
             Self::Cancelled(CancelSignal::Requested(cancel_event)) => {
                 (WorkerReport::CancelAcknowledged { job: job_id, cancel_event }, Some(failed))
             }
@@ -123,6 +131,23 @@ pub(super) struct CompletedCliJob {
 }
 
 impl CompletedCliJob {
+    /// Synthetic Jobs have no execution mode. Their recovery supplies its own evidence.
+    pub(super) fn interrupted(job: JobId, mode: Option<CliExecutionMode>) -> Self {
+        let follow_up =
+            (mode == Some(CliExecutionMode::ReadOnly)).then(|| WorkerReport::RetryEvidence {
+                job,
+                evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::from(job)),
+            });
+        Self {
+            job_id: job,
+            report: WorkerReport::InDoubt { job },
+            follow_up,
+            diagnostic: None,
+            telemetry: None,
+            refused: None,
+        }
+    }
+
     pub(super) fn synthetic(job_id: JobId, outcome: &SyntheticOutcome) -> Self {
         Self {
             job_id,
@@ -212,8 +237,12 @@ pub(super) fn complete_stopped_run(
 ) -> CompletedCliJob {
     match run.verdict(time_limit_reached) {
         RunVerdict::Result(output) => translate_cli_output(format, job_id, output),
-        RunVerdict::TimedOut => StopReason::TimedOut.into_confirmed_completion(job_id),
-        RunVerdict::StoppedFor(reason) => reason.clone().into_confirmed_completion(job_id),
+        RunVerdict::TimedOut => {
+            StopReason::TimedOut.into_confirmed_completion(job_id, Some(format.mode))
+        }
+        RunVerdict::StoppedFor(reason) => {
+            reason.clone().into_confirmed_completion(job_id, Some(format.mode))
+        }
     }
 }
 
@@ -393,7 +422,10 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         let (expired, poll_now) = Self::check_expired(self.deadline, self.deadline_epoch_ms, clock);
         if expired {
             if self.handle.kill().is_ok() {
-                return Some((StopReason::TimedOut.into_confirmed_completion(job_id), poll_now));
+                return Some((
+                    StopReason::TimedOut.into_confirmed_completion(job_id, Some(format.mode)),
+                    poll_now,
+                ));
             }
             self.state = LiveProcessState::Stopping {
                 reason: StopReason::TimedOut,
@@ -429,7 +461,10 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                     awaiting_post_exit,
                 ) {
                     if self.handle.kill().is_ok() {
-                        return Some((reason.into_confirmed_completion(job_id), poll_now));
+                        return Some((
+                            reason.into_confirmed_completion(job_id, Some(format.mode)),
+                            poll_now,
+                        ));
                     }
                     self.state = LiveProcessState::Stopping {
                         reason,
@@ -513,7 +548,14 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                 Self::check_expired(deadline, deadline_epoch_ms, clock)
             }
         };
-        (complete_stopped_run(job_id, format, run, expired), now)
+        let done = complete_stopped_run(job_id, format, run, expired);
+        if matches!(reason, StopReason::Cancelled(CancelSignal::Interrupted))
+            && !expired
+            && matches!(done.report, WorkerReport::Failed { .. })
+        {
+            return (CompletedCliJob::interrupted(job_id, Some(format.mode)), now);
+        }
+        (done, now)
     }
 }
 
@@ -528,7 +570,7 @@ impl<H> InFlightCliJob<H> {
     /// Return why the `Job` failed, if it is held only until its stop is confirmed.
     pub(super) fn held_diagnostic(&self) -> Option<CliFailureDiagnostic> {
         match self {
-            Self::UnconfirmedInitStop(stop) => Some(stop.diagnostic.clone()),
+            Self::UnconfirmedInitStop(stop) => Some(stop.reason.diagnostic()),
             Self::Process(live) => match &live.state {
                 LiveProcessState::Stopping { reason, .. }
                 | LiveProcessState::UnconfirmedStop { reason, .. } => Some(reason.diagnostic()),

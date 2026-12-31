@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_atlas::PatternId;
 use symbiote_context::Context;
-use symbiote_kernel::{FailureKind, JobId};
+use symbiote_kernel::JobId;
 use symbiote_runtime::{
     CancelSignal, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, JobReportCursor,
     JobReportSeq, OrderedWorkerPort, ProducerProvenance, SequencedWorkerReport, SessionBinding,
@@ -16,7 +16,9 @@ use symbiote_runtime::{
 use super::diagnostics::{
     CliFailureDiagnostic, CliFailureKind, FailureDiagnosticCache, diagnostic_from_process_error,
 };
-use super::live_process::{CompletedCliJob, check_deadline_expired, complete_stopped_run};
+use super::live_process::{
+    CompletedCliJob, StopReason, check_deadline_expired, complete_stopped_run,
+};
 use super::prepare::{
     AnswerFormat, PreparedCliJob, RenderedCliJob, build_cli_producer_provenance,
     effective_cli_timeout, prepare_cli_job, render_cli_job,
@@ -157,7 +159,7 @@ impl<R, C, T> CliWorkerPort<R, C, T> {
     /// Such a `Job` may never be reported, so this may be the only place that says why.
     #[must_use]
     pub fn held_failure_diagnostic(&self, job: JobId) -> Option<CliFailureDiagnostic> {
-        self.unconfirmed_stops.get(&job).map(|stop| stop.diagnostic.clone())
+        self.unconfirmed_stops.get(&job).map(|stop| stop.reason.diagnostic())
     }
 }
 
@@ -189,10 +191,15 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
         if let Some(again) = again {
             (done, _) = self.run_once(job_id, deadline_epoch_ms, again, limits)?;
         }
+        Some(self.finish(done))
+    }
+
+    fn finish(&mut self, done: CompletedCliJob) -> WorkerReport<String> {
         if let Some(diag) = done.diagnostic {
-            self.failure_diagnostics.record(job_id, diag);
+            self.failure_diagnostics.record(done.job_id, diag);
         }
-        Some(done.report)
+        self.reports.extend(done.follow_up);
+        done.report
     }
 
     fn run_once(
@@ -203,7 +210,11 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
         first: Option<CliRunLimits>,
     ) -> Option<(CompletedCliJob, Option<CliRunLimits>)> {
         let failed = |diag| Some((CompletedCliJob::failed(job_id, diag), None));
-        let format = AnswerFormat { provider: self.config.provider, rule: rendered.answer_rule() };
+        let format = AnswerFormat {
+            provider: self.config.provider,
+            rule: rendered.answer_rule(),
+            mode: self.config.execution_mode,
+        };
         let prepared = prepare_cli_job(&self.config, rendered, &mut || {
             CodexSchemaTempFile::create_with_temp_id(&self.temp_id)
         });
@@ -258,17 +269,17 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
     }
 
     fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
-        let mut confirmed: Option<(JobId, WorkerReport<String>, CliFailureDiagnostic)> = None;
+        let mut confirmed = None;
         for (&job_id, stop) in &mut self.unconfirmed_stops {
-            if let Some((report, diag)) = stop.poll_confirmed(job_id) {
-                confirmed = Some((job_id, report, diag));
+            if let Some(reason) = stop.poll_confirmed() {
+                confirmed = Some((job_id, reason));
                 break;
             }
         }
-        let (job_id, report, diag) = confirmed?;
+        let (job_id, reason) = confirmed?;
         drop(self.unconfirmed_stops.remove(&job_id));
-        self.failure_diagnostics.record(job_id, diag);
-        Some(report)
+        let done = reason.into_confirmed_completion(job_id, Some(self.config.execution_mode));
+        Some(self.finish(done))
     }
     fn poll_next_report_raw(&mut self) -> Option<WorkerReport<String>>
     where
@@ -283,22 +294,10 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
 
         let entry = self.pending.pop_front()?;
         if let Some(signal) = entry.cancel_signal {
-            self.failure_diagnostics.record(
-                entry.job_id,
-                CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None),
-            );
-            return match signal {
-                CancelSignal::Requested(cancel_event) => {
-                    self.reports.push_back(WorkerReport::Failed {
-                        job: entry.job_id,
-                        reason: FailureKind::Cancelled,
-                    });
-                    Some(WorkerReport::CancelAcknowledged { job: entry.job_id, cancel_event })
-                }
-                CancelSignal::FenceRetired => {
-                    Some(WorkerReport::Failed { job: entry.job_id, reason: FailureKind::Cancelled })
-                }
-            };
+            let mode = (!matches!(entry.rendered, RenderedCliJob::Synthetic(_)))
+                .then_some(self.config.execution_mode);
+            let done = StopReason::Cancelled(signal).into_confirmed_completion(entry.job_id, mode);
+            return Some(self.finish(done));
         }
 
         self.execute_job(entry.job_id, entry.deadline_epoch_ms, entry.rendered)
@@ -338,6 +337,9 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     }
 
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        if let Some(stop) = self.unconfirmed_stops.get_mut(&job) {
+            stop.reason.merge_cancel(signal);
+        }
         for entry in &mut self.pending {
             if entry.job_id == job {
                 entry.cancel_signal = Some(CancelSignal::merge_option(entry.cancel_signal, signal));

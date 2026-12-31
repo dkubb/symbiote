@@ -826,6 +826,15 @@ mod concurrent_cli_worker_port {
 
     proptest! {
         #[test]
+        fn interruption_supplies_evidence_for_the_stopped_read_only_job(
+            job in 1u64..=1000, retries in 0usize..=4,
+        ) {
+            super::super::tests::concurrent_cli_worker_port::check_interruption(
+                JobId::try_from_u64(job).expect("job"), retries,
+            );
+        }
+
+        #[test]
         fn concurrent_cli_port_always_retains_live_stop_handles_across_error_variants(
             err_kind in 0u8..10,
         ) {
@@ -1393,8 +1402,8 @@ mod batch_c4_worker_contracts {
             prop_assert_eq!(effective_cli_timeout(t5, Some(t10)), t5);
             prop_assert_eq!(effective_cli_timeout(t5, None), t5);
 
-            let fmt_agy_done = AnswerFormat { provider: CliProviderKind::Agy, rule: AnswerRule::DoneOrNotDone };
-            let fmt_agy_any = AnswerFormat { provider: CliProviderKind::Agy, rule: AnswerRule::AnyOutcome };
+            let fmt_agy_done = AnswerFormat { provider: CliProviderKind::Agy, mode: crate::CliExecutionMode::ReadOnly, rule: AnswerRule::DoneOrNotDone };
+            let fmt_agy_any = AnswerFormat { provider: CliProviderKind::Agy, mode: crate::CliExecutionMode::ReadOnly, rule: AnswerRule::AnyOutcome };
             let out_failed = ProcessOutput::new(ProcessExit::Signaled, "", "");
             prop_assert_eq!(translate_cli_output(fmt_agy_any, j1, &out_failed).diagnostic.map(|d| d.class()), Some(CliFailureClass::ProcessExit));
             let out_empty = ProcessOutput::new(ProcessExit::SUCCESS, "   ", "");
@@ -1759,11 +1768,11 @@ mod batch_c4_worker_contracts {
                     handle: crate::orphans::LastStop::new(Some(BoxedSpawnedProcess::new(Box::new(PropStopBox {
                         statuses: VecDeque::from([ProcessStopStatus::ConfirmedStopped(confirmed_witness())]),
                     })))),
-                    diagnostic: CliFailureDiagnostic::from_kind(crate::worker::diagnostics::CliFailureKind::TimedOut, None),
+                    reason: crate::worker::StopReason::TimedOut,
                     _schema_file: None,
                 };
-                prop_assert!(ustop.poll_confirmed(JobId::const_new::<1>()).is_some());
-                prop_assert!(ustop.poll_confirmed(JobId::const_new::<1>()).is_none());
+                prop_assert_eq!(ustop.poll_confirmed(), Some(crate::worker::StopReason::TimedOut));
+                prop_assert_eq!(ustop.poll_confirmed(), None);
             }
 
             // Dispatch & run jobs 1..=8 plus cancelled (Requested & FenceRetired) plus pre-expired deadline & UnroutedFailClosed!
@@ -1819,6 +1828,7 @@ mod batch_c4_worker_contracts {
             drop(sync_port.poll_report()); // Started
             prop_assert_eq!(sync_port.poll_report(), None); // unconfirmed stop held
             prop_assert_eq!(sync_port.held_failure_diagnostic(j7).map(|d| d.class()), Some(CliFailureClass::PollFailed));
+            sync_port.send_cancel(j7, CancelSignal::FenceRetired);
             prop_assert_eq!(sync_port.poll_report(), None); // StillRunning
             prop_assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Failed { .. })), "j7 confirmed failed");
 
@@ -1854,6 +1864,14 @@ mod batch_c4_worker_contracts {
             sync_port.send_cancel(j10, CancelSignal::FenceRetired);
             drop(sync_port.poll_report()); // Started
             prop_assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Failed { reason: FailureKind::Cancelled, .. })), "j10 fence retired");
+
+            // Synthetic work has no CLI execution mode and supplies no evidence.
+            let job = JobId::const_new::<90>();
+            prop_assert_eq!(sync_port.dispatch(make_job(job, t2, None)), Ok(()));
+            sync_port.send_cancel(job, CancelSignal::Interrupted);
+            prop_assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job }));
+            prop_assert_eq!(sync_port.poll_report(), Some(WorkerReport::InDoubt { job }));
+            prop_assert_eq!(sync_port.poll_report(), None);
 
             prop_assert_eq!(sync_port.dispatch(make_job(j11, t1, Some(EpochMillis::from_millis(0)))), Ok(()));
             drop(sync_port.poll_report()); // Started
@@ -2003,12 +2021,14 @@ mod batch_c4_worker_contracts {
                 prop_assert_eq!(conc_port.poll_report(), None); // enters Stopping(LivenessTimedOut)
                 prop_assert!(!conc_port.record_job_heartbeat(j4)); // not Running
                 prop_assert_eq!(conc_port.held_failure_diagnostic(j4).map(|d| d.class()), Some(CliFailureClass::LivenessTimedOut));
+                conc_port.send_cancel(j4, CancelSignal::Interrupted);
                 conc_port.send_cancel(j4, CancelSignal::FenceRetired); // ignored in Stopping(Liveness)
                 for _ in 0..crate::worker::MAX_STOPPING_KILL_ATTEMPTS {
                     prop_assert_eq!(conc_port.poll_report(), None);
                 }
                 // Now in UnconfirmedStop: first exhaust poll is Inconclusive, second is ConfirmedStopped!
                 prop_assert_eq!(conc_port.held_failure_diagnostic(j4).map(|d| d.class()), Some(CliFailureClass::LivenessTimedOut));
+                conc_port.send_cancel(j4, CancelSignal::Interrupted);
                 conc_port.send_cancel(j4, CancelSignal::FenceRetired); // merge_cancel on LivenessTimedOut in UnconfirmedStop is no-op
                 prop_assert_eq!(conc_port.poll_report(), None);
                 prop_assert!(matches!(conc_port.poll_report(), Some(WorkerReport::Failed { reason: FailureKind::TimedOut, .. })), "unconfirmed liveness finally confirmed");
@@ -2084,6 +2104,31 @@ mod batch_c4_worker_contracts {
             // Case F: send_cancel on Running (kill Ok with & without output; kill Err -> Stopping(Cancelled) -> repeated send_cancel merging & exhausting to UnconfirmedStop -> poll_unconfirmed_stop ConfirmedWithOutput)!
             {
                 conc_port.send_cancel(JobId::const_new::<999>(), CancelSignal::FenceRetired); // unknown job
+
+                // Keep a valid answer at interruption. A refusal must not start a second ask.
+                for (job, outcome) in [(JobId::const_new::<91>(), 3), (JobId::const_new::<92>(), 1)] {
+                    let (handle, state) = PropConcHandle::new();
+                    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .poll_stops.push_back(ProcessStopStatus::ConfirmedWithOutput {
+                            output: ok_answer(outcome), termination: confirmed_witness(),
+                        });
+                    conc_port.spawner_mut().spawns.push_back(Ok(handle));
+                    prop_assert_eq!(conc_port.dispatch(make_job(job, t3, None)), Ok(()));
+                    conc_port.send_cancel(job, CancelSignal::Interrupted);
+                    prop_assert_eq!(conc_port.poll_report(), Some(WorkerReport::Started { job }));
+                    if outcome == 1 {
+                        prop_assert_eq!(conc_port.poll_report(), Some(WorkerReport::Succeeded {
+                            job, outcome: GuardTag::const_new::<1>(), context_delta: vec![], expansion: None,
+                        }));
+                    } else {
+                        prop_assert_eq!(conc_port.poll_report(), Some(WorkerReport::InDoubt { job }));
+                        prop_assert_eq!(conc_port.poll_report(), Some(WorkerReport::RetryEvidence {
+                            job,
+                            evidence: symbiote_kernel::RetrySafetyEvidence::typed_semantics(symbiote_kernel::RetryWitnessId::from(job)),
+                        }));
+                    }
+                    prop_assert_eq!(conc_port.poll_report(), None);
+                }
                 // Running -> send_cancel kill Ok returning output (not expired) -> Succeeded!
                 let (h_ok, hi_ok) = PropConcHandle::new();
                 {

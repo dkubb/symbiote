@@ -19,7 +19,7 @@ use super::types::MAX_PROCESS_OUTPUT_BYTES;
 
 /// Bounded grace period waited after the direct child exits when a background
 /// descendant still holds `stdout` or `stderr` pipes open (`750 ms`).
-pub(super) const POST_EXIT_STREAM_DRAIN_GRACE_MS: u64 = 750;
+pub const POST_EXIT_STREAM_DRAIN_GRACE_MS: u64 = 750;
 
 /// Minimum interval between non-reaping leader zombie probes while output
 /// streams remain open (`25 ms`).

@@ -113,7 +113,8 @@ use self::run_end::RunEnd;
 #[cfg(test)]
 pub(crate) use self::run_end::RunStopped;
 pub(crate) use self::run_end::UnconfirmedRun;
-use self::streams::{LEADER_STATE_PROBE_INTERVAL_MS, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots};
+pub use self::streams::POST_EXIT_STREAM_DRAIN_GRACE_MS;
+use self::streams::{LEADER_STATE_PROBE_INTERVAL_MS, StreamSlots};
 #[cfg(test)]
 use self::streams::{OutputStreamSlot, StreamChunk, StreamSlot};
 #[cfg(test)]

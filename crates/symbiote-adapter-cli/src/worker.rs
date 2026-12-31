@@ -27,14 +27,13 @@ pub use self::diagnostics::{
 
 #[cfg(test)]
 use self::diagnostics::{
-    BoundedSummaryText, MAX_RETAINED_FAILURE_DIAGNOSTICS, sanitize_single_line,
+    BoundedSummaryText, CliFailureKind, MAX_RETAINED_FAILURE_DIAGNOSTICS, sanitize_single_line,
 };
 use self::diagnostics::{
-    CliFailureKind, CompletedTelemetryCache, FailureDiagnosticCache, diagnostic_from_process_error,
+    CompletedTelemetryCache, FailureDiagnosticCache, diagnostic_from_process_error,
 };
-#[cfg(test)]
-use self::live_process::MAX_STOPPING_KILL_ATTEMPTS;
-use self::live_process::{InFlightCliJob, check_deadline_expired};
+pub use self::live_process::MAX_STOPPING_KILL_ATTEMPTS;
+use self::live_process::{InFlightCliJob, StopReason, check_deadline_expired};
 use self::prepare::RenderedCliJob;
 #[cfg(test)]
 use self::prepare::{append_steering_guidance, effective_cli_timeout, prepare_cli_job};
@@ -71,7 +70,7 @@ pub struct UnconfirmedStop<'a> {
 #[derive(Debug)]
 struct UnconfirmedCliStop {
     handle: LastStop<BoxedSpawnedProcess>,
-    diagnostic: CliFailureDiagnostic,
+    reason: StopReason,
     _schema_file: Option<CodexSchemaTempFile>,
 }
 
@@ -87,26 +86,21 @@ impl UnconfirmedCliStop {
         clock: &dyn ClockPort,
     ) -> Self {
         let (expired, _) = check_deadline_expired(deadline, deadline_epoch_ms, clock);
-        let diagnostic = if expired {
-            CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)
+        let reason = if expired {
+            StopReason::TimedOut
         } else {
-            diagnostic_from_process_error(error)
+            StopReason::PollFailure(diagnostic_from_process_error(error))
         };
-        Self { handle, diagnostic, _schema_file: schema_file }
+        Self { handle, reason, _schema_file: schema_file }
     }
 
-    fn poll_confirmed(
-        &mut self,
-        job_id: JobId,
-    ) -> Option<(WorkerReport<String>, CliFailureDiagnostic)> {
+    fn poll_confirmed(&mut self) -> Option<StopReason> {
         let handle = self.handle.as_mut()?;
         match handle.poll_stop_status_after_kill_exhaustion() {
             ProcessStopStatus::ConfirmedStopped(_)
             | ProcessStopStatus::ConfirmedWithOutput { .. } => {
                 self.handle.drop_stopped();
-                let diag = self.diagnostic.clone();
-                let report = WorkerReport::Failed { job: job_id, reason: diag.reason() };
-                Some((report, diag))
+                Some(self.reason.clone())
             }
             ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => None,
         }
@@ -193,9 +187,9 @@ impl CliReportLatch {
 /// [`WorkerPort`] adapter that executes atomic `Job`s synchronously through a local CLI provider.
 ///
 /// Defers subprocess invocation until [`WorkerPort::poll_report`] drains the
-/// queued `Started` report so pre-execution [`WorkerPort::send_cancel`] calls
-/// emit `CancelAcknowledged` (for [`CancelSignal::Requested`]) and
-/// `Failed(Cancelled)` without spawning any child process.
+/// queued `Started` report. A stop before execution prevents the spawn.
+/// A request is acknowledged before `Failed(Cancelled)`. An interruption
+/// reports `InDoubt` with retry evidence only for a read-only program.
 #[derive(Debug)]
 pub struct CliWorkerPort<R, C = SystemClock, T = OsTempIdPort> {
     config: CliProviderConfig,
@@ -250,8 +244,10 @@ impl<R, C> CliWorkerPort<R, C, OsTempIdPort> {
 /// without blocking, returning `None` while all spawned processes remain active
 /// so `Coordinator` can admit parallel work up to `Capacity(N)` or report
 /// `TickOutcome::Blocked`. [`WorkerPort::send_cancel`] terminates the active
-/// handle via [`SpawnedProcess::kill`]. When termination succeeds it removes
-/// the job and queues `CancelAcknowledged` followed by `Failed(Cancelled)`.
+/// handle via [`SpawnedProcess::kill`]. A completed answer can still succeed.
+/// Otherwise a confirmed interruption reports `InDoubt`, followed by retry
+/// evidence only for a read-only program. A cancellation request instead
+/// yields `CancelAcknowledged` followed by `Failed(Cancelled)`.
 /// When termination returns an error it keeps the job tracked in flight without
 /// fabricating cancellation reports and retries [`SpawnedProcess::kill`] up to
 /// a bounded retry ceiling on subsequent [`WorkerPort::poll_report`] calls. If

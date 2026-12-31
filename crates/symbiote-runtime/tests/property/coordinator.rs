@@ -1947,7 +1947,9 @@ pub(in crate::coordinator) mod coordinator {
                     crate::CancelSignal::Requested(cancel_event) => {
                         self.tokens.push((job, cancel_event));
                     }
-                    crate::CancelSignal::FenceRetired => self.bare_cancels.push(job),
+                    crate::CancelSignal::FenceRetired | crate::CancelSignal::Interrupted => {
+                        self.bare_cancels.push(job);
+                    }
                 }
             }
 

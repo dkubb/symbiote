@@ -25,17 +25,22 @@ mod cancel_signal {
 
         proptest! {
             #[test]
-            fn keeps_the_last_requested_event_across_retirement_fences(
-                requests in prop::collection::vec(any::<bool>(), 1..=32),
+            fn keeps_the_last_request_or_the_strongest_stop(
+                requests in prop::collection::vec(0..3u8, 1..=32),
             ) {
                 let mut signal = None;
                 let mut latest = CancelSignal::FenceRetired;
                 for (index, requested) in requests.into_iter().enumerate() {
-                    let incoming = if requested {
+                    let incoming = if requested == 2 {
                         let event = EventId::try_new(1, index as u64 + 1)
                             .map_err(|err| TestCaseError::fail(err.to_string()))?;
                         latest = CancelSignal::Requested(event);
                         latest
+                    } else if requested == 1 {
+                        if latest == CancelSignal::FenceRetired {
+                            latest = CancelSignal::Interrupted;
+                        }
+                        CancelSignal::Interrupted
                     } else {
                         CancelSignal::FenceRetired
                     };
@@ -1971,6 +1976,7 @@ mod worker_complete_contracts {
 
             // CancelSignal::cancel_event, ownership_among, retention_of, WorkerReport::is_terminal.
             prop_assert_eq!(CancelSignal::FenceRetired.cancel_event(), None);
+            prop_assert_eq!(CancelSignal::Interrupted.cancel_event(), None);
             if let Ok(ev) = EventId::try_new(1, 1) {
                 prop_assert_eq!(CancelSignal::Requested(ev).cancel_event(), Some(ev));
                 let reports: [WorkerReport<String>; 8] = [

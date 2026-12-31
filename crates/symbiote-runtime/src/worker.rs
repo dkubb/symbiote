@@ -118,7 +118,7 @@ pub struct DispatchedJob<Item> {
 }
 
 verin::verus! {
-/// Typed cancellation signal delivered to [`WorkerPort::send_cancel`].
+/// Typed stop signal delivered to [`WorkerPort::send_cancel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     all(feature = "serde", not(verus_keep_ghost)),
@@ -132,6 +132,8 @@ pub enum CancelSignal {
     /// Retirement fence for a `Job` that is already terminal without an active
     /// `Fact::CancelRequested` signal.
     FenceRetired,
+    /// Stop the program without requesting cancellation of the `Job`.
+    Interrupted,
 }
 
 impl CancelSignal {
@@ -139,20 +141,19 @@ impl CancelSignal {
     pub open spec fn spec_cancel_event(self) -> Option<EventId> {
         match self {
             Self::Requested(cancel_event) => Some(cancel_event),
-            Self::FenceRetired => None,
+            Self::FenceRetired | Self::Interrupted => None,
         }
     }
 
     /// Spec view of merging an existing [`CancelSignal`] with an incoming one.
     pub open spec fn spec_merge(self, incoming: Self) -> Self {
         match (self, incoming) {
-            (Self::Requested(ev), Self::FenceRetired) => Self::Requested(ev),
+            (_, Self::FenceRetired) | (Self::Requested(_), Self::Interrupted) => self,
             (_, next) => next,
         }
     }
 
-    /// Return the correlated `Fact::CancelRequested` `EventId`, or `None` for
-    /// [`Self::FenceRetired`].
+    /// Return the correlated `Fact::CancelRequested` `EventId` only for a request.
     #[inline]
     #[must_use]
     pub const fn cancel_event(self) -> (out: Option<EventId>)
@@ -161,15 +162,14 @@ impl CancelSignal {
     {
         match self {
             Self::Requested(cancel_event) => Some(cancel_event),
-            Self::FenceRetired => None,
+            Self::FenceRetired | Self::Interrupted => None,
         }
     }
 
     /// Merge an incoming cancellation signal with an existing one.
     ///
-    /// A bare [`Self::FenceRetired`] never overwrites an already-recorded
-    /// [`Self::Requested`] event, while an incoming [`Self::Requested`]
-    /// always supersedes [`Self::FenceRetired`] or an earlier request.
+    /// Keep the latest request. Without a request, an interruption takes
+    /// precedence over a retirement fence.
     #[inline]
     #[must_use]
     pub const fn merge(self, incoming: Self) -> (out: Self)
@@ -177,9 +177,12 @@ impl CancelSignal {
             out == self.spec_merge(incoming),
             self.spec_cancel_event().is_some() ==> out.spec_cancel_event().is_some(),
             incoming.spec_cancel_event().is_some() ==> out == incoming,
+            incoming is FenceRetired ==> out == self,
+            incoming is Interrupted && self is Requested ==> out == self,
+            incoming is Interrupted && !(self is Requested) ==> out is Interrupted,
     {
         match (self, incoming) {
-            (Self::Requested(ev), Self::FenceRetired) => Self::Requested(ev),
+            (_, Self::FenceRetired) | (Self::Requested(_), Self::Interrupted) => self,
             (_, next) => next,
         }
     }

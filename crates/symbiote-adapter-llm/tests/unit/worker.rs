@@ -767,6 +767,24 @@ mod open_responses_worker_port {
                 Some(WorkerReport::Failed { job: sync_jid(9), reason: FailureKind::TimedOut })
             );
 
+            let stop = ScriptedSyncStopHandle { polls: [HttpStopStatus::StillRunning].into() };
+            worker.transport_mut().steps.push_back(SyncStep::Unconfirmed {
+                advance_ms: 0,
+                error: TransportError::NoScriptedResponse,
+                stop_handle: Some(BoxedSpawnedHttpRequest::new(Box::new(stop))),
+            });
+            let job = sync_jid(12);
+            assert_eq!(worker.dispatch(sync_job_with_deadline(12, None, "interrupt")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(worker.poll_report(), None);
+            worker.send_cancel(job, CancelSignal::Interrupted);
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(worker.poll_report(), None);
+
             // Double-cancel and FenceRetired on MatrixSyncTransport cover pre-execution cancel merge.
             assert_eq!(worker.dispatch(sync_job_with_deadline(11, None, "fence")), Ok(()));
             assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(11) }));
@@ -1007,7 +1025,7 @@ impl SpawnedHttpRequest for GatedUnconfirmedHttpHandle {
     }
 }
 
-mod concurrent_open_responses_worker_port {
+pub(super) mod concurrent_open_responses_worker_port {
     use super::*;
 
     #[derive(Debug)]
@@ -1100,6 +1118,94 @@ mod concurrent_open_responses_worker_port {
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    pub(crate) fn check_interruption(job: JobId, retries: usize) {
+        fn check(port: &mut impl WorkerPort<String>, job: JobId, retries: usize) {
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            port.send_cancel(job, CancelSignal::Interrupted);
+
+            for _ in 1..retries {
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            }
+            assert_eq!(port.poll_report(), Some(WorkerReport::InDoubt { job }));
+            assert_eq!(port.poll_report(), None);
+        }
+
+        let cfg = sample_config(false).expect("config");
+        let mut pending =
+            OpenResponsesWorkerPort::new(cfg.clone(), FakeHttpTransport::new(), vec![]);
+        let mut handle = ScriptedHttpHandle::new(None, Arc::default());
+        handle.cancel_results =
+            std::iter::repeat_n(Err(TransportError::NoScriptedResponse), retries).collect();
+        let spawner = ScriptedHttpSpawner { next: [Ok(handle)].into() };
+        let mut live = ConcurrentOpenResponsesWorkerPort::new(cfg.clone(), spawner, vec![]);
+        check(&mut pending, job, 0);
+        check(&mut live, job, retries);
+        assert_eq!(pending.transport().recorded(), []);
+        assert_eq!(live.in_flight_count(), 0);
+
+        let mut handle =
+            ScriptedHttpHandle::new(Some(Err(TransportError::NoScriptedResponse)), Arc::default());
+        handle.cancel_results.push_back(Err(TransportError::NoScriptedResponse));
+        let spawner = ScriptedHttpSpawner { next: [Ok(handle)].into() };
+        let ok = matrix_ok_http_response().expect("response");
+        let refused =
+            HttpResponse { status_code: HttpStatusCode::const_new::<500>(), ..ok.clone() };
+        for (elapsed, response) in [(0, &ok), (2000, &ok), (0, &refused)] {
+            let clock = Arc::new(ManualClock::new());
+            let mut worker = make_matrix_concurrent_worker(cfg.clone(), Arc::clone(&clock));
+            let mut live = MatrixHttpHandle::new(Arc::clone(&clock));
+            live.stop_statuses.push_back((
+                elapsed,
+                crate::transport::HttpStopStatus::ConfirmedWithResponse(response.clone()),
+            ));
+            worker.spawner_mut().outcomes.push_back(Ok(live));
+            worker
+                .dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![]))
+                .expect("dispatch");
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+            worker.send_cancel(job, CancelSignal::Interrupted);
+            let expected = if response == &refused {
+                WorkerReport::Failed { job, reason: FailureKind::CapabilityError }
+            } else if elapsed == 0 {
+                WorkerReport::Succeeded {
+                    job,
+                    outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                    context_delta: vec![],
+                    expansion: None,
+                }
+            } else {
+                WorkerReport::Failed { job, reason: FailureKind::TimedOut }
+            };
+            assert_eq!(worker.poll_report(), Some(expected));
+            assert_eq!(worker.poll_report(), None);
+        }
+        let mut stopping = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, vec![]);
+        assert_eq!(
+            stopping.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(stopping.poll_report(), Some(WorkerReport::Started { job }));
+        assert_eq!(stopping.poll_report(), None);
+        stopping.send_cancel(job, CancelSignal::Interrupted);
+        assert_eq!(
+            stopping.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(stopping.poll_report(), None);
+    }
+
+    /// Bound to `spec/features/adapter-llm.feature` (`@ALLM-19`).
+    #[test]
+    fn reports_interrupted_exchanges_in_doubt_without_evidence() {
+        check_interruption(JobId::const_new::<1>(), 1);
     }
 
     #[test]
@@ -2251,6 +2357,7 @@ mod concurrent_open_responses_worker_port {
             }
             let cancels_before = timeout_cancels.load(AtomicOrdering::Acquire);
             with_cancel_event(|ev| timeout_port.send_cancel(j2, CancelSignal::Requested(ev)));
+            timeout_port.send_cancel(j2, CancelSignal::Interrupted);
             assert_eq!(timeout_cancels.load(AtomicOrdering::Acquire), cancels_before);
             if let Ok(mut guard) = timeout_status.lock() {
                 *guard = HttpStopStatus::ConfirmedStopped;
@@ -3832,6 +3939,22 @@ mod concurrent_open_responses_worker_port {
                     reason: FailureKind::CapabilityError,
                 })
             );
+
+            let stop = MatrixScriptedStopHandle { polls: [HttpStopStatus::StillRunning].into() };
+            worker.spawner_mut().outcomes.push_back(Err(TransportFailure::with_unconfirmed_stop(
+                TransportError::NoScriptedResponse,
+                BoxedSpawnedHttpRequest::new(Box::new(stop)),
+            )));
+            let job = matrix_jid(5);
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(5, None, "interrupt")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+            worker.send_cancel(job, CancelSignal::Interrupted);
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(worker.poll_report(), None);
         });
         assert_eq!(checked, Some(()));
     }

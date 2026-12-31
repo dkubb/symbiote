@@ -405,14 +405,18 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         }
         match reason {
             GateStopReason::Error(error) => self.report_gate_error(job, &command, &error),
-            GateStopReason::Cancelled(CancelSignal::Requested(cancel_event)) => {
-                self.enqueue_gate_report(WorkerReport::CancelAcknowledged { job, cancel_event });
-                self.enqueue_gate_report(WorkerReport::Failed {
-                    job,
-                    reason: FailureKind::Cancelled,
-                });
+            GateStopReason::Cancelled(signal) => {
+                if let Some(cancel_event) = signal.cancel_event() {
+                    self.enqueue_gate_report(WorkerReport::CancelAcknowledged {
+                        job,
+                        cancel_event,
+                    });
+                    self.enqueue_gate_report(WorkerReport::Failed {
+                        job,
+                        reason: FailureKind::Cancelled,
+                    });
+                }
             }
-            GateStopReason::Cancelled(CancelSignal::FenceRetired) => {}
         }
     }
 

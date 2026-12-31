@@ -1498,10 +1498,13 @@ mod cli_worker_port {
 
             let mut stop_none = UnconfirmedCliStop {
                 handle: crate::LastStop::new(None),
-                diagnostic: CliFailureDiagnostic::from_kind(CliFailureKind::PollFailed, None),
+                reason: crate::worker::StopReason::PollFailure(CliFailureDiagnostic::from_kind(
+                    CliFailureKind::PollFailed,
+                    None,
+                )),
                 _schema_file: None,
             };
-            assert_eq!(stop_none.poll_confirmed(JobId::const_new::<1>()), None);
+            assert_eq!(stop_none.poll_confirmed(), None);
         }
 
         #[cfg(unix)]
@@ -2026,6 +2029,13 @@ mod cli_worker_port {
                 matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_syn)
             );
 
+            let job = jid(10);
+            assert_eq!(port.dispatch(make_job(job, syn_cap, vec![])), Ok(()));
+            port.send_cancel(job, CancelSignal::Interrupted);
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(port.poll_report(), Some(WorkerReport::InDoubt { job }));
+            assert_eq!(port.poll_report(), None);
+
             let j_unr = jid(2);
             assert_eq!(port.dispatch(make_job(j_unr, unrouted_cap, vec!["u"])), Ok(()));
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_unr }));
@@ -2172,6 +2182,7 @@ mod cli_worker_port {
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_non_exp }));
             assert_eq!(port.poll_report(), None);
             assert_eq!(port.job_ownership(j_non_exp), WorkerJobOwnership::Owned);
+            port.send_cancel(j_non_exp, CancelSignal::FenceRetired);
             let held = port.held_failure_diagnostic(j_non_exp).map(|held| held.class());
             assert_eq!(held, Some(CliFailureClass::PollFailed));
             assert_eq!(port.held_failure_diagnostic(jid(11)), None);
@@ -2503,6 +2514,177 @@ pub(super) mod concurrent_cli_worker_port {
         fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
             self.next.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse))
         }
+    }
+
+    // A start or poll failed and the worker is still waiting for the program to stop.
+    fn interrupt_during_stop(
+        mut worker: impl WorkerPort<String>,
+        job: JobId,
+        confirmation: Option<&std::sync::atomic::AtomicU8>,
+    ) -> Vec<WorkerReport<String>> {
+        use std::sync::atomic::Ordering;
+
+        if let Some(state) = confirmation {
+            state.store(0, Ordering::Release);
+        }
+        assert_eq!(worker.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+        assert_eq!(worker.poll_report(), None);
+
+        worker.send_cancel(job, CancelSignal::Interrupted);
+
+        if let Some(state) = confirmation {
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Owned);
+            state.store(2, Ordering::Release);
+        }
+        core::iter::from_fn(|| worker.poll_report()).collect()
+    }
+
+    fn scripted_worker(
+        config: CliProviderConfig,
+        handle: ScriptedHandle,
+    ) -> ConcurrentCliWorkerPort<ScriptedSpawner, ManualClock> {
+        let spawner = ScriptedSpawner { next: [Ok(handle)].into() };
+        ConcurrentCliWorkerPort::with_clock(config, spawner, ManualClock::new(), Vec::new())
+    }
+
+    fn check_not_done_at_interruption(job: JobId) {
+        for (elapsed, expected) in [
+            (0, WorkerReport::NotDone { job }),
+            (1_000, WorkerReport::Failed { job, reason: FailureKind::TimedOut }),
+        ] {
+            let output = ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                r#"{"status":"SUCCESS","structured_output":{"outcome":2,"context_delta":[]}}"#,
+                "",
+            );
+            let mut handle = ScriptedHandle::new(Some(Ok(output)), Arc::default());
+            handle.kill_results.push_back(Err(ProcessError::NoScriptedResponse));
+            let config =
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>());
+            let mut worker = scripted_worker(config, handle);
+            let task = make_job(job, CapabilityId::const_new::<2>(), vec![]);
+            let route =
+                CliTaskRoute::new(None, None).with_answer_rule(crate::AnswerRule::DoneOrNotDone);
+            assert_eq!(
+                worker
+                    .task_router_mut()
+                    .insert(TaskRouteKey::for_job(&task), TaskRoute::Cli(route)),
+                Ok(None)
+            );
+            worker.dispatch(task).expect("dispatch");
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+
+            worker.send_cancel(job, CancelSignal::Interrupted);
+            let _ = worker.clock().advance_millis(elapsed);
+
+            assert_eq!(worker.poll_report(), Some(expected));
+            assert_eq!(worker.poll_report(), None);
+        }
+    }
+
+    pub(crate) fn check_interruption(job: JobId, retries: usize) {
+        use crate::CliExecutionMode::{ReadOnly, WorkspaceWrite};
+        use symbiote_kernel::{RetrySafetyEvidence, RetryWitnessId};
+
+        fn interrupt(
+            port: &mut impl WorkerPort<String>,
+            job: JobId,
+            retries: usize,
+        ) -> Vec<WorkerReport<String>> {
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            port.send_cancel(job, CancelSignal::Interrupted);
+
+            for _ in 1..retries {
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            }
+            core::iter::from_fn(|| port.poll_report()).collect()
+        }
+
+        check_not_done_at_interruption(job);
+        for mode in [ReadOnly, WorkspaceWrite] {
+            let config = CliProviderConfig::agy().with_execution_mode(mode);
+            let mut expected = vec![WorkerReport::InDoubt { job }];
+            if mode == ReadOnly {
+                expected.push(WorkerReport::RetryEvidence {
+                    job,
+                    evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::from(job)),
+                });
+            }
+            let mut pending = CliWorkerPort::new(config.clone(), FakeProcessRunner::new(), vec![]);
+            assert_eq!(interrupt(&mut pending, job, 0), expected);
+            assert_eq!(pending.runner().recorded(), []);
+            assert_eq!(pending.failure_diagnostic(job), None);
+
+            let router = CapabilityTaskRouter::new()
+                .with_unrouted_policy(crate::UnroutedJobPolicy::FailClosed);
+            let mut refused = CliWorkerPort::new(config.clone(), FakeProcessRunner::new(), vec![])
+                .with_task_router(router);
+            assert_eq!(interrupt(&mut refused, job, 0), expected);
+            assert_eq!(refused.runner().recorded(), []);
+
+            let failed = [WorkerReport::Failed { job, reason: FailureKind::CapabilityError }];
+            let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let failure = || LateFailure {
+                clock: Arc::new(SplitClock::default()),
+                wall: false,
+                state: Arc::clone(&state),
+            };
+            let sync = CliWorkerPort::new(config.clone(), failure(), vec![]);
+            let concurrent = ConcurrentCliWorkerPort::new(config.clone(), failure(), vec![]);
+            assert_eq!(interrupt_during_stop(sync, job, Some(&state)), failed);
+            assert_eq!(interrupt_during_stop(concurrent, job, Some(&state)), failed);
+
+            let mut handle =
+                ScriptedHandle::new(Some(Err(ProcessError::RunnerPanicked)), Arc::default());
+            handle.kill_results.push_back(Err(ProcessError::RunnerPanicked));
+            let stopping = scripted_worker(config.clone(), handle);
+            assert_eq!(interrupt_during_stop(stopping, job, None), failed);
+
+            for output in [
+                None,
+                Some(ProcessOutput::new(ProcessExit::SUCCESS, "{", "")),
+                Some(matrix_ok_output()),
+            ] {
+                let valid = output == Some(matrix_ok_output());
+                let retries = if output.is_some() { retries.min(1) } else { retries };
+                let mut handle = ScriptedHandle::new(output.map(Ok), Arc::default());
+                handle.kill_results =
+                    std::iter::repeat_n(Err(ProcessError::RunnerPanicked), retries).collect();
+                let mut live = scripted_worker(config.clone(), handle);
+                let reports = interrupt(&mut live, job, retries);
+                if valid {
+                    assert_eq!(
+                        reports,
+                        [WorkerReport::Succeeded {
+                            job,
+                            outcome: GuardTag::const_new::<1>(),
+                            context_delta: vec!["ok".to_owned()],
+                            expansion: None,
+                        }]
+                    );
+                } else {
+                    assert_eq!(reports, expected);
+                }
+                assert_eq!(live.in_flight_count(), 0);
+                assert_eq!(live.failure_diagnostic(job), None);
+                assert!(live.completed_job_telemetry(job).is_some());
+            }
+        }
+    }
+
+    /// Bound to `spec/features/adapter-cli.feature` (`@ACLI-28`).
+    #[test]
+    fn interruption_preserves_success_and_only_read_only_retries() {
+        check_interruption(JobId::const_new::<7>(), 0);
+        check_interruption(JobId::const_new::<8>(), 3);
     }
 
     pub(crate) fn check_stop_error(last: ProcessError, expected: &str) {
@@ -4492,6 +4674,7 @@ pub(super) mod concurrent_cli_worker_port {
         }
         let kills_before = timeout_kills.load(std::sync::atomic::Ordering::Acquire);
         with_cancel_event(|ev| timeout_port.send_cancel(j2, CancelSignal::Requested(ev)));
+        timeout_port.send_cancel(j2, CancelSignal::Interrupted);
         assert_eq!(timeout_kills.load(std::sync::atomic::Ordering::Acquire), kills_before);
         if let Ok(mut guard) = timeout_status.lock() {
             *guard = ProcessStopStatus::ConfirmedStopped(
@@ -6651,6 +6834,7 @@ pub(super) mod concurrent_cli_worker_port {
         assert_eq!(live_port.poll_report(), Some(WorkerReport::Started { job: j4 }));
         let _ = clock.advance_millis(1_000);
         assert_eq!(live_port.poll_report(), None);
+        live_port.send_cancel(j4, CancelSignal::Interrupted);
         assert_eq!(
             live_port.poll_report(),
             Some(WorkerReport::Failed { job: j4, reason: FailureKind::TimedOut })

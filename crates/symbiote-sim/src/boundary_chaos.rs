@@ -2433,10 +2433,7 @@ impl WorkerPort<String> for AdversarialLoopWorker {
     }
 
     fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
-        let requested_event = match signal {
-            symbiote_runtime::CancelSignal::Requested(cancel_event) => Some(cancel_event),
-            symbiote_runtime::CancelSignal::FenceRetired => None,
-        };
+        let requested_event = signal.cancel_event();
         if let Some(cancel_event) = requested_event {
             let _ = self.cancel_requested_jobs.insert(job, cancel_event);
         }

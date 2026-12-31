@@ -353,13 +353,16 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
                     Some(CompletedCliJob::synthetic(job_id, outcome))
                 }
                 InFlightCliJob::Process(live) => {
-                    let format =
-                        AnswerFormat { provider: self.config.provider, rule: live.answer_rule };
+                    let format = AnswerFormat {
+                        provider: self.config.provider,
+                        rule: live.answer_rule,
+                        mode: self.config.execution_mode,
+                    };
                     live.poll_step(job_id, format, &self.clock)
                 }
-                InFlightCliJob::UnconfirmedInitStop(stop) => stop
-                    .poll_confirmed(job_id)
-                    .map(|(_, diag)| CompletedCliJob::failed(job_id, diag)),
+                InFlightCliJob::UnconfirmedInitStop(stop) => stop.poll_confirmed().map(|reason| {
+                    reason.into_confirmed_completion(job_id, Some(self.config.execution_mode))
+                }),
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
@@ -435,23 +438,15 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
             return;
         };
         let done = match in_flight_job {
-            InFlightCliJob::UnconfirmedInitStop(_) => return,
+            InFlightCliJob::UnconfirmedInitStop(stop) => {
+                stop.reason.merge_cancel(signal);
+                return;
+            }
             InFlightCliJob::Synthetic(_) => {
-                StopReason::Cancelled(signal).into_confirmed_completion(job)
+                StopReason::Cancelled(signal).into_confirmed_completion(job, None)
             }
             InFlightCliJob::Process(live) => {
                 let (effective_signal, output) = match live.state {
-                    LiveProcessState::Stopping {
-                        reason:
-                            StopReason::PollFailure(_)
-                            | StopReason::TimedOut
-                            | StopReason::LivenessTimedOut { .. },
-                        ..
-                    } => return,
-                    LiveProcessState::UnconfirmedStop { ref mut reason, .. } => {
-                        reason.merge_cancel(signal);
-                        return;
-                    }
                     LiveProcessState::Stopping {
                         reason: StopReason::Cancelled(ref mut held),
                         ref mut attempts_remaining,
@@ -470,6 +465,11 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                             }
                         }
                     }
+                    LiveProcessState::Stopping { ref mut reason, .. }
+                    | LiveProcessState::UnconfirmedStop { ref mut reason, .. } => {
+                        reason.merge_cancel(signal);
+                        return;
+                    }
                     LiveProcessState::Running => {
                         let Ok(output) = LiveProcess::kill_and_take_output(&mut live.handle) else {
                             live.state = LiveProcessState::Stopping {
@@ -481,8 +481,11 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                         (signal, output)
                     }
                 };
-                let format =
-                    AnswerFormat { provider: self.config.provider, rule: live.answer_rule };
+                let format = AnswerFormat {
+                    provider: self.config.provider,
+                    rule: live.answer_rule,
+                    mode: self.config.execution_mode,
+                };
                 let (completed, completed_at) =
                     LiveProcess::<S::Handle>::complete_after_confirmed_stop(
                         job,
