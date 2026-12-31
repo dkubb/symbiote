@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 use symbiote_atlas::{PatternId, PatternVersion, sequence};
-use symbiote_context::{Context, EffectiveInput};
+use symbiote_context::{Context, EffectiveInput, MAX_CONTEXT_TOTAL_BYTES};
 use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -774,6 +774,81 @@ mod parse_provider_response {
             }
         }
     }
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn rejects_context_delta_exceeding_byte_limit_for_single_and_multi_item_payloads(
+            item_count in 1usize..=4,
+            extra in 1usize..=64,
+            secret in "SECRET_[A-Za-z0-9]{4,12}",
+        ) {
+            let target_bytes = MAX_CONTEXT_TOTAL_BYTES + extra;
+            let mut items = Vec::with_capacity(item_count);
+            let mut remaining = target_bytes;
+            for idx in 0..item_count {
+                let is_last = idx + 1 == item_count;
+                let chunk_len = if is_last { remaining } else { remaining / (item_count - idx) };
+                remaining -= chunk_len;
+                let item = if idx == 0 && chunk_len >= secret.len() {
+                    format!("{secret}{}", "x".repeat(chunk_len - secret.len()))
+                } else {
+                    "x".repeat(chunk_len)
+                };
+                items.push(item);
+            }
+            let dto = ProviderResponseDto {
+                outcome: 1,
+                context_delta: items,
+                expansion: None,
+            };
+            let wire = serde_json::to_string(&dto)
+                .map_err(|err| TestCaseError::fail(format!("dto serialize failed: {err}")))?;
+            let parsed = parse_provider_response(&wire);
+            prop_assert_eq!(
+                &parsed,
+                &Err(ParseError::ContextDeltaBytesTooLarge {
+                    actual: target_bytes,
+                    max: MAX_CONTEXT_TOTAL_BYTES,
+                })
+            );
+            let summary = parsed
+                .err()
+                .ok_or_else(|| TestCaseError::fail("expected ContextDeltaBytesTooLarge"))?
+                .redacted_summary();
+            prop_assert_eq!(
+                &summary,
+                &format!(
+                    "context_delta size {target_bytes} bytes exceeds maximum {MAX_CONTEXT_TOTAL_BYTES} bytes"
+                )
+            );
+            prop_assert!(!summary.contains(&secret));
+        }
+
+        #[test]
+        fn prioritizes_item_count_error_when_both_item_and_byte_limits_overflow(
+            extra_items in 1usize..=8,
+            extra_bytes_per_item in 1usize..=32,
+        ) {
+            let item_count = EXPECTED_MAX_CONTEXT_ITEMS + extra_items;
+            let per_item_len = (MAX_CONTEXT_TOTAL_BYTES / EXPECTED_MAX_CONTEXT_ITEMS)
+                + extra_bytes_per_item;
+            let dto = ProviderResponseDto {
+                outcome: 1,
+                context_delta: vec!["x".repeat(per_item_len); item_count],
+                expansion: None,
+            };
+            let wire = serde_json::to_string(&dto)
+                .map_err(|err| TestCaseError::fail(format!("dto serialize failed: {err}")))?;
+            prop_assert_eq!(
+                parse_provider_response(&wire),
+                Err(ParseError::ContextDeltaTooLarge {
+                    actual: item_count,
+                    max: EXPECTED_MAX_CONTEXT_ITEMS,
+                })
+            );
+        }
+    }
 }
 
 mod render_job_prompt {
@@ -1289,6 +1364,10 @@ mod parse_error {
                     ParseError::MalformedCodeFence,
                     ParseError::InvalidOutcome(outcome),
                     ParseError::ContextDeltaTooLarge { actual, max: EXPECTED_MAX_CONTEXT_ITEMS },
+                    ParseError::ContextDeltaBytesTooLarge {
+                        actual: MAX_CONTEXT_TOTAL_BYTES + actual,
+                        max: MAX_CONTEXT_TOTAL_BYTES,
+                    },
                     ParseError::InvalidPatternVersion(0),
                 ] {
                     prop_assert_eq!(err.redacted_summary(), err.to_string());

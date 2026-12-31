@@ -8,7 +8,9 @@ use core::fmt::Write as _;
 use vstd::prelude::*;
 
 use symbiote_atlas::{PatternId, PatternVersion, pattern_json_schema};
-use symbiote_context::{Context, MAX_CONTEXT_ITEMS};
+use symbiote_context::{
+    Context, ContextError, ContextItemBytes, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES,
+};
 use symbiote_kernel::CapabilityId;
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{DispatchedJob, ExpansionProposal};
@@ -305,7 +307,8 @@ impl<'de> serde::Deserialize<'de> for ExpansionDto {
 pub struct ParsedProviderOutput {
     /// Validated output [`GuardTag`].
     pub outcome: GuardTag,
-    /// Validated bounded [`Context`] delta items (`len() <= MAX_CONTEXT_ITEMS`).
+    /// Validated bounded [`Context`] delta items (`len() <= MAX_CONTEXT_ITEMS`
+    /// and `total_payload_bytes() <= MAX_CONTEXT_TOTAL_BYTES`).
     pub context_delta: Context<String>,
     /// Optional validated [`ExpansionProposal`].
     pub expansion: Option<ExpansionProposal>,
@@ -332,6 +335,14 @@ pub enum ParseError {
         /// Observed item count.
         actual: usize,
         /// Maximum permitted item count.
+        max: usize,
+    },
+    /// `context_delta` payload size exceeded [`MAX_CONTEXT_TOTAL_BYTES`].
+    #[error("context_delta size {actual} bytes exceeds maximum {max} bytes")]
+    ContextDeltaBytesTooLarge {
+        /// Observed raw payload byte count across all items.
+        actual: usize,
+        /// Maximum permitted raw payload byte count.
         max: usize,
     },
     /// `PatternRef.id` failed [`PatternId::try_new`] validation.
@@ -392,6 +403,7 @@ impl ParseError {
             | Self::MalformedCodeFence
             | Self::InvalidOutcome(_)
             | Self::ContextDeltaTooLarge { .. }
+            | Self::ContextDeltaBytesTooLarge { .. }
             | Self::InvalidPatternVersion(_) => self.to_string(),
             Self::InvalidJson(detail) => {
                 if is_safe_json_error_summary(detail) {
@@ -613,8 +625,8 @@ pub fn provider_response_openai_strict_schema() -> serde_json::Value {
 /// Accepts either raw JSON or a single fenced ```` ```json ```` (or bare
 /// ```` ``` ````) block whose opening and closing fences begin a line modulo
 /// leading whitespace, then enforces [`GuardTag`], [`MAX_CONTEXT_ITEMS`],
-/// [`PatternId`], [`PatternVersion`], and [`WorkflowNet`] invariants
-/// fail-closed.
+/// [`MAX_CONTEXT_TOTAL_BYTES`], [`PatternId`], [`PatternVersion`], and
+/// [`WorkflowNet`] invariants fail-closed.
 ///
 /// # Errors
 ///
@@ -629,8 +641,21 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
         GuardTag::try_from_u16(dto.outcome).ok_or(ParseError::InvalidOutcome(dto.outcome))?;
 
     let actual_len = dto.context_delta.len();
-    let context_delta = Context::try_new(dto.context_delta).map_err(|_| {
-        ParseError::ContextDeltaTooLarge { actual: actual_len, max: MAX_CONTEXT_ITEMS }
+    let actual_bytes = dto
+        .context_delta
+        .iter()
+        .map(ContextItemBytes::context_item_bytes)
+        .fold(0usize, usize::saturating_add);
+    let context_delta = Context::try_new(dto.context_delta).map_err(|err| {
+        match classify_context_delta_error(err) {
+            ContextDeltaRejectKind::ItemLimit => {
+                ParseError::ContextDeltaTooLarge { actual: actual_len, max: MAX_CONTEXT_ITEMS }
+            }
+            ContextDeltaRejectKind::ByteLimit => ParseError::ContextDeltaBytesTooLarge {
+                actual: actual_bytes,
+                max: MAX_CONTEXT_TOTAL_BYTES,
+            },
+        }
     })?;
 
     let expansion = match dto.expansion {
@@ -769,6 +794,29 @@ pub fn render_job_prompt(job: &DispatchedJob<String>, catalog_ids: &[PatternId])
 }
 
 verin::verus! {
+    /// Classification of a [`Context::try_new`] validation error for [`ParseError`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ContextDeltaRejectKind {
+        /// Item count exceeded [`MAX_CONTEXT_ITEMS`].
+        ItemLimit,
+        /// Combined raw payload bytes exceeded [`MAX_CONTEXT_TOTAL_BYTES`].
+        ByteLimit,
+    }
+
+    /// Map every [`ContextError`] variant by name without a wildcard arm.
+    const fn classify_context_delta_error(err: ContextError) -> (out: ContextDeltaRejectKind)
+        ensures
+            err == ContextError::LimitExceeded ==> out == ContextDeltaRejectKind::ItemLimit,
+            (out == ContextDeltaRejectKind::ByteLimit) <==> (err == ContextError::ByteLimitExceeded),
+    {
+        match err {
+            ContextError::ByteLimitExceeded => ContextDeltaRejectKind::ByteLimit,
+            ContextError::LimitExceeded
+            | ContextError::EmptyJoin
+            | ContextError::StoreCapacityExceeded => ContextDeltaRejectKind::ItemLimit,
+        }
+    }
+
     /// Classification of one trimmed line while scanning a fenced JSON response.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum FenceLineKind {

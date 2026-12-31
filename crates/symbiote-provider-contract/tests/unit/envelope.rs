@@ -1,5 +1,5 @@
 use symbiote_atlas::{PatternId, PatternVersion, sequence};
-use symbiote_context::{Context, EffectiveInput, MAX_CONTEXT_ITEMS};
+use symbiote_context::{Context, EffectiveInput, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES};
 use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -70,6 +70,10 @@ mod parse_error {
             ParseError::InvalidJson("eof".to_owned()),
             ParseError::InvalidOutcome(0),
             ParseError::ContextDeltaTooLarge { actual: 300, max: MAX_CONTEXT_ITEMS },
+            ParseError::ContextDeltaBytesTooLarge {
+                actual: MAX_CONTEXT_TOTAL_BYTES + 1,
+                max: MAX_CONTEXT_TOTAL_BYTES,
+            },
             ParseError::InvalidPatternId("BAD".to_owned()),
             ParseError::InvalidPatternVersion(0),
             ParseError::InvalidInlineWorkflow("same entry and exit".to_owned()),
@@ -83,6 +87,21 @@ mod parse_error {
             !ParseError::InvalidPatternId("TOKEN=secret".to_owned())
                 .to_string()
                 .contains("TOKEN=secret")
+        );
+        assert_eq!(
+            ParseError::ContextDeltaTooLarge { actual: 300, max: MAX_CONTEXT_ITEMS }.to_string(),
+            format!("context_delta length 300 exceeds maximum {MAX_CONTEXT_ITEMS}")
+        );
+        assert_eq!(
+            ParseError::ContextDeltaBytesTooLarge {
+                actual: MAX_CONTEXT_TOTAL_BYTES + 1,
+                max: MAX_CONTEXT_TOTAL_BYTES,
+            }
+            .to_string(),
+            format!(
+                "context_delta size {} bytes exceeds maximum {MAX_CONTEXT_TOTAL_BYTES} bytes",
+                MAX_CONTEXT_TOTAL_BYTES + 1
+            )
         );
     }
 
@@ -179,6 +198,26 @@ mod parse_error {
                 ParseError::InvalidInlineWorkflow("json data error at line 1 column 2".to_owned())
                     .redacted_summary(),
                 "invalid inline workflow net: json data error at line 1 column 2"
+            );
+        }
+
+        #[test]
+        fn formats_numeric_context_delta_item_and_byte_limits() {
+            assert_eq!(
+                ParseError::ContextDeltaTooLarge { actual: 300, max: MAX_CONTEXT_ITEMS }
+                    .redacted_summary(),
+                format!("context_delta length 300 exceeds maximum {MAX_CONTEXT_ITEMS}")
+            );
+            assert_eq!(
+                ParseError::ContextDeltaBytesTooLarge {
+                    actual: MAX_CONTEXT_TOTAL_BYTES + 9,
+                    max: MAX_CONTEXT_TOTAL_BYTES,
+                }
+                .redacted_summary(),
+                format!(
+                    "context_delta size {} bytes exceeds maximum {MAX_CONTEXT_TOTAL_BYTES} bytes",
+                    MAX_CONTEXT_TOTAL_BYTES + 9
+                )
             );
         }
     }
@@ -681,6 +720,94 @@ mod parse_provider_response {
         assert_eq!(
             parse_provider_response(bad_inline),
             Err(ParseError::InvalidInlineWorkflow("json data error".to_owned()))
+        );
+    }
+
+    #[test]
+    fn rejects_context_delta_byte_limit_for_single_multi_item_and_multibyte_payloads() {
+        let exact_bytes_json = serde_json::to_string(&ProviderResponseDto {
+            outcome: 1,
+            context_delta: vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES)],
+            expansion: None,
+        });
+        assert!(exact_bytes_json.is_ok_and(|s| parse_provider_response(&s).is_ok()));
+
+        let secret = "SECRET_CONTEXT_CANARY_9876";
+        let one_oversized_item = format!("{secret}{}", "x".repeat(MAX_CONTEXT_TOTAL_BYTES));
+        let one_oversized_len = one_oversized_item.len();
+        let one_oversized_json = serde_json::to_string(&ProviderResponseDto {
+            outcome: 1,
+            context_delta: vec![one_oversized_item],
+            expansion: None,
+        });
+        let one_oversized_res = one_oversized_json.ok().map(|s| parse_provider_response(&s));
+        assert_eq!(
+            one_oversized_res,
+            Some(Err(ParseError::ContextDeltaBytesTooLarge {
+                actual: one_oversized_len,
+                max: MAX_CONTEXT_TOTAL_BYTES,
+            }))
+        );
+        assert!(one_oversized_res.and_then(Result::err).is_some_and(|err| {
+            let summary = err.redacted_summary();
+            summary
+                == format!(
+                    "context_delta size {one_oversized_len} bytes exceeds maximum {MAX_CONTEXT_TOTAL_BYTES} bytes"
+                )
+                && !summary.contains(secret)
+        }));
+
+        let half = MAX_CONTEXT_TOTAL_BYTES / 2;
+        let multi_exact_json = serde_json::to_string(&ProviderResponseDto {
+            outcome: 1,
+            context_delta: vec!["a".repeat(half), "b".repeat(MAX_CONTEXT_TOTAL_BYTES - half)],
+            expansion: None,
+        });
+        assert!(multi_exact_json.is_ok_and(|s| parse_provider_response(&s).is_ok()));
+
+        let multi_oversized_json = serde_json::to_string(&ProviderResponseDto {
+            outcome: 1,
+            context_delta: vec!["a".repeat(half), "b".repeat(half - 10), "c".repeat(17)],
+            expansion: None,
+        });
+        assert_eq!(
+            multi_oversized_json.ok().map(|s| parse_provider_response(&s)),
+            Some(Err(ParseError::ContextDeltaBytesTooLarge {
+                actual: MAX_CONTEXT_TOTAL_BYTES + 7,
+                max: MAX_CONTEXT_TOTAL_BYTES,
+            }))
+        );
+
+        // Multi-byte UTF-8 measures raw byte length rather than Unicode scalar count.
+        let multibyte_item = "é".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1);
+        assert!(multibyte_item.chars().count() < MAX_CONTEXT_TOTAL_BYTES);
+        let multibyte_len = multibyte_item.len();
+        assert_eq!(multibyte_len, MAX_CONTEXT_TOTAL_BYTES + 2);
+        let multibyte_json = serde_json::to_string(&ProviderResponseDto {
+            outcome: 1,
+            context_delta: vec![multibyte_item],
+            expansion: None,
+        });
+        assert_eq!(
+            multibyte_json.ok().map(|s| parse_provider_response(&s)),
+            Some(Err(ParseError::ContextDeltaBytesTooLarge {
+                actual: multibyte_len,
+                max: MAX_CONTEXT_TOTAL_BYTES,
+            }))
+        );
+
+        // Exceeding item count takes precedence over byte size (matches Context::try_new order).
+        let both_exceeded_json = serde_json::to_string(&ProviderResponseDto {
+            outcome: 1,
+            context_delta: vec!["x".repeat(9_000); MAX_CONTEXT_ITEMS + 1],
+            expansion: None,
+        });
+        assert_eq!(
+            both_exceeded_json.ok().map(|s| parse_provider_response(&s)),
+            Some(Err(ParseError::ContextDeltaTooLarge {
+                actual: MAX_CONTEXT_ITEMS + 1,
+                max: MAX_CONTEXT_ITEMS,
+            }))
         );
     }
 

@@ -52,9 +52,10 @@ Feature: Shared provider wire contract, strict JSON Schemas, instruction renderi
 
     @PC-05
     Scenario: ACL validates guard tags, Context delta limits, pattern references, and inline workflow net object shapes
-      Given provider responses exercising boundary guard tags, Context delta counts, pattern reference versions and identifiers, and inline workflow nets
+      Given provider responses exercising boundary guard tags, Context delta item counts and payload byte sizes, pattern reference versions and identifiers, and inline workflow nets
       When provider response parsing validates each response
-      Then guard tags outside 1..=1024, Context deltas exceeding 256 items, whitespace-padded or invalid pattern identifiers, and zero pattern versions fail closed
+      Then guard tags outside 1..=1024, Context deltas exceeding 256 items, Context deltas exceeding 2097152 raw payload bytes, whitespace-padded or invalid pattern identifiers, and zero pattern versions fail closed with distinct typed errors
+      And when a Context delta exceeds both 256 items and 2097152 raw payload bytes, item-count rejection takes precedence
       And valid inline workflow nets with explicit null input-port guards normalize cleanly into valid WorkflowNet expansions
       And non-object WorkflowNet, PetriNet, Transition, InputPort, and TransitionBody nodes fail closed with structural shape errors
 
@@ -62,9 +63,9 @@ Feature: Shared provider wire contract, strict JSON Schemas, instruction renderi
 
     @PC-06
     Scenario: Redacted parse error summaries preserve safe diagnostics and strip arbitrary untrusted payload text
-      Given parse failures constructed from untrusted secret-bearing payloads, syntax/data/EOF JSON errors, invalid pattern identifiers, and inline workflow shape errors
+      Given parse failures constructed from untrusted secret-bearing payloads, oversized Context delta item counts and byte totals, syntax/data/EOF JSON errors, invalid pattern identifiers, and inline workflow shape errors
       When redacted summaries and JSON error summaries are formatted
-      Then safe JSON category and line/column summaries and safe structural object-shape errors are preserved verbatim
+      Then safe JSON category and line/column summaries, safe numeric Context delta limit errors, and safe structural object-shape errors are preserved verbatim without echoing untrusted item text
       And arbitrary untrusted text in JSON or inline workflow errors is stripped to the generic category prefix
       And invalid pattern identifier errors always emit "provider response contains an invalid pattern identifier" without echoing the raw identifier
 

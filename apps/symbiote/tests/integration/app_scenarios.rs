@@ -2128,6 +2128,106 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-15`).
+#[test]
+fn app_15_run_plan_progress_ndjson_surfaces_context_delta_byte_limit_diagnostic() {
+    let checked = (|| -> Option<()> {
+        let dir = ScenarioTempDir::new("app15-byte-limit-diag").ok()?;
+        let plan_file = dir.0.join("single.yaml");
+        assert!(
+            fs::write(
+                &plan_file,
+                "tasks:\n- id: T-BIG\n  title: Oversized answer task\n  status: pending\n"
+            )
+            .is_ok()
+        );
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
+            model: None,
+            capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: None,
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<32>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            task_timeout: None,
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
+            format: OutputFormat::Json,
+        };
+
+        let byte_limit = symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+        let secret = "SECRET_LARGE_ANSWER_CANARY_4242";
+        let oversized_item = format!("{secret}{}", "x".repeat(byte_limit));
+        let expected_bytes = oversized_item.len();
+        let mut oversized_runner = FakeProcessRunner::new();
+        oversized_runner.push_stdout(
+            json!({
+                "status": "SUCCESS",
+                "structured_output": {
+                    "outcome": 1,
+                    "context_delta": [oversized_item]
+                }
+            })
+            .to_string(),
+        );
+        let mut lines = Vec::new();
+        let clock = ManualClock::new();
+        let res = execute_plan_with_spawner_and_clock(
+            &opts,
+            ThreadedProcessSpawner::new(oversized_runner),
+            &clock,
+            |delay| {
+                std::thread::yield_now();
+                let _ = clock.advance(delay);
+            },
+            |line| lines.push(line.to_owned()),
+        );
+        assert_eq!(res, Err(AppError::SessionHalted(HaltKind::Idle)));
+        assert_ne!(lines.len(), 0);
+
+        let mut parsed_events = Vec::new();
+        for line in &lines {
+            assert!(!line.contains(secret), "captured NDJSON line leaked provider secret");
+            if !line.trim().is_empty() {
+                let parsed = serde_json::from_str::<Value>(line);
+                assert!(parsed.is_ok(), "captured NDJSON line failed JSON parse: {line}");
+                if let Ok(val) = parsed {
+                    parsed_events.push(val);
+                }
+            }
+        }
+        let oversized_failed = parsed_events
+            .iter()
+            .find(|val| val.get("event").and_then(Value::as_str) == Some("job_failed"))?;
+        let expected_diag =
+            format!("context_delta size {expected_bytes} bytes exceeds maximum {byte_limit} bytes");
+        assert_eq!(
+            oversized_failed.get("reason").and_then(Value::as_str),
+            Some("validation_rejected")
+        );
+        assert_eq!(
+            oversized_failed.get("failure_class").and_then(Value::as_str),
+            Some("validation_rejected")
+        );
+        assert_eq!(oversized_failed.get("exit_code"), Some(&Value::Null));
+        assert_eq!(
+            oversized_failed.get("diagnostic").and_then(Value::as_str),
+            Some(expected_diag.as_str())
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 struct NeverCompletingHandle;
 
 impl symbiote_adapter_cli::SpawnedProcess for NeverCompletingHandle {
