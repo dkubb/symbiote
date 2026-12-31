@@ -2,6 +2,10 @@
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, SpecBitAnd, SpecBitOr, SpecShl, int};
+#[cfg(verus_keep_ghost)]
+use vstd::seq;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 verin::verus! {
     /// Specification predicate: `true` when `cp` is a Unicode control character
@@ -503,6 +507,85 @@ verin::verus! {
             vstd::utf8::encode_utf8_decode_utf8(s@);
         }
         is_safe_unicode_line_bytes(bytes)
+    }
+
+    /// `ch` is the first disallowed character, at UTF-8 byte offset `offset`.
+    pub open spec fn spec_first_disallowed_unicode_line_char(
+        text: Seq<char>,
+        excluded: char,
+        offset: usize,
+        ch: char,
+    ) -> bool {
+        exists|i: int|
+            0 <= i < text.len() && (#[trigger] text[i]) == ch
+                && (!spec_is_safe_unicode_scalar(ch as u32) || ch == excluded)
+                && spec_chars_safe_unicode_line(text.take(i))
+                && !text.take(i).contains(excluded)
+                && offset == vstd::utf8::encode_utf8(text.take(i)).len()
+    }
+
+    /// The first character disallowed by the safe-line rule or equal to `excluded`,
+    /// at its UTF-8 byte offset.
+    pub(crate) fn first_disallowed_unicode_line_char(
+        text: &str,
+        excluded: char,
+    ) -> (out: Option<(usize, char)>)
+        ensures
+            match out {
+                None => spec_chars_safe_unicode_line(text@) && !text@.contains(excluded),
+                Some((offset, ch)) =>
+                    spec_first_disallowed_unicode_line_char(text@, excluded, offset, ch),
+            },
+    {
+        let bytes = text.as_bytes();
+        #[cfg(verus_keep_ghost)]
+        let len = bytes.len();
+        let mut chars = text.chars();
+        let mut offset = 0;
+        let ghost mut consumed: int = 0;
+        loop
+            invariant
+                len == bytes@.len(),
+                bytes@ == vstd::utf8::encode_utf8(text@),
+                chars.obeys_prophetic_iter_laws(),
+                chars.remaining() == text@.skip(consumed),
+                0 <= consumed <= text@.len(),
+                offset == vstd::utf8::encode_utf8(text@.take(consumed)).len(),
+                spec_chars_safe_unicode_line(text@.take(consumed)),
+                !text@.take(consumed).contains(excluded),
+            decreases text@.len() - consumed,
+        {
+            let Some(ch) = chars.next() else {
+                proof { assert(text@.take(consumed) =~= text@); }
+                return None;
+            };
+            proof {
+                let prefix = text@.take(consumed);
+                let rest = text@.skip(consumed);
+                assert(rest[0] == text@[consumed] == ch);
+                assert(prefix + rest =~= text@);
+                vstd::utf8::encode_utf8_concat(prefix, rest);
+                assert(bytes@ == vstd::utf8::encode_utf8(prefix) + vstd::utf8::encode_utf8(rest));
+                vstd::utf8::encode_utf8_first_scalar(rest);
+                assert(vstd::utf8::encode_utf8(rest).len() > 0);
+                assert(bytes@.subrange(offset as int, bytes@.len() as int)
+                    =~= vstd::utf8::encode_utf8(rest));
+            }
+            let width = safe_unicode_scalar_width(bytes, offset);
+            if width == 0 || ch == excluded {
+                proof { assert(text@[consumed] == ch); }
+                return Some((offset, ch));
+            }
+            proof {
+                let prefix = text@.take(consumed);
+                assert(text@.take(consumed + 1) =~= prefix.push(ch));
+                vstd::utf8::encode_utf8_push(prefix, ch);
+                lemma_safe_unicode_line_concat(prefix, seq![ch]);
+                assert(prefix.push(ch) =~= prefix + seq![ch]);
+                consumed = consumed + 1;
+            }
+            offset += width;
+        }
     }
 
     /// Proof that [`spec_is_safe_unicode_scalar`] rejects every C0 control,

@@ -308,3 +308,16 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And the first Session submits its Job without consuming the second Session's PendingSteeringGuidance
       When the second Session resumes admissions and submits its Job
       Then the second Session's Job consumes only the second Session's SteeringGuidance and EventLog replay reproduces identical state
+
+  Rule: Paths may use the letters of every language
+
+    @KERNEL-26
+    Scenario: Path types based on PathText share one rule
+      Given a path with letters of any language, for example "/work/Müller"
+      When a path type based on PathText checks it
+      Then the rule accepts it
+      But it refuses control characters, line separators and bidirectional controls and says that only printable characters are allowed
+      And it reports the first disallowed character and its byte offset in the trimmed path
+      And it refuses the replacement character and explains that it stands for bytes that are not valid UTF-8
+      And it removes ASCII whitespace from both ends before checking the path
+      And it refuses an empty path or one that exceeds its UTF-8 byte limit

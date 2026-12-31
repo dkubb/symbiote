@@ -109,7 +109,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-kernel",
-        min_verified: 701,
+        min_verified: 711,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -758,6 +758,21 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
         rel_path: "crates/symbiote-context/src/lib.rs",
         fn_name: "common_prefix_len",
         ensures: "inputs @. len () == 0 ==> out == 0 , inputs @. len () > 0 ==> (forall | k : int | 0 <= k && k < inputs @. len () ==> out <= (# [trigger] inputs @ [k]) @. len ()) , (inputs @. len () > 0 && obeys_concrete_eq ::< Item > ()) ==> (out as int == spec_common_prefix_len (spec_slice_views (inputs @)) && spec_is_common_prefix (spec_slice_views (inputs @) , out as int) && spec_is_maximal_common_prefix (spec_slice_views (inputs @) , out as int))",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/path_text.rs",
+        fn_name: "PathText::as_str",
+        ensures: "out @ == self @, 1 <= vstd :: utf8 :: encode_utf8 (out @) . len () <= MAX_BYTES , spec_chars_safe_unicode_line (out @) , ! out @. contains ('\\u{fffd}') , ! is_ascii_whitespace (out @ [0]) , ! is_ascii_whitespace (out @ [out @. len () - 1])",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/path_text.rs",
+        fn_name: "PathText::try_from_trimmed",
+        ensures: "match out {Ok (path) => {path @ == raw @ && 1 <= vstd :: utf8 :: encode_utf8 (raw @) . len () <= MAX_BYTES && spec_chars_safe_unicode_line (raw @) && ! raw @. contains ('\\u{fffd}')} Err (PathTextError :: ByteLen {actual , max}) => {actual == vstd :: utf8 :: encode_utf8 (raw @) . len () && max == MAX_BYTES && (actual == 0 || actual > MAX_BYTES)} Err (PathTextError :: UnsafeCharacter {byte_offset , ch}) => {1 <= vstd :: utf8 :: encode_utf8 (raw @) . len () <= MAX_BYTES && (! spec_chars_safe_unicode_line (raw @) || raw @. contains ('\\u{fffd}')) && spec_first_disallowed_unicode_line_char (raw @, '\\u{fffd}' , byte_offset , ch)}}",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/path_text.rs",
+        fn_name: "PathText::try_new",
+        ensures: "match out {Ok (path) => {path @ =~= spec_trim_ascii_chars (raw @) && 1 <= vstd :: utf8 :: encode_utf8 (path @) . len () <= MAX_BYTES && spec_chars_safe_unicode_line (path @) && ! path @. contains ('\\u{fffd}') && ! is_ascii_whitespace (path @ [0]) && ! is_ascii_whitespace (path @ [path @. len () - 1])} Err (PathTextError :: ByteLen {actual , max}) => {actual == vstd :: utf8 :: encode_utf8 (spec_trim_ascii_chars (raw @)) . len () && max == MAX_BYTES && (actual == 0 || actual > MAX_BYTES)} Err (PathTextError :: UnsafeCharacter {byte_offset , ch}) => {1 <= vstd :: utf8 :: encode_utf8 (spec_trim_ascii_chars (raw @)) . len () <= MAX_BYTES && spec_first_disallowed_unicode_line_char (spec_trim_ascii_chars (raw @) , '\\u{fffd}' , byte_offset , ch ,)}}",
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-kernel/src/proofs.rs",

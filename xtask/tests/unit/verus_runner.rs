@@ -477,6 +477,27 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
 }
 
 #[test]
+fn enforces_symbiote_kernel_verus_obligation_floor_at_711() {
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-kernel",
+            "verus",
+            "verification results:: 711 verified, 0 errors\n",
+        ),
+        Ok((711, 711))
+    );
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-kernel",
+            "verus",
+            "verification results:: 710 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("710 < floor 711"))
+    );
+}
+
+#[test]
 fn enforces_symbiote_plan_verus_obligation_floor_at_341() {
     assert_eq!(
         super::check_verus_obligation_floor(

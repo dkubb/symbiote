@@ -12,6 +12,7 @@
 mod contributions;
 mod domain;
 mod job_rules;
+mod path_text;
 mod proofs;
 mod protocol;
 mod revisions;
@@ -31,6 +32,7 @@ pub use crate::domain::{
     SessionRunSalt, SessionRunSaltError, SessionStatus, SpliceAdmissibility, SpliceRejectionReason,
     SteeringGuidance, fnv1a_128, fnv1a_128_hex,
 };
+pub use crate::path_text::{PathText, PathTextError};
 pub use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction,
     ScopeAction, ScopeRole, SessionAction, SteeringAction, TransitionOutcome,

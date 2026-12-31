@@ -18,11 +18,12 @@ verify = true
 default  = []
 verus    = ["verin/verus", "symbiote-petri/verus", "symbiote-event-log/verus", "symbiote-context/verus", "dep:vstd"]
 serde    = ["verin/serde", "symbiote-petri/serde", "symbiote-event-log/serde", "symbiote-context/serde", "dep:serde"]
-schemars = ["verin/schemars", "symbiote-petri/schemars"]
+schemars = ["verin/schemars", "symbiote-petri/schemars", "dep:schemars"]
 proptest = ["verin/proptest", "symbiote-petri/proptest", "symbiote-event-log/proptest", "symbiote-context/proptest", "dep:proptest"]
 
 [dependencies]
 proptest           = { version = "1.6", default-features = false, features = ["std"], optional = true }
+schemars           = { version = "1.2", default-features = false, optional = true }
 serde              = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
 symbiote-context   = { path = "../symbiote-context", default-features = false }
 symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
