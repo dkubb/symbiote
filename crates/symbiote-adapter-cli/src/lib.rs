@@ -90,7 +90,7 @@ pub use crate::orphans::{
 };
 pub use crate::provider::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
-    ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, build_command_spec,
+    ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, OutputSchemaPath, build_command_spec,
     build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 pub use crate::routing::{

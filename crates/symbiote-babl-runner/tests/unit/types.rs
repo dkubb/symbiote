@@ -28,6 +28,8 @@ fn validates_shared_domains_and_exclusive_file_locking() {
 
     assert!(PlanPath::try_new("plan.yaml".to_owned()).is_ok());
     assert!(PlanPath::try_new("   ".to_owned()).is_err());
+    assert!(PlanPath::try_new("/work/Müller/plan.yaml".to_owned()).is_ok());
+    assert!(PlanPath::try_new("/work/\u{202e}/plan.yaml".to_owned()).is_err());
 
     let poll = NonZeroU16::new(50).and_then(|n| PollIntervalMs::try_new(n).ok());
     assert_eq!(poll.map(PollIntervalMs::as_u16), Some(50));

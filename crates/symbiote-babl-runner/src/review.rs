@@ -26,7 +26,7 @@ use symbiote_babl::{
     SignalBody, SignalEvent, SignalEventParams, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_event_log::EventId;
-use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+use symbiote_kernel::{ArtifactDigest, ArtifactDigestError, PathText};
 use symbiote_runtime::SignalLogStore;
 use symbiote_runtime::sync_probe::sync_data;
 use thiserror::Error;
@@ -257,17 +257,19 @@ impl fmt::Display for RevisionRange {
     }
 }
 
-/// Validated path to a `babl-f.pack.yaml` manifest or pack directory (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PackManifestPath(String);
+/// Role for [`PackManifestPath`].
+pub enum PackManifestFile {}
+
+/// Validated path to a `babl-f.pack.yaml` manifest or pack directory (`1..=4096` safe single-line UTF-8 bytes).
+pub type PackManifestPath = PathText<PackManifestFile, 4096>;
 
 pub use crate::watch::SignalLogPath;
 
-/// Validated path to a local preferences Markdown file (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PreferencesPath(String);
+/// Role for [`PreferencesPath`].
+pub enum PreferencesFile {}
+
+/// Validated path to a local preferences Markdown file (`1..=4096` safe single-line UTF-8 bytes).
+pub type PreferencesPath = PathText<PreferencesFile, 4096>;
 
 /// Closed four-tier detector execution cadence defined by `babl-f.pack.yaml`.
 #[verin::closed_set]

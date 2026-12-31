@@ -131,6 +131,10 @@ mod working_dir {
         assert!(WorkingDir::try_new("   ".to_owned()).is_err());
         assert!(WorkingDir::try_new("/bad\npath".to_owned()).is_err());
         assert!(WorkingDir::try_new("a".repeat(4097)).is_err());
+        assert!(WorkingDir::try_new("/work/Müller".to_owned()).is_ok());
+        assert!(WorkingDir::try_new("/work/\u{202e}".to_owned()).is_err());
+        assert!(ProgramName::try_new("/work/Müller/gate".to_owned()).is_ok());
+        assert!(ProgramName::try_new("/work/\u{202e}/gate".to_owned()).is_err());
         assert!(serde_json::from_str::<WorkingDir>("123").is_err());
         assert!(schemars::schema_for!(WorkingDir).as_object().is_some());
     }

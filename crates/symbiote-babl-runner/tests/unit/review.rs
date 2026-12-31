@@ -226,6 +226,15 @@ mod domain_and_closed_sets {
         assert!(SignalLogPath::try_new(String::new()).is_err());
         assert!(PreferencesPath::try_new(DEFAULT_PREFERENCES_REL_PATH.to_owned()).is_ok());
         assert!(PreferencesPath::try_new("\n".to_owned()).is_err());
+
+        let good = || "/work/Müller/計画".to_owned();
+        assert!(PackManifestPath::try_new(good()).is_ok());
+        assert!(PreferencesPath::try_new(good()).is_ok());
+        assert!(SignalLogPath::try_new(good()).is_ok());
+        let bad = || "/work/\u{202e}".to_owned();
+        assert!(PackManifestPath::try_new(bad()).is_err());
+        assert!(PreferencesPath::try_new(bad()).is_err());
+        assert!(SignalLogPath::try_new(bad()).is_err());
     }
 
     #[test]

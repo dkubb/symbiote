@@ -143,10 +143,17 @@ fn gen_text(rng: &mut SimRng, max: usize) -> String {
         .collect()
 }
 
-fn program_name_model(raw: &str) -> Option<String> {
-    let t = raw.trim_matches(|c: char| c.is_ascii_whitespace());
-    (!t.is_empty() && t.len() <= 256 && t.chars().all(|c| (' '..='~').contains(&c)))
-        .then(|| t.to_owned())
+fn path_text_model(raw: &str, max_bytes: usize) -> Option<&str> {
+    let text = raw.trim_ascii();
+    let safe = text.chars().all(|ch| {
+        !ch.is_control()
+            && !matches!(
+                ch,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffd}'
+            )
+    });
+    ((1..=max_bytes).contains(&text.len()) && safe).then_some(text)
 }
 
 fn check_domain_timeouts_and_names(
@@ -184,11 +191,8 @@ fn check_domain_timeouts_and_names(
             raw = format!("  {raw}\t");
         }
         let got = ProgramName::try_new(raw.clone());
-        let want = program_name_model(&raw);
-        check(
-            got.as_ref().ok().map(ProgramName::as_str) == want.as_deref(),
-            "runner_program_name_model",
-        )?;
+        let want = path_text_model(&raw, 256);
+        check(got.as_ref().ok().map(ProgramName::as_str) == want, "runner_program_name_model")?;
         check(
             ProgramName::from_str(&raw).ok() == got.clone().ok(),
             "runner_program_name_from_str",
@@ -236,8 +240,7 @@ fn check_domain_args_and_stdin(
 ) -> Result<(), SimError> {
     let raw = gen_text(rng, 4_096);
     let wd = WorkingDir::try_new(raw.clone());
-    let t = raw.trim_matches(|c: char| c.is_ascii_whitespace());
-    let ok = !t.is_empty() && t.len() <= 4_096 && t.chars().all(|c| (' '..='~').contains(&c));
+    let ok = path_text_model(&raw, 4_096).is_some();
     check(wd.is_ok() == ok, "runner_working_dir_model")?;
     if let Ok(w) = wd {
         let rt: Option<WorkingDir> = json_roundtrip!(&w);

@@ -9,7 +9,7 @@ use symbiote_adapter_cli::{
 };
 use symbiote_babl_runner::{BablFCommand, ReviewOptions, WatchOptions};
 pub use symbiote_babl_runner::{OutputFormat, PlanPath, PollIntervalMs, SeedCount};
-use symbiote_kernel::JobId;
+use symbiote_kernel::{JobId, PathText};
 use symbiote_plan::PlanFilter;
 use symbiote_scheduler::Capacity;
 #[cfg(verus_keep_ghost)]
@@ -239,10 +239,11 @@ verin::verus! {
     }
 }
 
-/// Validated non-empty path to a durable `Session` state directory (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StateDirPath(String);
+/// Role for [`StateDirPath`].
+pub enum StateDir {}
+
+/// Validated non-empty path to a durable `Session` state directory (`1..=4096` safe single-line UTF-8 bytes).
+pub type StateDirPath = PathText<StateDir, 4096>;
 
 /// Closed set selecting which `PlanTask` subset `run-plan` compiles.
 #[verin::closed_set]

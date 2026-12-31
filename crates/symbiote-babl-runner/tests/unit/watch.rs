@@ -45,6 +45,7 @@ use symbiote_babl_runner::watch::{
     WatchStopReason, WatchWindowBudgetMs, allows_harness_retry, append_signal_line_with_io,
     bounded_output_split_budgets, build_causal_parents, build_linked_tags,
     build_watch_command_spec, classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag,
+    default_scratch_dir_under, default_signal_log_path, default_watch_scratch_dir,
     emit_signal_record_from_parts, encode_observation_record_json, encode_repro_witness_json,
     execute_watch_dyn_with_cargo, execute_watch_with_ports,
     extract_mutant_crate_name_with_fallback, format_bounded_pass_output, format_pass_summary,
@@ -59,9 +60,9 @@ use symbiote_babl_runner::watch::{
     plan_cycle_passes, plan_round_robin_selection, reader_matches_bounded_bytes,
     rehydrate_commit_states, repair_and_load_signal_log, resolve_absolute_scratch_dir,
     resolve_absolute_scratch_dir_with, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, seed_window_for_pass_signal,
-    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
-    write_signal_line_file,
+    resolve_signal_log_path, run_git_command_with_program, scratch_dir_key,
+    seed_window_for_pass_signal, watch_artifacts_dir, write_artifact_bytes,
+    write_artifact_bytes_file, write_signal_line, write_signal_line_file,
 };
 
 const OID_A: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -306,6 +307,14 @@ fn domain_types_closed_sets_and_cycle_limit_laws_hold() {
         assert!(WatchRepoPath::try_new(".".to_owned()).is_ok());
         assert!(WatchRepoPath::try_new(String::new()).is_err());
         assert!(WatchScratchDir::try_new("/tmp/x".to_owned()).is_ok());
+        let letters = || "/work/Müller/計画".to_owned();
+        assert!(WatchRepoPath::try_new(letters()).is_ok());
+        assert!(WatchScratchDir::try_new(letters()).is_ok());
+        assert!(CommonGitDir::try_new(letters()).is_ok());
+        let bidi = || "/work/\u{202e}".to_owned();
+        assert!(WatchRepoPath::try_new(bidi()).is_err());
+        assert!(WatchScratchDir::try_new(bidi()).is_err());
+        assert!(CommonGitDir::try_new(bidi()).is_err());
         assert!(SignalLogPath::try_new("/tmp/x.jsonl".to_owned()).is_ok());
 
         assert_eq!(WatchLogFormatVersion::V1.as_u8(), 1);
@@ -553,7 +562,7 @@ fn validation_helpers_and_signal_emission_enforce_bounds() {
         r_git.push_ok(".git\n");
         let common_rel = resolve_common_git_dir(&mut r_git, &rel_repo, t30).ok()?;
         assert_eq!(common_rel.as_str(), "/work/repo/.git");
-        let default_log = common_rel.default_signal_log_path().ok()?;
+        let default_log = default_signal_log_path(&common_rel).ok()?;
         assert_eq!(
             default_log.as_str(),
             format!("/work/repo/.git/{WATCH_SIGNAL_LOG_DIR_NAME}/{WATCH_SIGNAL_LOG_FILE_NAME}")
@@ -589,7 +598,7 @@ fn validation_helpers_and_signal_emission_enforce_bounds() {
         r_git.push_ok(".git\n");
         assert!(resolve_common_git_dir(&mut r_git, &long_repo, t30).is_err());
         let long_common = CommonGitDir::try_new("g".repeat(4090)).ok()?;
-        assert!(long_common.default_signal_log_path().is_err());
+        assert!(default_signal_log_path(&long_common).is_err());
 
         let e1 = EventId::try_new(WATCH_PRODUCER_ID, 1).ok()?;
         assert!(build_causal_parents(vec![e1]).is_ok());
@@ -4780,9 +4789,9 @@ mod common_git_dir {
                 let direct_b =
                     CommonGitDir::try_new(beta_git.to_string_lossy().into_owned()).ok()?;
 
-                let key_a = direct_a.scratch_dir_key();
-                let key_a_dotdot = via_dotdot_a.scratch_dir_key();
-                let key_b = direct_b.scratch_dir_key();
+                let key_a = scratch_dir_key(&direct_a);
+                let key_a_dotdot = scratch_dir_key(&via_dotdot_a);
+                let key_b = scratch_dir_key(&direct_b);
 
                 assert_eq!(key_a.len(), 64);
                 assert!(key_a.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
@@ -4792,8 +4801,8 @@ mod common_git_dir {
                 // Non-existent mock paths fall back deterministically without failing.
                 let mock_1 = CommonGitDir::try_new("/nonexistent/repo-one/.git".to_owned()).ok()?;
                 let mock_2 = CommonGitDir::try_new("/nonexistent/repo-two/.git".to_owned()).ok()?;
-                assert_eq!(mock_1.scratch_dir_key().len(), 64);
-                assert_ne!(mock_1.scratch_dir_key(), mock_2.scratch_dir_key());
+                assert_eq!(scratch_dir_key(&mock_1).len(), 64);
+                assert_ne!(scratch_dir_key(&mock_1), scratch_dir_key(&mock_2));
 
                 drop(fs::remove_dir_all(&dir));
                 Some(())
@@ -4809,12 +4818,12 @@ mod common_git_dir {
         fn joins_root_and_key_and_rejects_invalid_temp_roots() {
             let checked = (|| -> Option<()> {
                 let common = CommonGitDir::try_new("/mock/repo-alpha/.git".to_owned()).ok()?;
-                let key = common.scratch_dir_key();
-                let derived = common
-                    .default_scratch_dir_under(Path::new("/tmp"), "symbiote-backtest")
-                    .ok()?;
+                let key = scratch_dir_key(&common);
+                let derived =
+                    default_scratch_dir_under(&common, Path::new("/tmp"), "symbiote-backtest")
+                        .ok()?;
                 assert_eq!(derived.as_str(), format!("/tmp/symbiote-backtest/{key}"));
-                assert!(common.default_scratch_dir_under(Path::new("bad\nroot"), "sub").is_err());
+                assert!(default_scratch_dir_under(&common, Path::new("bad\nroot"), "sub").is_err());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4828,10 +4837,10 @@ mod common_git_dir {
         fn uses_watch_scratch_root_and_rejects_invalid_temp_roots() {
             let checked = (|| -> Option<()> {
                 let common = CommonGitDir::try_new("/mock/repo-beta/.git".to_owned()).ok()?;
-                let key = common.scratch_dir_key();
-                let derived = common.default_watch_scratch_dir(Path::new("/tmp")).ok()?;
+                let key = scratch_dir_key(&common);
+                let derived = default_watch_scratch_dir(&common, Path::new("/tmp")).ok()?;
                 assert_eq!(derived.as_str(), format!("/tmp/{WATCH_SCRATCH_ROOT_DIR_NAME}/{key}"));
-                assert!(common.default_watch_scratch_dir(Path::new("bad\nroot")).is_err());
+                assert!(default_watch_scratch_dir(&common, Path::new("bad\nroot")).is_err());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -5238,8 +5247,11 @@ mod execute_watch_dyn_with_cargo {
             .ok()?;
             let expected_common =
                 CommonGitDir::try_new(common_git.to_string_lossy().into_owned()).ok()?;
-            assert_eq!(rep_both.scratch_dir, expected_common.default_watch_scratch_dir(&dir).ok()?);
-            assert_eq!(rep_both.signal_log_path, expected_common.default_signal_log_path().ok()?);
+            assert_eq!(
+                rep_both.scratch_dir,
+                default_watch_scratch_dir(&expected_common, &dir).ok()?
+            );
+            assert_eq!(rep_both.signal_log_path, default_signal_log_path(&expected_common).ok()?);
             assert_eq!(rep_both.stop_reason, WatchStopReason::CompletedOnce);
             assert_eq!(rep_both.signals_emitted, 1);
             assert_eq!(rep_both.cleaned_worktrees, 1);
@@ -5263,7 +5275,7 @@ mod execute_watch_dyn_with_cargo {
 
             let expected_common =
                 CommonGitDir::try_new(common_git.to_string_lossy().into_owned()).ok()?;
-            let default_log = expected_common.default_signal_log_path().ok()?;
+            let default_log = default_signal_log_path(&expected_common).ok()?;
             let v2_line =
                 include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v2.jsonl")
                     .lines()

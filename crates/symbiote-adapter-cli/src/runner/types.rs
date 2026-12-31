@@ -8,6 +8,8 @@ use core::ops::Deref;
 use core::str::FromStr;
 use core::time::Duration;
 
+use symbiote_kernel::PathText;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View};
 
@@ -374,9 +376,9 @@ verin::verus! {
     pub const MAX_PROCESS_OUTPUT_BYTES: usize = 4_194_304;
 }
 
-#[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct CustomProgramName(String);
+enum CustomProgram {}
+
+type CustomProgramName = PathText<CustomProgram, 256>;
 
 #[derive(Debug, Clone)]
 enum ProgramNameRepr {
@@ -389,7 +391,7 @@ enum ProgramNameRepr {
 #[error("{0}")]
 pub struct ProgramNameError(String);
 
-/// Validated non-empty single-line executable name or path (`1..=256` printable bytes).
+/// Validated non-empty single-line executable name or path (`1..=256` safe single-line UTF-8 bytes).
 ///
 /// Rejects empty, whitespace-only, oversized, and multi-line or control-character
 /// strings at construction time.
@@ -414,7 +416,7 @@ impl ProgramName {
     /// # Errors
     ///
     /// Returns [`ProgramNameError`] if `raw` is empty after ASCII trimming,
-    /// exceeds `256` bytes, or contains control characters or newlines.
+    /// exceeds `256` bytes, or contains a character that [`PathText`] disallows.
     pub fn try_new(raw: impl Into<String>) -> Result<Self, ProgramNameError> {
         CustomProgramName::try_new(raw.into())
             .map(|validated| Self(ProgramNameRepr::Custom(validated)))
@@ -515,10 +517,13 @@ impl schemars::JsonSchema for ProgramName {
     }
 }
 
-/// Validated non-empty single-line working directory path (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkingDir(String);
+verin::verus! {
+    /// Role for [`WorkingDir`].
+    pub struct WorkingDirectory;
+}
+
+/// Validated non-empty single-line working directory path (`1..=4096` safe single-line UTF-8 bytes).
+pub type WorkingDir = PathText<WorkingDirectory, 4096>;
 
 #[verin::domain(len(0..=128))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -539,7 +544,8 @@ pub trait NulFreeChar: nul_free_sealed::NulFreeSealed {
     const ASSERT_NO_NUL: () = ();
 }
 
-/// Marker witnessing that a `verin` string predicate is directly satisfied by [`verin::EachChar`].
+/// Marker witnessing that a string predicate itself excludes NUL (`'\0'`), such as
+/// [`verin::EachChar`] over a [`NulFreeChar`].
 #[derive(Debug, Clone, Copy)]
 pub struct NulFreeHere;
 
@@ -690,6 +696,13 @@ const fn is_nul_free(mut bytes: &[u8]) -> bool {
 /// Validated single command-line argument guaranteed free of embedded NUL (`\0`) bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommandArg(String);
+
+impl<Role, const MAX_BYTES: usize> From<&PathText<Role, MAX_BYTES>> for CommandArg {
+    fn from(path: &PathText<Role, MAX_BYTES>) -> Self {
+        // PathText excludes all control characters, including NUL.
+        Self(path.as_str().to_owned())
+    }
+}
 
 impl CommandArg {
     /// Validate that `raw` contains no embedded NUL (`\0`) byte and construct [`CommandArg`].

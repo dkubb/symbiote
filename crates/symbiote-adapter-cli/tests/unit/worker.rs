@@ -3524,10 +3524,20 @@ pub(super) mod concurrent_cli_worker_port {
                 }
 
                 // If write_exclusive fails AFTER exclusive file creation (e.g. newline
-                // rejected by CliArg), it cleans up the newly created file.
+                // rejected by OutputSchemaPath), it cleans up the newly created file.
                 let scratch = super::super::CodexSchemaTempFile::create_with_temp_id(&os_temp_id);
                 assert!(scratch.is_ok());
                 if let Ok(holder) = scratch {
+                    let base = holder.dir.join("Müller");
+                    assert!(std::fs::create_dir(&base).is_ok());
+                    let unicode = super::super::CodexSchemaTempFile::create_in_with_temp_id(
+                        &base,
+                        "{}",
+                        &os_temp_id,
+                    );
+                    assert!(unicode.is_ok_and(|file| file.arg().as_str().contains("/Müller/")));
+                    assert!(std::fs::remove_dir(&base).is_ok());
+
                     let bad_name = holder.dir.join("bad\nschema.json");
                     let err = super::super::CodexSchemaTempFile::write_exclusive(
                         holder.dir.clone(),

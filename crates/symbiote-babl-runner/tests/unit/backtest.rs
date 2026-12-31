@@ -56,7 +56,9 @@ use symbiote_babl_runner::backtest::{
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
-use symbiote_babl_runner::watch::{CommonGitDir, WatchRepoPath, WatchScratchDir};
+use symbiote_babl_runner::watch::{
+    CommonGitDir, WatchRepoPath, WatchScratchDir, default_scratch_dir_under, scratch_dir_key,
+};
 
 const FIX_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PARENT_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -710,9 +712,9 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
     assert_eq!(out.burndown.gate_status, BurndownGateStatus::Disabled);
     let expected_common = CommonGitDir::try_new(dir.join(".git").to_string_lossy().into_owned())
         .map_err(|e| e.to_string())?;
-    let expected_sc = expected_common
-        .default_scratch_dir_under(&dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)
-        .map_err(|e| e.to_string())?;
+    let expected_sc =
+        default_scratch_dir_under(&expected_common, &dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)
+            .map_err(|e| e.to_string())?;
     assert!(std::path::Path::new(expected_sc.as_str()).is_dir());
 
     // 2. Ratified QueuePlanTask (default plan_file and explicit plan_file)
@@ -1325,12 +1327,14 @@ mod execute_babl_f_backtest_with_programs {
             assert_eq!(out.verdict, BacktestVerdict::CleanCatch);
             assert_eq!(out.cleaned_worktrees, 2);
         }
-        let key_a = CommonGitDir::try_new(repo_a.join(".git").to_string_lossy().into_owned())
-            .map_err(|e| e.to_string())?
-            .scratch_dir_key();
-        let key_b = CommonGitDir::try_new(repo_b.join(".git").to_string_lossy().into_owned())
-            .map_err(|e| e.to_string())?
-            .scratch_dir_key();
+        let key_a = scratch_dir_key(
+            &CommonGitDir::try_new(repo_a.join(".git").to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let key_b = scratch_dir_key(
+            &CommonGitDir::try_new(repo_b.join(".git").to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
         assert_ne!(key_a, key_b);
         assert!(dir.join(BACKTEST_SCRATCH_ROOT_DIR_NAME).join(&key_a).is_dir());
         assert!(dir.join(BACKTEST_SCRATCH_ROOT_DIR_NAME).join(&key_b).is_dir());

@@ -57,7 +57,7 @@ use symbiote_babl_runner::backtest::{
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
-use symbiote_babl_runner::watch::{CommonGitDir, WatchRepoPath, WatchScratchDir};
+use symbiote_babl_runner::watch::{CommonGitDir, WatchRepoPath, WatchScratchDir, scratch_dir_key};
 
 const FIX_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PARENT_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1258,7 +1258,7 @@ mod execute_babl_f_backtest_with_programs {
                 {
                     prop_assert!(
                         dir.join(BACKTEST_SCRATCH_ROOT_DIR_NAME)
-                            .join(common.scratch_dir_key())
+                            .join(scratch_dir_key(&common))
                             .is_dir()
                     );
                 }

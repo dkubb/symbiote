@@ -90,6 +90,10 @@ fn gate_spec_format_version_and_bounded_excerpt_limit_cover_boundaries() {
     p1.hash(&mut h);
     let c1 = GateCommandLine::from_str("cargo check").expect("c1");
     let c2 = GateCommandLine::try_new("cargo test".to_owned()).expect("c2");
+    assert!(GateCommandLine::try_new("/work/Müller/check --all".to_owned()).is_ok());
+    assert!(GateCommandLine::try_new("/work/\u{202e}/check".to_owned()).is_err());
+    assert!(GateSpecPath::try_new("/work/Müller/gates.json".to_owned()).is_ok());
+    assert!(GateSpecPath::try_new("/work/\u{202e}/gates.json".to_owned()).is_err());
     assert!(c1 < c2);
     assert_eq!(c1.to_string(), "cargo check");
     assert_eq!(serde_json::to_string(&c1).ok(), Some("\"cargo check\"".to_owned()));

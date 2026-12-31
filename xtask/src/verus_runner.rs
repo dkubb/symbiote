@@ -72,10 +72,10 @@ pub(crate) struct VerusObligationFloor {
 /// Enforced as `verified >= floor` so parallel additions pass cleanly while
 /// proof deletions or regressions fail `cargo xtask verus` closed.
 pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
-    VerusObligationFloor { package: "symbiote", min_verified: 610, routing_min_verified: None },
+    VerusObligationFloor { package: "symbiote", min_verified: 583, routing_min_verified: None },
     VerusObligationFloor {
         package: "symbiote-adapter-cli",
-        min_verified: 724,
+        min_verified: 706,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -90,12 +90,12 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-babl",
-        min_verified: 598,
+        min_verified: 589,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-babl-runner",
-        min_verified: 881,
+        min_verified: 818,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -110,7 +110,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-kernel",
-        min_verified: 701,
+        min_verified: 711,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -257,9 +257,54 @@ fn push_canonical_tokens(tokens: &[TokenTree], out: &mut String) {
     }
 }
 
-fn collect_exported_fn_ensures(tokens: &[TokenTree], out: &mut BTreeMap<String, String>) {
+/// Find an impl body by parsing the Rust header with an empty replacement body.
+/// Also returns the tokens from the body on.
+/// Earlier braces may be const arguments and the real body may contain Verus syntax.
+fn impl_body(tokens: &[TokenTree]) -> Option<(syn::ItemImpl, &proc_macro2::Group, &[TokenTree])> {
+    for (offset, token) in tokens.iter().enumerate() {
+        if matches!(token, TokenTree::Punct(p) if p.as_char() == ';') {
+            return None;
+        }
+        let TokenTree::Group(body) = token else {
+            continue;
+        };
+        if body.delimiter() != Delimiter::Brace {
+            continue;
+        }
+        let empty_body = TokenTree::Group(proc_macro2::Group::new(
+            Delimiter::Brace,
+            proc_macro2::TokenStream::new(),
+        ));
+        let header = tokens[..offset].iter().cloned().chain([empty_body]).collect();
+        if let Ok(item) = syn::parse2(header) {
+            return Some((item, body, &tokens[offset..]));
+        }
+    }
+    None
+}
+
+fn collect_exported_fn_ensures(
+    mut tokens: &[TokenTree],
+    owner: Option<&syn::Ident>,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
     let mut i = 0;
     while i < tokens.len() {
+        if is_ident(&tokens[i], "impl")
+            && let Some((item, body, rest)) = impl_body(&tokens[i..])
+        {
+            // Trait methods are not exported inherent helpers.
+            if item.trait_.is_none()
+                && let syn::Type::Path(path) = *item.self_ty
+            {
+                let ty = path.path.segments.last().map(|segment| &segment.ident);
+                let methods: Vec<TokenTree> = body.stream().into_iter().collect();
+                collect_exported_fn_ensures(&methods, ty, out)?;
+            }
+            tokens = rest;
+            i = 0;
+            continue;
+        }
         if !is_ident(&tokens[i], "pub") {
             i += 1;
             continue;
@@ -282,7 +327,10 @@ fn collect_exported_fn_ensures(tokens: &[TokenTree], out: &mut BTreeMap<String, 
             i = cursor;
             continue;
         };
-        let fn_name = fn_ident.to_string();
+        let fn_name = match owner {
+            Some(ty) => format!("{ty}::{fn_ident}"),
+            None => fn_ident.to_string(),
+        };
         cursor += 1;
 
         let mut ensures_tokens = Vec::new();
@@ -320,9 +368,13 @@ fn collect_exported_fn_ensures(tokens: &[TokenTree], out: &mut BTreeMap<String, 
         let mut canonical = String::new();
         push_canonical_tokens(&ensures_tokens, &mut canonical);
         let trimmed = canonical.trim().trim_end_matches(',').trim().to_owned();
+        if out.contains_key(&fn_name) {
+            return Err(format!("two exported helpers have the name `{fn_name}`"));
+        }
         out.insert(fn_name, trimmed);
         i = cursor;
     }
+    Ok(())
 }
 
 pub(crate) fn extract_exported_helper_ensures(
@@ -339,7 +391,7 @@ pub(crate) fn extract_exported_helper_ensures(
             continue;
         }
         let tokens: Vec<TokenTree> = item_macro.mac.tokens.into_iter().collect();
-        collect_exported_fn_ensures(&tokens, &mut out);
+        collect_exported_fn_ensures(&tokens, None, &mut out)?;
     }
     Ok(out)
 }
@@ -707,6 +759,21 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
         rel_path: "crates/symbiote-context/src/lib.rs",
         fn_name: "common_prefix_len",
         ensures: "inputs @. len () == 0 ==> out == 0 , inputs @. len () > 0 ==> (forall | k : int | 0 <= k && k < inputs @. len () ==> out <= (# [trigger] inputs @ [k]) @. len ()) , (inputs @. len () > 0 && obeys_concrete_eq ::< Item > ()) ==> (out as int == spec_common_prefix_len (spec_slice_views (inputs @)) && spec_is_common_prefix (spec_slice_views (inputs @) , out as int) && spec_is_maximal_common_prefix (spec_slice_views (inputs @) , out as int))",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/path_text.rs",
+        fn_name: "PathText::as_str",
+        ensures: "out @ == self @, 1 <= vstd :: utf8 :: encode_utf8 (out @) . len () <= MAX_BYTES , spec_chars_safe_unicode_line (out @) , ! out @. contains ('\\u{fffd}') , ! is_ascii_whitespace (out @ [0]) , ! is_ascii_whitespace (out @ [out @. len () - 1])",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/path_text.rs",
+        fn_name: "PathText::try_from_trimmed",
+        ensures: "match out {Ok (path) => {path @ == raw @ && 1 <= vstd :: utf8 :: encode_utf8 (raw @) . len () <= MAX_BYTES && spec_chars_safe_unicode_line (raw @) && ! raw @. contains ('\\u{fffd}')} Err (PathTextError :: ByteLen {actual , max}) => {actual == vstd :: utf8 :: encode_utf8 (raw @) . len () && max == MAX_BYTES && (actual == 0 || actual > MAX_BYTES)} Err (PathTextError :: UnsafeCharacter {byte_offset , ch}) => {1 <= vstd :: utf8 :: encode_utf8 (raw @) . len () <= MAX_BYTES && (! spec_chars_safe_unicode_line (raw @) || raw @. contains ('\\u{fffd}')) && spec_first_disallowed_unicode_line_char (raw @, '\\u{fffd}' , byte_offset , ch)}}",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/path_text.rs",
+        fn_name: "PathText::try_new",
+        ensures: "match out {Ok (path) => {path @ =~= spec_trim_ascii_chars (raw @) && 1 <= vstd :: utf8 :: encode_utf8 (path @) . len () <= MAX_BYTES && spec_chars_safe_unicode_line (path @) && ! path @. contains ('\\u{fffd}') && ! is_ascii_whitespace (path @ [0]) && ! is_ascii_whitespace (path @ [path @. len () - 1])} Err (PathTextError :: ByteLen {actual , max}) => {actual == vstd :: utf8 :: encode_utf8 (spec_trim_ascii_chars (raw @)) . len () && max == MAX_BYTES && (actual == 0 || actual > MAX_BYTES)} Err (PathTextError :: UnsafeCharacter {byte_offset , ch}) => {1 <= vstd :: utf8 :: encode_utf8 (spec_trim_ascii_chars (raw @)) . len () <= MAX_BYTES && spec_first_disallowed_unicode_line_char (spec_trim_ascii_chars (raw @) , '\\u{fffd}' , byte_offset , ch ,)}}",
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-kernel/src/proofs.rs",

@@ -44,7 +44,8 @@ use symbiote_babl_runner::watch::{
     WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
     allows_harness_retry, append_signal_line_with_io, bounded_output_split_budgets,
     build_causal_parents, build_linked_tags, build_watch_command_spec,
-    classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag, emit_signal_record_from_parts,
+    classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag, default_scratch_dir_under,
+    default_signal_log_path, default_watch_scratch_dir, emit_signal_record_from_parts,
     encode_observation_record_json, encode_repro_witness_json, execute_watch_dyn_with_cargo,
     execute_watch_with_ports, extract_mutant_crate_name_with_fallback, format_bounded_pass_output,
     format_pass_summary, has_dst_finished_window_receipt, load_signal_log,
@@ -59,9 +60,9 @@ use symbiote_babl_runner::watch::{
     plan_cycle_passes, plan_round_robin_selection, reader_matches_bounded_bytes,
     rehydrate_commit_states, repair_and_load_signal_log, resolve_absolute_scratch_dir,
     resolve_absolute_scratch_dir_with, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, seed_window_for_pass_signal,
-    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
-    write_signal_line_file,
+    resolve_signal_log_path, run_git_command_with_program, scratch_dir_key,
+    seed_window_for_pass_signal, watch_artifacts_dir, write_artifact_bytes,
+    write_artifact_bytes_file, write_signal_line, write_signal_line_file,
 };
 
 const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -553,7 +554,7 @@ proptest! {
                 prop_assert!(resolve_common_git_dir(&mut runner, &long_repo, t30).is_err());
             }
             if let Ok(long_common) = CommonGitDir::try_new("g".repeat(4090)) {
-                prop_assert!(long_common.default_signal_log_path().is_err());
+                prop_assert!(default_signal_log_path(&long_common).is_err());
             }
         }
 
@@ -3822,14 +3823,14 @@ mod common_git_dir {
                     CommonGitDir::try_new(format!("/nonexistent/a-{suffix_a}/.git")),
                     CommonGitDir::try_new(format!("/nonexistent/b-{suffix_b}/.git")),
                 ) {
-                    let ka = ca.scratch_dir_key();
-                    let ka_rel = ca_rel.scratch_dir_key();
+                    let ka = scratch_dir_key(&ca);
+                    let ka_rel = scratch_dir_key(&ca_rel);
                     prop_assert_eq!(ka.len(), 64);
                     prop_assert!(ka.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
                     prop_assert_eq!(ka.as_str(), ka_rel.as_str());
-                    prop_assert_ne!(ka, cb.scratch_dir_key());
-                    prop_assert_eq!(mock_a.scratch_dir_key().len(), 64);
-                    prop_assert_ne!(mock_a.scratch_dir_key(), mock_b.scratch_dir_key());
+                    prop_assert_ne!(ka, scratch_dir_key(&cb));
+                    prop_assert_eq!(scratch_dir_key(&mock_a).len(), 64);
+                    prop_assert_ne!(scratch_dir_key(&mock_a), scratch_dir_key(&mock_b));
                 }
                 drop(fs::remove_dir_all(&dir));
             }
@@ -3848,14 +3849,14 @@ mod common_git_dir {
                 repo_slug in "[a-z0-9]{1,12}",
             ) {
                 if let Ok(common) = CommonGitDir::try_new(format!("/mock/{repo_slug}/.git")) {
-                    let key = common.scratch_dir_key();
-                    let derived = common.default_scratch_dir_under(Path::new("/tmp"), &root_name);
+                    let key = scratch_dir_key(&common);
+                    let derived = default_scratch_dir_under(&common, Path::new("/tmp"), &root_name);
                     prop_assert_eq!(
                         derived.ok().map(|d| d.as_str().to_owned()),
                         Some(format!("/tmp/{root_name}/{key}"))
                     );
                     prop_assert!(
-                        common.default_scratch_dir_under(Path::new("bad\nroot"), &root_name).is_err()
+                        default_scratch_dir_under(&common, Path::new("bad\nroot"), &root_name).is_err()
                     );
                 }
             }
@@ -3873,13 +3874,13 @@ mod common_git_dir {
                 repo_slug in "[a-z0-9]{1,12}",
             ) {
                 if let Ok(common) = CommonGitDir::try_new(format!("/mock/{repo_slug}/.git")) {
-                    let key = common.scratch_dir_key();
-                    let derived = common.default_watch_scratch_dir(Path::new("/tmp"));
+                    let key = scratch_dir_key(&common);
+                    let derived = default_watch_scratch_dir(&common, Path::new("/tmp"));
                     prop_assert_eq!(
                         derived.ok().map(|d| d.as_str().to_owned()),
                         Some(format!("/tmp/{WATCH_SCRATCH_ROOT_DIR_NAME}/{key}"))
                     );
-                    prop_assert!(common.default_watch_scratch_dir(Path::new("bad\nroot")).is_err());
+                    prop_assert!(default_watch_scratch_dir(&common, Path::new("bad\nroot")).is_err());
                 }
             }
         }

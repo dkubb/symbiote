@@ -245,14 +245,14 @@ mod command_args {
         use core::str::FromStr;
 
         use symbiote_adapter_cli::{
-            CliArg, CliProviderConfig, CommandArgs, ExtraCliArgs, ModelName, PromptText,
-            build_command_spec_with_output_schema, provider_response_json_schema,
+            CliArg, CliProviderConfig, CommandArgs, ExtraCliArgs, ModelName, OutputSchemaPath,
+            PromptText, build_command_spec_with_output_schema, provider_response_json_schema,
         };
 
         #[test]
         fn orders_prefix_schema_model_prompt_and_extra_args_deterministically() {
             let prompt = PromptText::from_str("hello").expect("prompt");
-            let schema_path = CliArg::from_str("/tmp/schema.json").expect("schema");
+            let schema_path = OutputSchemaPath::from_str("/tmp/schema.json").expect("schema");
             let extra_arg = CliArg::from_str("--verbose").expect("extra");
             let extra = ExtraCliArgs::try_new(vec![extra_arg]).expect("extra args");
 

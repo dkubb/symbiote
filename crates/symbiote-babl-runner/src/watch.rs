@@ -40,7 +40,7 @@ use symbiote_babl::{
     SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_event_log::{EventCapacity, EventId};
-use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+use symbiote_kernel::{ArtifactDigest, ArtifactDigestError, PathText};
 use symbiote_runtime::sync_probe::sync_all;
 use symbiote_runtime::{ClockPort, DrainWaitKind, DrainWaitPort, TempIdPort};
 
@@ -758,74 +758,74 @@ impl verin::Predicate<str> for SafeGitRef {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GitRefName(String);
 
-/// Validated non-empty path to the watched local Git repository (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WatchRepoPath(String);
+/// Role for [`WatchRepoPath`].
+pub enum WatchRepo {}
 
-/// Validated non-empty path to the scratch directory holding detached worktrees (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WatchScratchDir(String);
+/// Validated non-empty path to the watched local Git repository (`1..=4096` safe single-line UTF-8 bytes).
+pub type WatchRepoPath = PathText<WatchRepo, 4096>;
 
-/// Validated non-empty path to the watched repository's durable common Git directory (`1..=4096` printable bytes).
+/// Role for [`WatchScratchDir`].
+pub enum WatchScratch {}
+
+/// Validated non-empty path to the scratch directory holding detached worktrees (`1..=4096` safe single-line UTF-8 bytes).
+pub type WatchScratchDir = PathText<WatchScratch, 4096>;
+
+/// Role for [`CommonGitDir`].
+pub enum CommonGitDirectory {}
+
+/// Validated non-empty path to the watched repository's durable common Git directory (`1..=4096` safe single-line UTF-8 bytes).
 ///
 /// Resolved strictly via `git rev-parse --git-common-dir` against a [`WatchRepoPath`],
 /// making temporary scratch directories unrepresentable as the default signal-log anchor.
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommonGitDir(String);
+pub type CommonGitDir = PathText<CommonGitDirectory, 4096>;
 
-impl CommonGitDir {
-    /// Derive the durable default `babl-f` signal log path under this common Git directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`SignalLogPath`] bounds.
-    pub fn default_signal_log_path(&self) -> Result<SignalLogPath, RunnerError> {
-        let default_path = Path::new(self.as_str())
-            .join(WATCH_SIGNAL_LOG_DIR_NAME)
-            .join(WATCH_SIGNAL_LOG_FILE_NAME);
-        parse_signal_log_path(default_path.to_string_lossy().into_owned())
-    }
+/// Derive the durable default `babl-f` signal log path under this common Git directory.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`SignalLogPath`] bounds.
+pub fn default_signal_log_path(common: &CommonGitDir) -> Result<SignalLogPath, RunnerError> {
+    let default_path =
+        Path::new(common.as_str()).join(WATCH_SIGNAL_LOG_DIR_NAME).join(WATCH_SIGNAL_LOG_FILE_NAME);
+    parse_signal_log_path(default_path.to_string_lossy().into_owned())
+}
 
-    /// Compute a deterministic, filesystem-safe SHA-256 directory key for this
-    /// common Git directory, canonicalizing on-disk paths when present so main
-    /// checkouts and linked worktrees of the same repository share one key
-    /// while distinct repositories stay isolated.
-    #[must_use]
-    pub fn scratch_dir_key(&self) -> String {
-        let path = Path::new(self.as_str());
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let normalized = canonical.to_string_lossy();
-        symbiote_kernel::sha256_hex(normalized.as_bytes())
-    }
+/// Compute a deterministic, filesystem-safe SHA-256 directory key for this
+/// common Git directory, canonicalizing on-disk paths when present so main
+/// checkouts and linked worktrees of the same repository share one key
+/// while distinct repositories stay isolated.
+#[must_use]
+pub fn scratch_dir_key(common: &CommonGitDir) -> String {
+    let path = Path::new(common.as_str());
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let normalized = canonical.to_string_lossy();
+    symbiote_kernel::sha256_hex(normalized.as_bytes())
+}
 
-    /// Derive a per-repository default scratch directory under `temp_root/<root_dir>/<key>`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`WatchScratchDir`] bounds.
-    pub fn default_scratch_dir_under(
-        &self,
-        temp_root: &Path,
-        root_dir: &str,
-    ) -> Result<WatchScratchDir, RunnerError> {
-        let default_path = temp_root.join(root_dir).join(self.scratch_dir_key());
-        parse_watch_scratch_dir(default_path.to_string_lossy().into_owned())
-    }
+/// Derive a per-repository default scratch directory under `temp_root/<root_dir>/<key>`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`WatchScratchDir`] bounds.
+pub fn default_scratch_dir_under(
+    common: &CommonGitDir,
+    temp_root: &Path,
+    root_dir: &str,
+) -> Result<WatchScratchDir, RunnerError> {
+    let default_path = temp_root.join(root_dir).join(scratch_dir_key(common));
+    parse_watch_scratch_dir(default_path.to_string_lossy().into_owned())
+}
 
-    /// Derive the per-repository default `sym watch` scratch directory under `temp_root`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`WatchScratchDir`] bounds.
-    pub fn default_watch_scratch_dir(
-        &self,
-        temp_root: &Path,
-    ) -> Result<WatchScratchDir, RunnerError> {
-        self.default_scratch_dir_under(temp_root, WATCH_SCRATCH_ROOT_DIR_NAME)
-    }
+/// Derive the per-repository default `sym watch` scratch directory under `temp_root`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`WatchScratchDir`] bounds.
+pub fn default_watch_scratch_dir(
+    common: &CommonGitDir,
+    temp_root: &Path,
+) -> Result<WatchScratchDir, RunnerError> {
+    default_scratch_dir_under(common, temp_root, WATCH_SCRATCH_ROOT_DIR_NAME)
 }
 
 /// Map a non-blocking exclusive scratch-lock failure into
@@ -917,10 +917,11 @@ impl LockedWatchScratchDir {
     }
 }
 
-/// Validated non-empty path to the append-only `babl-f` JSONL signal log (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SignalLogPath(String);
+/// Role for [`SignalLogPath`].
+pub enum SignalLogFile {}
+
+/// Validated non-empty path to the append-only `babl-f` JSONL signal log (`1..=4096` safe single-line UTF-8 bytes).
+pub type SignalLogPath = PathText<SignalLogFile, 4096>;
 
 /// Bounded initial verification pass budget per commit (`1..=4`).
 ///
@@ -3799,7 +3800,7 @@ pub fn resolve_default_signal_log_path(
     repo_path: &WatchRepoPath,
     timeout: CliTimeoutSecs,
 ) -> Result<SignalLogPath, RunnerError> {
-    resolve_common_git_dir(runner, repo_path, timeout)?.default_signal_log_path()
+    default_signal_log_path(&resolve_common_git_dir(runner, repo_path, timeout)?)
 }
 
 /// Resolve an explicit `--signal-log` path or fall back to the durable
@@ -4994,11 +4995,11 @@ pub fn execute_watch_dyn_with_cargo(
                 resolve_common_git_dir(runner, &options.repo_path, options.pass_budget_secs)?;
             let scratch = match scratch_opt {
                 Some(explicit) => explicit.clone(),
-                None => common.default_watch_scratch_dir(&temp_id.temp_dir())?,
+                None => default_watch_scratch_dir(&common, &temp_id.temp_dir())?,
             };
             let log = match log_opt {
                 Some(explicit) => explicit.clone(),
-                None => common.default_signal_log_path()?,
+                None => default_signal_log_path(&common)?,
             };
             (scratch, log)
         }

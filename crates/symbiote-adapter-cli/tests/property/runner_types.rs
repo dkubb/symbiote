@@ -362,8 +362,8 @@ mod command_args {
     mod from_provider_parts {
         use proptest::prelude::*;
         use symbiote_adapter_cli::{
-            CliArg, CliProviderConfig, CommandArgs, ExtraCliArgs, ModelName, PromptText,
-            build_command_spec_with_output_schema,
+            CliArg, CliProviderConfig, CommandArgs, ExtraCliArgs, ModelName, OutputSchemaPath,
+            PromptText, build_command_spec_with_output_schema,
         };
 
         proptest! {
@@ -376,7 +376,7 @@ mod command_args {
             ) {
                 if let Ok(prompt) = PromptText::try_new(prompt_raw.clone()) {
                     let schema = include_schema
-                        .then(|| CliArg::try_new("/tmp/s.json".to_owned()).ok())
+                        .then(|| OutputSchemaPath::try_new("/tmp/s.json".to_owned()).ok())
                         .flatten();
                     let extra = if include_extra {
                         CliArg::try_new("--verbose".to_owned())

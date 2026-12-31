@@ -1261,6 +1261,8 @@ mod parse_cli_args {
             Some(".symbiote/s1")
         );
         assert!(serde_json::from_str::<StateDirPath>("\"\"").is_err());
+        assert!(serde_json::from_str::<StateDirPath>("\"/work/Müller/s1\"").is_ok());
+        assert!(serde_json::from_str::<StateDirPath>("\"/work/\u{202e}/s1\"").is_err());
         assert!(serde_json::from_str::<StateDirPath>("123").is_err());
 
         assert_eq!(

@@ -7,6 +7,7 @@
 use core::ops::Deref;
 
 use serde_json::Value;
+use symbiote_kernel::PathText;
 use symbiote_provider_contract::{
     ModelName, PromptText, ResponseSchemaProfile, parse_strict_json_value,
     provider_response_json_schema, serde_json_error_summary,
@@ -28,6 +29,13 @@ pub const MAX_EXTRA_CLI_ARGS: usize = 64;
 #[verin::domain(bytes(1..=4096), printable_line)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CliArg(String);
+
+/// Role for [`OutputSchemaPath`].
+pub enum OutputSchemaFile {}
+
+/// Validated path of the file that holds the output schema for `codex` (`1..=4096` safe
+/// single-line UTF-8 bytes).
+pub type OutputSchemaPath = PathText<OutputSchemaFile, 4096>;
 
 #[verin::domain(len(0..=64))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -630,7 +638,7 @@ pub fn build_command_spec(
 pub fn build_command_spec_with_output_schema(
     config: &CliProviderConfig,
     prompt: &PromptText,
-    output_schema_path: Option<&CliArg>,
+    output_schema_path: Option<&OutputSchemaPath>,
 ) -> Result<CommandSpec, CommandArgsError> {
     let (args, stdin) = match config.provider {
         CliProviderKind::Agy => {
