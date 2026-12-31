@@ -1,7 +1,19 @@
-//! Commit-message subject and `Task:` trailer verification gate for
-//! `cargo xtask commit-msg [RANGE]`.
+//! Commit-message subject, body, timestamp, and `Task:` trailer verification gate
+//! for `cargo xtask commit-msg [<RANGE> | --candidate <RANGE>]`.
+//!
+//! Separates two audit modes:
+//! - **Archive mode** (default, `DEFAULT_COMMIT_MSG_BASELINE..HEAD` or explicit `<RANGE>`):
+//!   audits historical non-merge commits for closed `atomic-changes` verb prefixes,
+//!   absence of `[WIP]` / autosquash prefixes, and valid `Task: <ID>` trailers.
+//! - **Candidate mode** (`--candidate <RANGE>`): ports the stricter `git-review`
+//!   admission checks onto a candidate branch range — 72-byte subject/body line wrap,
+//!   blank separator line, no trailing whitespace, no trailing subject period, no
+//!   compound `and`/`or` subjects, no `What:`/`Why:`/`How:` labels, valid canonical
+//!   action-line bullets (`- <Verb> ... .`), canonical merge-commit subjects
+//!   (`Merge <source> onto|into <target>`) with `Task:` trailers, and strictly
+//!   monotonic committer timestamps across candidate parents.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
@@ -17,6 +29,9 @@ use crate::runner::NullStdinCommand;
 /// on `HEAD` must carry a valid `Task: <ID>` trailer resolving to `plan.yaml`.
 pub const DEFAULT_COMMIT_MSG_BASELINE: &str = "d766ad768055880047df9c80ed3cad02e8e84beb";
 
+/// Maximum line width in bytes for non-trailer commit message lines in candidate mode.
+const MAX_LINE_BYTES: usize = 72;
+
 // Anchored RFC822-style git trailer matcher (`Key: value` with bounded key length).
 static GIT_TRAILER_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
@@ -27,32 +42,86 @@ static GIT_TRAILER_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("GIT_TRAILER_LINE_RE must compile")
 });
 
+/// Audit strictness mode for `cargo xtask commit-msg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitAuditMode {
+    /// Whole-history archive audit (non-merge commits only).
+    Archive,
+    /// Candidate-range admission audit (`git-review` format, merge, and timestamp checks).
+    Candidate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CommitRangeSpec {
     DefaultSinceBaseline,
     Explicit(String),
 }
 
-fn parse_commit_range(extra_args: &[String]) -> Result<CommitRangeSpec, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommitMsgConfig {
+    mode: CommitAuditMode,
+    range: CommitRangeSpec,
+}
+
+/// Parsed commit record read from `git log`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommitRecord {
+    sha: String,
+    parents: Vec<String>,
+    committer_timestamp: i64,
+    message: String,
+}
+
+fn parse_commit_msg_args(extra_args: &[String]) -> Result<CommitMsgConfig, String> {
     match extra_args {
-        [] => Ok(CommitRangeSpec::DefaultSinceBaseline),
-        [raw] if !raw.trim().is_empty() && !raw.starts_with('-') => {
-            Ok(CommitRangeSpec::Explicit(raw.trim().to_owned()))
+        [] => Ok(CommitMsgConfig {
+            mode: CommitAuditMode::Archive,
+            range: CommitRangeSpec::DefaultSinceBaseline,
+        }),
+        [flag, raw] if flag == "--candidate" => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('-') {
+                Ok(CommitMsgConfig {
+                    mode: CommitAuditMode::Candidate,
+                    range: CommitRangeSpec::Explicit(trimmed.to_owned()),
+                })
+            } else {
+                Err(format!(
+                    "unsupported commit-msg arguments: `{}`; expected optional `<RANGE>` (defaults to `{}..HEAD`) or `--candidate <RANGE>`",
+                    extra_args.join(" "),
+                    &DEFAULT_COMMIT_MSG_BASELINE[..8],
+                ))
+            }
+        }
+        [raw] => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('-') {
+                Ok(CommitMsgConfig {
+                    mode: CommitAuditMode::Archive,
+                    range: CommitRangeSpec::Explicit(trimmed.to_owned()),
+                })
+            } else {
+                Err(format!(
+                    "unsupported commit-msg arguments: `{}`; expected optional `<RANGE>` (defaults to `{}..HEAD`) or `--candidate <RANGE>`",
+                    extra_args.join(" "),
+                    &DEFAULT_COMMIT_MSG_BASELINE[..8],
+                ))
+            }
         }
         _ => Err(format!(
-            "unsupported commit-msg arguments: `{}`; expected optional `<RANGE>` (defaults to `{}..HEAD`)",
+            "unsupported commit-msg arguments: `{}`; expected optional `<RANGE>` (defaults to `{}..HEAD`) or `--candidate <RANGE>`",
             extra_args.join(" "),
             &DEFAULT_COMMIT_MSG_BASELINE[..8],
         )),
     }
 }
 
-/// Run `cargo xtask commit-msg [RANGE]` against `repo_root`, validating that
-/// every non-merge commit in `[RANGE]` (defaulting to
-/// `DEFAULT_COMMIT_MSG_BASELINE..HEAD`) follows `atomic-changes` verb syntax,
-/// has no `[WIP]` subject prefix, carries a valid `Task: <ID>` trailer whose
-/// ID exists in `plan.yaml`, and cleanly accepts optional `Generated-by:`
-/// trailers.
+#[cfg(test)]
+fn parse_commit_range(extra_args: &[String]) -> Result<CommitRangeSpec, String> {
+    parse_commit_msg_args(extra_args).map(|cfg| cfg.range)
+}
+
+/// Run `cargo xtask commit-msg [<RANGE> | --candidate <RANGE>]` against `repo_root`.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     run_and_print_with(repo_root, extra_args, DEFAULT_COMMIT_MSG_BASELINE, OsStr::new("git"))
 }
@@ -63,15 +132,21 @@ pub(crate) fn run_and_print_with(
     baseline_sha: &str,
     git_program: &OsStr,
 ) -> Result<(), String> {
-    let range_spec = parse_commit_range(extra_args)?;
-    let count = run_with_baseline_and_git(repo_root, extra_args, baseline_sha, git_program)?;
-    let range_label = match range_spec {
+    let config = parse_commit_msg_args(extra_args)?;
+    let count = run_with_config_and_git(repo_root, &config, baseline_sha, git_program)?;
+    let range_label = match config.range {
         CommitRangeSpec::DefaultSinceBaseline => {
             format!("{}..HEAD", short_commit_sha(baseline_sha))
         }
         CommitRangeSpec::Explicit(range) => range,
     };
-    println!("commit-msg: verified {count} commit(s) in `{range_label}` against `plan.yaml`");
+    let mode_label = match config.mode {
+        CommitAuditMode::Archive => "",
+        CommitAuditMode::Candidate => " [candidate]",
+    };
+    println!(
+        "commit-msg: verified {count} commit(s) in `{range_label}`{mode_label} against `plan.yaml`"
+    );
     Ok(())
 }
 
@@ -84,27 +159,65 @@ pub(crate) fn run_with_baseline(
     run_with_baseline_and_git(repo_root, extra_args, baseline_sha, OsStr::new("git"))
 }
 
+#[cfg(test)]
 pub(crate) fn run_with_baseline_and_git(
     repo_root: &Path,
     extra_args: &[String],
     baseline_sha: &str,
     git_program: &OsStr,
 ) -> Result<usize, String> {
-    let range_spec = parse_commit_range(extra_args)?;
+    let config = parse_commit_msg_args(extra_args)?;
+    run_with_config_and_git(repo_root, &config, baseline_sha, git_program)
+}
+
+fn run_with_config_and_git(
+    repo_root: &Path,
+    config: &CommitMsgConfig,
+    baseline_sha: &str,
+    git_program: &OsStr,
+) -> Result<usize, String> {
     let valid_task_ids = load_plan_task_ids(repo_root)?;
-    let rev_range = match range_spec {
+    let rev_range = match &config.range {
         CommitRangeSpec::DefaultSinceBaseline => {
             ensure_baseline_is_ancestor_with(repo_root, baseline_sha, git_program)?;
             format!("{baseline_sha}..HEAD")
         }
-        CommitRangeSpec::Explicit(range) => range,
+        CommitRangeSpec::Explicit(range) => range.clone(),
     };
 
-    let commits = read_non_merge_commits_with(repo_root, &rev_range, git_program)?;
-    for (sha, raw_message) in &commits {
-        validate_commit_message(sha, raw_message, &valid_task_ids)?;
+    match config.mode {
+        CommitAuditMode::Archive => {
+            let commits = read_non_merge_commits_with(repo_root, &rev_range, git_program)?;
+            for (sha, raw_message) in &commits {
+                validate_commit_message(sha, raw_message, &valid_task_ids)?;
+            }
+            Ok(commits.len())
+        }
+        CommitAuditMode::Candidate => {
+            ensure_not_shallow_with(repo_root, git_program)?;
+            let resolved = resolve_candidate_range_with(repo_root, &rev_range, git_program)?;
+            let commits = read_candidate_commits_with(
+                repo_root,
+                &resolved.rev_args,
+                &rev_range,
+                git_program,
+            )?;
+            if commits.is_empty() {
+                return Err(format!(
+                    "candidate range `{rev_range}` matched 0 commits; check range endpoints (expected `<base>..<head>`)"
+                ));
+            }
+            let mut lookup_parent =
+                |parent_sha: &str| read_commit_timestamp_with(repo_root, parent_sha, git_program);
+            validate_candidate_commits_with(
+                &commits,
+                resolved.excluded_base.as_deref(),
+                &valid_task_ids,
+                &mut lookup_parent,
+            )?;
+            Ok(commits.len())
+        }
     }
-    Ok(commits.len())
 }
 
 /// Repository-relative path to the optional archived completed-task manifest.
@@ -159,14 +272,21 @@ fn load_plan_task_ids(repo_root: &Path) -> Result<BTreeSet<TaskId>, String> {
     Ok(ids)
 }
 
+fn git_command(repo_root: &Path, git_program: &OsStr) -> NullStdinCommand {
+    NullStdinCommand::new(git_program, GateKind::LocalHelper)
+        .arg("-C")
+        .arg(repo_root)
+        .args(["-c", "advice.graftFileDeprecated=false"])
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null")
+}
+
 fn ensure_baseline_is_ancestor_with(
     repo_root: &Path,
     baseline_sha: &str,
     git_program: &OsStr,
 ) -> Result<(), String> {
-    let status = NullStdinCommand::new(git_program, GateKind::LocalHelper)
-        .arg("-C")
-        .arg(repo_root)
+    let status = git_command(repo_root, git_program)
         .args(["merge-base", "--is-ancestor", baseline_sha, "HEAD"])
         .run_status("failed to run `git merge-base --is-ancestor`")?;
     if !status.success() {
@@ -178,6 +298,148 @@ fn ensure_baseline_is_ancestor_with(
     Ok(())
 }
 
+fn is_hex_sha(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn parse_commit_timestamp(raw: &str, sha: &str) -> Result<i64, String> {
+    raw.trim().parse::<i64>().map_err(|err| {
+        format!(
+            "invalid committer timestamp `{}` for commit `{}`: {err}",
+            raw.trim(),
+            short_commit_sha(sha)
+        )
+    })
+}
+
+fn parse_is_shallow_output(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "unexpected `git rev-parse --is-shallow-repository` output `{other}` (expected `true` or `false`)"
+        )),
+    }
+}
+
+fn ensure_not_shallow_with(repo_root: &Path, git_program: &OsStr) -> Result<(), String> {
+    let output = git_command(repo_root, git_program)
+        .args(["rev-parse", "--is-shallow-repository"])
+        .run_output("failed to run `git rev-parse --is-shallow-repository`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`git rev-parse --is-shallow-repository` failed: {}", stderr.trim()));
+    }
+    if parse_is_shallow_output(&String::from_utf8_lossy(&output.stdout))? {
+        return Err(format!(
+            "refusing candidate commit-msg audit on shallow repository `{}`; fetch full history (`fetch-depth: 0`) first",
+            repo_root.display()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedCandidateRange {
+    rev_args: Vec<String>,
+    excluded_base: Option<String>,
+}
+
+fn parse_resolved_rev_args(raw: &str, rev_range: &str) -> Result<ResolvedCandidateRange, String> {
+    let mut rev_args = Vec::new();
+    let mut excluded = Vec::new();
+    for line in raw.lines() {
+        let token = line.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(oid) = token.strip_prefix('^') {
+            if !is_hex_sha(oid) {
+                return Err(format!(
+                    "invalid excluded revision `{token}` resolved for `{rev_range}`"
+                ));
+            }
+            excluded.push(oid.to_owned());
+        } else if !is_hex_sha(token) {
+            return Err(format!("invalid revision `{token}` resolved for `{rev_range}`"));
+        }
+        rev_args.push(token.to_owned());
+    }
+    if rev_args.is_empty() {
+        return Err(format!("`git rev-parse --revs-only` resolved no revisions for `{rev_range}`"));
+    }
+    let excluded_base = if excluded.len() == 1 { excluded.pop() } else { None };
+    Ok(ResolvedCandidateRange { rev_args, excluded_base })
+}
+
+fn parse_resolved_commit_sha(raw: &str, rev: &str) -> Result<String, String> {
+    let sha = raw.trim();
+    if !is_hex_sha(sha) {
+        return Err(format!("invalid commit SHA `{sha}` resolved for `{rev}`"));
+    }
+    Ok(sha.to_owned())
+}
+
+fn peel_commit_sha_with(
+    repo_root: &Path,
+    oid: &str,
+    git_program: &OsStr,
+) -> Result<String, String> {
+    let target = format!("{oid}^{{commit}}");
+    let output = git_command(repo_root, git_program)
+        .args(["rev-parse", "--verify", "--quiet", &target])
+        .run_output(&format!("failed to run `git rev-parse --verify` for `{oid}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`git rev-parse --verify` failed for `{oid}`: {}", stderr.trim()));
+    }
+    parse_resolved_commit_sha(&String::from_utf8_lossy(&output.stdout), oid)
+}
+
+fn resolve_candidate_range_with(
+    repo_root: &Path,
+    rev_range: &str,
+    git_program: &OsStr,
+) -> Result<ResolvedCandidateRange, String> {
+    let output = git_command(repo_root, git_program)
+        .args(["rev-parse", "--revs-only", rev_range, "--"])
+        .run_output(&format!("failed to run `git rev-parse --revs-only` for `{rev_range}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`git rev-parse --revs-only` failed for `{rev_range}`: {}",
+            stderr.trim()
+        ));
+    }
+    let mut resolved =
+        parse_resolved_rev_args(&String::from_utf8_lossy(&output.stdout), rev_range)?;
+    if let Some(oid) = resolved.excluded_base {
+        let peeled = peel_commit_sha_with(repo_root, &oid, git_program)?;
+        resolved.excluded_base = Some(peeled);
+    }
+    Ok(resolved)
+}
+
+fn read_commit_timestamp_with(
+    repo_root: &Path,
+    sha: &str,
+    git_program: &OsStr,
+) -> Result<i64, String> {
+    let output = git_command(repo_root, git_program)
+        .args(["show", "-s", "--no-show-signature", "--encoding=UTF-8", "--format=%ct", sha, "--"])
+        .run_output(&format!("failed to run `git show` for parent `{}`", short_commit_sha(sha)))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`git show` failed for parent `{}`: {}",
+            short_commit_sha(sha),
+            stderr.trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_commit_timestamp(&raw, sha)
+}
+
 fn parse_non_merge_commits_stdout(
     raw_stdout: Vec<u8>,
     rev_range: &str,
@@ -186,15 +448,57 @@ fn parse_non_merge_commits_stdout(
         .map_err(|err| format!("`git log` output for `{rev_range}` was not valid UTF-8: {err}"))?;
 
     let mut commits = Vec::new();
-    for raw_record in stdout.split('\x1e') {
-        let trimmed = raw_record.trim_start_matches(['\n', '\r']);
-        if trimmed.is_empty() {
+    for raw_record in stdout.split('\0') {
+        if raw_record.is_empty() {
             continue;
         }
-        let Some((sha, msg)) = trimmed.split_once('\x1f') else {
+        let Some((sha, msg)) = raw_record.split_once('\x1f') else {
             return Err(format!("malformed `git log` record while reading `{rev_range}`"));
         };
-        commits.push((sha.trim().to_owned(), msg.to_owned()));
+        let sha_trimmed = sha.trim();
+        if !is_hex_sha(sha_trimmed) {
+            return Err(format!("malformed `git log` commit SHA while reading `{rev_range}`"));
+        }
+        commits.push((sha_trimmed.to_owned(), msg.to_owned()));
+    }
+    Ok(commits)
+}
+
+fn parse_candidate_commits_stdout(
+    raw_stdout: Vec<u8>,
+    rev_range: &str,
+) -> Result<Vec<CommitRecord>, String> {
+    let stdout = String::from_utf8(raw_stdout)
+        .map_err(|err| format!("`git log` output for `{rev_range}` was not valid UTF-8: {err}"))?;
+
+    let mut commits = Vec::new();
+    for raw_record in stdout.split('\0') {
+        if raw_record.is_empty() {
+            continue;
+        }
+        let mut fields = raw_record.splitn(4, '\x1f');
+        let sha = fields
+            .next()
+            .map(str::trim)
+            .filter(|s| is_hex_sha(s))
+            .ok_or_else(|| format!("malformed `git log` record while reading `{rev_range}`"))?;
+        let parents_raw = fields
+            .next()
+            .ok_or_else(|| format!("malformed `git log` parents while reading `{rev_range}`"))?;
+        let ct_raw = fields
+            .next()
+            .ok_or_else(|| format!("malformed `git log` timestamp while reading `{rev_range}`"))?;
+        let message = fields
+            .next()
+            .ok_or_else(|| format!("malformed `git log` message while reading `{rev_range}`"))?;
+        let committer_timestamp = parse_commit_timestamp(ct_raw, sha)?;
+        let parents = parents_raw.split_ascii_whitespace().map(str::to_owned).collect();
+        commits.push(CommitRecord {
+            sha: sha.to_owned(),
+            parents,
+            committer_timestamp,
+            message: message.to_owned(),
+        });
     }
     Ok(commits)
 }
@@ -204,16 +508,49 @@ fn read_non_merge_commits_with(
     rev_range: &str,
     git_program: &OsStr,
 ) -> Result<Vec<(String, String)>, String> {
-    let output = NullStdinCommand::new(git_program, GateKind::LocalHelper)
-        .arg("-C")
-        .arg(repo_root)
-        .args(["log", "--no-merges", "--format=%H%x1f%B%x1e", rev_range])
+    let output = git_command(repo_root, git_program)
+        .args([
+            "log",
+            "-z",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--no-merges",
+            "--format=%H%x1f%B",
+            rev_range,
+            "--",
+        ])
         .run_output(&format!("failed to run `git log` for `{rev_range}`"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("`git log` failed for `{rev_range}`: {}", stderr.trim()));
     }
     parse_non_merge_commits_stdout(output.stdout, rev_range)
+}
+
+fn read_candidate_commits_with(
+    repo_root: &Path,
+    rev_args: &[String],
+    rev_range: &str,
+    git_program: &OsStr,
+) -> Result<Vec<CommitRecord>, String> {
+    let output = git_command(repo_root, git_program)
+        .args([
+            "log",
+            "-z",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "--reverse",
+            "--topo-order",
+            "--format=%H%x1f%P%x1f%ct%x1f%B",
+        ])
+        .args(rev_args)
+        .arg("--")
+        .run_output(&format!("failed to run `git log` for `{rev_range}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`git log` failed for `{rev_range}`: {}", stderr.trim()));
+    }
+    parse_candidate_commits_stdout(output.stdout, rev_range)
 }
 
 fn short_commit_sha(sha: &str) -> &str {
@@ -233,25 +570,10 @@ pub(crate) fn autosquash_prefix(subject: &str) -> Option<&'static str> {
     None
 }
 
-fn validate_commit_message(
-    sha: &str,
-    raw_message: &str,
-    valid_task_ids: &BTreeSet<TaskId>,
-) -> Result<(), String> {
-    let short_sha = short_commit_sha(sha);
-    let normalized = raw_message.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = normalized.lines().collect();
-    while lines.last().is_some_and(|line| line.trim_ascii().is_empty()) {
-        lines.pop();
-    }
-
-    let Some(&subject) = lines.first() else {
-        return Err(format!("commit `{short_sha}` has an empty commit message"));
-    };
-    let subject_trimmed = subject.trim_ascii();
-    if subject_trimmed.is_empty() {
-        return Err(format!("commit `{short_sha}` has an empty subject line"));
-    }
+fn validate_non_merge_subject<'a>(
+    short_sha: &str,
+    subject_trimmed: &'a str,
+) -> Result<&'a str, String> {
     if is_wip(subject_trimmed) {
         return Err(format!(
             "commit `{short_sha}` retains a `[WIP]` subject prefix (`{subject_trimmed}`); rewrite checkpoints into atomic commits before publishing"
@@ -262,8 +584,7 @@ fn validate_commit_message(
             "commit `{short_sha}` retains an autosquash `{prefix}` subject prefix (`{subject_trimmed}`); squash into target commits before publishing"
         ));
     }
-
-    let Some((verb, _summary)) = subject_trimmed.split_once(' ') else {
+    let Some((verb, summary)) = subject_trimmed.split_once(' ') else {
         return Err(format!(
             "commit `{short_sha}` subject `{subject_trimmed}` must follow `<Verb> <summary>` using an `atomic-changes` verb"
         ));
@@ -276,7 +597,15 @@ fn validate_commit_message(
             valid_verbs.join(", "),
         ));
     }
+    Ok(summary)
+}
 
+fn validate_trailer_block(
+    short_sha: &str,
+    subject_trimmed: &str,
+    lines: &[&str],
+    valid_task_ids: &BTreeSet<TaskId>,
+) -> Result<usize, String> {
     let Some(last_blank_idx) = lines.iter().rposition(|line| line.trim_ascii().is_empty()) else {
         return Err(format!(
             "commit `{short_sha}` (`{subject_trimmed}`) is missing a required `Task: <ID>` trailer"
@@ -333,6 +662,203 @@ fn validate_commit_message(
         ));
     }
 
+    Ok(last_blank_idx + 1)
+}
+
+fn validate_commit_message(
+    sha: &str,
+    raw_message: &str,
+    valid_task_ids: &BTreeSet<TaskId>,
+) -> Result<(), String> {
+    let short_sha = short_commit_sha(sha);
+    let mut lines: Vec<&str> = raw_message.lines().collect();
+    while lines.last().is_some_and(|line| line.trim_ascii().is_empty()) {
+        lines.pop();
+    }
+
+    let Some(&subject) = lines.first() else {
+        return Err(format!("commit `{short_sha}` has an empty commit message"));
+    };
+    let subject_trimmed = subject.trim_ascii();
+    if subject_trimmed.is_empty() {
+        return Err(format!("commit `{short_sha}` has an empty subject line"));
+    }
+
+    let _summary = validate_non_merge_subject(short_sha, subject_trimmed)?;
+    let _trailer_start =
+        validate_trailer_block(short_sha, subject_trimmed, &lines, valid_task_ids)?;
+    Ok(())
+}
+
+/// Check whether `subject` follows the canonical merge-commit subject form:
+/// `Merge <source> onto <target>` or `Merge <source> into <target>`.
+fn is_canonical_merge_subject(subject: &str) -> bool {
+    let mut parts = subject.split(' ');
+    let Some("Merge") = parts.next() else {
+        return false;
+    };
+    let (Some(source), Some(prep), Some(target), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let valid_prep = prep == "onto" || prep == "into";
+    let valid_source = !source.is_empty() && !source.chars().any(char::is_whitespace);
+    let valid_target =
+        !target.is_empty() && !target.ends_with('.') && !target.chars().any(char::is_whitespace);
+    valid_prep && valid_source && valid_target
+}
+
+fn contains_compound_conjunction(summary: &str) -> bool {
+    summary.split(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '\u{2013}' | '\u{2014}')).any(
+        |word| {
+            let bare = word.trim_matches(|ch: char| !ch.is_alphanumeric());
+            bare.eq_ignore_ascii_case("and") || bare.eq_ignore_ascii_case("or")
+        },
+    )
+}
+
+fn validate_candidate_body_and_widths(
+    short_sha: &str,
+    lines: &[&str],
+    trailer_start: usize,
+) -> Result<(), String> {
+    for (idx, &line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        if idx < trailer_start && line.len() > MAX_LINE_BYTES {
+            return Err(format!(
+                "commit `{short_sha}` line {line_no} exceeds {MAX_LINE_BYTES} bytes ({} bytes)",
+                line.len()
+            ));
+        }
+    }
+
+    for (idx, &line) in lines.iter().enumerate().skip(2) {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start();
+        if ["What:", "Why:", "How:"].iter().any(|label| trimmed.starts_with(label)) {
+            return Err(format!(
+                "commit `{short_sha}` line {line_no} uses forbidden `What:`/`Why:`/`How:` label"
+            ));
+        }
+        if idx < trailer_start
+            && let Some(rest) = trimmed.strip_prefix(['-', '*'])
+        {
+            let valid_bullet = rest.chars().next().is_some_and(char::is_whitespace) && {
+                let action = rest.trim_start();
+                action.split_once(' ').is_some_and(|(verb, reason)| {
+                    AtomicCommitVerb::parse(verb).is_ok()
+                        && reason.strip_suffix('.').is_some_and(|body| !body.trim().is_empty())
+                })
+            };
+            if !valid_bullet {
+                return Err(format!(
+                    "commit `{short_sha}` line {line_no} bullet must follow `- <Verb> <reason>.`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a single commit message in candidate-range admission mode.
+fn validate_candidate_commit_message(
+    sha: &str,
+    is_merge: bool,
+    raw_message: &str,
+    valid_task_ids: &BTreeSet<TaskId>,
+) -> Result<(), String> {
+    let short_sha = short_commit_sha(sha);
+    let mut lines: Vec<&str> = raw_message.lines().collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+
+    let Some(&subject) = lines.first() else {
+        return Err(format!("commit `{short_sha}` has an empty commit message"));
+    };
+    for (idx, &line) in lines.iter().enumerate() {
+        if line.ends_with(char::is_whitespace) {
+            return Err(format!(
+                "commit `{short_sha}` line {} contains trailing whitespace",
+                idx + 1
+            ));
+        }
+    }
+    if subject.is_empty() || subject.starts_with(char::is_whitespace) {
+        return Err(format!("commit `{short_sha}` has an empty or indented subject line"));
+    }
+
+    if is_merge {
+        if !is_canonical_merge_subject(subject) {
+            return Err(format!(
+                "merge commit `{short_sha}` subject `{subject}` must follow `Merge <source> onto|into <target>` without a trailing period"
+            ));
+        }
+    } else {
+        let summary = validate_non_merge_subject(short_sha, subject)?;
+        if subject.ends_with('.') {
+            return Err(format!(
+                "commit `{short_sha}` subject `{subject}` must not end with a trailing period"
+            ));
+        }
+        if contains_compound_conjunction(summary) {
+            return Err(format!(
+                "commit `{short_sha}` subject `{subject}` contains compound `and`/`or`; split into separate atomic commits"
+            ));
+        }
+    }
+
+    if let Some(&second) = lines.get(1)
+        && !second.is_empty()
+    {
+        return Err(format!(
+            "commit `{short_sha}` must separate subject and body with a blank line"
+        ));
+    }
+
+    let trailer_start = validate_trailer_block(short_sha, subject, &lines, valid_task_ids)?;
+    validate_candidate_body_and_widths(short_sha, &lines, trailer_start)
+}
+
+/// Validate every commit in a candidate range for message syntax, merge-commit
+/// form, and strictly monotonic committer timestamps across all non-base parents.
+fn validate_candidate_commits_with(
+    commits: &[CommitRecord],
+    excluded_base: Option<&str>,
+    valid_task_ids: &BTreeSet<TaskId>,
+    lookup_parent_ct: &mut dyn FnMut(&str) -> Result<i64, String>,
+) -> Result<(), String> {
+    let mut seen_timestamps: BTreeMap<String, i64> = BTreeMap::new();
+    for commit in commits {
+        for parent in &commit.parents {
+            if excluded_base == Some(parent.as_str()) {
+                continue;
+            }
+            let parent_ct = if let Some(&ct) = seen_timestamps.get(parent) {
+                ct
+            } else {
+                let ct = lookup_parent_ct(parent)?;
+                seen_timestamps.insert(parent.clone(), ct);
+                ct
+            };
+            if commit.committer_timestamp <= parent_ct {
+                return Err(format!(
+                    "commit `{}` committer timestamp ({}) is not strictly greater than parent `{}` ({parent_ct})",
+                    short_commit_sha(&commit.sha),
+                    commit.committer_timestamp,
+                    short_commit_sha(parent),
+                ));
+            }
+        }
+        validate_candidate_commit_message(
+            &commit.sha,
+            commit.parents.len() >= 2,
+            &commit.message,
+            valid_task_ids,
+        )?;
+        seen_timestamps.insert(commit.sha.clone(), commit.committer_timestamp);
+    }
     Ok(())
 }
 

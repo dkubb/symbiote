@@ -213,8 +213,9 @@ organized into tiered verification commands:
         separately) — run 4-axis LLVM-cov coverage (regions, functions, lines,
         branches) at strict 100.00% independently for fixed and property test
         suites.
-    - `cargo xtask commit-msg` — validate atomic commit subjects and `Task:`
-        trailers over a Git revision range.
+    - `cargo xtask commit-msg [<RANGE> | --candidate <RANGE>]` — validate
+        atomic commit subjects and `Task:` trailers over a Git revision range
+        (add `--candidate <RANGE>` for stricter `git-review` admission checks).
     - `cargo xtask deny` — verify supply-chain licenses, advisories, and bans.
     - `cargo xtask rti` — run diff-scoped isolated coverage and mutation checks.
     - `cargo xtask merge-pr` — fail-closed verify PR CI, ancestry, and topology
