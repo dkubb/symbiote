@@ -223,39 +223,41 @@ fn run_with_config_and_git(
 /// Repository-relative path to the optional archived completed-task manifest.
 const PLAN_ARCHIVE_REL_PATH: &str = "docs/plan-archive.yaml";
 
-fn load_task_ids_from_manifest(path: &Path, ids: &mut BTreeSet<TaskId>) -> Result<(), String> {
-    let content = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
-    let docs = YamlLoader::load_from_str(&content)
-        .map_err(|err| format!("failed to parse YAML in `{}`: {err}", path.display()))?;
+pub(crate) fn parse_task_ids_from_manifest(
+    label: &str,
+    content: &str,
+    ids: &mut BTreeSet<TaskId>,
+) -> Result<(), String> {
+    let docs = YamlLoader::load_from_str(content)
+        .map_err(|err| format!("failed to parse YAML in `{label}`: {err}"))?;
     let Some(root) = docs.first().and_then(Yaml::as_hash) else {
-        return Err(format!("expected top-level YAML mapping in `{}`", path.display()));
+        return Err(format!("expected top-level YAML mapping in `{label}`"));
     };
     let tasks_key = Yaml::String("tasks".to_owned());
     let Some(tasks) = root.get(&tasks_key).and_then(Yaml::as_vec) else {
-        return Err(format!("missing `tasks:` sequence in `{}`", path.display()));
+        return Err(format!("missing `tasks:` sequence in `{label}`"));
     };
 
     let id_key = Yaml::String("id".to_owned());
     for (idx, item) in tasks.iter().enumerate() {
         let Some(map) = item.as_hash() else {
-            return Err(format!("task entry #{idx} in `{}` is not a YAML mapping", path.display()));
+            return Err(format!("task entry #{idx} in `{label}` is not a YAML mapping"));
         };
         let Some(raw_id) = map.get(&id_key).and_then(Yaml::as_str) else {
-            return Err(format!(
-                "task entry #{idx} in `{}` is missing string `id`",
-                path.display()
-            ));
+            return Err(format!("task entry #{idx} in `{label}` is missing string `id`"));
         };
         let id = TaskId::try_new(raw_id.to_owned()).map_err(|err| {
-            format!(
-                "task entry #{idx} in `{}` has invalid or empty `id` `{raw_id}`: {err}",
-                path.display()
-            )
+            format!("task entry #{idx} in `{label}` has invalid or empty `id` `{raw_id}`: {err}")
         })?;
         ids.insert(id);
     }
     Ok(())
+}
+
+fn load_task_ids_from_manifest(path: &Path, ids: &mut BTreeSet<TaskId>) -> Result<(), String> {
+    let content = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+    parse_task_ids_from_manifest(&path.display().to_string(), &content, ids)
 }
 
 fn load_plan_task_ids(repo_root: &Path) -> Result<BTreeSet<TaskId>, String> {
@@ -762,7 +764,7 @@ fn validate_candidate_body_and_widths(
 }
 
 /// Validate a single commit message in candidate-range admission mode.
-fn validate_candidate_commit_message(
+pub(crate) fn validate_candidate_commit_message(
     sha: &str,
     is_merge: bool,
     raw_message: &str,
