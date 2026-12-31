@@ -2067,3 +2067,11 @@ tasks:
   - T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER
   - T-BUG-PLAN-TASK-HAS-FIVE-MINUTES
   - T-ADD-REASONING-EFFORT-OPTION
+- id: T-BUG-WEAKENED-ENSURES-PASS-UNNOTICED
+  title: Fix weakened ensures clauses that pass every check
+  description: |-
+    A weakened ensures clause can pass every check. T-VERIFY-VERUS-OBLIGATION-FLOOR promised that this fails. CORE_HELPER_ENSURES_MANIFEST in xtask/src/verus_runner.rs protects only the helpers it lists, and nothing checks that the list is complete. 222 exported functions and methods of the five core crates are missing, among them admit_retry, admit_cancel_request, check_context_ownership and JobDoubt::record_evidence. Seen on 2026-12-31: with the clause of should_advance_session_head reduced to "out == out", cargo xtask verify and cargo xtask verus both passed, with as many proven obligations as before. Repro: core_helper_ensures_manifest_lists_every_exported_helper in xtask/tests/unit/verus_runner.rs.
+    Fix: replace the hand-written list with a snapshot file that one command writes from the source and a review reads as a diff. cargo xtask verus and cargo xtask verify compare it with the source in both directions and name each helper that is new, gone or changed, and the command that updates the file. A helper that disappears needs the same attention as a weaker one. Remove should_panic from the test.
+    In a second commit raise the proof minimums that are far below the present count, for example event-log 107 of 130, petri 169 of 201, scheduler 167 of 187 and provider-contract 24 of 41.
+  status: pending
+  assignee: https://github.com/dkubb
