@@ -56,6 +56,7 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
             let mut graph = JsonSchemaScopeGraph {
                 nodes: vec![JsonSchemaModuleNode {
                     parent: None,
+                    scope_base: None,
                     bindings: Vec::new(),
                     scope: JsonSchemaNs::with_root_schemars(),
                     exports: JsonSchemaNs::default(),
@@ -75,16 +76,16 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
                 &mut loaded,
             )?;
             graph.solve_fixpoint();
-            let root_env = JsonSchemaEnv { graph: &graph, mod_id: 0 };
-            if let Some(line) = find_missing_schema_id_in_items(&parsed.items, root_env) {
+            if let Some(line) = find_missing_schema_id_in_items(&parsed.items, &mut graph, 0) {
                 return Err(format!(
                     "generic `JsonSchema` impl missing unconditional `fn schema_id` in `{}:{line}`",
                     entry_file.display(),
                 ));
             }
             for (child_id, child_path, child_file) in &loaded {
-                let child_env = JsonSchemaEnv { graph: &graph, mod_id: *child_id };
-                if let Some(line) = find_missing_schema_id_in_items(&child_file.items, child_env) {
+                if let Some(line) =
+                    find_missing_schema_id_in_items(&child_file.items, &mut graph, *child_id)
+                {
                     return Err(format!(
                         "generic `JsonSchema` impl missing unconditional `fn schema_id` in `{}:{line}`",
                         child_path.display(),
@@ -96,7 +97,7 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
     Ok(())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct JsonSchemaNs {
     crates: BTreeSet<String>,
     traits: BTreeSet<String>,
@@ -134,16 +135,22 @@ impl JsonSchemaNs {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct JsonSchemaModuleNode {
     parent: Option<usize>,
+    scope_base: Option<usize>,
     bindings: Vec<SynUseBinding>,
     scope: JsonSchemaNs,
     exports: JsonSchemaNs,
     inline_children: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Clone)]
+struct JsonSchemaScopeCheckpoint {
+    nodes_len: usize,
+    saved_macros: Vec<(String, Option<bool>)>,
+}
+
+#[derive(Debug)]
 struct JsonSchemaScopeGraph {
     nodes: Vec<JsonSchemaModuleNode>,
     macro_forwards: BTreeMap<String, bool>,
@@ -155,6 +162,7 @@ impl JsonSchemaScopeGraph {
         let mut graph = Self {
             nodes: vec![JsonSchemaModuleNode {
                 parent: None,
+                scope_base: None,
                 bindings: Vec::new(),
                 scope: JsonSchemaNs::with_root_schemars(),
                 exports: JsonSchemaNs::default(),
@@ -163,21 +171,36 @@ impl JsonSchemaScopeGraph {
             macro_forwards: BTreeMap::new(),
         };
         let item_refs: Vec<&syn::Item> = items.iter().collect();
-        graph.register_module_items(0, &item_refs);
+        graph.register_module_items(0, &item_refs, None);
         graph.solve_fixpoint();
         graph
     }
 
-    fn record_macro_rules(&mut self, name: &str, body: TokenStream) {
+    fn record_macro_rules(
+        &mut self,
+        name: &str,
+        body: TokenStream,
+        saved: Option<&mut Vec<(String, Option<bool>)>>,
+    ) {
         let forwards = macro_rules_forwards_json_schema_impl(body);
-        self.macro_forwards
-            .entry(name.to_owned())
-            .and_modify(|existing| *existing |= forwards)
-            .or_insert(forwards);
+        let prev = self.macro_forwards.get(name).copied();
+        let next = prev.map_or(forwards, |existing| existing | forwards);
+        if prev != Some(next) {
+            if let Some(log) = saved {
+                log.push((name.to_owned(), prev));
+            }
+            self.macro_forwards.insert(name.to_owned(), next);
+        }
     }
 
-    fn record_item_macro_rules(&mut self, item: &syn::Item) {
-        visit_item_macro_rules(item, &mut |name, body| self.record_macro_rules(name, body));
+    fn record_item_macro_rules(
+        &mut self,
+        item: &syn::Item,
+        mut saved: Option<&mut Vec<(String, Option<bool>)>>,
+    ) {
+        visit_item_macro_rules(item, &mut |name, body| {
+            self.record_macro_rules(name, body, saved.as_deref_mut());
+        });
     }
 
     fn is_non_forwarding_macro_path(&self, path: &syn::Path) -> bool {
@@ -188,11 +211,16 @@ impl JsonSchemaScopeGraph {
         self.macro_forwards.get(name).is_some_and(|&forwards| !forwards)
     }
 
-    fn register_module_items(&mut self, mod_id: usize, items: &[&syn::Item]) {
+    fn register_module_items(
+        &mut self,
+        mod_id: usize,
+        items: &[&syn::Item],
+        mut saved: Option<&mut Vec<(String, Option<bool>)>>,
+    ) {
         let bindings = collect_item_use_bindings(items.iter().copied());
         self.nodes[mod_id].bindings.extend(bindings);
         for &item in items {
-            self.record_item_macro_rules(item);
+            self.record_item_macro_rules(item, saved.as_deref_mut());
             if let syn::Item::Mod(m) = item
                 && let Some((_, mod_items)) = &m.content
             {
@@ -200,6 +228,7 @@ impl JsonSchemaScopeGraph {
                 let child_id = self.nodes.len();
                 self.nodes.push(JsonSchemaModuleNode {
                     parent: Some(mod_id),
+                    scope_base: None,
                     bindings: Vec::new(),
                     scope: JsonSchemaNs::with_root_schemars(),
                     exports: JsonSchemaNs::default(),
@@ -211,42 +240,87 @@ impl JsonSchemaScopeGraph {
                     self.nodes[mod_id].exports.insert_mod_edge(&name, child_id);
                 }
                 let child_refs: Vec<&syn::Item> = mod_items.iter().collect();
-                self.register_module_items(child_id, &child_refs);
+                self.register_module_items(child_id, &child_refs, saved.as_deref_mut());
             }
         }
     }
 
-    fn fork_with_items(&self, enclosing: usize, items: &[&syn::Item]) -> (Self, usize) {
-        let mut forked = self.clone();
-        let block_id = forked.nodes.len();
-        let parent = forked.nodes[enclosing].parent;
-        let scope = forked.nodes[enclosing].scope.clone();
-        forked.nodes.push(JsonSchemaModuleNode {
+    fn push_scope_with_items(
+        &mut self,
+        enclosing: usize,
+        items: &[&syn::Item],
+    ) -> (JsonSchemaScopeCheckpoint, usize) {
+        let nodes_len = self.nodes.len();
+        let mut saved_macros = Vec::new();
+        let parent = self.nodes[enclosing].parent;
+        self.nodes.push(JsonSchemaModuleNode {
             parent,
+            scope_base: Some(enclosing),
             bindings: Vec::new(),
-            scope,
+            scope: JsonSchemaNs::default(),
             exports: JsonSchemaNs::default(),
             inline_children: BTreeMap::new(),
         });
-        forked.register_module_items(block_id, items);
-        forked.solve_fixpoint_from(block_id);
-        (forked, block_id)
+        self.register_module_items(nodes_len, items, Some(&mut saved_macros));
+        self.solve_fixpoint_from(nodes_len);
+        (JsonSchemaScopeCheckpoint { nodes_len, saved_macros }, nodes_len)
     }
 
-    fn fork_with_bindings(&self, enclosing: usize, bindings: Vec<SynUseBinding>) -> (Self, usize) {
-        let mut forked = self.clone();
-        let local_id = forked.nodes.len();
-        let parent = forked.nodes[enclosing].parent;
-        let scope = forked.nodes[enclosing].scope.clone();
-        forked.nodes.push(JsonSchemaModuleNode {
+    fn push_scope_with_bindings(
+        &mut self,
+        enclosing: usize,
+        bindings: Vec<SynUseBinding>,
+    ) -> (JsonSchemaScopeCheckpoint, usize) {
+        let nodes_len = self.nodes.len();
+        let parent = self.nodes[enclosing].parent;
+        self.nodes.push(JsonSchemaModuleNode {
             parent,
+            scope_base: Some(enclosing),
             bindings,
-            scope,
+            scope: JsonSchemaNs::default(),
             exports: JsonSchemaNs::default(),
             inline_children: BTreeMap::new(),
         });
-        forked.solve_fixpoint_from(local_id);
-        (forked, local_id)
+        self.solve_fixpoint_from(nodes_len);
+        (JsonSchemaScopeCheckpoint { nodes_len, saved_macros: Vec::new() }, nodes_len)
+    }
+
+    fn pop_scope(&mut self, checkpoint: JsonSchemaScopeCheckpoint) {
+        self.nodes.truncate(checkpoint.nodes_len);
+        for (name, previous) in checkpoint.saved_macros.into_iter().rev() {
+            match previous {
+                Some(val) => {
+                    self.macro_forwards.insert(name, val);
+                }
+                None => {
+                    self.macro_forwards.remove(&name);
+                }
+            }
+        }
+    }
+
+    fn with_item_scope<T>(
+        &mut self,
+        enclosing: usize,
+        items: &[&syn::Item],
+        f: impl FnOnce(&mut Self, usize) -> T,
+    ) -> T {
+        let (checkpoint, local_id) = self.push_scope_with_items(enclosing, items);
+        let result = f(self, local_id);
+        self.pop_scope(checkpoint);
+        result
+    }
+
+    fn with_binding_scope<T>(
+        &mut self,
+        enclosing: usize,
+        bindings: Vec<SynUseBinding>,
+        f: impl FnOnce(&mut Self, usize) -> T,
+    ) -> T {
+        let (checkpoint, local_id) = self.push_scope_with_bindings(enclosing, bindings);
+        let result = f(self, local_id);
+        self.pop_scope(checkpoint);
+        result
     }
 
     fn is_self_or_ancestor(&self, candidate: usize, mut viewer: usize) -> bool {
@@ -261,12 +335,61 @@ impl JsonSchemaScopeGraph {
         }
     }
 
-    fn view_ns(&self, viewer: usize, target: usize) -> &JsonSchemaNs {
-        if self.is_self_or_ancestor(target, viewer) {
-            &self.nodes[target].scope
-        } else {
-            &self.nodes[target].exports
+    fn any_in_scope(
+        &self,
+        mut mod_id: usize,
+        mut predicate: impl FnMut(&JsonSchemaNs) -> bool,
+    ) -> bool {
+        loop {
+            if predicate(&self.nodes[mod_id].scope) {
+                return true;
+            }
+            let Some(base) = self.nodes[mod_id].scope_base else {
+                return false;
+            };
+            mod_id = base;
         }
+    }
+
+    fn any_in_view(
+        &self,
+        viewer: usize,
+        target: usize,
+        mut predicate: impl FnMut(&JsonSchemaNs) -> bool,
+    ) -> bool {
+        if self.is_self_or_ancestor(target, viewer) {
+            self.any_in_scope(target, predicate)
+        } else {
+            predicate(&self.nodes[target].exports)
+        }
+    }
+
+    fn visit_scope(&self, mut mod_id: usize, mut visit: impl FnMut(&JsonSchemaNs)) {
+        loop {
+            visit(&self.nodes[mod_id].scope);
+            let Some(base) = self.nodes[mod_id].scope_base else {
+                return;
+            };
+            mod_id = base;
+        }
+    }
+
+    fn visit_view(&self, viewer: usize, target: usize, mut visit: impl FnMut(&JsonSchemaNs)) {
+        if self.is_self_or_ancestor(target, viewer) {
+            self.visit_scope(target, visit);
+        } else {
+            visit(&self.nodes[target].exports);
+        }
+    }
+
+    fn scope_mod_edges(&self, mod_id: usize, name: &str) -> Option<BTreeSet<usize>> {
+        let mut targets = BTreeSet::new();
+        self.visit_scope(mod_id, |ns| {
+            if let Some(edges) = ns.mod_edges.get(name) {
+                targets.extend(edges.iter().copied());
+            }
+        });
+        (!targets.is_empty()).then_some(targets)
     }
 
     fn walk_super(&self, mut mod_id: usize, count: usize) -> Option<usize> {
@@ -274,6 +397,25 @@ impl JsonSchemaScopeGraph {
             mod_id = self.nodes[mod_id].parent?;
         }
         Some(mod_id)
+    }
+
+    fn resolve_relative_root<'a>(
+        &self,
+        mod_id: usize,
+        segs: &'a [&'a str],
+    ) -> Option<(usize, &'a [&'a str])> {
+        if let ["crate", rest @ ..] = segs {
+            return Some((0, rest));
+        }
+        if let ["self", rest @ ..] = segs {
+            return Some((mod_id, rest));
+        }
+        let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
+        if super_count > 0 {
+            let target = self.walk_super(mod_id, super_count)?;
+            return Some((target, &segs[super_count..]));
+        }
+        Some((mod_id, segs))
     }
 
     fn solve_fixpoint(&mut self) {
@@ -284,13 +426,15 @@ impl JsonSchemaScopeGraph {
         loop {
             let mut changed = false;
             for mod_id in start_mod..self.nodes.len() {
-                let bindings = self.nodes[mod_id].bindings.clone();
-                for binding in &bindings {
-                    let delta = self.eval_binding(mod_id, binding);
+                let bindings_len = self.nodes[mod_id].bindings.len();
+                for binding_idx in 0..bindings_len {
+                    let delta =
+                        self.eval_binding(mod_id, &self.nodes[mod_id].bindings[binding_idx]);
+                    let is_exported = self.nodes[mod_id].bindings[binding_idx].is_exported;
                     if self.nodes[mod_id].scope.merge_from(&delta) {
                         changed = true;
                     }
-                    if binding.is_exported && self.nodes[mod_id].exports.merge_from(&delta) {
+                    if is_exported && self.nodes[mod_id].exports.merge_from(&delta) {
                         changed = true;
                     }
                 }
@@ -336,23 +480,53 @@ impl JsonSchemaScopeGraph {
                 record_unresolved_json_schema_alias(&segs[super_count..], local_name, &mut delta);
                 return delta;
             }
-            if let Some(targets) =
-                segs.first().and_then(|head| self.nodes[mod_id].scope.mod_edges.get(*head))
+            if let Some(targets) = segs.first().and_then(|head| self.scope_mod_edges(mod_id, head))
             {
                 let rest = &segs[1..];
-                self.eval_from_nodes(mod_id, targets.clone(), rest, local_name, &mut delta);
+                self.eval_from_nodes(mod_id, targets, rest, local_name, &mut delta);
                 record_unresolved_json_schema_alias(rest, local_name, &mut delta);
                 return delta;
             }
         }
-        eval_direct_json_schema_binding(
-            &self.nodes[mod_id].scope,
-            binding.leading_colon,
-            &segs,
-            local_name,
-            &mut delta,
-        );
+        self.eval_direct_binding(mod_id, binding.leading_colon, &segs, local_name, &mut delta);
         delta
+    }
+
+    fn eval_direct_binding(
+        &self,
+        mod_id: usize,
+        leading_colon: bool,
+        segs: &[&str],
+        local_name: Option<&str>,
+        delta: &mut JsonSchemaNs,
+    ) {
+        let Some(alias) = local_name else {
+            return;
+        };
+        let is_schemars_root = |root: &str| {
+            if leading_colon {
+                root == "schemars"
+            } else {
+                self.any_in_scope(mod_id, |ns| ns.crates.contains(root))
+            }
+        };
+        match segs {
+            [root] if is_schemars_root(root) => {
+                delta.crates.insert(alias.to_owned());
+            }
+            [root, "JsonSchema"] if is_schemars_root(root) => {
+                delta.traits.insert(alias.to_owned());
+            }
+            [.., "JsonSchema"] => {
+                delta.traits.insert(alias.to_owned());
+            }
+            [item]
+                if !leading_colon && self.any_in_scope(mod_id, |ns| ns.traits.contains(*item)) =>
+            {
+                delta.traits.insert(alias.to_owned());
+            }
+            _ => {}
+        }
     }
 
     fn eval_from_nodes(
@@ -373,31 +547,36 @@ impl JsonSchemaScopeGraph {
                         if let Some(alias) = local_name {
                             delta.insert_mod_edge(alias, id);
                         } else {
-                            delta.merge_from(self.view_ns(viewer, id));
+                            self.visit_view(viewer, id, |ns| {
+                                delta.merge_from(ns);
+                            });
                         }
                     }
                     return;
                 }
                 [name] => {
                     for &id in &frontier {
-                        let source = self.view_ns(viewer, id);
-                        if let Some(alias) = local_name {
-                            if source.crates.contains(*name) {
-                                delta.crates.insert(alias.to_owned());
-                            }
-                            if source.traits.contains(*name) {
-                                delta.traits.insert(alias.to_owned());
-                            }
-                        }
-                        if let Some(targets) = source.mod_edges.get(*name) {
-                            for &target in targets {
-                                if let Some(alias) = local_name {
-                                    delta.insert_mod_edge(alias, target);
-                                } else {
-                                    delta.merge_from(self.view_ns(viewer, target));
+                        self.visit_view(viewer, id, |source| {
+                            if let Some(alias) = local_name {
+                                if source.crates.contains(*name) {
+                                    delta.crates.insert(alias.to_owned());
+                                }
+                                if source.traits.contains(*name) {
+                                    delta.traits.insert(alias.to_owned());
                                 }
                             }
-                        }
+                            if let Some(targets) = source.mod_edges.get(*name) {
+                                for &target in targets {
+                                    if let Some(alias) = local_name {
+                                        delta.insert_mod_edge(alias, target);
+                                    } else {
+                                        self.visit_view(viewer, target, |ns| {
+                                            delta.merge_from(ns);
+                                        });
+                                    }
+                                }
+                            }
+                        });
                     }
                     return;
                 }
@@ -406,16 +585,18 @@ impl JsonSchemaScopeGraph {
                         && let Some(alias) = local_name
                     {
                         for &id in &frontier {
-                            if self.view_ns(viewer, id).crates.contains(*root) {
+                            if self.any_in_view(viewer, id, |ns| ns.crates.contains(*root)) {
                                 delta.traits.insert(alias.to_owned());
                             }
                         }
                     }
                     let mut next = BTreeSet::new();
                     for &id in &frontier {
-                        if let Some(targets) = self.view_ns(viewer, id).mod_edges.get(*head) {
-                            next.extend(targets.iter().copied());
-                        }
+                        self.visit_view(viewer, id, |ns| {
+                            if let Some(targets) = ns.mod_edges.get(*head) {
+                                next.extend(targets.iter().copied());
+                            }
+                        });
                     }
                     frontier = next;
                     rest = tail;
@@ -437,89 +618,37 @@ fn record_unresolved_json_schema_alias(
     }
 }
 
-fn eval_direct_json_schema_binding(
-    lookup: &JsonSchemaNs,
-    leading_colon: bool,
-    segs: &[&str],
-    local_name: Option<&str>,
-    delta: &mut JsonSchemaNs,
-) {
-    let Some(alias) = local_name else {
-        return;
-    };
-    let is_schemars_root = |root: &str| {
-        if leading_colon { root == "schemars" } else { lookup.crates.contains(root) }
-    };
-    match segs {
-        [root] if is_schemars_root(root) => {
-            delta.crates.insert(alias.to_owned());
-        }
-        [root, "JsonSchema"] if is_schemars_root(root) => {
-            delta.traits.insert(alias.to_owned());
-        }
-        [.., "JsonSchema"] => {
-            delta.traits.insert(alias.to_owned());
-        }
-        [item] if !leading_colon && lookup.traits.contains(*item) => {
-            delta.traits.insert(alias.to_owned());
-        }
-        _ => {}
-    }
-}
-
-#[derive(Clone, Copy)]
-struct JsonSchemaEnv<'a> {
-    graph: &'a JsonSchemaScopeGraph,
-    mod_id: usize,
-}
-
-impl JsonSchemaEnv<'_> {
-    fn resolve_relative_root<'b>(self, segs: &'b [&'b str]) -> Option<(usize, &'b [&'b str])> {
-        if let ["crate", rest @ ..] = segs {
-            return Some((0, rest));
-        }
-        if let ["self", rest @ ..] = segs {
-            return Some((self.mod_id, rest));
-        }
-        let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
-        if super_count > 0 {
-            let target = self.graph.walk_super(self.mod_id, super_count)?;
-            return Some((target, &segs[super_count..]));
-        }
-        Some((self.mod_id, segs))
-    }
-}
-
 fn path_segments_are_json_schema(
     leading_colon: bool,
     segs: &[&str],
-    env: JsonSchemaEnv<'_>,
+    graph: &JsonSchemaScopeGraph,
+    mod_id: usize,
 ) -> bool {
     if segs.last().copied() == Some("JsonSchema") {
         return true;
     }
     if !leading_colon {
         if let [single] = segs {
-            return env.graph.nodes[env.mod_id].scope.traits.contains(*single);
+            return graph.any_in_scope(mod_id, |ns| ns.traits.contains(*single));
         }
-        if let Some((base_id, rel_segs)) = env.resolve_relative_root(segs) {
+        if let Some((base_id, rel_segs)) = graph.resolve_relative_root(mod_id, segs) {
             let mut frontier = BTreeSet::from([base_id]);
             for split in 0..rel_segs.len() {
                 let tail = &rel_segs[split..];
                 if let [leaf] = tail
                     && frontier
                         .iter()
-                        .any(|&id| env.graph.view_ns(env.mod_id, id).traits.contains(*leaf))
+                        .any(|&id| graph.any_in_view(mod_id, id, |ns| ns.traits.contains(*leaf)))
                 {
                     return true;
                 }
                 let mut next = BTreeSet::new();
                 for &id in &frontier {
-                    if let Some(targets) =
-                        env.graph.view_ns(env.mod_id, id).mod_edges.get(rel_segs[split])
-                    {
-                        next.extend(targets.iter().copied());
-                    }
+                    graph.visit_view(mod_id, id, |ns| {
+                        if let Some(targets) = ns.mod_edges.get(rel_segs[split]) {
+                            next.extend(targets.iter().copied());
+                        }
+                    });
                 }
                 frontier = next;
                 if frontier.is_empty() {
@@ -531,10 +660,10 @@ fn path_segments_are_json_schema(
     false
 }
 
-fn path_is_json_schema(path: &syn::Path, env: JsonSchemaEnv<'_>) -> bool {
+fn path_is_json_schema(path: &syn::Path, graph: &JsonSchemaScopeGraph, mod_id: usize) -> bool {
     let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    path_segments_are_json_schema(path.leading_colon.is_some(), &seg_refs, env)
+    path_segments_are_json_schema(path.leading_colon.is_some(), &seg_refs, graph, mod_id)
 }
 
 fn tokens_contain_cfg_ident(stream: TokenStream) -> bool {
@@ -696,7 +825,8 @@ fn token_impl_body_has_unconditional_schema_id(body: TokenStream) -> bool {
 fn check_token_impl_missing_schema_id(
     impl_line: usize,
     after_impl: &[TokenTree],
-    env: JsonSchemaEnv<'_>,
+    graph: &JsonSchemaScopeGraph,
+    mod_id: usize,
 ) -> Option<usize> {
     if !matches!(after_impl.first(), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
         return None;
@@ -760,7 +890,9 @@ fn check_token_impl_missing_schema_id(
     }
 
     let seg_refs: Vec<&str> = trait_segs.iter().map(String::as_str).collect();
-    if seg_refs.is_empty() || !path_segments_are_json_schema(leading_colon, &seg_refs, env) {
+    if seg_refs.is_empty()
+        || !path_segments_are_json_schema(leading_colon, &seg_refs, graph, mod_id)
+    {
         return None;
     }
 
@@ -862,27 +994,32 @@ fn macro_rules_forwards_json_schema_impl(stream: TokenStream) -> bool {
 
 fn find_missing_schema_id_in_tokens(
     stream: TokenStream,
-    enclosing: JsonSchemaEnv<'_>,
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
 ) -> Option<usize> {
     if let Ok(parsed) = syn::parse2::<syn::File>(stream.clone()) {
         let item_refs: Vec<&syn::Item> = parsed.items.iter().collect();
-        let (forked, local_id) = enclosing.graph.fork_with_items(enclosing.mod_id, &item_refs);
-        let env = JsonSchemaEnv { graph: &forked, mod_id: local_id };
-        return find_missing_schema_id_in_items(&parsed.items, env);
+        return graph.with_item_scope(mod_id, &item_refs, |graph, local_id| {
+            find_missing_schema_id_in_items(&parsed.items, graph, local_id)
+        });
     }
 
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let local_bindings = collect_token_use_bindings(&tokens);
-    let forked_storage;
-    let env = if local_bindings.is_empty() {
-        enclosing
+    if local_bindings.is_empty() {
+        find_missing_schema_id_in_token_slice(&tokens, graph, mod_id)
     } else {
-        let (forked, local_id) =
-            enclosing.graph.fork_with_bindings(enclosing.mod_id, local_bindings);
-        forked_storage = forked;
-        JsonSchemaEnv { graph: &forked_storage, mod_id: local_id }
-    };
+        graph.with_binding_scope(mod_id, local_bindings, |graph, local_id| {
+            find_missing_schema_id_in_token_slice(&tokens, graph, local_id)
+        })
+    }
+}
 
+fn find_missing_schema_id_in_token_slice(
+    tokens: &[TokenTree],
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
+) -> Option<usize> {
     let mut idx = 0;
     while idx < tokens.len() {
         match &tokens[idx..] {
@@ -895,7 +1032,7 @@ fn find_missing_schema_id_in_tokens(
             ] if unraw_ident(kw) == "macro_rules" && bang.as_char() == '!' => {
                 if let Some(line) = extract_macro_rules_expansion_bodies(rules_group.stream())
                     .into_iter()
-                    .find_map(|body| find_missing_schema_id_in_tokens(body, env))
+                    .find_map(|body| find_missing_schema_id_in_tokens(body, graph, mod_id))
                 {
                     return Some(line);
                 }
@@ -911,20 +1048,21 @@ fn find_missing_schema_id_in_tokens(
                                 [TokenTree::Punct(p1), TokenTree::Punct(p2)]
                                     if p1.as_char() == ':' && p2.as_char() == ':'
                             ))
-                            && env.graph.is_non_forwarding_macro_name(&unraw_ident(id)))) =>
+                            && graph.is_non_forwarding_macro_name(&unraw_ident(id)))) =>
             {
                 idx += 3;
                 continue;
             }
             [TokenTree::Ident(id), after @ ..] if id == "impl" => {
                 if let Some(line) =
-                    check_token_impl_missing_schema_id(id.span().start().line, after, env)
+                    check_token_impl_missing_schema_id(id.span().start().line, after, graph, mod_id)
                 {
                     return Some(line);
                 }
             }
             [TokenTree::Group(group), ..] => {
-                if let Some(line) = find_missing_schema_id_in_tokens(group.stream(), env) {
+                if let Some(line) = find_missing_schema_id_in_tokens(group.stream(), graph, mod_id)
+                {
                     return Some(line);
                 }
             }
@@ -937,7 +1075,8 @@ fn find_missing_schema_id_in_tokens(
 
 fn find_missing_schema_id_in_macro(
     mac: &syn::Macro,
-    enclosing: JsonSchemaEnv<'_>,
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
 ) -> Option<usize> {
     if is_inert_macro_path(&mac.path) {
         return None;
@@ -945,16 +1084,17 @@ fn find_missing_schema_id_in_macro(
     if is_macro_rules_path(&mac.path) {
         return extract_macro_rules_expansion_bodies(mac.tokens.clone())
             .into_iter()
-            .find_map(|body| find_missing_schema_id_in_tokens(body, enclosing));
+            .find_map(|body| find_missing_schema_id_in_tokens(body, graph, mod_id));
     }
-    if enclosing.graph.is_non_forwarding_macro_path(&mac.path) {
+    if graph.is_non_forwarding_macro_path(&mac.path) {
         return None;
     }
-    find_missing_schema_id_in_tokens(mac.tokens.clone(), enclosing)
+    find_missing_schema_id_in_tokens(mac.tokens.clone(), graph, mod_id)
 }
 
 struct JsonSchemaExprVisitor<'a> {
-    env: JsonSchemaEnv<'a>,
+    graph: &'a mut JsonSchemaScopeGraph,
+    mod_id: usize,
     found_line: Option<usize>,
 }
 
@@ -963,57 +1103,77 @@ impl<'ast> syn::visit::Visit<'ast> for JsonSchemaExprVisitor<'_> {
         if self.found_line.is_some() {
             return;
         }
-        self.found_line = find_missing_schema_id_in_block(block, self.env);
+        self.found_line = find_missing_schema_id_in_block(block, self.graph, self.mod_id);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         if self.found_line.is_some() {
             return;
         }
-        self.found_line = find_missing_schema_id_in_macro(mac, self.env);
+        self.found_line = find_missing_schema_id_in_macro(mac, self.graph, self.mod_id);
     }
 }
 
-fn find_missing_schema_id_in_expr(expr: &syn::Expr, env: JsonSchemaEnv<'_>) -> Option<usize> {
-    let mut visitor = JsonSchemaExprVisitor { env, found_line: None };
+fn find_missing_schema_id_in_expr(
+    expr: &syn::Expr,
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
+) -> Option<usize> {
+    let mut visitor = JsonSchemaExprVisitor { graph, mod_id, found_line: None };
     syn::visit::visit_expr(&mut visitor, expr);
     visitor.found_line
 }
 
-fn find_missing_schema_id_in_items(items: &[syn::Item], env: JsonSchemaEnv<'_>) -> Option<usize> {
+fn find_missing_schema_id_in_impl(
+    item_impl: &syn::ItemImpl,
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
+) -> Option<usize> {
+    let has_type_or_const_param = item_impl
+        .generics
+        .params
+        .iter()
+        .any(|param| matches!(param, syn::GenericParam::Type(_) | syn::GenericParam::Const(_)));
+    if has_type_or_const_param
+        && let Some((trait_path, _)) = &item_impl.trait_
+        && path_is_json_schema(trait_path, graph, mod_id)
+        && !impl_has_unconditional_schema_id(item_impl)
+    {
+        return Some(item_impl.impl_token.span.start().line);
+    }
+    for impl_item in &item_impl.items {
+        match impl_item {
+            syn::ImplItem::Fn(method) => {
+                if let Some(line) = find_missing_schema_id_in_block(&method.block, graph, mod_id) {
+                    return Some(line);
+                }
+            }
+            syn::ImplItem::Const(c) => {
+                if let Some(line) = find_missing_schema_id_in_expr(&c.expr, graph, mod_id) {
+                    return Some(line);
+                }
+            }
+            syn::ImplItem::Macro(m) => {
+                if let Some(line) = find_missing_schema_id_in_macro(&m.mac, graph, mod_id) {
+                    return Some(line);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_missing_schema_id_in_items(
+    items: &[syn::Item],
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
+) -> Option<usize> {
     for item in items {
         match item {
             syn::Item::Impl(item_impl) => {
-                let has_type_or_const_param = item_impl.generics.params.iter().any(|param| {
-                    matches!(param, syn::GenericParam::Type(_) | syn::GenericParam::Const(_))
-                });
-                if has_type_or_const_param
-                    && let Some((trait_path, _)) = &item_impl.trait_
-                    && path_is_json_schema(trait_path, env)
-                    && !impl_has_unconditional_schema_id(item_impl)
-                {
-                    return Some(item_impl.impl_token.span.start().line);
-                }
-                for impl_item in &item_impl.items {
-                    match impl_item {
-                        syn::ImplItem::Fn(method) => {
-                            if let Some(line) = find_missing_schema_id_in_block(&method.block, env)
-                            {
-                                return Some(line);
-                            }
-                        }
-                        syn::ImplItem::Const(c) => {
-                            if let Some(line) = find_missing_schema_id_in_expr(&c.expr, env) {
-                                return Some(line);
-                            }
-                        }
-                        syn::ImplItem::Macro(m) => {
-                            if let Some(line) = find_missing_schema_id_in_macro(&m.mac, env) {
-                                return Some(line);
-                            }
-                        }
-                        _ => {}
-                    }
+                if let Some(line) = find_missing_schema_id_in_impl(item_impl, graph, mod_id) {
+                    return Some(line);
                 }
             }
             syn::Item::Trait(item_trait) => {
@@ -1021,20 +1181,24 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], env: JsonSchemaEnv<'_>) 
                     match trait_item {
                         syn::TraitItem::Fn(method) => {
                             if let Some(body) = &method.default
-                                && let Some(line) = find_missing_schema_id_in_block(body, env)
+                                && let Some(line) =
+                                    find_missing_schema_id_in_block(body, graph, mod_id)
                             {
                                 return Some(line);
                             }
                         }
                         syn::TraitItem::Const(c) => {
                             if let Some((_, expr)) = &c.default
-                                && let Some(line) = find_missing_schema_id_in_expr(expr, env)
+                                && let Some(line) =
+                                    find_missing_schema_id_in_expr(expr, graph, mod_id)
                             {
                                 return Some(line);
                             }
                         }
                         syn::TraitItem::Macro(m) => {
-                            if let Some(line) = find_missing_schema_id_in_macro(&m.mac, env) {
+                            if let Some(line) =
+                                find_missing_schema_id_in_macro(&m.mac, graph, mod_id)
+                            {
                                 return Some(line);
                             }
                         }
@@ -1045,32 +1209,35 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], env: JsonSchemaEnv<'_>) 
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
                     let name = unraw_ident(&item_mod.ident);
-                    let child_env = env.graph.nodes[env.mod_id].inline_children.get(&name).map_or(
-                        env,
-                        |&child_id| JsonSchemaEnv { graph: env.graph, mod_id: child_id },
-                    );
-                    if let Some(line) = find_missing_schema_id_in_items(mod_items, child_env) {
+                    let child_mod_id =
+                        graph.nodes[mod_id].inline_children.get(&name).copied().unwrap_or(mod_id);
+                    if let Some(line) =
+                        find_missing_schema_id_in_items(mod_items, graph, child_mod_id)
+                    {
                         return Some(line);
                     }
                 }
             }
             syn::Item::Fn(item_fn) => {
-                if let Some(line) = find_missing_schema_id_in_block(&item_fn.block, env) {
+                if let Some(line) = find_missing_schema_id_in_block(&item_fn.block, graph, mod_id) {
                     return Some(line);
                 }
             }
             syn::Item::Const(item_const) => {
-                if let Some(line) = find_missing_schema_id_in_expr(&item_const.expr, env) {
+                if let Some(line) = find_missing_schema_id_in_expr(&item_const.expr, graph, mod_id)
+                {
                     return Some(line);
                 }
             }
             syn::Item::Static(item_static) => {
-                if let Some(line) = find_missing_schema_id_in_expr(&item_static.expr, env) {
+                if let Some(line) = find_missing_schema_id_in_expr(&item_static.expr, graph, mod_id)
+                {
                     return Some(line);
                 }
             }
             syn::Item::Macro(item_macro) => {
-                if let Some(line) = find_missing_schema_id_in_macro(&item_macro.mac, env) {
+                if let Some(line) = find_missing_schema_id_in_macro(&item_macro.mac, graph, mod_id)
+                {
                     return Some(line);
                 }
             }
@@ -1080,9 +1247,51 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], env: JsonSchemaEnv<'_>) 
     None
 }
 
+fn find_missing_schema_id_in_stmts(
+    stmts: &[syn::Stmt],
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
+) -> Option<usize> {
+    for stmt in stmts {
+        match stmt {
+            syn::Stmt::Item(item) => {
+                if let Some(line) =
+                    find_missing_schema_id_in_items(std::slice::from_ref(item), graph, mod_id)
+                {
+                    return Some(line);
+                }
+            }
+            syn::Stmt::Local(local) => {
+                if let Some(init) = &local.init {
+                    if let Some(line) = find_missing_schema_id_in_expr(&init.expr, graph, mod_id) {
+                        return Some(line);
+                    }
+                    if let Some((_, diverge)) = &init.diverge
+                        && let Some(line) = find_missing_schema_id_in_expr(diverge, graph, mod_id)
+                    {
+                        return Some(line);
+                    }
+                }
+            }
+            syn::Stmt::Expr(expr, _) => {
+                if let Some(line) = find_missing_schema_id_in_expr(expr, graph, mod_id) {
+                    return Some(line);
+                }
+            }
+            syn::Stmt::Macro(stmt_mac) => {
+                if let Some(line) = find_missing_schema_id_in_macro(&stmt_mac.mac, graph, mod_id) {
+                    return Some(line);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn find_missing_schema_id_in_block(
     block: &syn::Block,
-    enclosing: JsonSchemaEnv<'_>,
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
 ) -> Option<usize> {
     let local_items: Vec<&syn::Item> = block
         .stmts
@@ -1092,47 +1301,13 @@ fn find_missing_schema_id_in_block(
             _ => None,
         })
         .collect();
-    let forked_storage;
-    let env = if items_affect_local_scope(&local_items) {
-        let (forked, block_id) = enclosing.graph.fork_with_items(enclosing.mod_id, &local_items);
-        forked_storage = forked;
-        JsonSchemaEnv { graph: &forked_storage, mod_id: block_id }
+    if items_affect_local_scope(&local_items) {
+        graph.with_item_scope(mod_id, &local_items, |graph, block_id| {
+            find_missing_schema_id_in_stmts(&block.stmts, graph, block_id)
+        })
     } else {
-        enclosing
-    };
-    for stmt in &block.stmts {
-        match stmt {
-            syn::Stmt::Item(item) => {
-                if let Some(line) = find_missing_schema_id_in_items(std::slice::from_ref(item), env)
-                {
-                    return Some(line);
-                }
-            }
-            syn::Stmt::Local(local) => {
-                if let Some(init) = &local.init {
-                    if let Some(line) = find_missing_schema_id_in_expr(&init.expr, env) {
-                        return Some(line);
-                    }
-                    if let Some((_, diverge)) = &init.diverge
-                        && let Some(line) = find_missing_schema_id_in_expr(diverge, env)
-                    {
-                        return Some(line);
-                    }
-                }
-            }
-            syn::Stmt::Expr(expr, _) => {
-                if let Some(line) = find_missing_schema_id_in_expr(expr, env) {
-                    return Some(line);
-                }
-            }
-            syn::Stmt::Macro(stmt_mac) => {
-                if let Some(line) = find_missing_schema_id_in_macro(&stmt_mac.mac, env) {
-                    return Some(line);
-                }
-            }
-        }
+        find_missing_schema_id_in_stmts(&block.stmts, graph, mod_id)
     }
-    None
 }
 
 fn load_json_schema_module_files(
@@ -1147,7 +1322,7 @@ fn load_json_schema_module_files(
     let bindings = collect_item_use_bindings(items.iter());
     graph.nodes[mod_id].bindings.extend(bindings);
     for item in items {
-        graph.record_item_macro_rules(item);
+        graph.record_item_macro_rules(item, None);
         let syn::Item::Mod(m) = item else {
             continue;
         };
@@ -1156,6 +1331,7 @@ fn load_json_schema_module_files(
             let child_id = graph.nodes.len();
             graph.nodes.push(JsonSchemaModuleNode {
                 parent: Some(mod_id),
+                scope_base: None,
                 bindings: Vec::new(),
                 scope: JsonSchemaNs::with_root_schemars(),
                 exports: JsonSchemaNs::default(),
@@ -1191,6 +1367,7 @@ fn load_json_schema_module_files(
             let child_id = graph.nodes.len();
             graph.nodes.push(JsonSchemaModuleNode {
                 parent: Some(mod_id),
+                scope_base: None,
                 bindings: Vec::new(),
                 scope: JsonSchemaNs::with_root_schemars(),
                 exports: JsonSchemaNs::default(),
@@ -1221,9 +1398,8 @@ pub(super) fn find_generic_json_schema_impl_missing_schema_id(
     source: &str,
 ) -> Result<Option<usize>, String> {
     let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
-    let graph = JsonSchemaScopeGraph::from_items(&parsed.items);
-    let root_env = JsonSchemaEnv { graph: &graph, mod_id: 0 };
-    Ok(find_missing_schema_id_in_items(&parsed.items, root_env))
+    let mut graph = JsonSchemaScopeGraph::from_items(&parsed.items);
+    Ok(find_missing_schema_id_in_items(&parsed.items, &mut graph, 0))
 }
 
 #[cfg(test)]
