@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
+use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,8 +16,10 @@ use super::{
     BranchRollbackOutcome, CollapsePlan, CompleteCheckRuns, LatestDispatchAttempt, OutcomeStage,
     OwnedTempDir, PlanEditOutcome, RtiCandidateRange, SOURCE_COMMIT_LOG_FORMAT, TaskEdge,
     TryReparentArgs, TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
-    evaluate_what_if_check_runs, format_outcome, next_deterministic_committer_timestamp,
-    parse_args, parse_observed_probe_oid, parse_source_commit_metadata_lines, parse_unix_timestamp,
+    classify_plan_edit_outcome, count_plan_yaml_edge_matches, evaluate_what_if_check_runs,
+    find_active_worktree_for_branch, format_outcome, next_deterministic_committer_timestamp,
+    parse_args, parse_bisect_start, parse_observed_probe_oid, parse_rebase_head_name,
+    parse_rebase_update_refs, parse_source_commit_metadata_lines, parse_unix_timestamp,
     rollback_state_summary, run_and_print, run_with_runner,
 };
 
@@ -4258,7 +4261,12 @@ struct DispatchedSuite {
 #[derive(Clone, Copy)]
 enum FakeDagChartMode {
     RemoveTargetEdge,
+    NoOp,
+    ReformatOnly,
+    RemoveWrongEdge,
+    DeleteFile,
 }
+
 struct HybridGitRunner {
     git_runner: SystemCommandRunner,
     ambient_date: String,
@@ -4615,12 +4623,28 @@ impl HybridGitRunner {
                     });
                 }
                 match self.dag_mode {
+                    FakeDagChartMode::NoOp => {}
                     FakeDagChartMode::RemoveTargetEdge => {
                         let existing = fs::read_to_string(&plan_path).unwrap_or_default();
                         let updated: Vec<&str> =
                             existing.lines().filter(|line| !line.contains(*dep)).collect();
                         fs::write(&plan_path, format!("{}\n", updated.join("\n")))
                             .map_err(|e| e.to_string())?;
+                    }
+                    FakeDagChartMode::ReformatOnly => {
+                        let existing = fs::read_to_string(&plan_path).unwrap_or_default();
+                        fs::write(&plan_path, format!("{existing}# reformatted\n"))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    FakeDagChartMode::RemoveWrongEdge => {
+                        let existing = fs::read_to_string(&plan_path).unwrap_or_default();
+                        let updated: Vec<&str> =
+                            existing.lines().filter(|line| !line.contains("T-OTHER")).collect();
+                        fs::write(&plan_path, format!("{}\n", updated.join("\n")))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    FakeDagChartMode::DeleteFile => {
+                        fs::remove_file(&plan_path).map_err(|e| e.to_string())?;
                     }
                 }
                 Ok(CommandOutput {
@@ -4874,6 +4898,949 @@ fn fetches_stale_remote_upfront_and_supports_local_only_dry_run() -> Result<(), 
             &mut r_no_rem
         )
         .is_err()
+    );
+    Ok(())
+}
+
+struct BisectProbeRunner {
+    git_runner: SystemCommandRunner,
+    worktree_add_count: usize,
+    check_calls: usize,
+    saw_preserved_sentinel: bool,
+    saw_cleaned_junk: bool,
+    target_dirs: Vec<String>,
+    unwind_on_check: bool,
+}
+
+impl BisectProbeRunner {
+    fn new(unwind_on_check: bool) -> Self {
+        Self {
+            git_runner: SystemCommandRunner::new(GateKind::LocalHelper),
+            worktree_add_count: 0,
+            check_calls: 0,
+            saw_preserved_sentinel: false,
+            saw_cleaned_junk: false,
+            target_dirs: Vec::new(),
+            unwind_on_check,
+        }
+    }
+}
+
+impl CommandRunner for BisectProbeRunner {
+    fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
+        self.run_with_env(program, args, cwd, &[])
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        p: &str,
+        a: &[&str],
+        c: &Path,
+        _: Duration,
+    ) -> Result<CommandOutput, String> {
+        self.run_with_env(p, a, c, &[])
+    }
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        if program == "git" {
+            if args.starts_with(&["worktree", "add"]) {
+                self.worktree_add_count += 1;
+            }
+            let mut combined = HERMETIC_GIT_ENV.to_vec();
+            combined.extend_from_slice(envs);
+            return self.git_runner.run_with_env("git", args, cwd, &combined);
+        }
+        if program == "cargo" {
+            if let Some((_, val)) = envs.iter().find(|(k, _)| *k == "CARGO_TARGET_DIR") {
+                self.target_dirs.push((*val).to_owned());
+            }
+            if args == ["xtask", "check"] {
+                if self.unwind_on_check {
+                    std::panic::resume_unwind(Box::new("simulated unwind"));
+                }
+                self.check_calls += 1;
+                let target_dir = cwd.join("target");
+                fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+                if self.check_calls == 1 {
+                    fs::write(target_dir.join("sentinel.txt"), "warm\n")
+                        .map_err(|e| e.to_string())?;
+                    fs::write(cwd.join("junk.txt"), "stale\n").map_err(|e| e.to_string())?;
+                    return Ok(CommandOutput {
+                        status_code: Some(3),
+                        stdout: String::new(),
+                        stderr: "needs parent".to_owned(),
+                    });
+                }
+                if target_dir.join("sentinel.txt").is_file() {
+                    self.saw_preserved_sentinel = true;
+                }
+                if !cwd.join("junk.txt").exists() {
+                    self.saw_cleaned_junk = true;
+                }
+                let pass = cwd.join("parent3.txt").is_file();
+                return Ok(CommandOutput {
+                    status_code: Some(if pass { 0 } else { 3 }),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            return Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        Err(format!("unexpected program `{program}`"))
+    }
+}
+
+#[test]
+fn bisect_reuses_single_worktree_and_preserves_shared_target_dir() -> Result<(), String> {
+    let tmp = TempDirGuard::new("bisect-reuse")?;
+    let repo = setup_stacked_real_git_repo(&tmp)?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    drop(git_ok(&mut sys, &repo, &["checkout", "dkubb/add/parent"], &[])?);
+    commit_file(&mut sys, &repo, "parent2.txt", "Add parent 2", 1_700_000_150)?;
+    commit_file(&mut sys, &repo, "parent3.txt", "Add parent 3", 1_700_000_180)?;
+    let sha_p3 = git_ok(&mut sys, &repo, &["rev-parse", "HEAD"], &[])?.trim().to_owned();
+    drop(git_ok(&mut sys, &repo, &["checkout", "-b", "dkubb/add/child2"], &[])?);
+    commit_file(&mut sys, &repo, "child_bisect.txt", "Add child bisect", 1_700_000_250)?;
+    drop(git_ok(&mut sys, &repo, &["checkout", "main"], &[])?);
+
+    let owned_reuse = owned_at(tmp.path().join("wt-reuse"))?;
+    let wt_reuse_checkout = owned_reuse.worktree_dir().to_path_buf();
+    let mut runner = BisectProbeRunner::new(false);
+    let bisect_args = args_vec(&[
+        "dkubb/add/child2",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--bisect-parent-prefix",
+    ]);
+    let out = run_with_runner(&repo, &bisect_args, &owned_reuse, "dag-chart", &mut runner)?;
+    assert!(
+        matches!(
+            &out.stage,
+            OutcomeStage::Local { target_kind: ReparentTargetKind::ParentPrefix, target_sha }
+                if target_sha.as_str() == sha_p3
+        ),
+        "3-parent bisect must select exact 3rd parent"
+    );
+    assert_eq!(runner.worktree_add_count, 1, "worktree must be added only once");
+    assert!(runner.saw_preserved_sentinel, "shared target/ cache must survive bisect reset");
+    assert!(runner.saw_cleaned_junk, "untracked files outside /target must be cleaned");
+    let expected_target = wt_reuse_checkout.join("target").to_string_lossy().into_owned();
+    assert!(runner.target_dirs.len() >= 3);
+    assert!(runner.target_dirs.iter().all(|d| d == &expected_target));
+    assert!(!wt_reuse_checkout.exists(), "RAII Drop must remove temp worktree on normal return");
+    drop(owned_reuse);
+    assert!(!tmp.path().join("wt-reuse").exists());
+
+    // Verify RAII Drop also cleans up the real temporary worktree during panic unwinding.
+    let owned_unwind = owned_at(tmp.path().join("wt-unwind"))?;
+    let wt_unwind_checkout = owned_unwind.worktree_dir().to_path_buf();
+    let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut r = BisectProbeRunner::new(true);
+        drop(run_with_runner(&repo, &bisect_args, &owned_unwind, "dag-chart", &mut r));
+    }));
+    assert!(unwind_result.is_err());
+    assert!(!wt_unwind_checkout.exists(), "RAII Drop must remove temp worktree on unwind");
+
+    // Verify arming ArmedWorktreeGuard before `git worktree add` cleans up a failing post-checkout hook!
+    let hook_path = repo.join(".git/hooks/post-checkout");
+    fs::write(&hook_path, "#!/bin/sh\nexit 1\n").map_err(|e| e.to_string())?;
+    let mut perms = fs::metadata(&hook_path).map_err(|e| e.to_string())?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        fs::set_permissions(&hook_path, perms).map_err(|e| e.to_string())?;
+    }
+    let owned_hook = owned_at(tmp.path().join("wt-hook-fail"))?;
+    let wt_hook_checkout = owned_hook.worktree_dir().to_path_buf();
+    let mut r_hook = BisectProbeRunner::new(false);
+    assert!(run_with_runner(&repo, &bisect_args, &owned_hook, "dag-chart", &mut r_hook).is_err());
+    assert!(
+        !wt_hook_checkout.exists(),
+        "armed guard must remove worktree dir after worktree add failure"
+    );
+    let wt_list = git_ok(&mut sys, &repo, &["worktree", "list", "--porcelain"], &[])?;
+    assert!(!wt_list.contains("wt-hook-fail"), "armed guard must unregister partial worktree");
+    fs::remove_file(&hook_path).map_err(|e| e.to_string())?;
+
+    // Verify diverged parent is refused by `git merge-base --is-ancestor`.
+    drop(git_ok(&mut sys, &repo, &["checkout", "dkubb/add/parent"], &[])?);
+    commit_file(&mut sys, &repo, "parent_diverged.txt", "Add diverged parent", 1_700_000_290)?;
+    drop(git_ok(&mut sys, &repo, &["checkout", "main"], &[])?);
+    let mut r_div = BisectProbeRunner::new(false);
+    let div_err = run_with_runner(
+        &repo,
+        &bisect_args,
+        &owned_at(tmp.path().join("wt-div"))?,
+        "dag-chart",
+        &mut r_div,
+    )
+    .err()
+    .ok_or("diverged parent must fail ancestry check")?;
+    assert!(div_err.contains("not an ancestor"), "div_err={div_err}");
+    Ok(())
+}
+
+#[test]
+fn parses_bisect_start_records_fail_closed() -> Result<(), String> {
+    assert_eq!(
+        parse_bisect_start("dkubb/add/child\n", "BISECT_START")?,
+        BTreeSet::from(["refs/heads/dkubb/add/child".to_owned()])
+    );
+    assert_eq!(
+        parse_bisect_start("refs/topic\n", "BISECT_START")?,
+        BTreeSet::from(["refs/topic".to_owned(), "refs/heads/refs/topic".to_owned()])
+    );
+    assert_eq!(
+        parse_bisect_start("refs/heads/dkubb/add/child\n", "BISECT_START")?,
+        BTreeSet::from([
+            "refs/heads/dkubb/add/child".to_owned(),
+            "refs/heads/refs/heads/dkubb/add/child".to_owned(),
+        ])
+    );
+    assert_eq!(parse_bisect_start("HEAD\n", "BISECT_START")?, BTreeSet::new());
+    assert_eq!(
+        parse_bisect_start(&format!("{SHA_BRANCH}\n"), "BISECT_START")?,
+        BTreeSet::from([format!("refs/heads/{SHA_BRANCH}")])
+    );
+    for bad in ["", "   \n", "a\nb\n", "refs/\n", "bad branch name\n"] {
+        assert!(parse_bisect_start(bad, "BISECT_START").is_err(), "expected err for `{bad}`");
+    }
+    Ok(())
+}
+
+#[test]
+fn parses_worktree_list_porcelain_across_all_worktrees() -> Result<(), String> {
+    let branch = GitBranchName::try_new("dkubb/add/child".to_owned()).map_err(|e| e.to_string())?;
+    let clean_porcelain = worktree_list_clean_str();
+    assert_eq!(find_active_worktree_for_branch(clean_porcelain, &branch)?, None);
+    let primary_conflict = "worktree /repo\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/dkubb/add/child\n";
+    assert_eq!(
+        find_active_worktree_for_branch(primary_conflict, &branch)?,
+        Some("/repo".to_owned())
+    );
+    let linked_conflict = format!(
+        "{clean_porcelain}\nworktree /wt/child\nHEAD 6666666666666666666666666666666666666666\nbranch refs/heads/dkubb/add/child\n"
+    );
+    assert_eq!(
+        find_active_worktree_for_branch(&linked_conflict, &branch)?,
+        Some("/wt/child".to_owned())
+    );
+
+    // Detached worktree mid-rebase checks across .git dir, absolute & relative gitdir files, prunable, and errors.
+    let tmp = TempDirGuard::new("wt-porcelain")?;
+    let main_det = tmp.path().join("main-det");
+    fs::create_dir_all(main_det.join(".git/rebase-merge")).map_err(|e| e.to_string())?;
+    fs::write(main_det.join(".git/rebase-merge/head-name"), "refs/heads/other\n")
+        .map_err(|e| e.to_string())?;
+    let main_porc = format!("worktree {}\nHEAD {SHA_GP}\ndetached\n\n", main_det.display());
+    assert_eq!(find_active_worktree_for_branch(&main_porc, &branch)?, None);
+    fs::write(main_det.join(".git/rebase-merge/head-name"), "refs/heads/dkubb/add/child\n")
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        find_active_worktree_for_branch(&main_porc, &branch)?,
+        Some(main_det.to_string_lossy().into_owned())
+    );
+
+    // Linked detached worktree using relative gitdir pointer + rebase-apply/head-name.
+    let linked_det = tmp.path().join("linked-det");
+    let linked_gitdir = tmp.path().join("linked-gitdir");
+    fs::create_dir_all(&linked_det).map_err(|e| e.to_string())?;
+    fs::create_dir_all(linked_gitdir.join("rebase-apply")).map_err(|e| e.to_string())?;
+    fs::write(linked_det.join(".git"), "gitdir: ../linked-gitdir\n").map_err(|e| e.to_string())?;
+    fs::write(linked_gitdir.join("rebase-apply/head-name"), "refs/heads/dkubb/add/child\n")
+        .map_err(|e| e.to_string())?;
+    let linked_porc = format!("worktree {}\nHEAD {SHA_GP}\ndetached\n", linked_det.display());
+    assert_eq!(
+        find_active_worktree_for_branch(&linked_porc, &branch)?,
+        Some(linked_det.to_string_lossy().into_owned())
+    );
+    // Prunable detached worktree is safely skipped even when directory is missing.
+    let prunable_porc = format!(
+        "worktree {}\nHEAD {SHA_GP}\ndetached\nprunable gitdir file points to non-existent location\n",
+        tmp.path().join("missing-prunable").display()
+    );
+    assert_eq!(find_active_worktree_for_branch(&prunable_porc, &branch)?, None);
+    // Absolute gitdir pointer with unreadable head-name (directory instead of file) fails closed.
+    let bad_head_dir = linked_gitdir.join("rebase-merge/head-name");
+    fs::create_dir_all(&bad_head_dir).map_err(|e| e.to_string())?;
+    fs::write(linked_det.join(".git"), format!("gitdir: {}\n", linked_gitdir.display()))
+        .map_err(|e| e.to_string())?;
+    assert!(find_active_worktree_for_branch(&linked_porc, &branch).is_err());
+    // Missing .git and malformed .git pointer fail closed.
+    let missing_git_porc =
+        format!("worktree {}\nHEAD {SHA_GP}\ndetached\n\n", tmp.path().join("no-git").display());
+    assert!(find_active_worktree_for_branch(&missing_git_porc, &branch).is_err());
+    fs::write(linked_det.join(".git"), "not-a-gitdir\n").map_err(|e| e.to_string())?;
+    assert!(find_active_worktree_for_branch(&linked_porc, &branch).is_err());
+
+    // Bare worktree is accepted and never conflicts.
+    assert_eq!(find_active_worktree_for_branch("worktree /bare.git\nbare\n", &branch)?, None);
+    // Detached worktree mid-rebase with detached HEAD head-name + rebase-merge/update-refs.
+    fs::write(main_det.join(".git/rebase-merge/head-name"), "detached HEAD\n")
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        main_det.join(".git/rebase-merge/update-refs"),
+        format!("refs/heads/dkubb/add/child\n{SHA_BRANCH}\n{}\n", "0".repeat(40)),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        find_active_worktree_for_branch(&main_porc, &branch)?,
+        Some(main_det.to_string_lossy().into_owned())
+    );
+    // Unreadable or malformed update-refs and malformed head-name fail closed.
+    fs::write(main_det.join(".git/rebase-merge/update-refs"), "bad-update-ref\n")
+        .map_err(|e| e.to_string())?;
+    assert!(find_active_worktree_for_branch(&main_porc, &branch).is_err());
+    fs::remove_file(main_det.join(".git/rebase-merge/update-refs")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(main_det.join(".git/rebase-merge/update-refs"))
+        .map_err(|e| e.to_string())?;
+    assert!(find_active_worktree_for_branch(&main_porc, &branch).is_err());
+    fs::remove_dir(main_det.join(".git/rebase-merge/update-refs")).map_err(|e| e.to_string())?;
+    fs::write(main_det.join(".git/rebase-merge/head-name"), "malformed-head-name\n")
+        .map_err(|e| e.to_string())?;
+    assert!(find_active_worktree_for_branch(&main_porc, &branch).is_err());
+
+    for bad in [
+        "",
+        "   \n",
+        "worktree   \n",
+        "worktree /a\nHEAD 1111111111111111111111111111111111111111\n",
+        "worktree /a\nHEAD 1111111111111111111111111111111111111111\n\n",
+        "worktree /a\nbranch refs/heads/main\nworktree /b\nbare\n",
+        "worktree /a\nbranch main\n",
+        "worktree /a\nbranch refs/heads/main\ndetached\n",
+        "worktree /a\ndetached\nbranch refs/heads/main\n",
+        "worktree /a\ndetached\nbare\n",
+        "worktree /a\nbare\ndetached\n",
+        "branch refs/heads/dkubb/add/child\n",
+        "detached\n",
+        "bare\n",
+        "prunable\n",
+    ] {
+        assert!(find_active_worktree_for_branch(bad, &branch).is_err(), "bad={bad:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn parses_rebase_head_name_update_refs_and_rejects_option_injection() -> Result<(), String> {
+    let valid = parse_args(&args_vec(&[
+        "dkubb/add/child",
+        "--onto=main",
+        "--task=T-CHILD",
+        "--dep=T-PARENT",
+        "--collapse",
+    ]))?;
+    if let TryReparentMode::Collapse { task_edge } = &valid.mode {
+        assert_eq!(
+            task_edge.as_ref().map(super::TaskEdge::dependency_remove_args),
+            Some(["--file", "plan.yaml", "dependency", "remove", "--", "T-CHILD", "T-PARENT"])
+        );
+    } else {
+        return Err("expected Collapse mode".to_owned());
+    }
+    assert!(
+        parse_args(&args_vec(&[
+            "dkubb/add/child",
+            "--onto=main",
+            "--task=-f",
+            "--dep=T-PARENT",
+            "--collapse",
+        ]))
+        .is_err()
+    );
+    assert!(
+        parse_args(&args_vec(&[
+            "dkubb/add/child",
+            "--onto=main",
+            "--task=T-CHILD",
+            "--dep=--help",
+            "--collapse",
+        ]))
+        .is_err()
+    );
+    assert_eq!(parse_rebase_head_name("detached HEAD\n", "head-name")?, None);
+    assert_eq!(
+        parse_rebase_head_name("refs/heads/main\n", "head-name")?,
+        Some("refs/heads/main".to_owned())
+    );
+    for bad_hn in ["", "refs/heads/a\nrefs/heads/b\n", "not-a-ref\n"] {
+        assert!(parse_rebase_head_name(bad_hn, "head-name").is_err());
+    }
+    assert!(parse_rebase_update_refs("", "update-refs")?.is_empty());
+    for bad_ur in [
+        "refs/heads/a\nonly-two\n",
+        &format!("bad-ref\n{SHA_GP}\n{SHA_BRANCH}\n"),
+        &format!("refs/heads/a\nnot-sha\n{SHA_BRANCH}\n"),
+        &format!("refs/heads/a\n{SHA_GP}\nnot-sha\n"),
+    ] {
+        assert!(parse_rebase_update_refs(bad_ur, "update-refs").is_err());
+    }
+    Ok(())
+}
+
+fn setup_pushed_child_repo(label: &str) -> Result<(TempDirGuard, PathBuf, String, String), String> {
+    let tmp = TempDirGuard::new(label)?;
+    let repo = setup_stacked_real_git_repo(&tmp)?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    let orig_child = git_ok(&mut sys, &repo, &["rev-parse", "refs/heads/dkubb/add/child"], &[])?
+        .trim()
+        .to_owned();
+    let push_args = args_vec(&[
+        "dkubb/add/child",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--push-what-if",
+    ]);
+    let mut r_push = HybridGitRunner::new("@1700010000 +0000");
+    let out_push = run_with_runner(
+        &repo,
+        &push_args,
+        &owned_at(tmp.path().join("wt-g1"))?,
+        "dag-chart",
+        &mut r_push,
+    )?;
+    Ok((tmp, repo, orig_child, out_push.reparented_head.as_str().to_owned()))
+}
+
+#[test]
+fn collapse_refuses_active_worktree_and_dirty_checkout() -> Result<(), String> {
+    let (tmp, repo, orig_child, sha1) = setup_pushed_child_repo("collapse-guards")?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    let remote_probe_ref = format!("refs/heads/{}", child_temp_ref());
+    let collapse_args = collapse_args_vec(false);
+
+    // 1) Active linked worktree fails fast BEFORE creating temp worktree and preserves remote probe!
+    let active_wt = tmp.path().join("wt-active-child");
+    drop(git_ok(
+        &mut sys,
+        &repo,
+        &["worktree", "add", &active_wt.to_string_lossy(), "dkubb/add/child"],
+        &[],
+    )?);
+    let mut r_active = HybridGitRunner::new("@1700020000 +0000");
+    r_active.expected_green_sha = Some(sha1.clone());
+    let active_err = run_with_runner(
+        &repo,
+        &collapse_args,
+        &owned_at(tmp.path().join("wt-g2"))?,
+        "dag-chart",
+        &mut r_active,
+    )
+    .err()
+    .ok_or("active worktree must block --collapse")?;
+    assert!(active_err.contains("active worktree") && active_err.contains("wt-active-child"));
+    assert!(
+        git_ok(&mut sys, &repo, &["ls-remote", "origin", &remote_probe_ref], &[])?
+            .starts_with(&sha1)
+    );
+
+    // 2) Detached mid-rebase linked worktree (rebase-merge/head-name) refuses --collapse!
+    drop(git_ok(&mut sys, &active_wt, &["checkout", "--detach", "HEAD"], &[])?);
+    let active_gitdir = git_ok(&mut sys, &active_wt, &["rev-parse", "--git-dir"], &[])?;
+    let rb_dir = PathBuf::from(active_gitdir.trim()).join("rebase-merge");
+    fs::create_dir_all(&rb_dir).map_err(|e| e.to_string())?;
+    fs::write(rb_dir.join("head-name"), "refs/heads/dkubb/add/child\n")
+        .map_err(|e| e.to_string())?;
+    let mut r_rebase = HybridGitRunner::new("@1700020000 +0000");
+    r_rebase.expected_green_sha = Some(sha1);
+    let rb_err = run_with_runner(
+        &repo,
+        &collapse_args,
+        &owned_at(tmp.path().join("wt-g2b"))?,
+        "dag-chart",
+        &mut r_rebase,
+    )
+    .err()
+    .ok_or("mid-rebase detached worktree must block --collapse")?;
+    assert!(rb_err.contains("wt-active-child"));
+    drop(git_ok(
+        &mut sys,
+        &repo,
+        &["worktree", "remove", "--force", &active_wt.to_string_lossy()],
+        &[],
+    )?);
+
+    // 3) Symbolic branch ref refuses --collapse!
+    drop(git_ok(
+        &mut sys,
+        &repo,
+        &["symbolic-ref", "refs/heads/sym-child", "refs/heads/dkubb/add/child"],
+        &[],
+    )?);
+    let sym_args =
+        args_vec(&["sym-child", "--onto", "main", "--parent", "dkubb/add/parent", "--collapse"]);
+    let mut r_sym = HybridGitRunner::new("@1700020000 +0000");
+    let sym_err = run_with_runner(
+        &repo,
+        &sym_args,
+        &owned_at(tmp.path().join("wt-g2c"))?,
+        "dag-chart",
+        &mut r_sym,
+    )
+    .err()
+    .ok_or("symbolic ref must block --collapse")?;
+    assert!(sym_err.contains("symbolic ref"));
+    assert_eq!(
+        git_ok(&mut sys, &repo, &["rev-parse", "refs/heads/dkubb/add/child"], &[])?.trim(),
+        orig_child
+    );
+    Ok(())
+}
+
+#[test]
+fn collapse_refuses_dirty_checkout_and_rolls_back_on_dag_chart_failure() -> Result<(), String> {
+    let (tmp, repo, orig_child, sha1) = setup_pushed_child_repo("collapse-dirty-rb")?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    let remote_probe_ref = format!("refs/heads/{}", child_temp_ref());
+    let collapse_edge_args = collapse_args_vec(true);
+
+    // 4) Dirty non-plan.yaml file refuses --collapse --task --dep and preserves remote probe!
+    fs::write(repo.join("README.md"), "dirty\n").map_err(|e| e.to_string())?;
+    let mut r_dirty = HybridGitRunner::new("@1700020000 +0000");
+    r_dirty.expected_green_sha = Some(sha1.clone());
+    let dirty_err = run_with_runner(
+        &repo,
+        &collapse_edge_args,
+        &owned_at(tmp.path().join("wt-g3"))?,
+        "dag-chart",
+        &mut r_dirty,
+    )
+    .err()
+    .ok_or("dirty checkout must block plan.yaml mutation")?;
+    assert!(dirty_err.contains("dirty working tree") && dirty_err.contains("plan.yaml"));
+    assert!(
+        git_ok(&mut sys, &repo, &["ls-remote", "origin", &remote_probe_ref], &[])?
+            .starts_with(&sha1)
+    );
+    fs::remove_file(repo.join("README.md")).map_err(|e| e.to_string())?;
+
+    // 5) Real-Git dag-chart failure (unchanged, applied, and indeterminate plan.yaml) rolls back!
+    let mut r_rb = HybridGitRunner::new("@1700020000 +0000");
+    r_rb.expected_green_sha = Some(sha1.clone());
+    r_rb.fail_dag_chart_remove = true;
+    let rb_fail = run_with_runner(
+        &repo,
+        &collapse_edge_args,
+        &owned_at(tmp.path().join("wt-g4"))?,
+        "dag-chart",
+        &mut r_rb,
+    )
+    .err()
+    .ok_or("dag-chart failure must fail and roll back")?;
+    assert!(
+        rb_fail.contains("Rolled back")
+            && rb_fail.contains("`plan.yaml` state could not be verified")
+            && !rb_fail.contains("dependency intact"),
+        "rb_fail={rb_fail}"
+    );
+    assert_eq!(
+        git_ok(&mut sys, &repo, &["rev-parse", "refs/heads/dkubb/add/child"], &[])?.trim(),
+        orig_child
+    );
+    assert!(
+        git_ok(&mut sys, &repo, &["ls-remote", "origin", &remote_probe_ref], &[])?
+            .starts_with(&sha1)
+    );
+    Ok(())
+}
+
+#[test]
+fn parses_plan_yaml_edge_presence_and_classifies_outcomes_fail_closed() -> Result<(), String> {
+    let plan_before =
+        "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-PARENT\n      - T-OTHER\n";
+    let plan_after = "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-OTHER\n";
+    let edge = TaskEdge::try_new(
+        TaskId::try_new("T-CHILD".to_owned()).map_err(|e| e.to_string())?,
+        TaskId::try_new("T-PARENT".to_owned()).map_err(|e| e.to_string())?,
+    )?;
+    assert_eq!(count_plan_yaml_edge_matches(plan_before.as_bytes(), &edge)?, 1);
+    assert_eq!(
+        count_plan_yaml_edge_matches(
+            b"tasks:\n  - id: ' T-CHILD '\n    depends_on:\n      - ' T-PARENT '\n",
+            &edge,
+        )?,
+        1
+    );
+    assert_eq!(
+        count_plan_yaml_edge_matches(
+            b"tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-PARENT\n      - ' T-PARENT '\n",
+            &edge,
+        )?,
+        2
+    );
+    assert_eq!(count_plan_yaml_edge_matches(plan_after.as_bytes(), &edge)?, 0);
+    assert_eq!(count_plan_yaml_edge_matches(b"tasks:\n  - id: T-CHILD\n", &edge)?, 0);
+    for bad_yaml in [
+        &[0xffu8][..],
+        b"[\n",
+        b"- 1\n",
+        b"other: 1\n",
+        b"tasks:\n  - 42\n",
+        b"tasks:\n  - depends_on: []\n",
+        b"tasks:\n  - id: '   '\n",
+        b"tasks:\n  - id: T-OTHER\n",
+        b"tasks:\n  - id: T-CHILD\n  - id: ' T-CHILD '\n",
+        b"tasks:\n  - id: T-CHILD\n    depends_on: null\n",
+        b"tasks:\n  - id: T-CHILD\n    depends_on: scalar\n",
+        b"tasks:\n  - id: T-CHILD\n    depends_on:\n      - null\n",
+        b"tasks:\n  - id: T-CHILD\n    depends_on:\n      - '   '\n",
+        b"tasks:\n  - id: T-CHILD\n    depends_on:\n      - 123\n",
+    ] {
+        assert!(count_plan_yaml_edge_matches(bad_yaml, &edge).is_err());
+    }
+    assert_eq!(
+        classify_plan_edit_outcome(
+            &Ok(Some(plan_before.as_bytes().to_vec())),
+            &Ok(Some(plan_before.as_bytes().to_vec())),
+            &edge,
+        ),
+        PlanEditOutcome::Retained
+    );
+    assert_eq!(
+        classify_plan_edit_outcome(
+            &Ok(Some(plan_before.as_bytes().to_vec())),
+            &Ok(Some(plan_after.as_bytes().to_vec())),
+            &edge,
+        ),
+        PlanEditOutcome::Applied
+    );
+    // Equal missing, equal malformed, equal absent-edge, reverse-applied, reformat-only, deleted, and I/O errors are Unverified.
+    for (b, a) in [
+        (Ok(None), Ok(None)),
+        (Ok(Some(b"bad: [".to_vec())), Ok(Some(b"bad: [".to_vec()))),
+        (Ok(Some(plan_after.as_bytes().to_vec())), Ok(Some(plan_after.as_bytes().to_vec()))),
+        (Ok(Some(plan_after.as_bytes().to_vec())), Ok(Some(plan_before.as_bytes().to_vec()))),
+        (
+            Ok(Some(plan_before.as_bytes().to_vec())),
+            Ok(Some(format!("{plan_before}# comment\n").into_bytes())),
+        ),
+        (Ok(Some(plan_before.as_bytes().to_vec())), Ok(None)),
+        (Err(io::ErrorKind::PermissionDenied), Ok(None)),
+    ] {
+        assert_eq!(classify_plan_edit_outcome(&b, &a, &edge), PlanEditOutcome::Unverified);
+    }
+    Ok(())
+}
+
+#[test]
+fn reports_plan_edit_outcomes_and_concurrent_third_sha_rollback() -> Result<(), String> {
+    let (tmp, repo, _orig_child, _sha1) = setup_pushed_child_repo("plan-outcome-and-update-refs")?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    let collapse_edge_args = collapse_args_vec(true);
+    let plan_before =
+        "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-PARENT\n      - T-OTHER\n";
+
+    // Commit valid `plan.yaml` so post-install failure observes genuine semantic removal (`Applied`).
+    fs::write(repo.join("plan.yaml"), plan_before).map_err(|e| e.to_string())?;
+    drop(git_ok(&mut sys, &repo, &["add", "plan.yaml"], &[])?);
+    drop(git_ok(
+        &mut sys,
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "Add plan edge"],
+        &[("GIT_AUTHOR_DATE", "@1700000095 +0000"), ("GIT_COMMITTER_DATE", "@1700000095 +0000")],
+    )?);
+    drop(git_ok(&mut sys, &repo, &["push", "origin", "main"], &[])?);
+    let push_args = args_vec(&[
+        "dkubb/add/child",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--push-what-if",
+    ]);
+    let mut r_push = HybridGitRunner::new("@1700020000 +0000");
+    let sha1 = run_with_runner(
+        &repo,
+        &push_args,
+        &owned_at(tmp.path().join("wt-g4p"))?,
+        "dag-chart",
+        &mut r_push,
+    )?
+    .reparented_head
+    .as_str()
+    .to_owned();
+
+    // 1) Post-install dag-chart failure (plan.yaml semantically removed edge before error) reports Applied.
+    let mut r_applied = HybridGitRunner::new("@1700020000 +0000");
+    r_applied.expected_green_sha = Some(sha1.clone());
+    r_applied.fail_dag_chart_remove = true;
+    r_applied.mutate_plan_on_dag_fail = true;
+    let applied_err = run_with_runner(
+        &repo,
+        &collapse_edge_args,
+        &owned_at(tmp.path().join("wt-g5"))?,
+        "dag-chart",
+        &mut r_applied,
+    )
+    .err()
+    .ok_or("mutating dag-chart failure must report Applied")?;
+    assert!(
+        applied_err.contains("Rolled back")
+            && applied_err.contains("`plan.yaml` changed before failure")
+            && !applied_err.contains("dependency intact")
+    );
+    drop(git_ok(&mut sys, &repo, &["checkout", "--", "plan.yaml"], &[])?);
+
+    // 2) Concurrent 3rd-SHA move before reverse CAS fails closed with "current branch tip is unconfirmed".
+    let third_sha = git_ok(&mut sys, &repo, &["rev-parse", "main"], &[])?.trim().to_owned();
+    let mut r_third = HybridGitRunner::new("@1700020000 +0000");
+    r_third.expected_green_sha = Some(sha1);
+    r_third.fail_dag_chart_remove = true;
+    r_third.move_branch_to_sha_on_dag_fail = Some(third_sha.clone());
+    let third_err = run_with_runner(
+        &repo,
+        &collapse_edge_args,
+        &owned_at(tmp.path().join("wt-g6"))?,
+        "dag-chart",
+        &mut r_third,
+    )
+    .err()
+    .ok_or("concurrent 3rd-SHA move must fail rollback")?;
+    assert!(
+        third_err.contains("current branch tip is unconfirmed")
+            && !third_err.contains("remains at the reparented commit"),
+        "third_err={third_err}"
+    );
+    assert_eq!(
+        git_ok(&mut sys, &repo, &["rev-parse", "refs/heads/dkubb/add/child"], &[])?.trim(),
+        third_sha
+    );
+    Ok(())
+}
+
+#[test]
+fn blocks_update_refs_rebase_before_and_after_detach() -> Result<(), String> {
+    let (tmp, repo, _orig_child, _sha1) = setup_pushed_child_repo("update-refs-rebase")?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    // Real `git rebase -i --update-refs` in a linked worktree blocks collapsing an updated ref,
+    // including when inspected against a pre-detach `branch` porcelain snapshot!
+    let rb_wt = tmp.path().join("wt-update-refs");
+    drop(git_ok(&mut sys, &repo, &["checkout", "dkubb/add/child"], &[])?);
+    drop(git_ok(&mut sys, &repo, &["checkout", "-b", "dkubb/add/grandchild"], &[])?);
+    commit_file(&mut sys, &repo, "gc.txt", "Add grandchild", 1_700_000_350)?;
+    drop(git_ok(&mut sys, &repo, &["checkout", "main"], &[])?);
+    drop(git_ok(
+        &mut sys,
+        &repo,
+        &["worktree", "add", &rb_wt.to_string_lossy(), "dkubb/add/grandchild"],
+        &[],
+    )?);
+    let child_branch =
+        GitBranchName::try_new("dkubb/add/child".to_owned()).map_err(|e| e.to_string())?;
+    let seq_ed = tmp.path().join("pause-rebase.sh");
+    let pre_detach_porc = tmp.path().join("pre-detach-porcelain.txt");
+    fs::write(
+        &seq_ed,
+        format!(
+            "#!/bin/sh\ngit worktree list --porcelain > \"{}\"\nprintf 'break\\n' > \"$1.new\"\ncat \"$1\" >> \"$1.new\"\nmv \"$1.new\" \"$1\"\n",
+            pre_detach_porc.display()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&seq_ed).map_err(|e| e.to_string())?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&seq_ed, perms).map_err(|e| e.to_string())?;
+    }
+    let ed_str = seq_ed.to_string_lossy().into_owned();
+    let rb_out = sys.run_with_env(
+        "git",
+        &["-c", "commit.gpgsign=false", "rebase", "-i", "--update-refs", "main"],
+        &rb_wt,
+        &[
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_ALLOW_PROTOCOL", "file"),
+            ("GIT_AUTHOR_NAME", "Author"),
+            ("GIT_AUTHOR_EMAIL", "author@example.com"),
+            ("GIT_COMMITTER_NAME", "Committer"),
+            ("GIT_COMMITTER_EMAIL", "committer@example.com"),
+            ("GIT_SEQUENCE_EDITOR", ed_str.as_str()),
+        ],
+    )?;
+    assert!(rb_out.success(), "expected rebase -i pause to exit 0, stderr={}", rb_out.stderr);
+    let wt_list = git_ok(&mut sys, &repo, &["worktree", "list", "--porcelain"], &[])?;
+    let conflict = find_active_worktree_for_branch(&wt_list, &child_branch)?;
+    assert!(conflict.as_deref().is_some_and(|p| p.contains("wt-update-refs")));
+    let pre_detach_snapshot = fs::read_to_string(&pre_detach_porc).map_err(|e| e.to_string())?;
+    let pre_detach_conflict = find_active_worktree_for_branch(&pre_detach_snapshot, &child_branch)?;
+    assert!(pre_detach_conflict.as_deref().is_some_and(|p| p.contains("wt-update-refs")));
+    drop(git_ok(&mut sys, &rb_wt, &["rebase", "--abort"], &[])?);
+    drop(git_ok(
+        &mut sys,
+        &repo,
+        &["worktree", "remove", "--force", &rb_wt.to_string_lossy()],
+        &[],
+    )?);
+    Ok(())
+}
+
+#[test]
+fn blocks_active_git_bisect_including_ambiguous_branch_names() -> Result<(), String> {
+    let (tmp, repo, _orig_child, _sha1) = setup_pushed_child_repo("bisect-ambiguous-names")?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    let hex_branch = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (idx, br_name) in ["dkubb/add/child", "refs/topic", hex_branch].into_iter().enumerate() {
+        let target = GitBranchName::try_new(br_name.to_owned()).map_err(|e| e.to_string())?;
+        let bisect_wt = tmp.path().join(format!("wt-bisect-{idx}"));
+        let wt_str = bisect_wt.to_string_lossy().into_owned();
+        if br_name == "dkubb/add/child" {
+            drop(git_ok(&mut sys, &repo, &["worktree", "add", &wt_str, br_name], &[])?);
+        } else if br_name == hex_branch {
+            drop(git_ok(
+                &mut sys,
+                &repo,
+                &["worktree", "add", "--detach", &wt_str, "dkubb/add/child"],
+                &[],
+            )?);
+            let head_sha = git_ok(&mut sys, &bisect_wt, &["rev-parse", "HEAD"], &[])?;
+            let full_ref = format!("refs/heads/{hex_branch}");
+            drop(git_ok(&mut sys, &bisect_wt, &["update-ref", &full_ref, head_sha.trim()], &[])?);
+            drop(git_ok(&mut sys, &bisect_wt, &["symbolic-ref", "HEAD", &full_ref], &[])?);
+        } else {
+            drop(git_ok(
+                &mut sys,
+                &repo,
+                &["worktree", "add", "-b", br_name, &wt_str, "dkubb/add/child"],
+                &[],
+            )?);
+        }
+        drop(git_ok(&mut sys, &bisect_wt, &["bisect", "start", "HEAD", "main"], &[])?);
+        let bisect_list = git_ok(&mut sys, &repo, &["worktree", "list", "--porcelain"], &[])?;
+        assert!(bisect_list.contains("detached"), "bisect should detach HEAD: {bisect_list}");
+        let conflict = find_active_worktree_for_branch(&bisect_list, &target)?;
+        assert!(
+            conflict.as_deref().is_some_and(|p| p.contains(&format!("wt-bisect-{idx}"))),
+            "expected active bisect conflict for `{br_name}`, got {conflict:?}"
+        );
+        if br_name != hex_branch {
+            drop(git_ok(&mut sys, &bisect_wt, &["bisect", "reset"], &[])?);
+        }
+        drop(git_ok(
+            &mut sys,
+            &repo,
+            &["worktree", "remove", "--force", &bisect_wt.to_string_lossy()],
+            &[],
+        )?);
+    }
+    let child_branch =
+        GitBranchName::try_new("dkubb/add/child".to_owned()).map_err(|e| e.to_string())?;
+    let bad_bisect = tmp.path().join("bad-bisect");
+    fs::create_dir_all(bad_bisect.join(".git/BISECT_START")).map_err(|e| e.to_string())?;
+    let bad_bisect_porc =
+        format!("worktree {}\nHEAD {SHA_GP}\nbranch refs/heads/main\n", bad_bisect.display());
+    assert!(find_active_worktree_for_branch(&bad_bisect_porc, &child_branch).is_err());
+    Ok(())
+}
+
+#[test]
+fn verifies_semantic_plan_yaml_edge_removal_and_rejects_reformat_or_wrong_edge()
+-> Result<(), String> {
+    let (tmp, repo, _orig_child, _sha1) = setup_pushed_child_repo("real-plan-semantic")?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    let plan_before =
+        "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-PARENT\n      - T-OTHER\n";
+    fs::write(repo.join("plan.yaml"), plan_before).map_err(|e| e.to_string())?;
+    drop(git_ok(&mut sys, &repo, &["add", "plan.yaml"], &[])?);
+    drop(git_ok(
+        &mut sys,
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "Add plan edge"],
+        &[("GIT_AUTHOR_DATE", "@1700000095 +0000"), ("GIT_COMMITTER_DATE", "@1700000095 +0000")],
+    )?);
+    drop(git_ok(&mut sys, &repo, &["push", "origin", "main"], &[])?);
+    let push_args = args_vec(&[
+        "dkubb/add/child",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--push-what-if",
+    ]);
+    let collapse_edge_args = collapse_args_vec(true);
+    let mut r_push2 = HybridGitRunner::new("@1700020000 +0000");
+    let out_push2 = run_with_runner(
+        &repo,
+        &push_args,
+        &owned_at(tmp.path().join("wt-g7"))?,
+        "dag-chart",
+        &mut r_push2,
+    )?;
+    let sha2 = out_push2.reparented_head.as_str().to_owned();
+    let orig_child2 = git_ok(&mut sys, &repo, &["rev-parse", "refs/heads/dkubb/add/child"], &[])?
+        .trim()
+        .to_owned();
+
+    // Exit-0 no-op, reformat-only, wrong-edge removal, and file deletion all roll back!
+    for (idx, (mode, expect_substr)) in [
+        (FakeDagChartMode::NoOp, "exited 0 without removing"),
+        (FakeDagChartMode::ReformatOnly, "exited 0 but"),
+        (FakeDagChartMode::RemoveWrongEdge, "exited 0 but"),
+        (FakeDagChartMode::DeleteFile, "exited 0 but"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r_bad = HybridGitRunner::new("@1700020500 +0000");
+        r_bad.expected_green_sha = Some(sha2.clone());
+        r_bad.dag_mode = mode;
+        let bad_err = run_with_runner(
+            &repo,
+            &collapse_edge_args,
+            &owned_at(tmp.path().join(format!("wt-g8-{idx}")))?,
+            "dag-chart",
+            &mut r_bad,
+        )
+        .err()
+        .ok_or("invalid exit-0 plan.yaml edit must roll back")?;
+        assert!(
+            bad_err.contains(expect_substr) && bad_err.contains("Rolled back"),
+            "err={bad_err}"
+        );
+        assert_eq!(
+            git_ok(&mut sys, &repo, &["rev-parse", "refs/heads/dkubb/add/child"], &[])?.trim(),
+            orig_child2
+        );
+        drop(git_ok(&mut sys, &repo, &["checkout", "--", "plan.yaml"], &[])?);
+    }
+
+    // Genuine target-edge removal promotes, removes T-PARENT, and preserves T-OTHER!
+    let mut r_real_ok = HybridGitRunner::new("@1700020600 +0000");
+    r_real_ok.expected_green_sha = Some(sha2.clone());
+    let ok_out = run_with_runner(
+        &repo,
+        &collapse_edge_args,
+        &owned_at(tmp.path().join("wt-g9"))?,
+        "dag-chart",
+        &mut r_real_ok,
+    )?;
+    assert_eq!(ok_out.reparented_head.as_str(), sha2);
+    assert_eq!(
+        git_ok(&mut sys, &repo, &["rev-parse", "refs/heads/dkubb/add/child"], &[])?.trim(),
+        sha2
+    );
+    let updated_plan = fs::read_to_string(repo.join("plan.yaml")).map_err(|e| e.to_string())?;
+    assert!(
+        !updated_plan.contains("T-PARENT") && updated_plan.contains("T-OTHER"),
+        "target edge removed and unrelated edge preserved: {updated_plan}"
     );
     Ok(())
 }
