@@ -260,6 +260,7 @@ jobs:
     needs: [merge-conflict, preflight]
     if: always() && !cancelled()
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       VERUS_Z3_PATH: ${{ github.workspace }}/.tools/verus-x86-linux/z3
       NEXTEST_PROFILE: ci
@@ -272,6 +273,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - name: Verify GitHub Actions lockfile
         uses: github/gh-actions-lock@verify/v0.5.1
@@ -328,6 +330,7 @@ jobs:
       - name: Run cargo xtask ci
         env:
           SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-ci
+        timeout-minutes: 50
         run: cargo xtask ci
       - name: Package CI telemetry bundle
         if: always()
@@ -358,9 +361,12 @@ jobs:
     needs: [merge-conflict, preflight]
     if: always() && !cancelled() && needs.preflight.result == 'success' && (needs.merge-conflict.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.merge-conflict.result == 'skipped'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install Rust 1.100.1
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -376,6 +382,7 @@ jobs:
       - name: Run cargo xtask deny (workspace and xtask)
         env:
           SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-deny
+        timeout-minutes: 10
         run: cargo xtask deny
       - name: Package CI telemetry bundle
         if: always()
@@ -406,11 +413,14 @@ jobs:
     needs: [merge-conflict, preflight]
     if: always() && !cancelled() && needs.preflight.result == 'success' && (needs.merge-conflict.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.merge-conflict.result == 'skipped'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       NEXTEST_PROFILE: ci
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install nightly-2026-12-09 (llvm-tools-preview)
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -458,6 +468,7 @@ jobs:
       - name: Run cargo xtask coverage --suite both
         env:
           SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-coverage
+        timeout-minutes: 50
         run: cargo xtask coverage --suite both
       - name: Print uncovered lines on coverage failure
         if: failure()

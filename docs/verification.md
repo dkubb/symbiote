@@ -335,8 +335,9 @@ or nested checkout refuses fail-closed for both unset and matching
     required check (or at least one passing verification gate when branch rules
     declare zero required checks) to pass inside that verified dispatch suite
     before reporting `Passed` (treating earlier-suite passes alone as pending
-    rather than empty or passed). Pull-request `ci`, `deny`, and `coverage`
-    checkouts remain governed by `T-BUG-CI-TESTS-MERGE-OF-GITHUB`.
+    rather than empty or passed). All CI jobs that check a pull request check
+    out its head commit, not the merge that GitHub makes of it and its base. Every
+    job has a time limit.
 
 ## 5. Clean-Room Specification Rebuild Recipe
 
