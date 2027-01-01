@@ -2168,3 +2168,20 @@ tasks:
   - T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER
   - T-BUG-PLAN-TASK-HAS-FIVE-MINUTES
   - T-ADD-REASONING-EFFORT-OPTION
+- id: T-SDLC-LIST-REWRITTEN-LINES
+  title: List lines that a later commit of the same branch rewrites
+  description: |-
+    Maturity: publishable. Wanted by Dan on 2027-01-01. Rule of atomic-changes (Minimum churn): each commit of a branch adds its content in its final form or close to it, and no later commit of the same branch changes what an earlier one added. Exception: a simple version comes first, and gradual changes or refactorings build on it. Dan asked about this rule on PR #305. There one commit added parse_commit_check_runs, and a later one changed its return type. Two review models had called the history clean, since the LENS-HISTORY template in skills/symbiote-sdlc/references/workflow-nets.md lists points for each commit alone and does not name this rule.
+
+    Do, with product and SDLC commits kept apart:
+    1. Add cargo xtask rewritten-lines <BASE>..<HEAD>. It walks the commits of the range from old to new and lists each line that one commit adds and a later one removes, with both commits, the file and the text. Follow renamed files. A line that was already in the base does not count. Leave out lines without a letter or digit, such as a closing bracket, because equal ones are mixed up easily. Changes brought in by a merge commit are not changes of the branch. An empty range, a shallow clone or a git error is an error, not an empty list.
+    2. The command only reports. It exits with 0 also if it lists lines, because a person or a reviewer must decide about the exception. So it is no part of cargo xtask ci.
+    3. Name the rule and its exception in the LENS-HISTORY template. Give the reviewer the list as one more input. For each place the reviewer says whether the exception covers it or the change belongs in the earlier commit. The list shows only removed lines, so the reviewer also looks for a later commit that changes the meaning of earlier content without removing a line. Add the command to the steps of Stage 3 in workflow-nets.md and gates.md.
+
+    Tests: a line changed by a later commit, a line of the base changed by the branch, the same text in two files, a renamed file, a line moved within a file, a merge commit, and an empty range. Plant one such change in a test repository and show that the command names it.
+
+    Acceptance: cargo xtask ci, cargo xtask coverage, cargo xtask docs, cargo xtask verify, cargo xtask commit-msg and diff-scoped cargo xtask rti pass.
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SDLC-SURFACE-HARDEN-REVIEW-FEEDBACK
