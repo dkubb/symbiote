@@ -31,9 +31,10 @@ use crate::domain::{
     next_deterministic_committer_timestamp,
 };
 use crate::merge_pr::{
-    CommandRunner, SystemCommandRunner, encode_branch_path_segment, parse_commit_sha_lines,
-    parse_fetched_sha, parse_repo_nwo, parse_required_checks_from_branch_rules, run_checked,
-    run_checked_with_env,
+    CommandOutput, CommandRunner, SystemCommandRunner, VERIFIED_REMOTE_SLOT,
+    encode_branch_path_segment, parse_commit_sha_lines, parse_fetched_sha, parse_repo_nwo,
+    parse_required_checks_from_branch_rules, run_checked, run_checked_with_env,
+    run_checked_with_verified_remote, run_with_verified_remote, verify_remote_matches_gh_repo,
 };
 
 const DEFAULT_REMOTE: &str = "origin";
@@ -736,6 +737,59 @@ fn evaluate_parsed_what_if_check_runs(
     WhatIfCheckVerdict::Passed
 }
 
+/// Proof token witnessing that `remote`'s effective fetch and push URLs are
+/// single, identical, and match the GitHub repository resolved by `gh`.
+///
+/// Retains the verified URL so subsequent remote Git operations bind an
+/// ephemeral `GIT_CONFIG_COUNT` alias instead of re-reading mutable remote config.
+struct VerifiedGitHubRemote {
+    repo_nwo: String,
+    verified_url: String,
+}
+
+impl VerifiedGitHubRemote {
+    fn verify(
+        runner: &mut impl CommandRunner,
+        repo_root: &Path,
+        remote: &GitRemoteName,
+    ) -> Result<Self, String> {
+        let repo_nwo = parse_repo_nwo(&run_checked(
+            runner,
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            repo_root,
+        )?)?;
+        let verified_url = verify_remote_matches_gh_repo(runner, repo_root, remote, &repo_nwo)?;
+        Ok(Self { repo_nwo, verified_url })
+    }
+
+    fn repo_nwo(&self) -> &str {
+        &self.repo_nwo
+    }
+
+    fn gh_repo_arg(&self) -> String {
+        format!("github.com/{}", self.repo_nwo)
+    }
+
+    fn run_git(
+        &self,
+        runner: &mut impl CommandRunner,
+        repo_root: &Path,
+        args: &[&str],
+    ) -> Result<CommandOutput, String> {
+        run_with_verified_remote(runner, repo_root, &self.verified_url, args)
+    }
+
+    fn run_git_checked(
+        &self,
+        runner: &mut impl CommandRunner,
+        repo_root: &Path,
+        args: &[&str],
+    ) -> Result<String, String> {
+        run_checked_with_verified_remote(runner, repo_root, &self.verified_url, args)
+    }
+}
+
 /// Execute `try-reparent` with an injected [`CommandRunner`].
 pub(crate) fn run_with_runner(
     repo_root: &Path,
@@ -745,7 +799,12 @@ pub(crate) fn run_with_runner(
     runner: &mut impl CommandRunner,
 ) -> Result<TryReparentOutcome, String> {
     let args = parse_args(extra_args)?;
-    let parent = resolve_parent_branch(runner, repo_root, &args)?;
+    let verified_remote = if args.push_what_if {
+        Some(VerifiedGitHubRemote::verify(runner, repo_root, &args.remote)?)
+    } else {
+        None
+    };
+    let parent = resolve_parent_branch(runner, repo_root, &args, verified_remote.as_ref())?;
 
     let grandparent_ref = format!("{}/{}", args.remote, args.grandparent);
     let grandparent_head = resolve_ref_sha(runner, repo_root, &grandparent_ref)?;
@@ -803,6 +862,7 @@ pub(crate) fn run_with_runner(
     finish_after_local_stage2(
         &mut guard,
         &args,
+        verified_remote.as_ref(),
         &parent,
         &branch_head,
         dag_chart_bin,
@@ -818,17 +878,18 @@ fn resolve_parent_branch(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
     args: &TryReparentArgs,
+    verified: Option<&VerifiedGitHubRemote>,
 ) -> Result<GitBranchName, String> {
     if let Some(parent) = &args.parent {
         return Ok(parent.clone());
     }
-    let out = run_checked(
-        runner,
-        "gh",
-        &["pr", "view", args.branch.as_str(), "--json", "baseRefName", "--jq", ".baseRefName"],
-        repo_root,
-    )
-    .map_err(|err| {
+    let mut gh_args = vec!["pr", "view", args.branch.as_str()];
+    let hosted_repo = verified.map(VerifiedGitHubRemote::gh_repo_arg);
+    if let Some(repo) = hosted_repo.as_deref() {
+        gh_args.extend(["--repo", repo]);
+    }
+    gh_args.extend(["--json", "baseRefName", "--jq", ".baseRefName"]);
+    let out = run_checked(runner, "gh", &gh_args, repo_root).map_err(|err| {
         format!(
             "could not infer parent branch for `{}` from GitHub PR (pass `--parent <PARENT>` explicitly): {err}",
             args.branch
@@ -1227,6 +1288,7 @@ fn bisect_unmerged_parent_prefix(
 fn finish_after_local_stage2(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     args: &TryReparentArgs,
+    verified_remote: Option<&VerifiedGitHubRemote>,
     parent: &GitBranchName,
     original_branch_head: &FullGitSha,
     dag_chart_bin: &str,
@@ -1236,7 +1298,7 @@ fn finish_after_local_stage2(
     commit_count: usize,
     repo_root: &Path,
 ) -> Result<TryReparentOutcome, String> {
-    if !args.push_what_if {
+    let Some(verified) = verified_remote else {
         return Ok(TryReparentOutcome {
             branch: args.branch.clone(),
             parent: parent.clone(),
@@ -1252,13 +1314,13 @@ fn finish_after_local_stage2(
             collapsed: false,
             dependency_removed: None,
         });
-    }
+    };
 
     let temp_ref = derive_what_if_ref(&args.branch)?;
     let what_if_ci = run_stage2_what_if_ci(
         guard.runner(),
         repo_root,
-        &args.remote,
+        verified,
         &args.grandparent,
         &temp_ref,
         &reparented_head,
@@ -1287,7 +1349,7 @@ fn finish_after_local_stage2(
     {
         Ok(count) => count,
         Err(err) => {
-            delete_remote_temp_ref(guard.runner(), repo_root, &args.remote, &temp_ref);
+            delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref);
             return Err(err);
         }
     };
@@ -1299,7 +1361,7 @@ fn finish_after_local_stage2(
         &reparented_head,
         original_branch_head,
     ) {
-        delete_remote_temp_ref(guard.runner(), repo_root, &args.remote, &temp_ref);
+        delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref);
         return Err(err);
     }
 
@@ -1307,7 +1369,7 @@ fn finish_after_local_stage2(
         if let Err(err) =
             remove_plan_dependency(guard.runner(), repo_root, dag_chart_bin, task_id, dep_id)
         {
-            delete_remote_temp_ref(guard.runner(), repo_root, &args.remote, &temp_ref);
+            delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref);
             return Err(err);
         }
         Some((task_id.clone(), dep_id.clone()))
@@ -1315,7 +1377,7 @@ fn finish_after_local_stage2(
         None
     };
 
-    delete_remote_temp_ref(guard.runner(), repo_root, &args.remote, &temp_ref);
+    delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref);
 
     Ok(TryReparentOutcome {
         branch: args.branch.clone(),
@@ -1337,29 +1399,29 @@ fn finish_after_local_stage2(
 fn run_stage2_what_if_ci(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
-    remote: &GitRemoteName,
+    verified: &VerifiedGitHubRemote,
     grandparent: &GitBranchName,
     temp_ref: &GitBranchName,
     reparented_head: &FullGitSha,
     collapse: bool,
 ) -> Result<WhatIfCiState, String> {
-    let repo_nwo = parse_repo_nwo(&run_checked(
-        runner,
-        "gh",
-        &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-        repo_root,
-    )?)?;
+    let repo_nwo = verified.repo_nwo();
     let rules_endpoint =
         format!("repos/{repo_nwo}/rules/branches/{}", encode_branch_path_segment(grandparent));
     let required_checks = parse_required_checks_from_branch_rules(&run_checked(
         runner,
         "gh",
-        &["api", &rules_endpoint],
+        &["api", "--hostname", "github.com", &rules_endpoint],
         repo_root,
     )?)?;
 
     let checks_endpoint = format!("repos/{repo_nwo}/commits/{reparented_head}/check-runs");
-    let check_runs_json = run_checked(runner, "gh", &["api", &checks_endpoint], repo_root)?;
+    let check_runs_json = run_checked(
+        runner,
+        "gh",
+        &["api", "--hostname", "github.com", &checks_endpoint],
+        repo_root,
+    )?;
     let parsed_runs = parse_commit_check_runs(&check_runs_json)?;
     let needs_workflow_dispatch_suite_lookup = parsed_runs.check_runs.iter().any(|run| {
         run.check_suite.is_some()
@@ -1372,8 +1434,12 @@ fn run_stage2_what_if_ci(
         let wd_endpoint = format!(
             "repos/{repo_nwo}/actions/workflows/ci.yml/runs?head_sha={reparented_head}&event=workflow_dispatch&per_page=100"
         );
-        let wd_json =
-            run_checked(runner, "gh", &["api", "--paginate", "--slurp", &wd_endpoint], repo_root)?;
+        let wd_json = run_checked(
+            runner,
+            "gh",
+            &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_endpoint],
+            repo_root,
+        )?;
         parse_workflow_dispatch_check_suite_ids(&wd_json, reparented_head)?
     } else {
         BTreeSet::new()
@@ -1385,36 +1451,36 @@ fn run_stage2_what_if_ci(
     ) {
         WhatIfCheckVerdict::Passed => Ok(WhatIfCiState::Passed),
         WhatIfCheckVerdict::Failed(reason) => {
-            delete_remote_temp_ref(runner, repo_root, remote, temp_ref);
+            delete_remote_temp_ref(runner, repo_root, verified, temp_ref);
             Err(format!(
                 "Stage 2 hosted what-if CI failed on `{reparented_head}`: {reason} (skipped Stage 3 RTI and cleaned up `{temp_ref}`)"
             ))
         }
         WhatIfCheckVerdict::Empty => {
             if collapse {
-                delete_remote_temp_ref(runner, repo_root, remote, temp_ref);
+                delete_remote_temp_ref(runner, repo_root, verified, temp_ref);
                 return Err(format!(
                     "Stage 2 hosted what-if CI has not passed yet on `{reparented_head}`; run with `--push-what-if` first and wait for green checks before `--collapse`"
                 ));
             }
             let push_refspec = format!("{reparented_head}:refs/heads/{temp_ref}");
-            drop(run_checked(
+            drop(verified.run_git_checked(
                 runner,
-                "git",
-                &["push", "--force", remote.as_str(), &push_refspec],
                 repo_root,
+                &["push", "--force", VERIFIED_REMOTE_SLOT, &push_refspec],
             )?);
+            let gh_repo = verified.gh_repo_arg();
             drop(run_checked(
                 runner,
                 "gh",
-                &["workflow", "run", "ci.yml", "--ref", temp_ref.as_str()],
+                &["workflow", "run", "ci.yml", "--repo", &gh_repo, "--ref", temp_ref.as_str()],
                 repo_root,
             )?);
             Ok(WhatIfCiState::Dispatched)
         }
         WhatIfCheckVerdict::Pending(items) => {
             if collapse {
-                delete_remote_temp_ref(runner, repo_root, remote, temp_ref);
+                delete_remote_temp_ref(runner, repo_root, verified, temp_ref);
                 return Err(format!(
                     "Stage 2 hosted what-if CI is still pending on `{reparented_head}` ({}); refusing `--collapse` until green",
                     items.join(", ")
@@ -1492,11 +1558,11 @@ fn remove_plan_dependency(
 fn delete_remote_temp_ref(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
-    remote: &GitRemoteName,
+    verified: &VerifiedGitHubRemote,
     temp_ref: &GitBranchName,
 ) {
     let delete_refspec = format!(":refs/heads/{temp_ref}");
-    drop(runner.run("git", &["push", remote.as_str(), &delete_refspec], repo_root));
+    drop(verified.run_git(runner, repo_root, &["push", VERIFIED_REMOTE_SLOT, &delete_refspec]));
 }
 
 fn remove_temp_worktree(runner: &mut impl CommandRunner, repo_root: &Path, worktree_dir: &Path) {

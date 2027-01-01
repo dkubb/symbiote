@@ -1311,7 +1311,7 @@ pub(crate) fn parse_pr_snapshot(raw_json: &str) -> Result<PullRequestSnapshot, S
     })
 }
 
-fn parse_paginated_json_pages<T: DeserializeOwned>(
+pub(crate) fn parse_paginated_json_pages<T: DeserializeOwned>(
     raw_json: &str,
     label: &str,
 ) -> Result<Vec<T>, String> {
@@ -1352,7 +1352,7 @@ pub(crate) fn parse_required_checks_from_branch_rules(
     Ok(required)
 }
 
-fn read_required_checks(
+pub(crate) fn read_required_checks(
     runner: &mut impl CommandRunner,
     cwd: &Path,
     repo: &str,
@@ -1568,7 +1568,6 @@ pub(crate) fn run_with_runner(
     )?)?;
     verify_pr_url_matches_repo(&snapshot, &repo_nwo)?;
     let verified_url = verify_remote_matches_gh_repo(runner, repo_root, &args.remote, &repo_nwo)?;
-
     let required_checks =
         read_required_checks(runner, repo_root, &repo_nwo, &snapshot.base_ref_name)?;
 
@@ -2092,7 +2091,7 @@ fn parse_single_remote_url(
     Ok((*url).to_owned())
 }
 
-const VERIFIED_REMOTE_SLOT: &str = "__symbiote_verified";
+pub(crate) const VERIFIED_REMOTE_SLOT: &str = "__symbiote_verified";
 
 fn inherited_git_config_count(raw: Option<&str>) -> usize {
     raw.and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0)
@@ -2171,7 +2170,7 @@ fn run_with_verified_remote_from(
     )
 }
 
-fn run_with_verified_remote(
+pub(crate) fn run_with_verified_remote(
     runner: &mut dyn CommandRunner,
     repo_root: &Path,
     verified_url: &str,
@@ -2180,7 +2179,7 @@ fn run_with_verified_remote(
     run_with_verified_remote_from(runner, repo_root, verified_url, args, Path::new("/dev/urandom"))
 }
 
-fn run_checked_with_verified_remote(
+pub(crate) fn run_checked_with_verified_remote(
     runner: &mut dyn CommandRunner,
     repo_root: &Path,
     verified_url: &str,

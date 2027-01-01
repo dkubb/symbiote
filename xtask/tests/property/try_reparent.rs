@@ -574,31 +574,34 @@ proptest! {
         wif_args.push("--push-what-if".to_owned());
         let stage2_prefix = || {
             vec![
+                ok_out("dkubb/symbiote"),
+                ok_out("https://github.com/dkubb/symbiote.git\n"),
+                ok_out("https://github.com/dkubb/symbiote.git\n"),
                 ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
                 ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
             ]
         };
         // Empty -> push + workflow run -> Dispatched
         let mut s_empty = stage2_prefix();
-        s_empty.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out("")]);
+        s_empty.extend([ok_out(&rules_json), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out("")]);
         let mut r_we = ScriptedRunner::new(s_empty);
         let o_we = run_with_runner(repo, &wif_args, wt, "dc", &mut r_we);
         prop_assert!(o_we.is_ok());
         // Pending -> Dispatched
         let mut s_pend = stage2_prefix();
-        s_pend.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_pending), ok_out("")]);
+        s_pend.extend([ok_out(&rules_json), ok_out(&ci_pending), ok_out("")]);
         let mut r_wp = ScriptedRunner::new(s_pend);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_wp).is_ok());
         // Skipped Merge Conflict Gate alone from verified workflow_dispatch suite -> Pending -> Dispatched (no duplicate push)
         let ci_mc_skipped = json!({"check_runs": [{"name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}]}).to_string();
         let wd_runs_ok = json!([{"workflow_runs": [{"event": "workflow_dispatch", "head_sha": rep_sha, "check_suite_id": 9001}]}]).to_string();
         let mut s_wd_pend = stage2_prefix();
-        s_wd_pend.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_mc_skipped), ok_out(&wd_runs_ok), ok_out("")]);
+        s_wd_pend.extend([ok_out(&rules_json), ok_out(&ci_mc_skipped), ok_out(&wd_runs_ok), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_wd_pend)).is_ok());
         // Helper-only verified workflow_dispatch response with empty required checks -> Pending -> Dispatched (no duplicate push)
         let ci_helper_only = json!({"check_runs": [{"name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}]}).to_string();
         let mut s_helper_pend = stage2_prefix();
-        s_helper_pend.extend([ok_out("dkubb/symbiote"), ok_out("[]"), ok_out(&ci_helper_only), ok_out(&wd_runs_ok), ok_out("")]);
+        s_helper_pend.extend([ok_out("[]"), ok_out(&ci_helper_only), ok_out(&wd_runs_ok), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_helper_pend)).is_ok());
         // Mixed-suite check_runs with VerificationGate carrying a check_suite ID alongside skipped Merge Conflict Gate -> Pending
         let ci_mixed_suite = json!({"check_runs": [
@@ -606,31 +609,31 @@ proptest! {
             {"name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
         ]}).to_string();
         let mut s_mixed_pend = stage2_prefix();
-        s_mixed_pend.extend([ok_out("dkubb/symbiote"), ok_out("[]"), ok_out(&ci_mixed_suite), ok_out(&wd_runs_ok), ok_out("")]);
+        s_mixed_pend.extend([ok_out("[]"), ok_out(&ci_mixed_suite), ok_out(&wd_runs_ok), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_mixed_pend)).is_ok());
         // Workflow dispatch runs API failure and invalid JSON fail closed
         let mut s_wd_err = stage2_prefix();
-        s_wd_err.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_mc_skipped), fail_out("wd err"), ok_out("")]);
+        s_wd_err.extend([ok_out(&rules_json), ok_out(&ci_mc_skipped), fail_out("wd err"), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_wd_err)).is_err());
         let mut s_wd_bad = stage2_prefix();
-        s_wd_bad.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_mc_skipped), ok_out("{bad"), ok_out("")]);
+        s_wd_bad.extend([ok_out(&rules_json), ok_out(&ci_mc_skipped), ok_out("{bad"), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_wd_bad)).is_err());
         // Failed -> Err + deletes remote temp ref
         let mut s_fail = stage2_prefix();
-        s_fail.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_failed), ok_out(""), ok_out("")]);
+        s_fail.extend([ok_out(&rules_json), ok_out(&ci_failed), ok_out(""), ok_out("")]);
         let mut r_wf = ScriptedRunner::new(s_fail);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_wf).is_err());
-        // API errors (repo view, branch rules, check runs, bad json, push err, workflow err)
-        for bad_step in [0usize, 1, 2, 3, 4, 5] {
+        // API errors (repo view upfront, plus branch rules, check runs, bad json, push err, workflow err)
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(vec![fail_out("no repo")])).is_err());
+        for bad_step in [1usize, 2, 3, 4, 5] {
             let mut s = stage2_prefix();
-            let mut tail = vec![ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_empty), ok_out(""), ok_out("")];
+            let mut tail = vec![ok_out(&rules_json), ok_out(&ci_empty), ok_out(""), ok_out("")];
             match bad_step {
-                0 => tail[0] = fail_out("no repo"),
-                1 => tail[1] = fail_out("no rules"),
-                2 => tail[2] = fail_out("no checks"),
-                3 => tail[2] = ok_out("{bad"),
-                4 => tail[3] = fail_out("push fail"),
-                _ => tail[4] = fail_out("wf fail"),
+                1 => tail[0] = fail_out("no rules"),
+                2 => tail[1] = fail_out("no checks"),
+                3 => tail[1] = ok_out("{bad"),
+                4 => tail[2] = fail_out("push fail"),
+                _ => tail[3] = fail_out("wf fail"),
             }
             tail.push(ok_out("")); // worktree remove
             s.extend(tail);
@@ -643,16 +646,16 @@ proptest! {
         col_args.push("--collapse".to_owned());
         // Collapse with Empty CI -> Err
         let mut sc_e = stage2_prefix();
-        sc_e.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_empty), ok_out(""), ok_out("")]);
+        sc_e.extend([ok_out(&rules_json), ok_out(&ci_empty), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_e)).is_err());
         // Collapse with Pending CI -> Err
         let mut sc_p = stage2_prefix();
-        sc_p.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_pending), ok_out(""), ok_out("")]);
+        sc_p.extend([ok_out(&rules_json), ok_out(&ci_pending), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_p)).is_err());
         // Collapse with Passed CI, NO task_edge -> Ok!
         let mut sc_ok = stage2_prefix();
         sc_ok.extend([
-            ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_passed),
+            ok_out(&rules_json), ok_out(&ci_passed),
             ok_out(&rep_sha), ok_out(""), ok_out(""), // stage3 rev-list, checkout, rti
             ok_out(""), // update-ref CAS
             ok_out(""), // delete remote temp ref
@@ -665,7 +668,7 @@ proptest! {
         col_edge_args.extend(["--task=T-C".to_owned(), "--dep=T-P".to_owned()]);
         let mut sce_ok = stage2_prefix();
         sce_ok.extend([
-            ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_passed),
+            ok_out(&rules_json), ok_out(&ci_passed),
             ok_out(&rep_sha), ok_out(""), ok_out(""),
             ok_out(""), ok_out(""), ok_out(""), ok_out(""),
         ]);
@@ -674,10 +677,10 @@ proptest! {
         for fail_idx in 0..5 {
             let mut s = stage2_prefix();
             let mut tail = vec![
-                ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_passed),
+                ok_out(&rules_json), ok_out(&ci_passed),
                 ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), ok_out(""),
             ];
-            tail[3 + fail_idx] = fail_out("collapse step fail");
+            tail[2 + fail_idx] = fail_out("collapse step fail");
             tail.extend([ok_out(""), ok_out("")]); // cleanup delete ref + remove worktree
             s.extend(tail);
             prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s)).is_err());
@@ -706,14 +709,12 @@ proptest! {
             fail_out("wt add err on final"),
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_final_err).is_err());
-        let mut s_bad_nwo = stage2_prefix();
-        s_bad_nwo.extend([ok_out("not-nwo"), ok_out("")]);
-        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_bad_nwo)).is_err());
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(vec![ok_out("not-nwo")])).is_err());
         let mut s_bad_rules = stage2_prefix();
-        s_bad_rules.extend([ok_out("dkubb/symbiote"), ok_out("{bad"), ok_out("")]);
+        s_bad_rules.extend([ok_out("{bad"), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_bad_rules)).is_err());
         let mut s_bad_s3 = stage2_prefix();
-        s_bad_s3.extend([ok_out("dkubb/symbiote"), ok_out(&rules_json), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out(""), ok_out("")]);
+        s_bad_s3.extend([ok_out(&rules_json), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s_bad_s3)).is_err());
 
         // Overlong branch name in finish_after_local_stage2 -> derive_what_if_ref fails!

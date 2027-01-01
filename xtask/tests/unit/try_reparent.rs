@@ -142,18 +142,8 @@ impl MockRunner {
 }
 
 impl CommandRunner for MockRunner {
-    fn run(&mut self, program: &str, args: &[&str], _cwd: &Path) -> Result<CommandOutput, String> {
-        let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        self.recorded.push((program.to_owned(), owned_args.clone()));
-        let Some(step) = self.steps.pop_front() else {
-            return Err(format!("unexpected command `{program} {}`", owned_args.join(" ")));
-        };
-        assert_eq!(
-            (program, owned_args.as_slice()),
-            (step.program, step.args.as_slice()),
-            "command mismatch"
-        );
-        step.result
+    fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
+        self.run_with_env(program, args, cwd, &[])
     }
 
     fn run_with_timeout(
@@ -163,17 +153,55 @@ impl CommandRunner for MockRunner {
         cwd: &Path,
         _timeout: Duration,
     ) -> Result<CommandOutput, String> {
-        self.run(program, args, cwd)
+        self.run_with_env(program, args, cwd, &[])
     }
 
     fn run_with_env(
         &mut self,
         program: &str,
         args: &[&str],
-        cwd: &Path,
-        _envs: &[(&str, &str)],
+        _cwd: &Path,
+        envs: &[(&str, &str)],
     ) -> Result<CommandOutput, String> {
-        self.run(program, args, cwd)
+        let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        self.recorded.push((program.to_owned(), owned_args.clone()));
+        let Some(step) = self.steps.pop_front() else {
+            return Err(format!("unexpected command `{program} {}`", owned_args.join(" ")));
+        };
+        assert_eq!(program, step.program, "program mismatch");
+        assert_eq!(
+            owned_args.len(),
+            step.args.len(),
+            "arg count mismatch for `{program}`: {owned_args:?} vs {:?}",
+            step.args
+        );
+        for (actual, expected) in owned_args.iter().zip(&step.args) {
+            if expected == crate::merge_pr::VERIFIED_REMOTE_SLOT {
+                assert!(
+                    actual.starts_with("__symbiote_verified_") && actual.len() == 52,
+                    "expected ephemeral verified remote alias, got `{actual}`"
+                );
+                let token = format!("symbiote-verified-{}:", &actual[20..]);
+                let has_url_key = envs.iter().any(|(_, v)| *v == format!("remote.{actual}.url"));
+                let has_push_key =
+                    envs.iter().any(|(_, v)| *v == format!("remote.{actual}.pushurl"));
+                let has_instead = envs
+                    .iter()
+                    .any(|(_, v)| *v == "url.https://github.com/dkubb/symbiote.git.insteadOf");
+                let has_token = envs.iter().any(|(_, v)| *v == token);
+                assert!(
+                    has_url_key && has_push_key && has_instead && has_token,
+                    "missing verified remote GIT_CONFIG binding for `{actual}`: {envs:?}"
+                );
+            } else {
+                assert_eq!(
+                    actual, expected,
+                    "arg mismatch for `{program}`: {owned_args:?} vs {:?}",
+                    step.args
+                );
+            }
+        }
+        step.result
     }
 }
 
@@ -213,12 +241,41 @@ fn repo_nwo_step() -> MockStep {
     )
 }
 
+fn verify_remote_steps() -> [MockStep; 3] {
+    [
+        repo_nwo_step(),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--all", "origin"],
+            "https://github.com/dkubb/symbiote.git\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--push", "--all", "origin"],
+            "https://github.com/dkubb/symbiote.git\n",
+        ),
+    ]
+}
+
 fn rules_api_step(body: &str) -> MockStep {
-    ok_step("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], body)
+    ok_step(
+        "gh",
+        &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
+        body,
+    )
 }
 
 fn checks_api_step(sha: &str, body: &str) -> MockStep {
-    ok_step("gh", &["api", &format!("repos/dkubb/symbiote/commits/{sha}/check-runs")], body)
+    ok_step(
+        "gh",
+        &[
+            "api",
+            "--hostname",
+            "github.com",
+            &format!("repos/dkubb/symbiote/commits/{sha}/check-runs"),
+        ],
+        body,
+    )
 }
 
 fn wd_runs_step(sha: &str, body: &str) -> MockStep {
@@ -228,6 +285,8 @@ fn wd_runs_step(sha: &str, body: &str) -> MockStep {
             "api",
             "--paginate",
             "--slurp",
+            "--hostname",
+            "github.com",
             &format!(
                 "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&per_page=100"
             ),
@@ -267,7 +326,11 @@ fn cargo_xtask_fail_step(subcmd: &str, stderr: &str) -> MockStep {
 }
 
 fn delete_probe_step() -> MockStep {
-    ok_step("git", &["push", "origin", ":refs/heads/dkubb/try/reparent-child"], "")
+    ok_step(
+        "git",
+        &["push", crate::merge_pr::VERIFIED_REMOTE_SLOT, ":refs/heads/dkubb/try/reparent-child"],
+        "",
+    )
 }
 
 fn reuse_wt_steps(target: &str) -> [MockStep; 3] {
@@ -282,13 +345,15 @@ fn wt_remove_step(wt_str: &str) -> MockStep {
     ok_step("git", &["worktree", "remove", "--force", wt_str], "")
 }
 
+fn hosted_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
+    let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
+    steps.extend(local_stage2_prefix(wt_str));
+    steps
+}
+
 fn green_stage3_prefix(wt_str: &str) -> Vec<MockStep> {
-    let mut steps = local_stage2_prefix(wt_str);
-    steps.extend([
-        repo_nwo_step(),
-        rules_api_step(RULES_JSON),
-        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
-    ]);
+    let mut steps = hosted_stage2_prefix(wt_str);
+    steps.extend([rules_api_step(RULES_JSON), checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON)]);
     steps
 }
 
@@ -675,9 +740,8 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
         "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={SHA_NEW_1}&event=workflow_dispatch&per_page=100"
     );
     let skipped_only_json = r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
-    let mut steps = local_stage2_prefix(&wt);
+    let mut steps = hosted_stage2_prefix(&wt);
     steps.extend([
-        repo_nwo_step(),
         rules_api_step(RULES_JSON),
         checks_api_step(SHA_NEW_1, skipped_only_json),
         wd_runs_step(SHA_NEW_1, &wd_json),
@@ -690,9 +754,8 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
 
     // Even when branch rules declare zero required checks, an observed verified workflow_dispatch
     // suite with only Merge Conflict Gate SKIPPED stays Pending (no duplicate push or dispatch).
-    let mut empty_rules_steps = local_stage2_prefix(&wt);
+    let mut empty_rules_steps = hosted_stage2_prefix(&wt);
     empty_rules_steps.extend([
-        repo_nwo_step(),
         rules_api_step("[]"),
         checks_api_step(SHA_NEW_1, skipped_only_json),
         wd_runs_step(SHA_NEW_1, &wd_json),
@@ -706,12 +769,15 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
 
     // End-to-end Stage 2: workflow_dispatch runs API failure and malformed JSON fail closed.
     for wd_reply in [
-        fail_step("gh", &["api", "--paginate", "--slurp", &wd_ep], "api err"),
+        fail_step(
+            "gh",
+            &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_ep],
+            "api err",
+        ),
         wd_runs_step(SHA_NEW_1, "{bad"),
     ] {
-        let mut err_steps = local_stage2_prefix(&wt);
+        let mut err_steps = hosted_stage2_prefix(&wt);
         err_steps.extend([
-            repo_nwo_step(),
             rules_api_step(RULES_JSON),
             checks_api_step(SHA_NEW_1, skipped_only_json),
             wd_reply,
@@ -753,9 +819,8 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     // Production Stage 2 regression: helper-only verified workflow_dispatch response with zero
     // required checks triggers suite lookup and returns Pending without duplicate push/dispatch.
     let helper_only_json = r#"{"check_runs":[{"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
-    let mut helper_only_steps = local_stage2_prefix(&wt);
+    let mut helper_only_steps = hosted_stage2_prefix(&wt);
     helper_only_steps.extend([
-        repo_nwo_step(),
         rules_api_step("[]"),
         checks_api_step(SHA_NEW_1, helper_only_json),
         wd_runs_step(SHA_NEW_1, &wd_json),
@@ -770,9 +835,8 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     // Production Stage 2 mixed-suite regression: unrelated passing check with check_suite ID
     // alongside verified workflow_dispatch skipped Merge Conflict Gate refuses --collapse.
     let mixed_suite_json = r#"{"check_runs":[{"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
-    let mut mixed_steps = local_stage2_prefix(&wt);
+    let mut mixed_steps = hosted_stage2_prefix(&wt);
     mixed_steps.extend([
-        repo_nwo_step(),
         rules_api_step("[]"),
         checks_api_step(SHA_NEW_1, mixed_suite_json),
         wd_runs_step(SHA_NEW_1, &wd_json),
@@ -850,7 +914,8 @@ fn tries_grandparent_head_first_and_runs_local_stage2() -> Result<(), String> {
 fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() -> Result<(), String>
 {
     let (owned, wt) = owned_wt()?;
-    let mut runner = MockRunner::new(vec![
+    let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
+    steps.extend([
         ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
@@ -871,7 +936,6 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
         ok_step("cargo", &["xtask", "check"], ""),
         ok_step("cargo", &["xtask", "test"], ""),
         // Push what-if CI.
-        repo_nwo_step(),
         rules_api_step(RULES_JSON),
         checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
         ok_step(
@@ -879,14 +943,27 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
             &[
                 "push",
                 "--force",
-                "origin",
+                crate::merge_pr::VERIFIED_REMOTE_SLOT,
                 &format!("{SHA_NEW_1}:refs/heads/dkubb/try/reparent-child"),
             ],
             "",
         ),
-        ok_step("gh", &["workflow", "run", "ci.yml", "--ref", "dkubb/try/reparent-child"], ""),
+        ok_step(
+            "gh",
+            &[
+                "workflow",
+                "run",
+                "ci.yml",
+                "--repo",
+                "github.com/dkubb/symbiote",
+                "--ref",
+                "dkubb/try/reparent-child",
+            ],
+            "",
+        ),
         wt_remove_step(&wt),
     ]);
+    let mut runner = MockRunner::new(steps);
 
     let outcome = run_with_runner(
         Path::new("/repo"),
@@ -917,7 +994,8 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
 #[test]
 fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
-    let mut runner = MockRunner::new(vec![
+    let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
+    steps.extend([
         ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
@@ -962,7 +1040,6 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_2),
         ok_step("cargo", &["xtask", "test"], ""),
         // Stage 2 hosted what-if CI already green.
-        repo_nwo_step(),
         rules_api_step(RULES_JSON),
         checks_api_step(SHA_NEW_2, CHECKS_GREEN_JSON),
         // Stage 3 per-commit RTI on SHA_NEW_1 and SHA_NEW_2.
@@ -985,6 +1062,7 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
         delete_probe_step(),
         wt_remove_step(&wt),
     ]);
+    let mut runner = MockRunner::new(steps);
 
     let outcome = run_with_runner(
         Path::new("/repo"),
@@ -1025,9 +1103,8 @@ fn rejects_stage2_ci_failure_and_stage3_rti_failure_with_temp_ref_cleanup() -> R
     let (owned, wt) = owned_wt()?;
 
     // 1. Stage 2 what-if CI failed -> deletes temp ref, skips Stage 3 RTI.
-    let mut ci_fail_steps = local_stage2_prefix(&wt);
+    let mut ci_fail_steps = hosted_stage2_prefix(&wt);
     ci_fail_steps.extend([
-        repo_nwo_step(),
         rules_api_step(RULES_JSON),
         checks_api_step(SHA_NEW_1, CHECKS_FAILED_JSON),
         delete_probe_step(),
@@ -1348,12 +1425,8 @@ fn gates_collapse_and_push_what_if_on_empty_or_pending_ci() -> Result<(), String
             true,
         ),
     ] {
-        let mut steps = local_stage2_prefix(&wt);
-        steps.extend([
-            repo_nwo_step(),
-            rules_api_step(RULES_JSON),
-            checks_api_step(SHA_NEW_1, checks_json),
-        ]);
+        let mut steps = hosted_stage2_prefix(&wt);
+        steps.extend([rules_api_step(RULES_JSON), checks_api_step(SHA_NEW_1, checks_json)]);
         if !expect_ok {
             steps.push(delete_probe_step());
         }
@@ -1746,7 +1819,8 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
     }
 
     let long_branch = "a".repeat(250);
-    let mut r_long = MockRunner::new(vec![
+    let mut long_steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
+    long_steps.extend([
         ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", &long_branch], SHA_BRANCH),
@@ -1760,6 +1834,7 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
         cargo_xtask_ok_step("test"),
         wt_remove_step(&wt),
     ]);
+    let mut r_long = MockRunner::new(long_steps);
     assert!(
         run_with_runner(
             Path::new("/repo"),
@@ -1792,8 +1867,7 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
         "dkubb/add/parent",
         "--push-what-if",
     ]);
-    let checks_ep = format!("repos/dkubb/symbiote/commits/{SHA_NEW_1}/check-runs");
-    let gh_tails: Vec<Vec<MockStep>> = vec![
+    for pre_steps in [
         vec![fail_step(
             "gh",
             &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
@@ -1804,21 +1878,30 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
             &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
             "bad",
         )],
+    ] {
+        let mut r = MockRunner::new(pre_steps);
+        assert!(
+            run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r).is_err()
+        );
+        r.assert_drained();
+    }
+    let checks_ep = format!("repos/dkubb/symbiote/commits/{SHA_NEW_1}/check-runs");
+    let gh_tails: Vec<Vec<MockStep>> = vec![
+        vec![fail_step(
+            "gh",
+            &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
+            "rules err",
+        )],
+        vec![rules_api_step("not-json")],
         vec![
-            repo_nwo_step(),
-            fail_step("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], "rules err"),
-        ],
-        vec![repo_nwo_step(), rules_api_step("not-json")],
-        vec![
-            repo_nwo_step(),
             rules_api_step(RULES_JSON),
-            fail_step("gh", &["api", &checks_ep], "api err"),
+            fail_step("gh", &["api", "--hostname", "github.com", &checks_ep], "api err"),
         ],
-        vec![repo_nwo_step(), rules_api_step(RULES_JSON), checks_api_step(SHA_NEW_1, "bad-json")],
+        vec![rules_api_step(RULES_JSON), checks_api_step(SHA_NEW_1, "bad-json")],
     ];
     for mut tail in gh_tails {
         tail.push(wt_remove_step(&wt));
-        let mut steps = local_stage2_prefix(&wt);
+        let mut steps = hosted_stage2_prefix(&wt);
         steps.extend(tail);
         let mut r = MockRunner::new(steps);
         assert!(
@@ -1843,27 +1926,41 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
     let refspec = format!("{SHA_NEW_1}:refs/heads/dkubb/try/reparent-child");
     let tails: Vec<Vec<MockStep>> = vec![
         vec![
-            repo_nwo_step(),
             rules_api_step(RULES_JSON),
             checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
-            fail_step("git", &["push", "--force", "origin", &refspec], "push err"),
+            fail_step(
+                "git",
+                &["push", "--force", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
+                "push err",
+            ),
             wt_remove_step(&wt),
         ],
         vec![
-            repo_nwo_step(),
             rules_api_step(RULES_JSON),
             checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
-            ok_step("git", &["push", "--force", "origin", &refspec], ""),
+            ok_step(
+                "git",
+                &["push", "--force", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
+                "",
+            ),
             fail_step(
                 "gh",
-                &["workflow", "run", "ci.yml", "--ref", "dkubb/try/reparent-child"],
+                &[
+                    "workflow",
+                    "run",
+                    "ci.yml",
+                    "--repo",
+                    "github.com/dkubb/symbiote",
+                    "--ref",
+                    "dkubb/try/reparent-child",
+                ],
                 "err",
             ),
             wt_remove_step(&wt),
         ],
     ];
     for tail in tails {
-        let mut steps = local_stage2_prefix(&wt);
+        let mut steps = hosted_stage2_prefix(&wt);
         steps.extend(tail);
         let mut r = MockRunner::new(steps);
         assert!(
