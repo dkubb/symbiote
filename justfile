@@ -99,7 +99,7 @@ primitive-audit *args:
 merge-pr *args:
     cargo xtask merge-pr "$@"
 
-# Speculatively test reparenting a stacked branch onto a grandparent base
+# Speculatively reparent a stacked branch onto a grandparent base (--onto, --parent, --bisect-parent-prefix, --push-what-if, --collapse, --task, --dep)
 [positional-arguments]
 try-reparent *args:
     cargo xtask try-reparent "$@"

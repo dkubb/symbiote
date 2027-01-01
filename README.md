@@ -258,7 +258,8 @@ organized into tiered verification commands:
     - `cargo xtask merge-pr --show-line` — report the merge line, build states,
         and proposed next steps, which `merge-pr` can still refuse.
     - `cargo xtask try-reparent` — speculatively test reparenting a stacked
-        branch onto a grandparent base.
+        branch onto a grandparent base (see
+        [Speculative branch reparenting](#speculative-branch-reparenting)).
     - `cargo xtask wt-gc` — report linked worktrees, duplicate `target/`
         footprint, and live-process/cleanliness guards (read-only by default;
         opt-in `--apply`).
@@ -267,6 +268,81 @@ organized into tiered verification commands:
 - **Opt-in deep checks:** `cargo xtask dst`, `cargo xtask dst-canary`,
     `cargo xtask dst-cov`, `cargo xtask dst-mutants`, `cargo xtask rti-all`,
     and `cargo xtask primitive-audit`.
+
+### Speculative branch reparenting
+
+Use `cargo xtask try-reparent` (or `just try-reparent`) to test whether a
+stacked branch really depends on its parent branch or can collapse directly
+onto a grandparent base such as `main`:
+
+```bash
+# Local dry run (isolated --refmap= upfront fetch, local-ref fallback without a remote)
+cargo xtask try-reparent dkubb/add/child --onto main --parent dkubb/add/parent
+
+# Binary-search the shortest passing parent prefix in one reused detached worktree
+cargo xtask try-reparent dkubb/add/child --onto main --parent dkubb/add/parent --bisect-parent-prefix
+
+# Push the deterministic candidate SHA with force-with-lease to dkubb/try/reparent-<slug>-<hash> and trigger hosted CI
+cargo xtask try-reparent dkubb/add/child --onto main --parent dkubb/add/parent --push-what-if
+
+# After latest-attempt hosted checks turn green, run per-commit RTI, promote the branch, and update plan.yaml
+cargo xtask try-reparent dkubb/add/child --onto main --parent dkubb/add/parent \
+  --collapse --task T-CHILD --dep T-PARENT
+```
+
+`try-reparent` replays commits deterministically with UTF-8 encoding and
+monotonic UTC committer metadata derived from the target and source commits.
+The candidate SHA stays identical across `--push-what-if` and `--collapse` for
+the same source commits, target base tip, and flags. If the target base tip
+advances while hosted CI is running, push a fresh `--push-what-if` probe before
+collapsing. All replay, bisect, check, test, and per-commit RTI probes share
+one detached temporary worktree in an exclusively created temp directory and
+one `CARGO_TARGET_DIR` guarded by RAII cleanup.
+
+`--bisect-parent-prefix` binary-searches locale-independent replay plus
+`cargo xtask check` across the grandparent fork point (index `0`, when not
+already tried) and unmerged parent commits (assuming monotonic pass/fail
+results), aborts immediately on cherry-pick, `--abort`, or gate infrastructure
+and signal failures (`xtask` itself returns `0` on pass while preserving
+rendered warnings, `3` only on exit `101` backed by validated-span Cargo
+compiler-message error JSON with zero `E0463` sysroot, `E0514`, or `E0786`
+toolchain-fatal errors, and `1` on all other `xtask` or CLI errors, while
+outer `cargo` may exit `101` before `xtask` runs and signal termination yields
+no exit code), and runs `cargo xtask test` only on the shortest passing
+target. Repeat `--bisect-parent-prefix` on `--push-what-if` and `--collapse`
+when targeting that result. `--task` and `--dep` are refused when only a
+`parent-prefix` target succeeds because the branch still depends on its
+parent.
+
+Hosted modes verify up front that `--remote` has matching fetch and push URLs
+for the GitHub repository resolved by `gh`, bind that verified URL through an
+ephemeral Git alias across every remote operation, pin `--hostname github.com`
+and host-qualified `--repo github.com/<owner>/<repo>` on GitHub CLI calls,
+fetch all paginated branch-rules, workflow-run, and check-run pages (requiring
+nonzero unique IDs), and require a verified latest `workflow_dispatch` attempt
+completing with `success` plus complete required check runs (unrelated suites
+never pass without a dispatch). Pending hosted probes stay on the
+collision-resistant remote ref for retry, while an explicit `--push-what-if`
+re-pushes with `--force-with-lease` and re-dispatches after a completed
+failure. Before mutating local state (and again before promotion),
+`--collapse` rejects symbolic branch refs, refuses branches checked out,
+rebasing (including `--update-refs`), or bisecting (`BISECT_START`, including
+ambiguous `refs/*` and 40-hex branch names) in any active non-bare worktree,
+requires a clean working tree plus `dag-chart` (override binary path with
+`DAG_CHART_BIN`) for `--task`/`--dep`, refreshes hosted CI again after Stage 3
+RTI before promotion so newer pending or failed dispatches cannot be bypassed,
+preserves passing remote probes on local guard, branch-move, signal, or
+infrastructure failures (`xtask` itself returns `0` on pass, `3` on confirmed
+candidate rejection, and `1` on all other `xtask`, CLI, or raw `rti` exit-`2`
+errors, while outer `cargo` may exit `101` before `xtask` runs and signal
+termination yields no exit code), validates a readable `plan.yaml` snapshot
+containing exactly one normalized `<task_id> -> <dep_id>` edge before invoking
+`dag-chart`, parses normalized before/after `plan.yaml` even on `dag-chart`
+exit `0` to confirm that `<task_id>.depends_on` dropped `<dep_id>` (reporting
+dependency intact only when retention is verified), and rechecks branch
+ownership before rolling back via reverse compare-and-swap if the
+post-promotion `plan.yaml` update fails (reporting an unconfirmed branch tip
+when rollback itself fails).
 
 ## Key Documentation
 

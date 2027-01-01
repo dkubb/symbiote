@@ -64,6 +64,42 @@ locally; CI runs `cargo xtask` directly without `just`):
     `cargo xtask coverage`, `cargo xtask doc-build`, `cargo xtask commit-msg`,
     `cargo xtask deny`, `cargo xtask rti`, `cargo xtask merge-pr`,
     `cargo xtask try-reparent`.
+- **Speculative reparenting (`cargo xtask try-reparent`):** run locally first
+    (using isolated `--refmap=` upfront fetch and optional
+    `--bisect-parent-prefix`, which binary-searches locale-independent replay
+    plus `cargo xtask check` over the grandparent fork point and unmerged
+    parent commits assuming monotonic pass/fail results in one reused detached
+    worktree inside an exclusively created temp dir and shared
+    `CARGO_TARGET_DIR`, aborting immediately on replay, `--abort`, or gate
+    infrastructure and signal errors and running `cargo xtask test` only on
+    the selected target), push a deterministic candidate with `--push-what-if`
+    (after binding `--remote`'s verified URL to an ephemeral Git alias
+    matching `gh`'s repository and pinning `--hostname github.com` and
+    `--repo github.com/<owner>/<repo>`, lease-guarded onto a
+    collision-resistant remote ref), and run `--collapse` (optionally with
+    `--task` and `--dep`, overriding `dag-chart` via `DAG_CHART_BIN`) once
+    paginated required-check rules and a verified latest `workflow_dispatch`
+    attempt pass (unrelated suites never pass without a dispatch, and hosted
+    CI is refreshed again after Stage 3 RTI before promotion). The candidate
+    SHA is stable for the same source commits, target base tip, and flags
+    (re-push `--push-what-if` if the base tip advances, and repeat
+    `--bisect-parent-prefix` when targeting a parent prefix). Pending probes
+    remain on the remote ref for retry. `--collapse` refuses `--task`/`--dep`
+    on `parent-prefix` targets, rejects symbolic refs and branches checked out,
+    rebasing (`--update-refs`), or bisecting (including ambiguous
+    `BISECT_START` names) in any active non-bare worktree, requires a clean
+    working tree before editing `plan.yaml`, preserves passing probes on local
+    guard, branch-move, signal, or infrastructure failures (`xtask` itself
+    returns `0` on pass, `3` on confirmed rejection with validated-span
+    compiler or RTI evidence, and `1` on all other `xtask`, CLI, or raw `rti`
+    exit-`2` errors, while outer `cargo` may exit `101` before `xtask` runs
+    and signal termination yields no exit code), validates a single normalized
+    `plan.yaml` edge before invoking `dag-chart` and parses normalized
+    before/after `plan.yaml` to confirm `<task_id>.depends_on` dropped
+    `<dep_id>` on exit `0` (distinguishing verified edge retention from
+    unverified state), and rechecks ownership before reverse-CAS rollback if
+    the post-promotion `plan.yaml` update fails (reporting an unconfirmed
+    branch tip if rollback fails).
 - **Opt-in / scheduled deep checks:** `cargo xtask rti-all`,
     `cargo xtask dst`, `cargo xtask dst-canary`, `cargo xtask dst-cov`,
     `cargo xtask dst-mutants`, `cargo xtask primitive-audit`. Never wire heavy
