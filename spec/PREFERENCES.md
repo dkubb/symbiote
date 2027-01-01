@@ -547,16 +547,21 @@ stratum rubric plus compact hard constraints:
        `--force-with-lease`, and repeat until green — never add fix-up commits
        on top of a failing commit), (2) to reduce overall diff size, or (3) to
        rewrite unshared `[WIP]` checkpoints into atomic commits.
-    1. **Ancestor-gated pipelined CI:** Run gates on branch `HEAD` on push.
-       Forbid pushing new commits onto a branch whose parent build is failing;
-       permit pushing new commits while a parent build is still running
-       (`.github/workflows/ci.yml` cancels the superseded in-progress PR run
-       via `cancel-in-progress`). Never treat `cancelled` as passed on its own
-       (and never accept `cancelled` on `origin/<base>`); accept a cancelled
-       run on an intermediate ancestor commit strictly inside `base..HEAD` only
-       when a later commit containing it (`HEAD`) passed all required checks
-       (including that check). Any real failure or still-running ancestor build
-       always blocks merging.
+    1. **Green feature head and ancestor-gated CI:** Run gates on branch `HEAD`
+       on push. The feature head shows that the feature works by itself, and
+       the merge commit shows that it works with the new base. Both must pass
+       every required check before a merge; they are the same commit if the
+       base did not move. Push the merge commit only after the feature head
+       passed. Push no new commits onto a failing or running build: wait for
+       it, or replace its commit by a rebase, since
+       `.github/workflows/ci.yml` cancels the older run of a pull request via
+       `cancel-in-progress`. A failed, cancelled or still-running build on
+       `origin/<base>` or on any commit in `base..HEAD` blocks merging, also
+       if a later commit passed the same check. Repeat the run once no
+       other run of the pull request is active, since a rerun cancels it, or
+       leave a commit that is not on `origin/<base>` yet out by a rebase. A
+       commit in the middle that was never pushed as `HEAD` has no run and
+       needs none.
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-SDLC-PARALLEL-MERGE-AND-FAULT-ASSERTION` (expanded in
       `T-SDLC-DAG-MERGE-TOPOLOGY-AND-ANCESTOR-CI`).

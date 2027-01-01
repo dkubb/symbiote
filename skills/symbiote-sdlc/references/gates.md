@@ -55,8 +55,10 @@ Symbiote gate bindings:
   and optional `docs/plan-archive.yaml` from the candidate Git tree with
   monotonic UTC timestamps), paginated ancestor-gated CI (requiring complete distinct
   check-run IDs against `total_count`, rejecting failing or non-empty-pending
-  combined commit status, never accepting `cancelled` CI on its own, and
-  blocking merging on any failing or still-running ancestor build), exact-SHA
+  combined commit status, and blocking merging on any failed, cancelled, or
+  still-running ancestor build, also if a later commit passed the same check),
+  a feature head that passed every required check by itself (push it alone,
+  wait until it passes, and only then push the merge commit), exact-SHA
   fast-forward push, and fork-safe post-merge branch/worktree cleanup reporting
   before deleting the remote branch. Immediately before the push,
   `cargo xtask merge-pr` confirms that the remote's fetch and push URLs match
