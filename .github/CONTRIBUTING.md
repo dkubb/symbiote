@@ -23,6 +23,9 @@ and
 for commits intended for publication (`[WIP]` checkpoints remain allowed on
 unshared task branches per [`AGENTS.md`](../AGENTS.md)).
 
+- Wrap subject and body lines to 72 bytes, separate the subject from the body
+    with one blank line, and omit trailing whitespace. Trailers in the final
+    paragraph are exempt from the 72-byte limit.
 - Omit trailing periods on all subjects. Start non-merge subjects with a closed
     `atomic-changes` verb and avoid case-insensitive `and` or `or` tokens. Use
     `Merge <source> onto|into <target>` for merge commits.
