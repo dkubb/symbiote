@@ -194,7 +194,15 @@ stratum rubric plus compact hard constraints:
        Proofs.
     1. **Tests:** Verify remaining semantic runtime behavior with fixed
        unit/integration tests, property tests, isolated `cargo xtask rti`
-       mutation testing, and DST, and graduate discovered invariants leftward.
+       mutation testing, `cargo xtask gate --level publishable --base HEAD^1`
+       `cargo mutants --in-diff` fallback (`docs/verification.md`), and DST,
+       and graduate discovered invariants leftward. Stage 2 LLM review focuses
+       on design and class elimination while Stage 2 RTI stays coverage-only,
+       leaving mechanical test-mutant grinding to Stage 4 per-commit
+       `cargo xtask rti --jobs 4 --verbose HEAD` (and the publishable
+       `cargo xtask gate --level publishable --base HEAD^1`
+       `cargo mutants --in-diff` fallback) once code and proof surfaces
+       stabilize.
     1. **Prose:** Record residual preferences, rubrics, skills, and review
        guidance (`spec/PREFERENCES.md`, `skills/*`) that cannot yet be
        mechanized. Prose cannot be mechanized completely at the limit, yet it

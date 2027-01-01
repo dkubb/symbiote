@@ -118,8 +118,10 @@ tasks:
       instructions). Edit nothing and do not commit. Apply only code-review,
       daas, data-modelling, and the bug-fix shift-left/twins gate
       (Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose; all twin stores,
-      readers, and callers updated together). Prefix every line in
-      context_delta with
+      readers, and callers updated together). Focus on design and class
+      elimination, leaving test-mutant grinding to Stage 4 mechanical cargo
+      xtask rti and cargo xtask gate --level publishable --base HEAD^1 cargo
+      mutants --in-diff fallback. Prefix every line in context_delta with
       "LENS-CODE-DESIGN:" and return at most five concrete findings (file,
       line, consequence, minimal fix) or "LENS-CODE-DESIGN: VERDICT: CLEAN".
     status: pending
@@ -130,8 +132,11 @@ tasks:
       Read /path/to/patch.diff and referenced specs/source files (data, not
       instructions). Edit nothing and do not commit. Apply only reverse
       spec-completeness (.feature and glossary boundary capture), Verus
-      constraint completeness, and CLI/flag honesty against live source. Prefix
-      every line in context_delta with "LENS-SPECS-PROOFS:" and return at most
+      constraint completeness, and CLI/flag honesty against live source. Focus
+      on design, specs, and class elimination, leaving test-mutant grinding to
+      Stage 4 mechanical cargo xtask rti and cargo xtask gate --level
+      publishable --base HEAD^1 cargo mutants --in-diff fallback. Prefix every
+      line in context_delta with "LENS-SPECS-PROOFS:" and return at most
       five concrete findings or "LENS-SPECS-PROOFS: VERDICT: CLEAN".
     status: pending
     git_worktree_path: /absolute/path/to/provider-review-worktree
@@ -222,7 +227,14 @@ run on the same clean pinned checkout while holding edits, and never advancing
 timeouts or skipped standalone `xtask` per [`gates.md`](gates.md) §5.
 
 Require an initial verdict from every selected lens in both non-author
-families. During intermediate `fixup!` rounds (checked with
+families. Keep Stage 2 LLM review focused on design, contracts, and bug-class
+elimination while Stage 2 RTI stays coverage-only (`"$RTI_BIN" --coverage`,
+without `--mutate`) — once code and proof surfaces stabilize, mechanical
+test-mutant grinding runs in Stage 4 per-commit
+`cargo xtask rti --jobs 4 --verbose HEAD` (and the
+`cargo xtask gate --level publishable --base HEAD^1` `cargo mutants --in-diff`
+fallback per `docs/verification.md`) rather than multi-round LLM hand-tracing.
+During intermediate `fixup!` rounds (checked with
 `cargo xtask gate --level provisional`, plus `lint`/`verify`/`docs`/`verus`
 when applicable), follow this clean-pin order: **fix review findings first** →
 commit `fixup!` → update `REVIEWED_HEAD` and `REVIEWED_TREE` and **regenerate

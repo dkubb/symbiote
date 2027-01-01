@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v20"
+  version: "2026-12-v21"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -233,9 +233,13 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   `cargo xtask gate --level provisional` (plus `lint`, `verify`, and
   conditional `docs`/`verus`) during Stage 1, converge code via focused
   single-skill cross-model review with the other two model families in parallel
-  with direct `"$RTI_BIN" --coverage` (plus E2E/DST checks as soon as their
-  input commit exists; fixing review findings before remaining coverage gaps)
-  in Stage 2, shape canonical atomic commits
+  with direct coverage-only `"$RTI_BIN" --coverage` (plus E2E/DST checks as
+  soon as their input commit exists, fixing review findings before remaining
+  coverage gaps, and leaving mechanical test-mutant grinding to Stage 4
+  per-commit `cargo xtask rti` and
+  `cargo xtask gate --level publishable --base HEAD^1` `cargo mutants --in-diff`
+  fallback once code and proof surfaces stabilize) in Stage 2, shape canonical
+  atomic commits
   (`PRE_TREE == REVIEWED_TREE == POST_TREE`) and pass focused `git-review` +
   `atomic-changes` in Stage 3, and in Stage 4 run per-commit `publishable`
   gates (including direct `cargo xtask rti --jobs 4 --verbose HEAD`, or

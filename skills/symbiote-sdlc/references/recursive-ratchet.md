@@ -140,8 +140,14 @@ qualifies):
   `references/verification-and-testing.md` §6 (reverse spec-completeness),
   reserving `git-review` and `atomic-changes` for the dedicated Stage 3
   [`workflow-nets.md`](workflow-nets.md) §3 history pass once code stops
-  changing. For every bug fix, audit the bug-fix shift-left gate and twins
-  check (`spec/PREFERENCES.md` §1:
+  changing. Keep Stage 2 LLM review focused on design, contracts, and class
+  elimination while Stage 2 RTI stays coverage-only — once code and proof
+  surfaces stabilize, leave mechanical test-mutant grinding to Stage 4
+  per-commit `cargo xtask rti --jobs 4 --verbose HEAD` (and the
+  `cargo xtask gate --level publishable --base HEAD^1`
+  `cargo mutants --in-diff` fallback per `docs/verification.md`) rather than
+  multi-round LLM hand-tracing. For every bug fix, audit the bug-fix shift-left
+  gate and twins check (`spec/PREFERENCES.md` §1:
   `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`):
   *"Which leftmost practical rung makes this bug unrepresentable (Types), proves
   its invariant (Proofs), blocks it statically (Lints), or verifies the
