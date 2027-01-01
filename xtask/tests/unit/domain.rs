@@ -647,9 +647,16 @@ fn dst_canary_domain_types_enforce_bounds_targets_and_window_math() -> Result<()
 fn merge_pr_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> {
     use super::{
         GitBranchName, GitRemoteName, InvalidGitBranchNameError, PrMergeStateStatus,
-        PrMergeableState, PrReviewDecision, PrState, PullRequestNumber,
+        PrMergeableState, PrReviewDecision, PrState, PullRequestNumber, QueuePlace,
     };
 
+    assert_eq!(QueuePlace::from_u32(0), None);
+    let place = QueuePlace::from_u32(7).ok_or("place 7 valid")?;
+    assert_eq!(place.to_string(), "7");
+    assert_eq!(place.as_u32(), 7);
+    assert_eq!(place.into_inner().get(), 7);
+    assert_eq!("7".parse::<QueuePlace>(), Ok(place));
+    assert!("0".parse::<QueuePlace>().is_err());
     assert_eq!(PullRequestNumber::from_u32(0), None);
     let pr11 = PullRequestNumber::from_u32(11).ok_or("PR 11 valid")?;
     assert_eq!(pr11.as_u32(), 11);

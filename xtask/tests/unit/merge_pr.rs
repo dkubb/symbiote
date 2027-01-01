@@ -10,13 +10,14 @@ use super::{
     parse_args, parse_commit_sha_lines, parse_github_repo_slug_from_url, parse_merge_parents_lines,
     parse_merge_tree_conflicts, parse_pr_snapshot, parse_pre_push_ls_remote,
     parse_required_checks_from_branch_rules, redact_remote_url, redact_urls_in_text, run,
-    run_and_print, run_checked_with_timeout, run_with_runner, validate_ancestor_commit_checks,
-    verify_pr_url_matches_repo, verify_remote_matches_gh_repo,
+    run_checked_with_timeout, validate_ancestor_commit_checks, verify_pr_url_matches_repo,
+    verify_remote_matches_gh_repo,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
     PrReviewDecision, PrState, PullRequestNumber,
 };
+use crate::merge_pr::test_runner::{run_and_print, run_with_runner};
 
 const REMOTE_URL: &str = "https://github.com/dkubb/symbiote.git\n";
 const GIT_FETCH_MAIN: &[&str] = &["fetch", "--no-tags", "__symbiote_verified", "refs/heads/main"];
@@ -3332,5 +3333,7 @@ fn assert_prepare_tree_and_commit_errors<'a>(
 mod feature_head_ci;
 #[path = "merge_pr/moved_pr_head.rs"]
 mod moved_pr_head;
+#[path = "merge_pr/show_line.rs"]
+mod show_line;
 #[path = "merge_pr/topology_and_prepare.rs"]
 mod topology_and_prepare;
