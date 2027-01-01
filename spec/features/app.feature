@@ -383,6 +383,16 @@ Feature: Symbiote composition root and CLI/session policy binary
       When the operator invokes run-plan with --resume
       Then ready Jobs can start, including a replacement for a Task that had failed
 
+  Rule: sym review and sym babl-f stop on SIGINT and SIGTERM and exit with status 130
+
+    @APP-60
+    Scenario: sym review and sym babl-f stop child commands on SIGINT or SIGTERM, clean up backtest scratch state, write nothing to the signal log, and exit 130
+      Given a live sym review or sym babl-f command invoked with a signal log
+      When SIGINT or SIGTERM arrives before or during an external child command or before signal-log persistence
+      Then sym terminates the running child process group, starts no new work commands, and writes nothing to the signal log
+      And sym babl-f backtest still runs scratch worktree and temporary directory cleanup and rolls back any unrecorded draft branch before exiting
+      And sym exits with status 130
+
   Rule: run-plan --resume reconstructs durable Paused admission state and queued SteeringGuidance from the EventLog
 
     @APP-39

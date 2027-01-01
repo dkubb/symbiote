@@ -2929,3 +2929,276 @@ mod try_build_observation_event {
         }
     }
 }
+
+mod execute_review_with_runner_and_interrupt {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::collections::VecDeque;
+
+    use proptest::prelude::*;
+    use symbiote_adapter_cli::{
+        CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
+    };
+    use symbiote_babl::WorkStratum;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::{
+        PACK_MANIFEST_FILE_NAME, PackManifestPath, PreferencesPath, ReviewOptions, RevisionRange,
+        SignalLogPath, execute_review_with_runner_and_interrupt,
+    };
+    use symbiote_babl_runner::types::OutputFormat;
+
+    static PROP_REVIEW_INT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    const PROP_PACK_YAML: &str = r#"schema_version: 1
+pack_id: prop-interrupt-pack
+version: "2026-12-v1"
+authority_order:
+  - explicit_owner_intent_and_preferences
+hard_constraints:
+  - id: no-unsafe
+    rule: "Forbid `unsafe` code."
+    detector: rust-hygiene
+stratified_rubrics:
+  L4:
+    label: "L4 Governance"
+    files:
+      - rubrics/l4.md
+  L3:
+    label: "L3 Architecture"
+    files:
+      - rubrics/l3.md
+  L2:
+    label: "L2 Contracts"
+    files:
+      - rubrics/l2.md
+  L1:
+    label: "L1 Execution"
+    files:
+      - rubrics/l1.md
+detectors:
+  - id: lint
+    stratum: L1
+    tier: fast
+    command: cargo xtask lint
+    exit_semantics: fail-closed
+cross_review:
+  mode: read-only
+  isolation: revision-pinned-range
+  disallowed_actions:
+    - edit-files
+  reviewers:
+    - id: reviewer
+      target_strata: [L1]
+      focus:
+        - signal-handling
+"#;
+
+    enum PropStep {
+        Output(ProcessOutput),
+        Error(ProcessError),
+        Cancel,
+        SetInterruptAndOutput(ProcessOutput),
+    }
+
+    struct PropInterruptRunner {
+        steps: VecDeque<PropStep>,
+        calls: usize,
+    }
+
+    impl ProcessRunner for PropInterruptRunner {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.calls += 1;
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))
+        }
+
+        fn run_cancellable(
+            &mut self,
+            _spec: &CommandSpec,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            self.calls += 1;
+            match self.steps.pop_front() {
+                Some(PropStep::Output(out)) => Ok(Some(out)),
+                Some(PropStep::Error(err)) => Err(err),
+                Some(PropStep::Cancel) => {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(None)
+                }
+                Some(PropStep::SetInterruptAndOutput(out)) => {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(Some(out))
+                }
+                None => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))),
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn honors_interrupt_and_error_outcomes(mode in 0u8..=5) {
+            let seq = PROP_REVIEW_INT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("symbiote-prop-review-int-{}-{seq}", std::process::id()));
+            drop(std::fs::remove_dir_all(&dir));
+            let pack_dir = dir.join("pack");
+            let rubrics = pack_dir.join("rubrics");
+            if std::fs::create_dir_all(&rubrics).is_ok()
+                && std::fs::write(pack_dir.join(PACK_MANIFEST_FILE_NAME), PROP_PACK_YAML).is_ok()
+                && ["l1.md", "l2.md", "l3.md", "l4.md"]
+                    .iter()
+                    .all(|n| std::fs::write(rubrics.join(n), "# R\n").is_ok())
+                && std::fs::write(dir.join("prefs.md"), "").is_ok()
+                && let (Ok(pack), Ok(rev), Ok(prefs), Ok(log)) = (
+                    PackManifestPath::try_new(pack_dir.to_string_lossy().into_owned()),
+                    RevisionRange::parse("main..HEAD"),
+                    PreferencesPath::try_new(dir.join("prefs.md").to_string_lossy().into_owned()),
+                    SignalLogPath::try_new(dir.join("signals.jsonl").to_string_lossy().into_owned()),
+                )
+            {
+                let opts = ReviewOptions {
+                    pack,
+                    rev,
+                    stratum: WorkStratum::L1,
+                    preferences: Some(prefs),
+                    output_log: Some(log),
+                    format: OutputFormat::Json,
+                };
+                let ok_out = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+                let head = "1111111111111111111111111111111111111111\n";
+                let base = "2222222222222222222222222222222222222222\n";
+                match mode {
+                    0 => {
+                        let flag = AtomicBool::new(true);
+                        let mut runner = PropInterruptRunner { steps: VecDeque::new(), calls: 0 };
+                        let res = execute_review_with_runner_and_interrupt(&opts, &mut runner, &flag);
+                        prop_assert_eq!(res, Err(RunnerError::Interrupted));
+                        prop_assert_eq!(runner.calls, 0);
+                        prop_assert!(!dir.join("signals.jsonl").exists());
+                    }
+                    1 => {
+                        let flag = AtomicBool::new(false);
+                        let mut runner = PropInterruptRunner {
+                            steps: VecDeque::from([PropStep::Cancel]),
+                            calls: 0,
+                        };
+                        let res = execute_review_with_runner_and_interrupt(&opts, &mut runner, &flag);
+                        prop_assert_eq!(res, Err(RunnerError::Interrupted));
+                        prop_assert_eq!(runner.calls, 1);
+                        prop_assert!(!dir.join("signals.jsonl").exists());
+                    }
+                    2 => {
+                        let flag = AtomicBool::new(false);
+                        let mut runner = PropInterruptRunner {
+                            steps: VecDeque::from([PropStep::Error(ProcessError::IoFailed(
+                                "prop io".to_owned(),
+                            ))]),
+                            calls: 0,
+                        };
+                        let res = execute_review_with_runner_and_interrupt(&opts, &mut runner, &flag);
+                        let is_io = matches!(res, Err(RunnerError::Io { .. }));
+                        prop_assert!(is_io);
+                    }
+                    3 => {
+                        let flag = AtomicBool::new(false);
+                        let mut runner = PropInterruptRunner {
+                            steps: VecDeque::from([
+                                PropStep::Output(ok_out(head)),
+                                PropStep::Output(ok_out(base)),
+                                PropStep::Output(ok_out("")),
+                                PropStep::SetInterruptAndOutput(ok_out("")),
+                            ]),
+                            calls: 0,
+                        };
+                        let res = execute_review_with_runner_and_interrupt(&opts, &mut runner, &flag);
+                        prop_assert_eq!(res, Err(RunnerError::Interrupted));
+                        prop_assert!(!dir.join("signals.jsonl").exists());
+                    }
+                    4 => {
+                        let log_file = dir.join("signals.jsonl");
+                        if std::fs::write(&log_file, "{torn").is_ok() {
+                            let flag = std::sync::Arc::new(AtomicBool::new(false));
+                            let hook = std::sync::Arc::clone(&flag);
+                            let mut runner = PropInterruptRunner {
+                                steps: VecDeque::from([
+                                    PropStep::Output(ok_out(head)),
+                                    PropStep::Output(ok_out(base)),
+                                    PropStep::Output(ok_out("M\0src/lib.rs\0")),
+                                    PropStep::Output(ok_out(
+                                        "diff --git a/src/lib.rs b/src/lib.rs\n\
+                                         +++ b/src/lib.rs\n\
+                                         @@ -1,0 +1,1 @@\n\
+                                         +unsafe fn bad() {}\n",
+                                    )),
+                                ]),
+                                calls: 0,
+                            };
+                            let res = symbiote_runtime::sync_probe::with_sync(
+                                std::rc::Rc::new(move |_| {
+                                    hook.store(true, Ordering::Release);
+                                    Ok(())
+                                }),
+                                || execute_review_with_runner_and_interrupt(&opts, &mut runner, &flag),
+                            );
+                            prop_assert_eq!(res, Err(RunnerError::Interrupted));
+                            prop_assert_eq!(
+                                std::fs::read_to_string(&log_file).unwrap_or_default(),
+                                ""
+                            );
+                        }
+                    }
+                    _ => {
+                        let log_file = dir.join("signals.jsonl");
+                        let flag = std::sync::Arc::new(AtomicBool::new(false));
+                        let hook = std::sync::Arc::clone(&flag);
+                        let mut runner = PropInterruptRunner {
+                            steps: VecDeque::from([
+                                PropStep::Output(ok_out(head)),
+                                PropStep::Output(ok_out(base)),
+                                PropStep::Output(ok_out("M\0src/lib.rs\0")),
+                                PropStep::Output(ok_out(
+                                    "diff --git a/src/lib.rs b/src/lib.rs\n\
+                                     +++ b/src/lib.rs\n\
+                                     @@ -1,0 +1,1 @@\n\
+                                     +unsafe fn bad() {}\n",
+                                )),
+                            ]),
+                            calls: 0,
+                        };
+                        let res = symbiote_runtime::sync_probe::with_sync(
+                            std::rc::Rc::new(move |_| {
+                                hook.store(true, Ordering::Release);
+                                Ok(())
+                            }),
+                            || execute_review_with_runner_and_interrupt(&opts, &mut runner, &flag),
+                        );
+                        prop_assert!(res.is_ok());
+                        prop_assert!(
+                            std::fs::read_to_string(&log_file).is_ok_and(|text| !text.is_empty())
+                        );
+                        let mut no_log_opts = opts;
+                        no_log_opts.output_log = None;
+                        let mut runner_empty = PropInterruptRunner {
+                            steps: VecDeque::from([
+                                PropStep::Output(ok_out(head)),
+                                PropStep::Output(ok_out(base)),
+                                PropStep::Output(ok_out("")),
+                                PropStep::Output(ok_out("")),
+                            ]),
+                            calls: 0,
+                        };
+                        prop_assert!(
+                            execute_review_with_runner_and_interrupt(
+                                &no_log_opts,
+                                &mut runner_empty,
+                                &AtomicBool::new(false),
+                            )
+                            .is_ok()
+                        );
+                    }
+                }
+            }
+            drop(std::fs::remove_dir_all(&dir));
+        }
+    }
+}

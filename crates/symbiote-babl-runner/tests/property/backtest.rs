@@ -28,13 +28,14 @@ use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
     BACKTEST_INLINE_PATTERN_RULE_ID, BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_RULE_STAGE_PREFIX,
     BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX,
-    BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions, BacktestEvaluation, BacktestPrograms,
-    BacktestRuntimeBins, BurndownReport, CandidateRuleFileRequirement, ClassifiedDetectorRun,
-    DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome,
-    DraftBranchCommitAction, DraftBranchName, DraftBranchRefAvailability, QueuePlanTaskDisposition,
-    RatifiedCandidateCheck, ResolvedCandidateContent, RuleFileResolution, RuleFileTargetValidity,
-    UnratifiedRuleGuidance, admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix,
-    autofix_command_spec, autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
+    BACKTEST_WORKTREE_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions,
+    BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins, BurndownReport,
+    CandidateRuleFileRequirement, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
+    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
+    DraftBranchRefAvailability, QueuePlanTaskDisposition, RatifiedCandidateCheck,
+    ResolvedCandidateContent, RuleFileResolution, RuleFileTargetValidity, UnratifiedRuleGuidance,
+    admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix, autofix_command_spec,
+    autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
     build_backtest_event_from_summary, build_maintenance_footprint,
     candidate_rule_file_requirement, candidate_short_digest_hex, clamp_finding_count,
     classify_detector_outcome, classify_detector_run, classify_draft_branch_ref_check,
@@ -656,6 +657,7 @@ proptest! {
                     if has_changes {
                         d_steps.push(PropRunner::ok("")); // add
                         d_steps.push(PropRunner::ok("")); // commit
+                        d_steps.push(PropRunner::ok(FIX_OID)); // rev-parse HEAD
                         d_steps.push(PropRunner::ok("")); // branch
                     }
                     d_steps.push(PropRunner::ok(""));
@@ -1024,7 +1026,7 @@ proptest! {
                                     drop(fs::create_dir_all(self.repo.join(path)));
                                     return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
                                 }
-                                ["-C", _, "worktree", "remove", "--force", path] => {
+                                ["-C", _, "worktree", "remove", "--force", "--force", path] => {
                                     self.removed.push((*path).to_owned());
                                     return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
                                 }
@@ -2083,6 +2085,7 @@ mod execute_babl_f_backtest_with_programs {
                             PropRunner::ok(" M src/lib.rs\0"),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
+                            PropRunner::ok(FIX_OID),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
@@ -2911,6 +2914,7 @@ mod execute_draft_branch_burndown {
                 if has_changes {
                     steps.push(PropRunner::ok(""));
                     steps.push(PropRunner::ok(""));
+                    steps.push(PropRunner::ok(FIX_OID));
                     steps.push(PropRunner::ok(""));
                 }
                 steps.push(PropRunner::ok(""));
@@ -3021,6 +3025,25 @@ mod execute_draft_branch_burndown {
                         PropRunner::ok(" M a.rs\0"),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
+                        PropRunner::fail(128, "", "rev"),
+                    ],
+                    vec![
+                        PropRunner::fail(1, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(" M a.rs\0"),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok("bad-oid\n"),
+                    ],
+                    vec![
+                        PropRunner::fail(1, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(" M a.rs\0"),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(FIX_OID),
                         PropRunner::fail(128, "", "br"),
                     ],
                 ] {
@@ -3042,6 +3065,89 @@ mod execute_draft_branch_burndown {
                         .is_err()
                     );
                     prop_assert_eq!(c, 1);
+                }
+
+                // File-as-scratch-dir and colliding pre-existing worktree dir fail closed without removal.
+                let file_sc = dir.join("scratch-file");
+                if fs::write(&file_sc, "x").is_ok() {
+                    let mut r_fs = PropRunner::new(vec![PropRunner::fail(1, "", "")]);
+                    let mut c_fs = 0u32;
+                    prop_assert!(
+                        execute_draft_branch_burndown(
+                            &mut r_fs,
+                            &clock,
+                            &temp_id,
+                            &programs,
+                            &opts,
+                            &rid,
+                            &file_sc,
+                            &target_dir,
+                            "draft/e",
+                            &mut c_fs,
+                        )
+                        .is_err()
+                    );
+                    prop_assert_eq!(c_fs, 0);
+                }
+                if let Some(nz88) = NonZeroU32::new(88) {
+                    let col_temp = ManualTempIdPort::new(dir.clone(), nz88);
+                    let short_oid = &FIX_OID[..12];
+                    let col_wt =
+                        dir.join(format!("{BACKTEST_WORKTREE_PREFIX}draft-{short_oid}-88-1"));
+                    if fs::create_dir_all(&col_wt).is_ok() {
+                        let sentinel = col_wt.join("keep");
+                        drop(fs::write(&sentinel, "owner"));
+                        let mut r_col = PropRunner::new(vec![PropRunner::fail(1, "", "")]);
+                        let mut c_col = 0u32;
+                        prop_assert!(
+                            execute_draft_branch_burndown(
+                                &mut r_col,
+                                &clock,
+                                &col_temp,
+                                &programs,
+                                &opts,
+                                &rid,
+                                &dir,
+                                &target_dir,
+                                "draft/e",
+                                &mut c_col,
+                            )
+                            .is_err()
+                        );
+                        prop_assert_eq!(c_col, 0);
+                        prop_assert!(sentinel.exists());
+                    }
+                    let eval_temp = ManualTempIdPort::new(dir.clone(), nz88);
+                    let eval_wt =
+                        dir.join(format!("{BACKTEST_WORKTREE_PREFIX}pre-{short_oid}-88-1"));
+                    if fs::create_dir_all(&eval_wt).is_ok()
+                        && let Ok(fix_oid) = GitOid::try_new(FIX_OID)
+                    {
+                        let sentinel = eval_wt.join("keep");
+                        drop(fs::write(&sentinel, "owner"));
+                        let mut r_ev = PropRunner::new(Vec::new());
+                        let mut c_ev = 0u32;
+                        prop_assert!(
+                            evaluate_commit_in_detached_worktree(
+                                &mut r_ev,
+                                &clock,
+                                &eval_temp,
+                                &programs,
+                                &opts.repo_path,
+                                &dir,
+                                &target_dir,
+                                "pre",
+                                &fix_oid,
+                                opts.detector_kind,
+                                &opts.candidate,
+                                opts.timeout_secs,
+                                &mut c_ev,
+                            )
+                            .is_err()
+                        );
+                        prop_assert_eq!(c_ev, 0);
+                        prop_assert!(sentinel.exists());
+                    }
                 }
 
                 // Malformed porcelain status must fail closed without staging, committing, or branching.

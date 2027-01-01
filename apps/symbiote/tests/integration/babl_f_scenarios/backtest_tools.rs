@@ -210,7 +210,7 @@ impl Workshop {
                 let made = self.branch(branch);
                 if made.exit.is_success() { self.add(path, commit, Some(branch)) } else { made }
             }
-            ["worktree", "remove", "--force", path] => {
+            ["worktree", "remove", "--force", "--force", path] => {
                 let path = self.repo.join(path);
                 self.worktrees.retain(|(known, ..)| *known != path);
                 drop(fs::remove_dir_all(path));

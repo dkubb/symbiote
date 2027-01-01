@@ -10,6 +10,7 @@
 
 use core::fmt;
 use core::num::NonZeroU8;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -35,7 +36,7 @@ use vstd::prelude::{Seq, int};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::babl_f::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID;
-use crate::error::RunnerError;
+use crate::error::{RunnerError, check_optional_interrupt};
 use crate::types::{
     LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat, append_locked_file,
     lock_signal_log_file, read_and_repair_locked_jsonl,
@@ -2882,23 +2883,30 @@ fn format_git_inspection_process_error(err: &ProcessError) -> String {
 }
 
 /// Execute a read-only Git command with an explicit executable name via `runner`.
-///
-/// # Errors
-///
-/// Returns [`RunnerError`] if `program_name` is invalid, process execution fails,
-/// or Git exits non-zero.
-pub fn run_readonly_git_with_program(
+fn run_readonly_git_with_program_and_interrupt(
     runner: &mut dyn ProcessRunner,
     program_name: &str,
     args: CommandArgs,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<String, RunnerError> {
     let program = ProgramName::try_new(program_name)
         .map_err(|err| RunnerError::InvalidConfig { field: "rev", detail: err.to_string() })?;
     let spec = CommandSpec { program, args, stdin: CommandStdin::default(), working_dir: None };
-    let output = runner.run(&spec).map_err(|err| RunnerError::Io {
-        operation: "run read-only git inspection",
-        detail: format_git_inspection_process_error(&err),
-    })?;
+    let output = if let Some(flag) = interrupt {
+        runner
+            .run_cancellable(&spec, flag)
+            .map_err(|err| RunnerError::Io {
+                operation: "run read-only git inspection",
+                detail: format_git_inspection_process_error(&err),
+            })?
+            .filter(|_| !flag.load(Ordering::Acquire))
+            .ok_or(RunnerError::Interrupted)?
+    } else {
+        runner.run(&spec).map_err(|err| RunnerError::Io {
+            operation: "run read-only git inspection",
+            detail: format_git_inspection_process_error(&err),
+        })?
+    };
     if !output.exit.is_success() {
         return Err(RunnerError::InvalidConfig {
             field: "rev",
@@ -2912,11 +2920,25 @@ pub fn run_readonly_git_with_program(
     Ok(output.stdout)
 }
 
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if `program_name` is invalid, process execution fails,
+/// or Git exits non-zero.
+pub fn run_readonly_git_with_program(
+    runner: &mut dyn ProcessRunner,
+    program_name: &str,
+    args: CommandArgs,
+) -> Result<String, RunnerError> {
+    run_readonly_git_with_program_and_interrupt(runner, program_name, args, None)
+}
+
 fn run_readonly_git(
     runner: &mut dyn ProcessRunner,
     args: CommandArgs,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<String, RunnerError> {
-    run_readonly_git_with_program(runner, "git", args)
+    run_readonly_git_with_program_and_interrupt(runner, "git", args, interrupt)
 }
 
 fn crate_name_for_path(path: &str) -> Option<CrateName> {
@@ -3463,6 +3485,7 @@ pub fn check_patch_accounts_for_changed_files(
 fn resolve_commit_oid(
     ref_spec: &GitRefSpec,
     runner: &mut dyn ProcessRunner,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<GitOid, RunnerError> {
     let commit_spec =
         CommandArg::concat([CommandArg::from_domain(ref_spec), static_command_arg!("^{commit}")]);
@@ -3474,9 +3497,20 @@ fn resolve_commit_oid(
             static_command_arg!("--quiet"),
             commit_spec,
         ]),
+        interrupt,
     )?;
     GitOid::try_new(&out)
         .map_err(|err| RunnerError::InvalidConfig { field: "rev", detail: err.to_string() })
+}
+
+fn resolve_pinned_range_with_interrupt(
+    rev_range: &RevisionRange,
+    runner: &mut dyn ProcessRunner,
+    interrupt: Option<&AtomicBool>,
+) -> Result<PinnedRange, RunnerError> {
+    let head_commit_oid = resolve_commit_oid(rev_range.head(), runner, interrupt)?;
+    let base_commit_oid = resolve_commit_oid(rev_range.base(), runner, interrupt)?;
+    Ok(PinnedRange::new(base_commit_oid, head_commit_oid))
 }
 
 /// Resolve both symbolic endpoints of `rev_range` into an immutable
@@ -3493,18 +3527,17 @@ pub fn resolve_pinned_range(
     rev_range: &RevisionRange,
     runner: &mut dyn ProcessRunner,
 ) -> Result<PinnedRange, RunnerError> {
-    let head_commit_oid = resolve_commit_oid(rev_range.head(), runner)?;
-    let base_commit_oid = resolve_commit_oid(rev_range.base(), runner)?;
-    Ok(PinnedRange::new(base_commit_oid, head_commit_oid))
+    resolve_pinned_range_with_interrupt(rev_range, runner, None)
 }
 
 fn inspect_git_range(
     rev_range: &RevisionRange,
     runner: &mut dyn ProcessRunner,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<GitRangeInspection, RunnerError> {
-    let pinned = resolve_pinned_range(rev_range, runner)?;
-    let names_out = run_readonly_git(runner, pinned.name_status_diff_args())?;
-    let patch_out = run_readonly_git(runner, pinned.unified_patch_diff_args())?;
+    let pinned = resolve_pinned_range_with_interrupt(rev_range, runner, interrupt)?;
+    let names_out = run_readonly_git(runner, pinned.name_status_diff_args(), interrupt)?;
+    let patch_out = run_readonly_git(runner, pinned.unified_patch_diff_args(), interrupt)?;
 
     let changed_files = parse_diff_name_status(&names_out)?;
     let parsed_patch = parse_diff_patch(&patch_out)?;
@@ -4279,7 +4312,11 @@ pub fn record_review_signals_to_store(
 ///
 /// Returns [`RunnerError::Io`] or [`RunnerError::InvalidConfig`] if `path` is a
 /// symlink or non-regular file, the exclusive lock is held, or writing/syncing fails.
-pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), RunnerError> {
+fn append_signals_jsonl_with_interrupt(
+    path: &Path,
+    signals: &[SignalEvent],
+    interrupt: Option<&AtomicBool>,
+) -> Result<(), RunnerError> {
     if fs::symlink_metadata(path)
         .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
@@ -4300,12 +4337,13 @@ pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), 
         })?;
     let mut lock = lock_signal_log_file(file, path, "lock signal log for append")?;
     if signals.is_empty() {
-        return Ok(());
+        return check_optional_interrupt(interrupt);
     }
     drop(read_and_repair_locked_jsonl(
         lock.file_mut(),
         LockedTailRepairOps { read: "read signal log", truncate: "truncate torn signal log tail" },
     )?);
+    check_optional_interrupt(interrupt)?;
     let label = path.display().to_string();
     append_locked_file(
         lock.file_mut(),
@@ -4327,6 +4365,16 @@ pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), 
         &mut sync_data,
     )
     .and_then(LockedAppendResult::into_result)
+}
+
+/// Durably append `signals` as JSONL lines to `path` under an exclusive file lock.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if `path` is not a regular file, lock acquisition
+/// fails, torn-tail repair fails, or write/sync fails.
+pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), RunnerError> {
+    append_signals_jsonl_with_interrupt(path, signals, None)
 }
 
 fn load_local_preferences(
@@ -4381,6 +4429,23 @@ pub fn execute_review_internal(
     default_preferences_path: Option<&Path>,
     digester: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
 ) -> Result<ReviewSummary, RunnerError> {
+    execute_review_with_interrupt_internal(
+        options,
+        runner,
+        default_preferences_path,
+        digester,
+        None,
+    )
+}
+
+fn execute_review_with_interrupt_internal(
+    options: &ReviewOptions,
+    runner: &mut dyn ProcessRunner,
+    default_preferences_path: Option<&Path>,
+    digester: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
+    interrupt: Option<&AtomicBool>,
+) -> Result<ReviewSummary, RunnerError> {
+    check_optional_interrupt(interrupt)?;
     let (pack_root, manifest_path) = resolve_pack_paths(Path::new(options.pack.as_str()))?;
     let raw_manifest = read_bounded_utf8_file(&manifest_path, MAX_PACK_MANIFEST_BYTES)?;
     let manifest = parse_pack_manifest(&raw_manifest)
@@ -4390,7 +4455,7 @@ pub fn execute_review_internal(
     let local_preferences =
         load_local_preferences(options.preferences.as_ref(), default_preferences_path)?;
 
-    let inspection = inspect_git_range(&options.rev, runner)?;
+    let inspection = inspect_git_range(&options.rev, runner, interrupt)?;
     let obs_ctx = ObservationBuildContext {
         manifest: &manifest,
         rev_range: &options.rev,
@@ -4410,7 +4475,9 @@ pub fn execute_review_internal(
     )?;
 
     if let Some(log_path) = &options.output_log {
-        append_signals_jsonl(Path::new(log_path.as_str()), &signals)?;
+        check_optional_interrupt(interrupt).and_then(|()| {
+            append_signals_jsonl_with_interrupt(Path::new(log_path.as_str()), &signals, interrupt)
+        })?;
     }
 
     let active_detector_count =
@@ -4424,7 +4491,9 @@ pub fn execute_review_internal(
         .into_iter()
         .collect();
 
-    Ok(ReviewSummary {
+    let final_interrupt =
+        if options.output_log.is_some() && !signals.is_empty() { None } else { interrupt };
+    check_optional_interrupt(final_interrupt).map(|()| ReviewSummary {
         pack_id: manifest.pack_id,
         pack_version: manifest.pack_version,
         pack_schema_version: manifest.schema_version,
@@ -4445,6 +4514,29 @@ pub fn execute_review_internal(
         output_log: options.output_log.clone(),
         signals,
     })
+}
+
+/// Execute read-only `sym review` using an injectable [`ProcessRunner`], the
+/// default repository `spec/PREFERENCES.md` fallback when `--preferences` is
+/// omitted, and a cooperative `interrupt` flag (`SIGINT`/`SIGTERM`).
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Interrupted`] if `interrupt` is set before or during
+/// execution (without writing to `--output-log`), or another [`RunnerError`]
+/// on pack validation, Git inspection, preferences parsing, or log failures.
+pub fn execute_review_with_runner_and_interrupt(
+    options: &ReviewOptions,
+    runner: &mut dyn ProcessRunner,
+    interrupt: &AtomicBool,
+) -> Result<ReviewSummary, RunnerError> {
+    execute_review_with_interrupt_internal(
+        options,
+        runner,
+        Some(Path::new(DEFAULT_PREFERENCES_REL_PATH)),
+        ArtifactDigest::sha256_from_bytes,
+        Some(interrupt),
+    )
 }
 
 /// Execute read-only `sym review` using an injectable [`ProcessRunner`] and

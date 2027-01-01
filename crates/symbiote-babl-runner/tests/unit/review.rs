@@ -4049,3 +4049,231 @@ mod parse_preferences_markdown {
         );
     }
 }
+
+mod execute_review_with_runner_and_interrupt {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::collections::VecDeque;
+
+    use symbiote_adapter_cli::{
+        CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
+    };
+    use symbiote_babl::WorkStratum;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::{
+        PACK_MANIFEST_FILE_NAME, PackManifestPath, PreferencesPath, ReviewOptions, RevisionRange,
+        SignalLogPath, execute_review_with_runner_and_interrupt,
+    };
+    use symbiote_babl_runner::types::OutputFormat;
+
+    use super::{VALID_PACK_YAML, fresh_temp_dir};
+
+    enum Step {
+        Output(ProcessOutput),
+        Error(ProcessError),
+        Cancel,
+        SetInterruptAndOutput(ProcessOutput),
+    }
+
+    struct InterruptibleRunner {
+        steps: VecDeque<Step>,
+        calls: usize,
+    }
+
+    impl InterruptibleRunner {
+        fn new(steps: Vec<Step>) -> Self {
+            Self { steps: steps.into(), calls: 0 }
+        }
+    }
+
+    impl ProcessRunner for InterruptibleRunner {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.calls += 1;
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))
+        }
+
+        fn run_cancellable(
+            &mut self,
+            _spec: &CommandSpec,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            self.calls += 1;
+            match self.steps.pop_front() {
+                Some(Step::Output(out)) => Ok(Some(out)),
+                Some(Step::Error(err)) => Err(err),
+                Some(Step::Cancel) => {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(None)
+                }
+                Some(Step::SetInterruptAndOutput(out)) => {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(Some(out))
+                }
+                None => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))),
+            }
+        }
+    }
+
+    fn setup_options(
+        label: &str,
+    ) -> Option<(std::path::PathBuf, ReviewOptions, std::path::PathBuf)> {
+        let dir = fresh_temp_dir(label);
+        let pack_dir = dir.join("pack");
+        let rubrics = pack_dir.join("rubrics");
+        std::fs::create_dir_all(&rubrics).ok()?;
+        std::fs::write(pack_dir.join(PACK_MANIFEST_FILE_NAME), VALID_PACK_YAML).ok()?;
+        for name in ["l1.md", "l2.md", "l3.md", "l4.md"] {
+            std::fs::write(rubrics.join(name), "# Rubric\n").ok()?;
+        }
+        let prefs = dir.join("prefs.md");
+        std::fs::write(&prefs, "").ok()?;
+        let out_log = dir.join("signals.jsonl");
+        let opts = ReviewOptions {
+            pack: PackManifestPath::try_new(pack_dir.to_string_lossy().into_owned()).ok()?,
+            rev: RevisionRange::parse("main..HEAD").ok()?,
+            stratum: WorkStratum::L1,
+            preferences: Some(PreferencesPath::try_new(prefs.to_string_lossy().into_owned()).ok()?),
+            output_log: Some(SignalLogPath::try_new(out_log.to_string_lossy().into_owned()).ok()?),
+            format: OutputFormat::Json,
+        };
+        Some((dir, opts, out_log))
+    }
+
+    fn ok_out(stdout: &str) -> ProcessOutput {
+        ProcessOutput::new(ProcessExit::SUCCESS, stdout, "")
+    }
+
+    #[test]
+    fn stops_before_start_during_git_and_before_writing_signal_log() {
+        let checked = (|| -> Option<()> {
+            let head = "1111111111111111111111111111111111111111\n";
+            let base = "2222222222222222222222222222222222222222\n";
+            let (dir, opts, out_log) = setup_options("review-interrupt")?;
+
+            // 1. Pre-set interrupt: zero git commands, no signal log write.
+            let pre_set = AtomicBool::new(true);
+            let mut runner_pre = InterruptibleRunner::new(Vec::new());
+            let pre_res =
+                execute_review_with_runner_and_interrupt(&opts, &mut runner_pre, &pre_set);
+            assert_eq!(pre_res, Err(RunnerError::Interrupted));
+            assert_eq!(runner_pre.calls, 0);
+            assert!(!out_log.exists());
+
+            // 2. Interrupted mid-flight during git rev-parse: stops immediately.
+            let mid_flag = AtomicBool::new(false);
+            let mut runner_mid = InterruptibleRunner::new(vec![Step::Cancel]);
+            let mid_res =
+                execute_review_with_runner_and_interrupt(&opts, &mut runner_mid, &mid_flag);
+            assert_eq!(mid_res, Err(RunnerError::Interrupted));
+            assert_eq!(runner_mid.calls, 1);
+            assert!(!out_log.exists());
+
+            // 3. Process error during cancellable git command propagates as RunnerError::Io.
+            let err_flag = AtomicBool::new(false);
+            let mut runner_err = InterruptibleRunner::new(vec![Step::Error(
+                ProcessError::IoFailed("boom".to_owned()),
+            )]);
+            let io_res =
+                execute_review_with_runner_and_interrupt(&opts, &mut runner_err, &err_flag);
+            assert!(matches!(io_res, Err(RunnerError::Io { .. })));
+
+            // 4. Signal arrives right after final git diff returns: refuses to write signal log.
+            let late_flag = AtomicBool::new(false);
+            let mut runner_late = InterruptibleRunner::new(vec![
+                Step::Output(ok_out(head)),
+                Step::Output(ok_out(base)),
+                Step::Output(ok_out("M\0src/lib.rs\0")),
+                Step::SetInterruptAndOutput(ok_out(
+                    "diff --git a/src/lib.rs b/src/lib.rs\n\
+                     +++ b/src/lib.rs\n\
+                     @@ -1,0 +1,1 @@\n\
+                     +unsafe fn bad() {}\n",
+                )),
+            ]);
+            let late_res =
+                execute_review_with_runner_and_interrupt(&opts, &mut runner_late, &late_flag);
+            assert_eq!(late_res, Err(RunnerError::Interrupted));
+            assert!(!out_log.exists());
+
+            // 5. Uninterrupted run succeeds and writes signals.
+            let clear_flag = AtomicBool::new(false);
+            let mut runner_ok = InterruptibleRunner::new(vec![
+                Step::Output(ok_out(head)),
+                Step::Output(ok_out(base)),
+                Step::Output(ok_out("")),
+                Step::Output(ok_out("")),
+            ]);
+            let ok_res =
+                execute_review_with_runner_and_interrupt(&opts, &mut runner_ok, &clear_flag)
+                    .ok()?;
+            assert_eq!(ok_res.pack_id.as_str(), "foreign-sdlc");
+            assert_eq!(runner_ok.calls, 4);
+
+            drop(std::fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn review_interrupt_during_repair_vs_committed_sync() {
+        let checked = (|| -> Option<()> {
+            let head = "1111111111111111111111111111111111111111\n";
+            let base = "2222222222222222222222222222222222222222\n";
+            let (dir, opts, out_log) = setup_options("review-interrupt-sync")?;
+            let diff_out = "diff --git a/src/lib.rs b/src/lib.rs\n\
+                 +++ b/src/lib.rs\n\
+                 @@ -1,0 +1,1 @@\n\
+                 +unsafe fn bad() {}\n";
+            let make_hit_runner = || {
+                InterruptibleRunner::new(vec![
+                    Step::Output(ok_out(head)),
+                    Step::Output(ok_out(base)),
+                    Step::Output(ok_out("M\0src/lib.rs\0")),
+                    Step::Output(ok_out(diff_out)),
+                ])
+            };
+
+            std::fs::write(&out_log, "{torn").ok()?;
+            let repair_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let repair_hook = std::sync::Arc::clone(&repair_flag);
+            let mut runner_repair = make_hit_runner();
+            let repair_res = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(move |_| {
+                    repair_hook.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                || {
+                    execute_review_with_runner_and_interrupt(
+                        &opts,
+                        &mut runner_repair,
+                        &repair_flag,
+                    )
+                },
+            );
+            assert_eq!(repair_res, Err(RunnerError::Interrupted));
+            assert_eq!(std::fs::read_to_string(&out_log).ok()?.as_str(), "");
+            drop(std::fs::remove_file(&out_log));
+
+            let sync_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let sync_hook = std::sync::Arc::clone(&sync_flag);
+            let mut runner_sync = make_hit_runner();
+            let sync_ok = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(move |_| {
+                    sync_hook.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                || execute_review_with_runner_and_interrupt(&opts, &mut runner_sync, &sync_flag),
+            )
+            .ok()?;
+            assert_ne!(sync_ok.signals.len(), 0);
+            assert_eq!(
+                std::fs::read_to_string(&out_log).ok()?.lines().count(),
+                sync_ok.signals.len()
+            );
+
+            drop(std::fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

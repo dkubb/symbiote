@@ -2516,3 +2516,869 @@ mod execute_babl_f_decide {
         }
     }
 }
+
+mod execute_babl_f_with_ports_and_interrupt {
+    use core::num::NonZeroU32;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::collections::VecDeque;
+    use std::fs;
+
+    use proptest::prelude::*;
+    use symbiote_adapter_cli::{
+        ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
+        ProcessFailure, ProcessOutput, ProcessRunner,
+    };
+    use symbiote_babl::{
+        AffectedCrates, BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents,
+        ClaimStatus, FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags,
+        PreventionLayer, ProposalPayload, RationaleText, RuleId, SignalBody, SignalEvent,
+        SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
+    };
+    use symbiote_babl_runner::babl_f::{
+        BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions, BablFOutput,
+        BablFProposeOptions, BablFRecordMode, BablFReportOptions,
+        execute_babl_f_with_ports_and_interrupt,
+    };
+    use symbiote_babl_runner::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::SignalLogPath;
+    use symbiote_babl_runner::types::{OutputFormat, PlanPath};
+    use symbiote_babl_runner::watch::{WatchRepoPath, WatchScratchDir};
+    use symbiote_event_log::EventId;
+    use symbiote_runtime::{ManualClock, ManualTempIdPort, encode_babl_signal_record};
+
+    static PROP_INT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone)]
+    enum PropStep {
+        Output(ProcessOutput),
+        Error(ProcessError),
+        Cancel,
+        SetInterruptAndOutput(ProcessOutput),
+        EnvOutput(ProcessOutput),
+        EnvCancel,
+    }
+
+    struct PropInterruptRunner {
+        steps: VecDeque<PropStep>,
+        calls: usize,
+        uncancellable: usize,
+        interrupt_on_uncancellable: Option<(usize, std::sync::Arc<AtomicBool>)>,
+        fail_on_uncancellable: Option<usize>,
+    }
+
+    impl PropInterruptRunner {
+        fn new(steps: Vec<PropStep>) -> Self {
+            Self {
+                steps: steps.into(),
+                calls: 0,
+                uncancellable: 0,
+                interrupt_on_uncancellable: None,
+                fail_on_uncancellable: None,
+            }
+        }
+    }
+
+    impl ProcessRunner for PropInterruptRunner {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.calls += 1;
+            self.uncancellable += 1;
+            if let Some((target, ref flag)) = self.interrupt_on_uncancellable
+                && self.uncancellable == target
+            {
+                flag.store(true, Ordering::Release);
+            }
+            if self.fail_on_uncancellable == Some(self.uncancellable) {
+                return Ok(ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::from(128)),
+                    "",
+                    "branch exists",
+                ));
+            }
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+        ) -> Result<ProcessOutput, ProcessError> {
+            self.run(spec)
+        }
+
+        fn run_cancellable_with_timeout(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            self.calls += 1;
+            match self.steps.pop_front() {
+                Some(PropStep::Output(out)) => Ok(Some(out)),
+                Some(PropStep::Error(err)) => Err(err),
+                Some(PropStep::Cancel) => {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(None)
+                }
+                Some(PropStep::SetInterruptAndOutput(out)) => {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(Some(out))
+                }
+                _ => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))),
+            }
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            _spec: &CommandSpec,
+            _env_policy: &ChildEnvPolicy,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            self.calls += 1;
+            match self.steps.pop_front() {
+                Some(PropStep::EnvOutput(out)) => Ok(Some(out)),
+                Some(PropStep::EnvCancel) => {
+                    if let Some(flag) = cancelled {
+                        flag.store(true, Ordering::Release);
+                    }
+                    Ok(None)
+                }
+                Some(PropStep::SetInterruptAndOutput(out)) => {
+                    if let Some(flag) = cancelled {
+                        flag.store(true, Ordering::Release);
+                    }
+                    Ok(Some(out))
+                }
+                _ => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))),
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn dispatches_and_interrupts_every_babl_f_subcommand(case_kind in 0u8..=17) {
+            let seq = PROP_INT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("symbiote-prop-babl-int-{}-{seq}", std::process::id()));
+            drop(fs::remove_dir_all(&dir));
+            if fs::create_dir_all(&dir).is_ok()
+                && let (Ok(fix_oid), Ok(repo), Ok(scratch), Ok(candidate), Ok(rationale), Ok(rid)) = (
+                    GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                    WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+                    WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned()),
+                    CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+                    RationaleText::try_new("prop interrupt check".to_owned()),
+                    RuleId::try_new("prop-clippy-unwrap".to_owned()),
+                )
+            {
+                let clock = ManualClock::new();
+                let temp_id = ManualTempIdPort::new(&dir, NonZeroU32::MIN);
+                let log_file = dir.join("signals.jsonl");
+                let ok_out = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+                let parent_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+                let clippy_hit = ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::from(101)),
+                    r#"{"reason":"compiler-message","message":{"level":"error","message":"used unwrap","code":{"code":"clippy::unwrap_used"},"rendered":"src/lib.rs:1: error: clippy::unwrap_used\n"}}"#,
+                    "",
+                );
+
+                if let (Ok(id1), Ok(id2), Ok(summary)) = (
+                    EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, 1),
+                    EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, 2),
+                    SignalSummary::try_new("ban unwrap".to_owned()),
+                ) && let Ok(payload) = ProposalPayload::try_new(
+                    rid.clone(),
+                    PreventionLayer::DeterministicTool,
+                    None,
+                    summary,
+                    rationale.clone(),
+                    None,
+                ) && let Ok(prop_ev) = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum: WorkStratum::L1,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: fix_oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::Proposal(payload),
+                }) && let Ok(parents) = CausalParents::try_new(vec![id1])
+                    && let Ok(ruling_ev) = SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::HumanRuling,
+                        stratum: WorkStratum::L1,
+                        status: ClaimStatus::Accepted,
+                        commit_oid: fix_oid.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: parents,
+                        body: SignalBody::HumanRuling(HumanRulingPayload {
+                            target_event: id1,
+                            verdict: HumanVerdict::Accepted,
+                            rationale: rationale.clone(),
+                            trade_off: None,
+                            rule_transitions: None,
+                        }),
+                    })
+                {
+                    let mut log = SignalLog::with_defaults();
+                    if let Ok(a1) = log.admit(id1, prop_ev)
+                        && let Ok(a2) = log.admit(id2, ruling_ev)
+                        && fs::write(
+                            &log_file,
+                            format!(
+                                "{}\n{}\n",
+                                encode_babl_signal_record(&a1),
+                                encode_babl_signal_record(&a2),
+                            ),
+                        )
+                        .is_ok()
+                        && let (Ok(log_path), Ok(plan_path)) = (
+                            SignalLogPath::try_new(log_file.to_string_lossy().into_owned()),
+                            PlanPath::try_new(dir.join("plan.yaml").to_string_lossy().into_owned()),
+                        )
+                    {
+                        let bt_prefix = || {
+                            vec![
+                                PropStep::Output(ok_out(parent_oid)),
+                                PropStep::Output(ok_out("")),
+                                PropStep::EnvOutput(clippy_hit.clone()),
+                                PropStep::Output(ok_out("")),
+                                PropStep::EnvOutput(ok_out("")),
+                            ]
+                        };
+                        match case_kind {
+                            0 => {
+                                let flag = AtomicBool::new(true);
+                                let cmds = [
+                                    BablFCommand::Report(BablFReportOptions {
+                                        signal_log: Some(log_path.clone()),
+                                        repo_path: repo.clone(),
+                                        preferences: None,
+                                        format: OutputFormat::Json,
+                                    }),
+                                    BablFCommand::Propose(BablFProposeOptions {
+                                        signal_log: Some(log_path.clone()),
+                                        repo_path: repo.clone(),
+                                        preferences: None,
+                                        record_mode: BablFRecordMode::AppendToLog,
+                                        commit_oid: Some(fix_oid.clone()),
+                                        format: OutputFormat::Json,
+                                    }),
+                                    BablFCommand::Decide(Box::new(BablFDecideOptions {
+                                        signal_log: Some(log_path.clone()),
+                                        repo_path: repo.clone(),
+                                        preferences: None,
+                                        target_event: id1,
+                                        verdict: HumanVerdict::Deferred,
+                                        rationale,
+                                        commit_oid: Some(fix_oid.clone()),
+                                        trade_off: None,
+                                        supersedes_rule: None,
+                                        retirement_gate: None,
+                                        format: OutputFormat::Json,
+                                    })),
+                                    BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                        fix_commit: fix_oid,
+                                        detector_kind: CandidateDetectorKind::ClippyConfig,
+                                        candidate,
+                                        repo_path: repo,
+                                        signal_log: Some(log_path),
+                                        scratch_dir: Some(scratch),
+                                        rule_id: Some(rid),
+                                        stratum: WorkStratum::L1,
+                                        affected_crates: AffectedCrates::empty(),
+                                        linked_tags: LinkedTags::empty(),
+                                        timeout_secs: CliTimeoutSecs::const_new::<
+                                            DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                        >(),
+                                        burndown_mode: BurndownMode::Disabled,
+                                        autofix_tool: None,
+                                        plan_file: None,
+                                        draft_branch: None,
+                                        format: OutputFormat::Json,
+                                    })),
+                                ];
+                                for cmd in &cmds {
+                                    let mut r = PropInterruptRunner::new(Vec::new());
+                                    prop_assert_eq!(
+                                        execute_babl_f_with_ports_and_interrupt(
+                                            cmd, &mut r, &clock, &temp_id, &flag,
+                                        ),
+                                        Err(RunnerError::Interrupted)
+                                    );
+                                }
+                            }
+                            1 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(Vec::new());
+                                let cmd = BablFCommand::Report(BablFReportOptions {
+                                    signal_log: Some(log_path),
+                                    repo_path: repo,
+                                    preferences: None,
+                                    format: OutputFormat::Json,
+                                });
+                                prop_assert!(matches!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Ok(BablFOutput::Report(_))
+                                ));
+                            }
+                            2 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(vec![PropStep::Cancel]);
+                                let cmd = BablFCommand::Report(BablFReportOptions {
+                                    signal_log: None,
+                                    repo_path: repo,
+                                    preferences: None,
+                                    format: OutputFormat::Json,
+                                });
+                                prop_assert_eq!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Err(RunnerError::Interrupted)
+                                );
+                            }
+                            3 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(vec![PropStep::Error(
+                                    ProcessError::IoFailed("prop git io".to_owned()),
+                                )]);
+                                let cmd = BablFCommand::Report(BablFReportOptions {
+                                    signal_log: None,
+                                    repo_path: repo,
+                                    preferences: None,
+                                    format: OutputFormat::Json,
+                                });
+                                let res = execute_babl_f_with_ports_and_interrupt(
+                                    &cmd, &mut r, &clock, &temp_id, &flag,
+                                );
+                                let is_io = matches!(res, Err(RunnerError::Io { .. }));
+                                prop_assert!(is_io);
+                            }
+                            4 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(Vec::new());
+                                let cmd = BablFCommand::Propose(BablFProposeOptions {
+                                    signal_log: Some(log_path),
+                                    repo_path: repo,
+                                    preferences: None,
+                                    record_mode: BablFRecordMode::AppendToLog,
+                                    commit_oid: Some(fix_oid),
+                                    format: OutputFormat::Json,
+                                });
+                                prop_assert!(matches!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Ok(BablFOutput::Propose(_))
+                                ));
+                            }
+                            5 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(vec![
+                                    PropStep::SetInterruptAndOutput(ok_out(".git\n")),
+                                ]);
+                                let cmd = BablFCommand::Propose(BablFProposeOptions {
+                                    signal_log: None,
+                                    repo_path: repo,
+                                    preferences: None,
+                                    record_mode: BablFRecordMode::AppendToLog,
+                                    commit_oid: Some(fix_oid),
+                                    format: OutputFormat::Json,
+                                });
+                                prop_assert_eq!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Err(RunnerError::Interrupted)
+                                );
+                            }
+                            6 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(vec![
+                                    PropStep::SetInterruptAndOutput(ok_out(".git\n")),
+                                ]);
+                                let cmd = BablFCommand::Decide(Box::new(BablFDecideOptions {
+                                    signal_log: None,
+                                    repo_path: repo,
+                                    preferences: None,
+                                    target_event: id1,
+                                    verdict: HumanVerdict::Deferred,
+                                    rationale,
+                                    commit_oid: Some(fix_oid),
+                                    trade_off: None,
+                                    supersedes_rule: None,
+                                    retirement_gate: None,
+                                    format: OutputFormat::Json,
+                                }));
+                                prop_assert_eq!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Err(RunnerError::Interrupted)
+                                );
+                            }
+                            7 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(Vec::new());
+                                let cmd = BablFCommand::Decide(Box::new(BablFDecideOptions {
+                                    signal_log: Some(log_path),
+                                    repo_path: repo,
+                                    preferences: None,
+                                    target_event: id1,
+                                    verdict: HumanVerdict::Rejected,
+                                    rationale,
+                                    commit_oid: Some(fix_oid),
+                                    trade_off: None,
+                                    supersedes_rule: None,
+                                    retirement_gate: None,
+                                    format: OutputFormat::Json,
+                                }));
+                                let res = execute_babl_f_with_ports_and_interrupt(
+                                    &cmd, &mut r, &clock, &temp_id, &flag,
+                                );
+                                let is_invalid =
+                                    matches!(res, Err(RunnerError::InvalidConfig { .. }));
+                                prop_assert!(is_invalid);
+                            }
+                            8 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(vec![
+                                    PropStep::Output(ok_out(parent_oid)),
+                                    PropStep::Output(ok_out("")),
+                                    PropStep::EnvCancel,
+                                ]);
+                                let cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                    fix_commit: fix_oid,
+                                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                                    candidate,
+                                    repo_path: repo,
+                                    signal_log: Some(log_path),
+                                    scratch_dir: Some(scratch),
+                                    rule_id: Some(rid),
+                                    stratum: WorkStratum::L1,
+                                    affected_crates: AffectedCrates::empty(),
+                                    linked_tags: LinkedTags::empty(),
+                                    timeout_secs: CliTimeoutSecs::const_new::<
+                                        DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                    >(),
+                                    burndown_mode: BurndownMode::Disabled,
+                                    autofix_tool: None,
+                                    plan_file: None,
+                                    draft_branch: None,
+                                    format: OutputFormat::Json,
+                                }));
+                                prop_assert_eq!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Err(RunnerError::Interrupted)
+                                );
+                                prop_assert_eq!(r.uncancellable, 2);
+                            }
+                            9 => {
+                                let flag = AtomicBool::new(false);
+                                let mut steps = bt_prefix();
+                                steps.push(PropStep::Cancel);
+                                let mut r = PropInterruptRunner::new(steps);
+                                let cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                    fix_commit: fix_oid,
+                                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                                    candidate,
+                                    repo_path: repo,
+                                    signal_log: Some(log_path),
+                                    scratch_dir: Some(scratch),
+                                    rule_id: Some(rid),
+                                    stratum: WorkStratum::L1,
+                                    affected_crates: AffectedCrates::empty(),
+                                    linked_tags: LinkedTags::empty(),
+                                    timeout_secs: CliTimeoutSecs::const_new::<
+                                        DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                    >(),
+                                    burndown_mode: BurndownMode::QueuePlanTask,
+                                    autofix_tool: None,
+                                    plan_file: Some(plan_path),
+                                    draft_branch: None,
+                                    format: OutputFormat::Json,
+                                }));
+                                prop_assert_eq!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Err(RunnerError::Interrupted)
+                                );
+                            }
+                            10 => {
+                                let flag = AtomicBool::new(false);
+                                let mut steps = bt_prefix();
+                                let dup_task_id =
+                                    symbiote_babl_runner::derive_burndown_task_id(&rid);
+                                steps.push(PropStep::Output(ProcessOutput::new(
+                                    ProcessExit::Exited(ExitCode::from(1)),
+                                    "",
+                                    format!("Error: task already exists: {dup_task_id}"),
+                                )));
+                                steps.push(PropStep::Cancel);
+                                let mut r = PropInterruptRunner::new(steps);
+                                let cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                    fix_commit: fix_oid,
+                                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                                    candidate,
+                                    repo_path: repo,
+                                    signal_log: Some(log_path),
+                                    scratch_dir: Some(scratch),
+                                    rule_id: Some(rid),
+                                    stratum: WorkStratum::L1,
+                                    affected_crates: AffectedCrates::empty(),
+                                    linked_tags: LinkedTags::empty(),
+                                    timeout_secs: CliTimeoutSecs::const_new::<
+                                        DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                    >(),
+                                    burndown_mode: BurndownMode::QueuePlanTask,
+                                    autofix_tool: None,
+                                    plan_file: Some(plan_path),
+                                    draft_branch: None,
+                                    format: OutputFormat::Json,
+                                }));
+                                prop_assert_eq!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Err(RunnerError::Interrupted)
+                                );
+                            }
+                            11 => {
+                                let flag = AtomicBool::new(false);
+                                let mut steps = bt_prefix();
+                                steps.push(PropStep::Error(ProcessError::IoFailed(
+                                    "dag-chart io".to_owned(),
+                                )));
+                                let mut r = PropInterruptRunner::new(steps);
+                                let cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                    fix_commit: fix_oid,
+                                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                                    candidate,
+                                    repo_path: repo,
+                                    signal_log: Some(log_path),
+                                    scratch_dir: Some(scratch),
+                                    rule_id: Some(rid),
+                                    stratum: WorkStratum::L1,
+                                    affected_crates: AffectedCrates::empty(),
+                                    linked_tags: LinkedTags::empty(),
+                                    timeout_secs: CliTimeoutSecs::const_new::<
+                                        DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                    >(),
+                                    burndown_mode: BurndownMode::QueuePlanTask,
+                                    autofix_tool: None,
+                                    plan_file: Some(plan_path),
+                                    draft_branch: None,
+                                    format: OutputFormat::Json,
+                                }));
+                                let res = execute_babl_f_with_ports_and_interrupt(
+                                    &cmd, &mut r, &clock, &temp_id, &flag,
+                                );
+                                let is_io = matches!(res, Err(RunnerError::Io { .. }));
+                                prop_assert!(is_io);
+                            }
+                            12 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(bt_prefix());
+                                let cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                    fix_commit: fix_oid,
+                                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                                    candidate,
+                                    repo_path: repo,
+                                    signal_log: Some(log_path),
+                                    scratch_dir: Some(scratch),
+                                    rule_id: Some(rid),
+                                    stratum: WorkStratum::L1,
+                                    affected_crates: AffectedCrates::empty(),
+                                    linked_tags: LinkedTags::empty(),
+                                    timeout_secs: CliTimeoutSecs::const_new::<
+                                        DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                    >(),
+                                    burndown_mode: BurndownMode::Disabled,
+                                    autofix_tool: None,
+                                    plan_file: None,
+                                    draft_branch: None,
+                                    format: OutputFormat::Json,
+                                }));
+                                prop_assert!(matches!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Ok(BablFOutput::Backtest(_))
+                                ));
+                            }
+                            13 => {
+                                let flag = AtomicBool::new(false);
+                                let mut r = PropInterruptRunner::new(vec![
+                                    PropStep::SetInterruptAndOutput(ProcessOutput::new(
+                                        ProcessExit::Exited(ExitCode::from(1)),
+                                        "",
+                                        "failed",
+                                    )),
+                                ]);
+                                let cmd = BablFCommand::Report(BablFReportOptions {
+                                    signal_log: None,
+                                    repo_path: repo,
+                                    preferences: None,
+                                    format: OutputFormat::Json,
+                                });
+                                prop_assert_eq!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Err(RunnerError::Interrupted)
+                                );
+                            }
+                            14 => {
+                                if let Ok(draft_name) =
+                                    symbiote_babl_runner::DraftBranchName::try_new(
+                                        "dkubb/refactor/prop-unwrap".to_owned(),
+                                    )
+                                {
+                                    let flag = AtomicBool::new(false);
+                                    let mut steps = bt_prefix();
+                                    steps.push(PropStep::Output(ProcessOutput::new(
+                                        ProcessExit::Exited(ExitCode::from(1)),
+                                        "",
+                                        "",
+                                    )));
+                                    steps.push(PropStep::Output(ok_out("")));
+                                    steps.push(PropStep::EnvOutput(ok_out("")));
+                                    steps.push(PropStep::Output(ok_out(" M src/lib.rs\0")));
+                                    steps.push(PropStep::Output(ok_out("")));
+                                    steps.push(PropStep::SetInterruptAndOutput(ok_out("")));
+                                    let mut r = PropInterruptRunner::new(steps);
+                                    let cmd =
+                                        BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                            fix_commit: fix_oid,
+                                            detector_kind: CandidateDetectorKind::ClippyConfig,
+                                            candidate,
+                                            repo_path: repo,
+                                            signal_log: Some(log_path),
+                                            scratch_dir: Some(scratch),
+                                            rule_id: Some(rid),
+                                            stratum: WorkStratum::L1,
+                                            affected_crates: AffectedCrates::empty(),
+                                            linked_tags: LinkedTags::empty(),
+                                            timeout_secs: CliTimeoutSecs::const_new::<
+                                                DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                            >(),
+                                            burndown_mode: BurndownMode::DraftBranch,
+                                            autofix_tool: None,
+                                            plan_file: None,
+                                            draft_branch: Some(draft_name),
+                                            format: OutputFormat::Json,
+                                        }));
+                                    prop_assert_eq!(
+                                        execute_babl_f_with_ports_and_interrupt(
+                                            &cmd, &mut r, &clock, &temp_id, &flag,
+                                        ),
+                                        Err(RunnerError::Interrupted)
+                                    );
+                                }
+                            }
+                            15 => {
+                                let flag = std::sync::Arc::new(AtomicBool::new(false));
+                                let mut r = PropInterruptRunner::new(bt_prefix());
+                                r.interrupt_on_uncancellable =
+                                    Some((4, std::sync::Arc::clone(&flag)));
+                                let cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                    fix_commit: fix_oid,
+                                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                                    candidate,
+                                    repo_path: repo,
+                                    signal_log: Some(log_path),
+                                    scratch_dir: Some(scratch),
+                                    rule_id: Some(rid),
+                                    stratum: WorkStratum::L1,
+                                    affected_crates: AffectedCrates::empty(),
+                                    linked_tags: LinkedTags::empty(),
+                                    timeout_secs: CliTimeoutSecs::const_new::<
+                                        DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                    >(),
+                                    burndown_mode: BurndownMode::Disabled,
+                                    autofix_tool: None,
+                                    plan_file: None,
+                                    draft_branch: None,
+                                    format: OutputFormat::Json,
+                                }));
+                                prop_assert_eq!(
+                                    execute_babl_f_with_ports_and_interrupt(
+                                        &cmd, &mut r, &clock, &temp_id, &flag,
+                                    ),
+                                    Err(RunnerError::Interrupted)
+                                );
+                            }
+                            16 => {
+                                let batch_log = dir.join("batch.jsonl");
+                                let mut blog = SignalLog::with_defaults();
+                                let mut raw = String::new();
+                                let mut built = true;
+                                for (seq, (src, sum)) in [
+                                    (1u64, (SignalSource::StaticVerify, "prop alpha")),
+                                    (2u64, (SignalSource::StaticVerify, "prop alpha")),
+                                    (3u64, (SignalSource::DstSweep, "prop beta")),
+                                    (4u64, (SignalSource::DstSweep, "prop beta")),
+                                ] {
+                                    if let (Ok(id), Ok(summary)) = (
+                                        EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, seq),
+                                        SignalSummary::try_new(sum.to_owned()),
+                                    ) && let Ok(ev) = SignalEvent::try_new(SignalEventParams {
+                                        format_version: FormatVersion::V1,
+                                        source: src,
+                                        stratum: WorkStratum::L1,
+                                        status: ClaimStatus::Observed,
+                                        commit_oid: fix_oid.clone(),
+                                        affected_crates: AffectedCrates::empty(),
+                                        linked_tags: LinkedTags::empty(),
+                                        causal_parents: CausalParents::empty(),
+                                        body: SignalBody::Observation(
+                                            symbiote_babl::ObservationPayload {
+                                                summary,
+                                                target_layer: Some(
+                                                    PreventionLayer::DeterministicTool,
+                                                ),
+                                                witness: None,
+                                            },
+                                        ),
+                                    }) && let Ok(acc) = blog.admit(id, ev)
+                                    {
+                                        raw.push_str(&encode_babl_signal_record(&acc));
+                                        raw.push('\n');
+                                    } else {
+                                        built = false;
+                                    }
+                                }
+                                let torn_raw = format!("{raw}{{\"torn_prop\":true");
+                                if built
+                                    && fs::write(&batch_log, &torn_raw).is_ok()
+                                    && let Ok(batch_path) = SignalLogPath::try_new(
+                                        batch_log.to_string_lossy().into_owned(),
+                                    )
+                                {
+                                    let flag = std::sync::Arc::new(AtomicBool::new(false));
+                                    let hook = std::sync::Arc::clone(&flag);
+                                    let mut r = PropInterruptRunner::new(Vec::new());
+                                    let cmd = BablFCommand::Propose(BablFProposeOptions {
+                                        signal_log: Some(batch_path),
+                                        repo_path: repo,
+                                        preferences: None,
+                                        record_mode: BablFRecordMode::AppendToLog,
+                                        commit_oid: Some(fix_oid),
+                                        format: OutputFormat::Json,
+                                    });
+                                    let res = symbiote_runtime::sync_probe::with_sync(
+                                        std::rc::Rc::new(move |_| {
+                                            hook.store(true, Ordering::Release);
+                                            Ok(())
+                                        }),
+                                        || {
+                                            execute_babl_f_with_ports_and_interrupt(
+                                                &cmd, &mut r, &clock, &temp_id, &flag,
+                                            )
+                                        },
+                                    );
+                                    prop_assert_eq!(res, Err(RunnerError::Interrupted));
+                                    let after = fs::read_to_string(&batch_log).ok();
+                                    prop_assert_eq!(after.as_deref(), Some(raw.as_str()));
+
+                                    let ok_flag = std::sync::Arc::new(AtomicBool::new(false));
+                                    let ok_hook = std::sync::Arc::clone(&ok_flag);
+                                    let mut r_ok = PropInterruptRunner::new(Vec::new());
+                                    let ok_res = symbiote_runtime::sync_probe::with_sync(
+                                        std::rc::Rc::new(move |_| {
+                                            ok_hook.store(true, Ordering::Release);
+                                            Ok(())
+                                        }),
+                                        || {
+                                            execute_babl_f_with_ports_and_interrupt(
+                                                &cmd, &mut r_ok, &clock, &temp_id, &ok_flag,
+                                            )
+                                        },
+                                    );
+                                    prop_assert!(ok_res.is_ok());
+                                }
+                            }
+                            _ => {
+                                if let Ok(draft_name) =
+                                    symbiote_babl_runner::DraftBranchName::try_new(
+                                        "dkubb/refactor/prop-unwrap-cleanup".to_owned(),
+                                    )
+                                {
+                                    let flag = std::sync::Arc::new(AtomicBool::new(false));
+                                    let mut steps = bt_prefix();
+                                    steps.push(PropStep::Output(ProcessOutput::new(
+                                        ProcessExit::Exited(ExitCode::from(1)),
+                                        "",
+                                        "",
+                                    )));
+                                    steps.push(PropStep::Output(ok_out("")));
+                                    steps.push(PropStep::EnvOutput(ok_out("")));
+                                    steps.push(PropStep::Output(ok_out(" M src/lib.rs\0")));
+                                    steps.push(PropStep::Output(ok_out("")));
+                                    steps.push(PropStep::Output(ok_out("")));
+                                    steps.push(PropStep::Output(ok_out(
+                                        "cccccccccccccccccccccccccccccccccccccccc\n",
+                                    )));
+                                    let mut r = PropInterruptRunner::new(steps.clone());
+                                    r.interrupt_on_uncancellable =
+                                        Some((5, std::sync::Arc::clone(&flag)));
+                                    let cmd =
+                                        BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                                            fix_commit: fix_oid,
+                                            detector_kind: CandidateDetectorKind::ClippyConfig,
+                                            candidate,
+                                            repo_path: repo,
+                                            signal_log: Some(log_path),
+                                            scratch_dir: Some(scratch),
+                                            rule_id: Some(rid),
+                                            stratum: WorkStratum::L1,
+                                            affected_crates: AffectedCrates::empty(),
+                                            linked_tags: LinkedTags::empty(),
+                                            timeout_secs: CliTimeoutSecs::const_new::<
+                                                DEFAULT_BACKTEST_TIMEOUT_SECS,
+                                            >(),
+                                            burndown_mode: BurndownMode::DraftBranch,
+                                            autofix_tool: None,
+                                            plan_file: None,
+                                            draft_branch: Some(draft_name),
+                                            format: OutputFormat::Json,
+                                        }));
+                                    prop_assert_eq!(
+                                        execute_babl_f_with_ports_and_interrupt(
+                                            &cmd, &mut r, &clock, &temp_id, &flag,
+                                        ),
+                                        Err(RunnerError::Interrupted)
+                                    );
+                                    let race_flag = std::sync::Arc::new(AtomicBool::new(false));
+                                    let mut r_race = PropInterruptRunner::new(steps);
+                                    r_race.interrupt_on_uncancellable =
+                                        Some((5, std::sync::Arc::clone(&race_flag)));
+                                    r_race.fail_on_uncancellable = Some(5);
+                                    prop_assert_eq!(
+                                        execute_babl_f_with_ports_and_interrupt(
+                                            &cmd, &mut r_race, &clock, &temp_id, &race_flag,
+                                        ),
+                                        Err(RunnerError::Interrupted)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}

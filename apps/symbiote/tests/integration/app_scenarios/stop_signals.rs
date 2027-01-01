@@ -10,33 +10,67 @@ use symbiote_adapter_cli::{
 };
 use symbiote_runtime::SystemClock;
 
-/// Stands in for each program that `sym` starts. It writes a line when it starts, and one when it
-/// ends by itself, which it does when the file `go` is there.
+/// Stands in for each program that `sym` starts. It writes its PID and a descendant PID, logs
+/// when it starts, and logs when it ends by itself once the file `go` appears.
 const TOOL: &str = r#"#!/bin/sh
 dir="${0%/bin/*}"
+sleep 60 &
+child=$!
+printf '%s\n%s\n' "$$" "$child" >> "$dir/pids"
 echo "started ${0##*/}" >> "$dir/told"
 i=0
 while [ ! -e "$dir/go" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+kill "$child" 2> /dev/null
 echo "ended ${0##*/}" >> "$dir/told"
 echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 "#;
 
-/// Sends the signal while the first program runs, gives `sym` some time to end, and then lets the
-/// program end. Only the stand-ins and the tools of the system are on the path.
+/// Sends the requested signal (`TERM` or `INT`) while the first program runs, waits for `sym` to
+/// end, checks whether any recorded child or descendant PID is still alive, and returns `sym`'s
+/// exit status. Only the stand-ins and the tools of the system are on the path.
 const SCRIPT: &str = r#"
 place="$1"
-sym="$2"
-shift 2
+sig="$2"
+sym="$3"
+shift 3
 cd "$place/work" || exit 1
 PATH="$place/bin:/usr/bin:/bin" "$sym" "$@" > "$place/out" 2>&1 &
 sym=$!
 i=0
 while [ ! -s "$place/told" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
-kill -TERM "$sym"
+kill "-$sig" "$sym"
 i=0
 while kill -0 "$sym" 2> /dev/null && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
 : > "$place/go"
 wait "$sym"
+rc=$?
+: > "$place/alive"
+is_live_pid() {
+  if ! kill -0 "$1" 2> /dev/null; then
+    return 1
+  fi
+  if stat=$(ps -o stat= -p "$1" 2> /dev/null); then
+    stat=$(printf '%s' "$stat" | tr -d '[:space:]')
+    case "$stat" in
+      ""|Z*|X*) return 1 ;;
+      *) return 0 ;;
+    esac
+  fi
+  return 0
+}
+if [ -f "$place/pids" ]; then
+  while read -r pid; do
+    if [ -n "$pid" ]; then
+      j=0
+      while is_live_pid "$pid" && [ "$j" -lt 10 ]; do sleep 0.05; j=$((j + 1)); done
+      if is_live_pid "$pid"; then
+        echo "$pid" >> "$place/alive"
+        kill -KILL "$pid" 2> /dev/null
+      fi
+    fi
+  done < "$place/pids"
+fi
+exit "$rc"
 "#;
 
 struct Place(PathBuf);
@@ -67,12 +101,23 @@ impl Drop for Place {
     }
 }
 
-/// What the programs told that `sym` started and the exit status of `sym` when the signal came
+struct SignalRunOutcome {
+    told: Vec<String>,
+    exit: ProcessExit,
+    alive_pids: Vec<String>,
+}
+
+/// What the programs told that `sym` started, the exit status of `sym`, and any recorded child or
+/// descendant PIDs still alive after `sym` exited when `signal` (`"TERM"` or `"INT"`) arrived
 /// during the first command.
-fn run_around_a_signal(place: &Place, args: &[&str]) -> Result<(Vec<String>, ProcessExit), String> {
+fn run_around_a_signal(
+    place: &Place,
+    signal: &str,
+    args: &[&str],
+) -> Result<SignalRunOutcome, String> {
     let bin = env!("CARGO_BIN_EXE_sym");
     let mut words = ["-c", SCRIPT, "sh"].map(str::to_owned).to_vec();
-    words.extend([place.0.to_string_lossy().into_owned(), bin.to_owned()]);
+    words.extend([place.0.to_string_lossy().into_owned(), signal.to_owned(), bin.to_owned()]);
     words.extend(args.iter().map(|arg| (*arg).to_owned()));
     let spec = CommandSpec {
         program: ProgramName::try_new("sh".to_owned()).map_err(|err| err.to_string())?,
@@ -84,12 +129,14 @@ fn run_around_a_signal(place: &Place, args: &[&str]) -> Result<(Vec<String>, Pro
     let ended = runner.run(&spec).map_err(|err| format!("script: {err}"))?;
     let told = fs::read_to_string(Path::new(&place.text("told")));
     let lines = told.map_err(|err| format!("told: {err}"))?.lines().map(str::to_owned).collect();
-    Ok((lines, ended.exit))
+    let alive_raw = fs::read_to_string(Path::new(&place.text("alive"))).unwrap_or_default();
+    let alive_pids = alive_raw.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    Ok(SignalRunOutcome { told: lines, exit: ended.exit, alive_pids })
 }
 
-/// What the programs told that `sym` started, when the signal came during the first one.
+/// What the programs told that `sym` started, when `SIGTERM` came during the first one.
 fn told_around_a_signal(place: &Place, args: &[&str]) -> Result<Vec<String>, String> {
-    run_around_a_signal(place, args).map(|(told, _exit)| told)
+    run_around_a_signal(place, "TERM", args).map(|outcome| outcome.told)
 }
 
 /// Known flaw: `T-BUG-SIGNALS-DO-NOT-STOP-COMMANDS`. Remove `should_panic` with the fix.
@@ -106,23 +153,116 @@ fn a_run_stops_its_provider_at_a_signal() {
     assert_eq!(told.len(), 1, "sym lets the provider go on after SIGTERM: {told:?}");
 }
 
-/// Known flaw: `T-BUG-SIGNALS-DO-NOT-STOP-COMMANDS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/app.feature` (`@APP-60`).
 #[test]
-#[should_panic(expected = "sym goes on after SIGTERM")]
-fn a_backtest_starts_no_command_after_a_signal() {
-    let told = Place::new("backtest").map_err(|err| err.to_string()).and_then(|place| {
+fn a_backtest_starts_no_command_after_a_signal() -> Result<(), String> {
+    for signal in ["TERM", "INT"] {
+        let place = Place::new(&format!("backtest-{signal}")).map_err(|err| err.to_string())?;
         let [repo, log, scratch] =
             ["work", "signals.jsonl", "scratch"].map(|name| place.text(name));
         let fix = "a".repeat(40);
         let args = ["babl-f", "backtest", "--fix", &fix, "--candidate", "clippy::unwrap_used"];
         let places = ["--repo", &repo, "--signal-log", &log, "--scratch-dir", &scratch];
-        told_around_a_signal(&place, &[args, places].concat())
-    });
-    assert!(told.is_ok(), "{told:?}");
-    let told = told.unwrap_or_default();
-    let started = told.iter().filter(|line| line.starts_with("started")).count();
-    assert!(started > 0, "sym started no command");
-    assert_eq!(started, 1, "sym goes on after SIGTERM: {told:?}");
+        let outcome = run_around_a_signal(&place, signal, &[args, places].concat())?;
+        let started = outcome.told.iter().filter(|line| line.starts_with("started")).count();
+        assert_eq!(
+            outcome.told,
+            vec!["started git"],
+            "sym goes on after SIG{signal}: {:?}",
+            outcome.told
+        );
+        assert_eq!(started, 1, "sym goes on after SIG{signal}: {:?}", outcome.told);
+        assert_eq!(
+            outcome.alive_pids,
+            Vec::<String>::new(),
+            "backtest child process group survived SIG{signal}: {:?}",
+            outcome.alive_pids
+        );
+        assert_eq!(
+            outcome.exit,
+            ProcessExit::Exited(ExitCode::from(130)),
+            "backtest did not exit 130 on SIG{signal}"
+        );
+        assert!(!Path::new(&log).exists(), "backtest wrote to signal log after SIG{signal}");
+    }
+    Ok(())
+}
+
+/// Stand-in `git` that completes fast setup and cleanup subcommands immediately while logging each
+/// subcommand so a signal arriving during `cargo` can verify that cleanup still runs.
+const FAST_GIT: &str = r#"#!/bin/sh
+dir="${0%/bin/*}"
+echo "git $*" >> "$dir/git-ops"
+case "$*" in
+  *"rev-parse --verify"*)
+    echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    exit 0
+    ;;
+  *"worktree add --detach"*)
+    # Second-to-last argument is the detached worktree path.
+    prev=""
+    for arg in "$@"; do
+      wt="$prev"
+      prev="$arg"
+    done
+    mkdir -p "$wt"
+    exit 0
+    ;;
+  *"worktree remove --force"*|*"worktree prune"*)
+    exit 0
+    ;;
+esac
+exit 0
+"#;
+
+/// Bound to `spec/features/app.feature` (`@APP-60`).
+#[test]
+fn a_backtest_still_cleans_up_worktree_after_a_signal() -> Result<(), String> {
+    let place = Place::new("backtest-cleanup").map_err(|err| err.to_string())?;
+    let git_path = place.0.join("bin/git");
+    fs::write(&git_path, FAST_GIT).map_err(|err| format!("write fast git: {err}"))?;
+    fs::set_permissions(&git_path, fs::Permissions::from_mode(0o755))
+        .map_err(|err| format!("chmod fast git: {err}"))?;
+    let [repo, log, scratch] = ["work", "signals.jsonl", "scratch"].map(|name| place.text(name));
+    let fix = "a".repeat(40);
+    let args = ["babl-f", "backtest", "--fix", &fix, "--candidate", "clippy::unwrap_used"];
+    let places = ["--repo", &repo, "--signal-log", &log, "--scratch-dir", &scratch];
+    let outcome = run_around_a_signal(&place, "TERM", &[args, places].concat())?;
+    assert_eq!(
+        outcome.told,
+        vec!["started cargo"],
+        "backtest let cargo keep running: {:?}",
+        outcome.told
+    );
+    assert_eq!(
+        outcome.alive_pids,
+        Vec::<String>::new(),
+        "backtest cargo process group survived SIGTERM: {:?}",
+        outcome.alive_pids
+    );
+    assert_eq!(outcome.exit, ProcessExit::Exited(ExitCode::from(130)), "backtest did not exit 130");
+    assert!(!Path::new(&log).exists(), "backtest wrote to signal log after SIGTERM");
+
+    let git_ops = fs::read_to_string(Path::new(&place.text("git-ops")))
+        .map_err(|err| format!("read git-ops: {err}"))?;
+    let add_count = git_ops.lines().filter(|line| line.contains("worktree add --detach")).count();
+    let remove_count =
+        git_ops.lines().filter(|line| line.contains("worktree remove --force --force")).count();
+    let prune_count = git_ops.lines().filter(|line| line.contains("worktree prune")).count();
+    assert_eq!(add_count, 1, "post-fix worktree started after SIGTERM:\n{git_ops}");
+    assert_eq!(remove_count, 1, "cleanup worktree remove did not run:\n{git_ops}");
+    assert_eq!(prune_count, 1, "cleanup worktree prune did not run:\n{git_ops}");
+
+    let remaining_scratch: Vec<String> = fs::read_dir(&scratch)
+        .map_err(|err| format!("read scratch dir: {err}"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        remaining_scratch.is_empty(),
+        "backtest left scratch entries behind after SIGTERM: {remaining_scratch:?}"
+    );
+    Ok(())
 }
 
 /// Minimal valid `babl-f.pack.yaml` so `sym review` reaches its `git` calls cleanly.
@@ -170,47 +310,56 @@ cross_review:
         - signal-handling
 "#;
 
+/// Bound to `spec/features/app.feature` (`@APP-60`).
 #[test]
 fn review_response_to_sigterm() -> Result<(), String> {
-    let place = Place::new("review").map_err(|err| err.to_string())?;
-    let pack = place.0.join("pack");
-    let rubrics = pack.join("rubrics");
-    fs::create_dir_all(&rubrics).map_err(|err| format!("rubrics dir: {err}"))?;
-    fs::write(pack.join("babl-f.pack.yaml"), REVIEW_PACK_YAML)
-        .map_err(|err| format!("pack yaml: {err}"))?;
-    for name in ["l1.md", "l2.md", "l3.md", "l4.md"] {
-        fs::write(rubrics.join(name), "# Rubric\n")
-            .map_err(|err| format!("rubric {name}: {err}"))?;
+    for signal in ["TERM", "INT"] {
+        let place = Place::new(&format!("review-{signal}")).map_err(|err| err.to_string())?;
+        let pack = place.0.join("pack");
+        let rubrics = pack.join("rubrics");
+        fs::create_dir_all(&rubrics).map_err(|err| format!("rubrics dir: {err}"))?;
+        fs::write(pack.join("babl-f.pack.yaml"), REVIEW_PACK_YAML)
+            .map_err(|err| format!("pack yaml: {err}"))?;
+        for name in ["l1.md", "l2.md", "l3.md", "l4.md"] {
+            fs::write(rubrics.join(name), "# Rubric\n")
+                .map_err(|err| format!("rubric {name}: {err}"))?;
+        }
+        let prefs = place.text("prefs.md");
+        fs::write(&prefs, "").map_err(|err| format!("prefs: {err}"))?;
+        let log = place.text("signals.jsonl");
+        let pack_str = pack.to_string_lossy().into_owned();
+        let args = [
+            "review",
+            "--pack",
+            &pack_str,
+            "--stratum",
+            "L1",
+            "--rev",
+            "HEAD~1..HEAD",
+            "--preferences",
+            &prefs,
+            "--output-log",
+            &log,
+        ];
+        let outcome = run_around_a_signal(&place, signal, &args)?;
+        assert_eq!(
+            outcome.told,
+            vec!["started git"],
+            "sym review kept running git after SIG{signal}: {:?}",
+            outcome.told
+        );
+        assert_eq!(
+            outcome.alive_pids,
+            Vec::<String>::new(),
+            "review child process group survived SIG{signal}: {:?}",
+            outcome.alive_pids
+        );
+        assert_eq!(
+            outcome.exit,
+            ProcessExit::Exited(ExitCode::from(130)),
+            "review did not exit 130 on SIG{signal}"
+        );
+        assert!(!Path::new(&log).exists(), "review wrote to signal log after SIG{signal}");
     }
-    let prefs = place.text("prefs.md");
-    fs::write(&prefs, "").map_err(|err| format!("prefs: {err}"))?;
-    let log = place.text("signals.jsonl");
-    let pack_str = pack.to_string_lossy().into_owned();
-    let args = [
-        "review",
-        "--pack",
-        &pack_str,
-        "--stratum",
-        "L1",
-        "--rev",
-        "HEAD~1..HEAD",
-        "--preferences",
-        &prefs,
-        "--output-log",
-        &log,
-    ];
-    let (told, exit) = run_around_a_signal(&place, &args)?;
-    let started = told.iter().filter(|line| line.starts_with("started")).count();
-    assert_eq!(told.first().map(String::as_str), Some("started git"), "no git started: {told:?}");
-    assert!(started > 1, "expected pre-fix review to keep running git after SIGTERM: {told:?}");
-    assert!(
-        told.iter().any(|line| line == "ended git"),
-        "expected pre-fix review to let git finish after SIGTERM: {told:?}"
-    );
-    assert_ne!(
-        exit,
-        ProcessExit::Exited(ExitCode::from(130)),
-        "pre-fix review unexpectedly exited 130"
-    );
     Ok(())
 }

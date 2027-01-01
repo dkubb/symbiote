@@ -347,9 +347,16 @@ impl Workshop<'_> {
         let is_in_repo = Path::new(place) == self.places.repo;
         let is_draft =
             self.worktrees.get(Path::new(place)).is_some_and(|commit| commit.as_str() == FIX);
-        let needs_draft = matches!(words, ["add" | "commit" | "status" | "branch", ..]);
+        let needs_draft = matches!(
+            words,
+            ["add" | "commit" | "status" | "branch", ..] | ["rev-parse", "--verify", "HEAD"]
+        );
         self.must(if needs_draft { is_draft } else { is_in_repo }, "backtest_git_in_another_place");
         Ok(match *words {
+            ["rev-parse", "--verify", "HEAD"] => {
+                self.must(self.is_committed, "backtest_rev_parse_before_the_commit");
+                end(0, &format!("{FIX}\n"))
+            }
             ["rev-parse", "--verify", rev] => {
                 self.must(rev == format!("{FIX}~1^{{commit}}"), "backtest_parent_of_another");
                 end(0, &format!("{PARENT}\n"))
@@ -367,7 +374,7 @@ impl Workshop<'_> {
                 drop(self.worktrees.insert(PathBuf::from(path), commit.to_owned()));
                 end(0, "")
             }
-            ["worktree", "remove", "--force", path] => {
+            ["worktree", "remove", "--force", "--force", path] => {
                 drop(self.worktrees.remove(Path::new(path)));
                 drop(fs::remove_dir_all(path));
                 end(0, "")
@@ -387,8 +394,9 @@ impl Workshop<'_> {
                 self.is_committed = true;
                 end(0, "")
             }
-            ["branch", name, "HEAD"] => {
+            ["branch", name, target] => {
                 self.must(self.is_committed, "backtest_branch_before_the_commit");
+                self.must(target == FIX, "backtest_branch_unexpected_target");
                 let is_new = self.branches.insert(name.to_owned());
                 self.must(is_new, "backtest_branch_was_there");
                 end(0, "")

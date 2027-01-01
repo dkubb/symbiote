@@ -491,6 +491,17 @@ mod app_error {
                         AppError::Io { operation: "lock signal log", ref detail }
                             if detail.contains("/tmp/babl.jsonl") && detail.contains("already locked")
                     ));
+
+                    let interrupted = AppError::from(RunnerError::Interrupted);
+                    assert!(matches!(
+                        interrupted,
+                        AppError::Interrupted {
+                            resumability: symbiote::InterruptResumability::Clean(
+                                symbiote::BudgetStopResumability::Transient,
+                            ),
+                        }
+                    ));
+                    assert_eq!(interrupted.cli_exit_code(), symbiote::CliExitCode::Interrupted);
                 }
             }
         }

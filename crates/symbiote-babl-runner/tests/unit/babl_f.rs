@@ -2760,3 +2760,1350 @@ mod parse_babl_f_preferences_markdown {
         assert_eq!(fenced("~~~"), plain, "the kind of fence changes the preferences");
     }
 }
+
+mod execute_babl_f_with_ports_and_interrupt {
+    use core::num::NonZeroU32;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::collections::VecDeque;
+    use std::fs;
+
+    use symbiote_adapter_cli::{
+        ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ProcessError, ProcessExit, ProcessFailure,
+        ProcessOutput, ProcessRunner,
+    };
+    use symbiote_babl::{
+        AffectedCrates, BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents,
+        ClaimStatus, FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags,
+        PreventionLayer, ProposalPayload, RationaleText, RuleId, SignalBody, SignalEvent,
+        SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
+    };
+    use symbiote_babl_runner::babl_f::{
+        BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions, BablFOutput,
+        BablFProposeOptions, BablFRecordMode, BablFReportOptions,
+        execute_babl_f_with_ports_and_interrupt,
+    };
+    use symbiote_babl_runner::backtest::{
+        BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
+    };
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::SignalLogPath;
+    use symbiote_babl_runner::types::{OutputFormat, PlanPath};
+    use symbiote_babl_runner::watch::{WatchRepoPath, WatchScratchDir};
+    use symbiote_event_log::EventId;
+    use symbiote_runtime::{ManualClock, ManualTempIdPort, encode_babl_signal_record};
+
+    use super::{fresh_temp_dir, sample_observation, sample_oid};
+
+    enum CancellableStep {
+        Output(ProcessOutput),
+        Error(ProcessError),
+        Cancel,
+        SetInterruptAndOutput(ProcessOutput),
+        EnvOutput(ProcessOutput),
+        EnvCancel,
+    }
+
+    struct InterruptRunner {
+        steps: VecDeque<CancellableStep>,
+        recorded: Vec<CommandSpec>,
+        uncancellable_calls: usize,
+        interrupt_on_uncancellable_call: Option<(usize, std::sync::Arc<AtomicBool>)>,
+    }
+
+    impl InterruptRunner {
+        fn new(steps: Vec<CancellableStep>) -> Self {
+            Self {
+                steps: steps.into(),
+                recorded: Vec::new(),
+                uncancellable_calls: 0,
+                interrupt_on_uncancellable_call: None,
+            }
+        }
+    }
+
+    impl ProcessRunner for InterruptRunner {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.recorded.push(spec.clone());
+            self.uncancellable_calls += 1;
+            if let Some((target, ref flag)) = self.interrupt_on_uncancellable_call
+                && self.uncancellable_calls == target
+            {
+                flag.store(true, Ordering::Release);
+            }
+            if spec.args.as_slice().get(2..).is_some_and(|rest| {
+                rest.iter().map(String::as_str).eq(["rev-parse", "--verify", "HEAD"])
+            }) {
+                return Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    "cccccccccccccccccccccccccccccccccccccccc\n",
+                    "",
+                ));
+            }
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+        ) -> Result<ProcessOutput, ProcessError> {
+            self.run(spec)
+        }
+
+        fn run_cancellable_with_timeout(
+            &mut self,
+            spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            self.recorded.push(spec.clone());
+            match self.steps.pop_front() {
+                Some(CancellableStep::Output(out)) => Ok(Some(out)),
+                Some(CancellableStep::Error(err)) => Err(err),
+                Some(CancellableStep::Cancel) => {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(None)
+                }
+                Some(CancellableStep::SetInterruptAndOutput(out)) => {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(Some(out))
+                }
+                _ => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))),
+            }
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            _env_policy: &ChildEnvPolicy,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            self.recorded.push(spec.clone());
+            match self.steps.pop_front() {
+                Some(CancellableStep::EnvOutput(out)) => Ok(Some(out)),
+                Some(CancellableStep::EnvCancel) => {
+                    if let Some(flag) = cancelled {
+                        flag.store(true, Ordering::Release);
+                    }
+                    Ok(None)
+                }
+                Some(CancellableStep::SetInterruptAndOutput(out)) => {
+                    if let Some(flag) = cancelled {
+                        flag.store(true, Ordering::Release);
+                    }
+                    Ok(Some(out))
+                }
+                _ => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))),
+            }
+        }
+    }
+
+    fn ok_out(stdout: &str) -> ProcessOutput {
+        ProcessOutput::new(ProcessExit::SUCCESS, stdout, "")
+    }
+
+    fn seed_proposal_log(path: &std::path::Path) -> Option<EventId> {
+        let obs = sample_observation(
+            SignalSource::StaticVerify,
+            WorkStratum::L1,
+            "recurring issue",
+            Some(PreventionLayer::DeterministicTool),
+            None,
+        )?;
+        let id1 = EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, 1).ok()?;
+        let mut log = SignalLog::with_defaults();
+        let acc = log.admit(id1, obs).ok()?;
+        let line = encode_babl_signal_record(&acc);
+        fs::write(path, format!("{line}\n")).ok()?;
+        Some(id1)
+    }
+
+    fn seed_accepted_backtest_rule_log(
+        path: &std::path::Path,
+        rule_id: &str,
+        fix_oid: &GitOid,
+    ) -> Option<()> {
+        let rid = RuleId::try_new(rule_id.to_owned()).ok()?;
+        let payload = ProposalPayload::try_new(
+            rid,
+            PreventionLayer::DeterministicTool,
+            None,
+            SignalSummary::try_new("ban unwrap".to_owned()).ok()?,
+            RationaleText::try_new("ratify clippy rule".to_owned()).ok()?,
+            None,
+        )
+        .ok()?;
+        let prop = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L1,
+            status: ClaimStatus::Proposed,
+            commit_oid: fix_oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(payload),
+        })
+        .ok()?;
+        let id1 = EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, 1).ok()?;
+        let ruling = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L1,
+            status: ClaimStatus::Accepted,
+            commit_oid: fix_oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![id1]).ok()?,
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: id1,
+                verdict: HumanVerdict::Accepted,
+                rationale: RationaleText::try_new("accept rule".to_owned()).ok()?,
+                trade_off: None,
+                rule_transitions: None,
+            }),
+        })
+        .ok()?;
+        let id2 = EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, 2).ok()?;
+        let mut log = SignalLog::with_defaults();
+        let a1 = log.admit(id1, prop).ok()?;
+        let a2 = log.admit(id2, ruling).ok()?;
+        let l1 = encode_babl_signal_record(&a1);
+        let l2 = encode_babl_signal_record(&a2);
+        fs::write(path, format!("{l1}\n{l2}\n")).ok()?;
+        Some(())
+    }
+
+    fn clippy_hit_output() -> ProcessOutput {
+        ProcessOutput::new(
+            ProcessExit::Exited(symbiote_adapter_cli::ExitCode::from(101)),
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"used unwrap","code":{"code":"clippy::unwrap_used"},"rendered":"src/lib.rs:1: error: clippy::unwrap_used\n"}}"#,
+            "",
+        )
+    }
+
+    fn backtest_prefix_steps(parent_oid: &str) -> Vec<CancellableStep> {
+        vec![
+            CancellableStep::Output(ok_out(parent_oid)),
+            CancellableStep::Output(ok_out("")),
+            CancellableStep::EnvOutput(clippy_hit_output()),
+            CancellableStep::Output(ok_out("")),
+            CancellableStep::EnvOutput(ok_out("")),
+        ]
+    }
+
+    #[test]
+    fn pre_set_interrupts_refuse_all_subcommands_without_writing() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-interrupt-basic");
+            let log_file = dir.join("signals.jsonl");
+            let target_id = seed_proposal_log(&log_file)?;
+            let before_bytes = fs::read(&log_file).ok()?;
+            let log_path = SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?;
+            let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?;
+            let scratch =
+                WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned())
+                    .ok()?;
+            let fix_oid = sample_oid()?;
+            let clock = ManualClock::new();
+            let temp_id = ManualTempIdPort::new(&dir, NonZeroU32::MIN);
+
+            let report_cmd = BablFCommand::Report(BablFReportOptions {
+                signal_log: Some(log_path.clone()),
+                repo_path: repo.clone(),
+                preferences: None,
+                format: OutputFormat::Json,
+            });
+            let propose_cmd = BablFCommand::Propose(BablFProposeOptions {
+                signal_log: Some(log_path.clone()),
+                repo_path: repo.clone(),
+                preferences: None,
+                record_mode: BablFRecordMode::AppendToLog,
+                commit_oid: Some(fix_oid.clone()),
+                format: OutputFormat::Json,
+            });
+            let decide_cmd = BablFCommand::Decide(Box::new(BablFDecideOptions {
+                signal_log: Some(log_path.clone()),
+                repo_path: repo.clone(),
+                preferences: None,
+                target_event: target_id,
+                verdict: HumanVerdict::Deferred,
+                rationale: RationaleText::try_new("wait for review".to_owned()).ok()?,
+                commit_oid: Some(fix_oid.clone()),
+                trade_off: None,
+                supersedes_rule: None,
+                retirement_gate: None,
+                format: OutputFormat::Json,
+            }));
+            let backtest_cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                fix_commit: fix_oid,
+                detector_kind: CandidateDetectorKind::ClippyConfig,
+                candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned()).ok()?,
+                repo_path: repo,
+                signal_log: Some(log_path),
+                scratch_dir: Some(scratch),
+                rule_id: None,
+                stratum: WorkStratum::L1,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                burndown_mode: BurndownMode::Disabled,
+                autofix_tool: None,
+                plan_file: None,
+                draft_branch: None,
+                format: OutputFormat::Json,
+            }));
+
+            let pre_set = AtomicBool::new(true);
+            for cmd in [&report_cmd, &propose_cmd, &decide_cmd, &backtest_cmd] {
+                let mut runner = InterruptRunner::new(Vec::new());
+                let res = execute_babl_f_with_ports_and_interrupt(
+                    cmd,
+                    &mut runner,
+                    &clock,
+                    &temp_id,
+                    &pre_set,
+                );
+                assert_eq!(res, Err(RunnerError::Interrupted));
+                assert_eq!(runner.recorded.len(), 0);
+            }
+            assert_eq!(fs::read(&log_file).ok()?, before_bytes);
+
+            let clear = AtomicBool::new(false);
+            let mut r_ok = InterruptRunner::new(Vec::new());
+            let run_ok = |cmd: &BablFCommand, r: &mut InterruptRunner| {
+                execute_babl_f_with_ports_and_interrupt(cmd, r, &clock, &temp_id, &clear)
+            };
+            assert!(matches!(run_ok(&report_cmd, &mut r_ok), Ok(BablFOutput::Report(_))));
+            assert!(matches!(run_ok(&propose_cmd, &mut r_ok), Ok(BablFOutput::Propose(_))));
+            assert!(matches!(run_ok(&decide_cmd, &mut r_ok), Ok(BablFOutput::Decide(_))));
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn git_discovery_and_late_write_interrupts_stop_report_propose_and_decide() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-interrupt-discovery");
+            let log_file = dir.join("signals.jsonl");
+            let target_id = seed_proposal_log(&log_file)?;
+            let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?;
+            let fix_oid = sample_oid()?;
+            let clock = ManualClock::new();
+            let temp_id = ManualTempIdPort::new(&dir, NonZeroU32::MIN);
+
+            let auto_report = BablFCommand::Report(BablFReportOptions {
+                signal_log: None,
+                repo_path: repo.clone(),
+                preferences: None,
+                format: OutputFormat::Json,
+            });
+            let flag_cancel = AtomicBool::new(false);
+            let mut runner_cancel = InterruptRunner::new(vec![CancellableStep::Cancel]);
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &auto_report,
+                    &mut runner_cancel,
+                    &clock,
+                    &temp_id,
+                    &flag_cancel,
+                ),
+                Err(RunnerError::Interrupted)
+            );
+
+            let flag_io = AtomicBool::new(false);
+            let mut runner_io = InterruptRunner::new(vec![CancellableStep::Error(
+                ProcessError::IoFailed("git failed".to_owned()),
+            )]);
+            assert!(matches!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &auto_report,
+                    &mut runner_io,
+                    &clock,
+                    &temp_id,
+                    &flag_io,
+                ),
+                Err(RunnerError::Io { .. })
+            ));
+
+            let auto_propose = BablFCommand::Propose(BablFProposeOptions {
+                signal_log: None,
+                repo_path: repo.clone(),
+                preferences: None,
+                record_mode: BablFRecordMode::AppendToLog,
+                commit_oid: Some(fix_oid.clone()),
+                format: OutputFormat::Json,
+            });
+            let flag_propose = AtomicBool::new(false);
+            let mut runner_propose =
+                InterruptRunner::new(vec![CancellableStep::SetInterruptAndOutput(ok_out(
+                    ".git\n",
+                ))]);
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &auto_propose,
+                    &mut runner_propose,
+                    &clock,
+                    &temp_id,
+                    &flag_propose,
+                ),
+                Err(RunnerError::Interrupted)
+            );
+
+            let auto_decide = BablFCommand::Decide(Box::new(BablFDecideOptions {
+                signal_log: None,
+                repo_path: repo,
+                preferences: None,
+                target_event: target_id,
+                verdict: HumanVerdict::Deferred,
+                rationale: RationaleText::try_new("stop before write".to_owned()).ok()?,
+                commit_oid: Some(fix_oid),
+                trade_off: None,
+                supersedes_rule: None,
+                retirement_gate: None,
+                format: OutputFormat::Json,
+            }));
+            let flag_decide = AtomicBool::new(false);
+            let mut runner_decide =
+                InterruptRunner::new(vec![CancellableStep::SetInterruptAndOutput(ok_out(
+                    ".git\n",
+                ))]);
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &auto_decide,
+                    &mut runner_decide,
+                    &clock,
+                    &temp_id,
+                    &flag_decide,
+                ),
+                Err(RunnerError::Interrupted)
+            );
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn backtest_interrupt_runs_cleanup_without_writing_log() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-interrupt-backtest");
+            let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?;
+            let scratch =
+                WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned())
+                    .ok()?;
+            let bt_log = dir.join("bt-signals.jsonl");
+            let bt_log_path = SignalLogPath::try_new(bt_log.to_string_lossy().into_owned()).ok()?;
+            let fix_oid = sample_oid()?;
+            let clock = ManualClock::new();
+            let temp_id = ManualTempIdPort::new(&dir, NonZeroU32::MIN);
+            let parent_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+
+            let bt_cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                fix_commit: fix_oid,
+                detector_kind: CandidateDetectorKind::ClippyConfig,
+                candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned()).ok()?,
+                repo_path: repo,
+                signal_log: Some(bt_log_path),
+                scratch_dir: Some(scratch),
+                rule_id: None,
+                stratum: WorkStratum::L1,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                burndown_mode: BurndownMode::Disabled,
+                autofix_tool: None,
+                plan_file: None,
+                draft_branch: None,
+                format: OutputFormat::Json,
+            }));
+
+            let flag_mid = AtomicBool::new(false);
+            let mut runner_mid = InterruptRunner::new(vec![
+                CancellableStep::Output(ok_out(parent_oid)),
+                CancellableStep::Output(ok_out("")),
+                CancellableStep::EnvCancel,
+            ]);
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &bt_cmd,
+                    &mut runner_mid,
+                    &clock,
+                    &temp_id,
+                    &flag_mid,
+                ),
+                Err(RunnerError::Interrupted)
+            );
+            assert_eq!(runner_mid.uncancellable_calls, 2);
+            assert!(!bt_log.exists());
+
+            let flag_late = AtomicBool::new(false);
+            let mut runner_late = InterruptRunner::new(vec![
+                CancellableStep::Output(ok_out(parent_oid)),
+                CancellableStep::Output(ok_out("")),
+                CancellableStep::EnvOutput(clippy_hit_output()),
+                CancellableStep::Output(ok_out("")),
+                CancellableStep::SetInterruptAndOutput(ok_out("")),
+            ]);
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &bt_cmd,
+                    &mut runner_late,
+                    &clock,
+                    &temp_id,
+                    &flag_late,
+                ),
+                Err(RunnerError::Interrupted)
+            );
+            assert!(!bt_log.exists());
+
+            // Interrupt arriving during post-fix cleanup (with no draft branch) skips append.
+            let cleanup_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let mut runner_post_cleanup = InterruptRunner::new(backtest_prefix_steps(parent_oid));
+            runner_post_cleanup.interrupt_on_uncancellable_call =
+                Some((4, std::sync::Arc::clone(&cleanup_flag)));
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &bt_cmd,
+                    &mut runner_post_cleanup,
+                    &clock,
+                    &temp_id,
+                    &cleanup_flag,
+                ),
+                Err(RunnerError::Interrupted)
+            );
+            assert!(!bt_log.exists());
+
+            // Uninterrupted backtest succeeds cleanly through the interrupt-aware dispatcher.
+            let mut runner_ok = InterruptRunner::new(backtest_prefix_steps(parent_oid));
+            assert!(matches!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &bt_cmd,
+                    &mut runner_ok,
+                    &clock,
+                    &temp_id,
+                    &AtomicBool::new(false),
+                ),
+                Ok(BablFOutput::Backtest(_))
+            ));
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn propose_record_interrupt_between_proposals_stops_mid_batch() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-interrupt-mid-batch");
+            let log_file = dir.join("signals.jsonl");
+            let mut log = SignalLog::with_defaults();
+            let mut lines = String::new();
+            for (seq, (src, summary)) in [
+                (1u64, (SignalSource::StaticVerify, "cluster alpha")),
+                (2u64, (SignalSource::StaticVerify, "cluster alpha")),
+                (3u64, (SignalSource::DstSweep, "cluster beta")),
+                (4u64, (SignalSource::DstSweep, "cluster beta")),
+            ] {
+                let ev = sample_observation(
+                    src,
+                    WorkStratum::L1,
+                    summary,
+                    Some(PreventionLayer::DeterministicTool),
+                    None,
+                )?;
+                let id = EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, seq).ok()?;
+                let acc = log.admit(id, ev).ok()?;
+                lines.push_str(&encode_babl_signal_record(&acc));
+                lines.push('\n');
+            }
+            let mut torn = lines.clone();
+            torn.push_str("{\"torn_proposal_tail\":true");
+            fs::write(&log_file, &torn).ok()?;
+            let cmd = BablFCommand::Propose(BablFProposeOptions {
+                signal_log: Some(
+                    SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?,
+                ),
+                repo_path: WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?,
+                preferences: None,
+                record_mode: BablFRecordMode::AppendToLog,
+                commit_oid: sample_oid(),
+                format: OutputFormat::Json,
+            });
+            let flag = std::sync::Arc::new(AtomicBool::new(false));
+            let hook = std::sync::Arc::clone(&flag);
+            let mut runner = InterruptRunner::new(Vec::new());
+            let res = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(move |_| {
+                    hook.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                || {
+                    execute_babl_f_with_ports_and_interrupt(
+                        &cmd,
+                        &mut runner,
+                        &ManualClock::new(),
+                        &ManualTempIdPort::new(&dir, NonZeroU32::MIN),
+                        &flag,
+                    )
+                },
+            );
+            assert_eq!(res, Err(RunnerError::Interrupted));
+            assert_eq!(fs::read_to_string(&log_file).ok()?, lines);
+
+            // Interrupt arriving during clean-log append sync preserves the committed Ok outcome.
+            let ok_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let ok_hook = std::sync::Arc::clone(&ok_flag);
+            let mut ok_runner = InterruptRunner::new(Vec::new());
+            let ok_res = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(move |_| {
+                    ok_hook.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                || {
+                    execute_babl_f_with_ports_and_interrupt(
+                        &cmd,
+                        &mut ok_runner,
+                        &ManualClock::new(),
+                        &ManualTempIdPort::new(&dir, NonZeroU32::MIN),
+                        &ok_flag,
+                    )
+                },
+            );
+            assert!(matches!(
+                ok_res,
+                Ok(BablFOutput::Propose(ref out)) if out.recorded_event_ids.len() == 2
+            ));
+            assert_eq!(fs::read_to_string(&log_file).ok()?.lines().count(), 6);
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn queue_plan_task_burndown_interrupt_skips_log_append() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-interrupt-queue");
+            let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?;
+            let scratch =
+                WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned())
+                    .ok()?;
+            let fix_oid = sample_oid()?;
+            let clock = ManualClock::new();
+            let temp_id = ManualTempIdPort::new(&dir, NonZeroU32::MIN);
+            let parent_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+            let q_log = dir.join("q-signals.jsonl");
+            let explicit_rule = "custom-clippy-unwrap";
+            seed_accepted_backtest_rule_log(&q_log, explicit_rule, &fix_oid)?;
+            let q_before = fs::read(&q_log).ok()?;
+            let q_log_path = SignalLogPath::try_new(q_log.to_string_lossy().into_owned()).ok()?;
+            let plan_path =
+                PlanPath::try_new(dir.join("plan.yaml").to_string_lossy().into_owned()).ok()?;
+            let rule_id = RuleId::try_new(explicit_rule.to_owned()).ok()?;
+
+            let q_cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                fix_commit: fix_oid,
+                detector_kind: CandidateDetectorKind::ClippyConfig,
+                candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned()).ok()?,
+                repo_path: repo,
+                signal_log: Some(q_log_path),
+                scratch_dir: Some(scratch),
+                rule_id: Some(rule_id.clone()),
+                stratum: WorkStratum::L1,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                burndown_mode: BurndownMode::QueuePlanTask,
+                autofix_tool: None,
+                plan_file: Some(plan_path),
+                draft_branch: None,
+                format: OutputFormat::Json,
+            }));
+
+            let mut steps_add = backtest_prefix_steps(parent_oid);
+            steps_add.push(CancellableStep::Cancel);
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &q_cmd,
+                    &mut InterruptRunner::new(steps_add),
+                    &clock,
+                    &temp_id,
+                    &AtomicBool::new(false),
+                ),
+                Err(RunnerError::Interrupted)
+            );
+
+            let dup_task_id = symbiote_babl_runner::derive_burndown_task_id(&rule_id);
+            let mut steps_show = backtest_prefix_steps(parent_oid);
+            steps_show.push(CancellableStep::Output(ProcessOutput::new(
+                ProcessExit::Exited(symbiote_adapter_cli::ExitCode::from(1)),
+                "",
+                format!("Error: task already exists: {dup_task_id}"),
+            )));
+            steps_show.push(CancellableStep::Cancel);
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &q_cmd,
+                    &mut InterruptRunner::new(steps_show),
+                    &clock,
+                    &temp_id,
+                    &AtomicBool::new(false),
+                ),
+                Err(RunnerError::Interrupted)
+            );
+
+            let mut steps_err = backtest_prefix_steps(parent_oid);
+            steps_err
+                .push(CancellableStep::Error(ProcessError::IoFailed("dag-chart err".to_owned())));
+            assert!(matches!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &q_cmd,
+                    &mut InterruptRunner::new(steps_err),
+                    &clock,
+                    &temp_id,
+                    &AtomicBool::new(false),
+                ),
+                Err(RunnerError::Io { .. })
+            ));
+
+            let mut steps_late = backtest_prefix_steps(parent_oid);
+            steps_late.push(CancellableStep::SetInterruptAndOutput(ok_out("")));
+            assert_eq!(
+                execute_babl_f_with_ports_and_interrupt(
+                    &q_cmd,
+                    &mut InterruptRunner::new(steps_late),
+                    &clock,
+                    &temp_id,
+                    &AtomicBool::new(false),
+                ),
+                Err(RunnerError::Interrupted)
+            );
+            assert_eq!(fs::read(&q_log).ok()?, q_before);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    fn draft_branch_steps(
+        parent_oid: &str,
+        commit_step: CancellableStep,
+        rev_parse_step: Option<CancellableStep>,
+    ) -> Vec<CancellableStep> {
+        let mut steps = backtest_prefix_steps(parent_oid);
+        steps.push(CancellableStep::Output(ProcessOutput::new(
+            ProcessExit::Exited(symbiote_adapter_cli::ExitCode::from(1)),
+            "",
+            "",
+        )));
+        steps.push(CancellableStep::Output(ok_out("")));
+        steps.push(CancellableStep::EnvOutput(ok_out("")));
+        steps.push(CancellableStep::Output(ok_out(" M src/lib.rs\0")));
+        steps.push(CancellableStep::Output(ok_out("")));
+        steps.push(commit_step);
+        if let Some(step) = rev_parse_step {
+            steps.push(step);
+        }
+        steps
+    }
+
+    #[test]
+    fn draft_branch_burndown_interrupt_preserves_worktree_cleanup() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-interrupt-draft");
+            let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?;
+            let scratch =
+                WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned())
+                    .ok()?;
+            let fix_oid = sample_oid()?;
+            let clock = ManualClock::new();
+            let temp_id = ManualTempIdPort::new(&dir, NonZeroU32::MIN);
+            let parent_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+            let q_log = dir.join("q-signals.jsonl");
+            let explicit_rule = "custom-clippy-unwrap";
+            seed_accepted_backtest_rule_log(&q_log, explicit_rule, &fix_oid)?;
+            let q_before = fs::read(&q_log).ok()?;
+            let q_log_path = SignalLogPath::try_new(q_log.to_string_lossy().into_owned()).ok()?;
+            let rule_id = RuleId::try_new(explicit_rule.to_owned()).ok()?;
+
+            let draft_cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                fix_commit: fix_oid,
+                detector_kind: CandidateDetectorKind::ClippyConfig,
+                candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned()).ok()?,
+                repo_path: repo,
+                signal_log: Some(q_log_path),
+                scratch_dir: Some(scratch),
+                rule_id: Some(rule_id),
+                stratum: WorkStratum::L1,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                burndown_mode: BurndownMode::DraftBranch,
+                autofix_tool: None,
+                plan_file: None,
+                draft_branch: Some(
+                    DraftBranchName::try_new("dkubb/refactor/ratified-unwrap".to_owned()).ok()?,
+                ),
+                format: OutputFormat::Json,
+            }));
+            let run_draft = |r: &mut InterruptRunner, flag: &AtomicBool| {
+                execute_babl_f_with_ports_and_interrupt(&draft_cmd, r, &clock, &temp_id, flag)
+            };
+            let mut steps_draft = backtest_prefix_steps(parent_oid);
+            steps_draft.push(CancellableStep::Output(ProcessOutput::new(
+                ProcessExit::Exited(symbiote_adapter_cli::ExitCode::from(1)),
+                "",
+                "",
+            )));
+            steps_draft.push(CancellableStep::Output(ok_out("")));
+            steps_draft.push(CancellableStep::EnvCancel);
+            let mut runner_draft = InterruptRunner::new(steps_draft);
+            assert_eq!(
+                run_draft(&mut runner_draft, &AtomicBool::new(false)),
+                Err(RunnerError::Interrupted)
+            );
+            assert_eq!(runner_draft.uncancellable_calls, 6);
+
+            // Interrupt during `git commit` or `git rev-parse` never invokes `git branch` or `git update-ref`.
+            for steps in [
+                draft_branch_steps(parent_oid, CancellableStep::Cancel, None),
+                draft_branch_steps(
+                    parent_oid,
+                    CancellableStep::Output(ok_out("")),
+                    Some(CancellableStep::Cancel),
+                ),
+            ] {
+                let mut r_cancel = InterruptRunner::new(steps);
+                assert_eq!(
+                    run_draft(&mut r_cancel, &AtomicBool::new(false)),
+                    Err(RunnerError::Interrupted)
+                );
+                assert!(!r_cancel.recorded.iter().any(|spec| {
+                    spec.args.as_slice().iter().any(|a| a == "branch" || a == "update-ref")
+                }));
+            }
+
+            // Interrupt arriving during uncancellable `git branch` or draft cleanup rolls back
+            // with `--no-deref` and the exact expected commit OID, writing nothing to the log.
+            let cleanup_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let mut runner_late_branch = InterruptRunner::new(draft_branch_steps(
+                parent_oid,
+                CancellableStep::Output(ok_out("")),
+                Some(CancellableStep::Output(ok_out("cccccccccccccccccccccccccccccccccccccccc\n"))),
+            ));
+            runner_late_branch.interrupt_on_uncancellable_call =
+                Some((5, std::sync::Arc::clone(&cleanup_flag)));
+            assert_eq!(
+                run_draft(&mut runner_late_branch, &cleanup_flag),
+                Err(RunnerError::Interrupted)
+            );
+            assert!(runner_late_branch.recorded.iter().any(|spec| {
+                spec.args.as_slice().get(2..).is_some_and(|rest| {
+                    rest.iter().map(String::as_str).eq([
+                        "update-ref",
+                        "--no-deref",
+                        "-d",
+                        "refs/heads/dkubb/refactor/ratified-unwrap",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                    ])
+                })
+            }));
+            assert_eq!(fs::read(&q_log).ok()?, q_before);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    struct LockThenCancelAddRunner {
+        sys: symbiote_adapter_cli::StdProcessRunner<symbiote_runtime::SystemClock>,
+    }
+
+    impl ProcessRunner for LockThenCancelAddRunner {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.sys.run(spec)
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            spec: &CommandSpec,
+            timeout: CliTimeoutSecs,
+        ) -> Result<ProcessOutput, ProcessError> {
+            self.sys.run_with_timeout(spec, timeout)
+        }
+
+        fn run_cancellable_with_timeout(
+            &mut self,
+            spec: &CommandSpec,
+            timeout: CliTimeoutSecs,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            let is_wt_add = spec.args.as_slice().iter().any(|a| a.as_str() == "add")
+                && spec.args.as_slice().iter().any(|a| a.as_str() == "worktree");
+            if is_wt_add {
+                drop(self.sys.run_with_timeout(spec, timeout)?);
+                if let Some(wt) = spec.args.as_slice().get(spec.args.as_slice().len() - 2) {
+                    let mut lock_args =
+                        vec!["-C".to_owned(), spec.args.as_slice()[1].as_str().to_owned()];
+                    lock_args.extend(
+                        ["worktree", "lock", "--reason", "initializing", wt.as_str()]
+                            .map(str::to_owned),
+                    );
+                    if let (Ok(prog), Ok(cargs)) = (
+                        symbiote_adapter_cli::ProgramName::try_new("git".to_owned()),
+                        symbiote_adapter_cli::CommandArgs::try_new(lock_args),
+                    ) {
+                        drop(self.sys.run(&CommandSpec {
+                            program: prog,
+                            args: cargs,
+                            stdin: symbiote_adapter_cli::CommandStdin::empty(),
+                            working_dir: None,
+                        }));
+                    }
+                }
+                cancelled.store(true, Ordering::Release);
+                return Ok(None);
+            }
+            self.sys.run_cancellable_with_timeout(spec, timeout, cancelled)
+        }
+    }
+
+    #[test]
+    fn real_git_locked_worktree_cleanup_removes_registration_after_interrupt() {
+        use symbiote_adapter_cli::{CommandArgs, CommandStdin, ProgramName, StdProcessRunner};
+        use symbiote_runtime::SystemClock;
+
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-locked-wt");
+            let repo_dir = dir.join("repo");
+            let scratch_dir = dir.join("scratch");
+            let log_file = dir.join("signals.jsonl");
+            fs::create_dir_all(&repo_dir).ok()?;
+            let mut sys = StdProcessRunner::with_clock(SystemClock::new());
+            let run_git =
+                |sys: &mut StdProcessRunner<SystemClock>, args: &[&str]| -> Option<String> {
+                    let mut full = vec!["-C".to_owned(), repo_dir.to_string_lossy().into_owned()];
+                    full.extend(args.iter().map(|s| (*s).to_owned()));
+                    let spec = CommandSpec {
+                        program: ProgramName::try_new("git".to_owned()).ok()?,
+                        args: CommandArgs::try_new(full).ok()?,
+                        stdin: CommandStdin::empty(),
+                        working_dir: None,
+                    };
+                    let out = sys.run(&spec).ok()?;
+                    out.exit.is_success().then_some(out.stdout)
+                };
+            run_git(&mut sys, &["init", "-q"])?;
+            run_git(&mut sys, &["config", "user.name", "Test"])?;
+            run_git(&mut sys, &["config", "user.email", "test@example.com"])?;
+            fs::write(repo_dir.join("f.txt"), "one\n").ok()?;
+            run_git(&mut sys, &["add", "f.txt"])?;
+            run_git(&mut sys, &["commit", "-q", "-m", "init"])?;
+            fs::write(repo_dir.join("f.txt"), "two\n").ok()?;
+            run_git(&mut sys, &["commit", "-q", "-am", "fix"])?;
+            let fix_oid =
+                GitOid::try_new(run_git(&mut sys, &["rev-parse", "HEAD"])?.trim()).ok()?;
+
+            let mut runner =
+                LockThenCancelAddRunner { sys: StdProcessRunner::with_clock(SystemClock::new()) };
+            let cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                fix_commit: fix_oid,
+                detector_kind: CandidateDetectorKind::ClippyConfig,
+                candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned()).ok()?,
+                repo_path: WatchRepoPath::try_new(repo_dir.to_string_lossy().into_owned()).ok()?,
+                signal_log: Some(
+                    SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?,
+                ),
+                scratch_dir: Some(
+                    WatchScratchDir::try_new(scratch_dir.to_string_lossy().into_owned()).ok()?,
+                ),
+                rule_id: None,
+                stratum: WorkStratum::L1,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                burndown_mode: BurndownMode::Disabled,
+                autofix_tool: None,
+                plan_file: None,
+                draft_branch: None,
+                format: OutputFormat::Json,
+            }));
+            let res = execute_babl_f_with_ports_and_interrupt(
+                &cmd,
+                &mut runner,
+                &ManualClock::new(),
+                &ManualTempIdPort::new(&dir, NonZeroU32::MIN),
+                &AtomicBool::new(false),
+            );
+            assert_eq!(res, Err(RunnerError::Interrupted));
+            let wt_list = run_git(&mut sys, &["worktree", "list", "--porcelain"])?;
+            let wt_count = wt_list.lines().filter(|l| l.starts_with("worktree ")).count();
+            assert_eq!(wt_count, 1, "locked scratch worktree registration leaked:\n{wt_list}");
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[derive(Clone, Copy)]
+    enum RealGitDraftRace {
+        PreExistingBeforeBranch,
+        MovedBeforeRollback,
+        SymbolicRefBeforeRollback,
+        UnmovedRollback,
+    }
+
+    struct RealGitDraftRaceRunner {
+        sys: symbiote_adapter_cli::StdProcessRunner<symbiote_runtime::SystemClock>,
+        repo_dir: std::path::PathBuf,
+        branch: String,
+        parent_oid: String,
+        race: RealGitDraftRace,
+        interrupt_flag: std::sync::Arc<AtomicBool>,
+        setup_ok: bool,
+    }
+
+    impl RealGitDraftRaceRunner {
+        fn run_real_git(&mut self, args: &[&str]) -> Option<()> {
+            use symbiote_adapter_cli::{CommandArgs, CommandStdin, ProgramName};
+            let mut full = vec!["-C".to_owned(), self.repo_dir.to_string_lossy().into_owned()];
+            full.extend(args.iter().map(|s| (*s).to_owned()));
+            let spec = CommandSpec {
+                program: ProgramName::try_new("git".to_owned()).ok()?,
+                args: CommandArgs::try_new(full).ok()?,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            self.sys.run(&spec).ok().filter(|o| o.exit.is_success()).map(|_| ())
+        }
+    }
+
+    impl ProcessRunner for RealGitDraftRaceRunner {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            let sub = spec.args.as_slice().get(2).map(String::as_str);
+            if matches!(self.race, RealGitDraftRace::PreExistingBeforeBranch)
+                && sub == Some("branch")
+            {
+                let branch = self.branch.clone();
+                let parent = self.parent_oid.clone();
+                self.setup_ok = self.run_real_git(&["branch", &branch, &parent]).is_some();
+                self.interrupt_flag.store(true, Ordering::Release);
+            }
+            let out = self.sys.run(spec)?;
+            if sub == Some("branch") && out.exit.is_success() {
+                let ref_name = format!("refs/heads/{}", self.branch);
+                if matches!(self.race, RealGitDraftRace::MovedBeforeRollback) {
+                    let parent = self.parent_oid.clone();
+                    self.setup_ok =
+                        self.run_real_git(&["update-ref", &ref_name, &parent]).is_some();
+                } else if matches!(self.race, RealGitDraftRace::SymbolicRefBeforeRollback)
+                    && let Some(created_oid) = spec.args.as_slice().get(4).cloned()
+                {
+                    let made = self.run_real_git(&["branch", "keep-sym-target", &created_oid]);
+                    let linked = self.run_real_git(&[
+                        "symbolic-ref",
+                        &ref_name,
+                        "refs/heads/keep-sym-target",
+                    ]);
+                    let verified = self.run_real_git(&["symbolic-ref", "--quiet", &ref_name]);
+                    self.setup_ok = made.is_some() && linked.is_some() && verified.is_some();
+                } else if matches!(self.race, RealGitDraftRace::UnmovedRollback) {
+                    self.setup_ok = true;
+                }
+                if matches!(
+                    self.race,
+                    RealGitDraftRace::MovedBeforeRollback
+                        | RealGitDraftRace::SymbolicRefBeforeRollback
+                        | RealGitDraftRace::UnmovedRollback
+                ) {
+                    self.interrupt_flag.store(true, Ordering::Release);
+                }
+            }
+            Ok(out)
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            spec: &CommandSpec,
+            timeout: CliTimeoutSecs,
+        ) -> Result<ProcessOutput, ProcessError> {
+            let _ = timeout;
+            self.run(spec)
+        }
+
+        fn run_cancellable_with_timeout(
+            &mut self,
+            spec: &CommandSpec,
+            timeout: CliTimeoutSecs,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            self.sys.run_cancellable_with_timeout(spec, timeout, cancelled)
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            _env_policy: &ChildEnvPolicy,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            if let Some(wd) = spec.working_dir.as_ref() {
+                let path = std::path::Path::new(wd.as_str()).join("f.txt");
+                if spec.args.as_slice().iter().any(|a| a == "--fix") {
+                    drop(fs::write(path, "autofixed\n"));
+                    return Ok(Some(ok_out("")));
+                }
+                if fs::read_to_string(path).is_ok_and(|s| s.contains("one")) {
+                    return Ok(Some(clippy_hit_output()));
+                }
+            }
+            Ok(Some(ok_out("")))
+        }
+    }
+
+    fn init_real_git_backtest_repo(
+        repo_dir: &std::path::Path,
+        sys: &mut symbiote_adapter_cli::StdProcessRunner<symbiote_runtime::SystemClock>,
+    ) -> Option<(String, GitOid)> {
+        use symbiote_adapter_cli::{CommandArgs, CommandStdin, ProgramName};
+        fs::create_dir_all(repo_dir).ok()?;
+        let run =
+            |sys: &mut symbiote_adapter_cli::StdProcessRunner<symbiote_runtime::SystemClock>,
+             args: &[&str]|
+             -> Option<String> {
+                let mut full = vec!["-C".to_owned(), repo_dir.to_string_lossy().into_owned()];
+                full.extend(args.iter().map(|s| (*s).to_owned()));
+                let spec = CommandSpec {
+                    program: ProgramName::try_new("git".to_owned()).ok()?,
+                    args: CommandArgs::try_new(full).ok()?,
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                let out = sys.run(&spec).ok()?;
+                out.exit.is_success().then_some(out.stdout)
+            };
+        run(sys, &["init", "-q"])?;
+        run(sys, &["config", "user.name", "Test"])?;
+        run(sys, &["config", "user.email", "test@example.com"])?;
+        fs::write(repo_dir.join("f.txt"), "one\n").ok()?;
+        run(sys, &["add", "f.txt"])?;
+        run(sys, &["commit", "-q", "-m", "init"])?;
+        let parent_oid = run(sys, &["rev-parse", "HEAD"])?.trim().to_owned();
+        fs::write(repo_dir.join("f.txt"), "two\n").ok()?;
+        run(sys, &["commit", "-q", "-am", "fix"])?;
+        let fix_oid = GitOid::try_new(run(sys, &["rev-parse", "HEAD"])?.trim()).ok()?;
+        Some((parent_oid, fix_oid))
+    }
+
+    #[test]
+    fn real_git_draft_branch_rollback_preserves_preexisting_and_moved_branches() {
+        use symbiote_adapter_cli::{CommandArgs, CommandStdin, ProgramName, StdProcessRunner};
+        use symbiote_runtime::SystemClock;
+
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-draft-race");
+            let repo_dir = dir.join("repo");
+            let scratch_dir = dir.join("scratch");
+            let log_file = dir.join("signals.jsonl");
+            let mut sys = StdProcessRunner::with_clock(SystemClock::new());
+            let (parent_oid, fix_oid) = init_real_git_backtest_repo(&repo_dir, &mut sys)?;
+            let run_git =
+                |sys: &mut StdProcessRunner<SystemClock>, args: &[&str]| -> Option<String> {
+                    let mut full = vec!["-C".to_owned(), repo_dir.to_string_lossy().into_owned()];
+                    full.extend(args.iter().map(|s| (*s).to_owned()));
+                    let spec = CommandSpec {
+                        program: ProgramName::try_new("git".to_owned()).ok()?,
+                        args: CommandArgs::try_new(full).ok()?,
+                        stdin: CommandStdin::empty(),
+                        working_dir: None,
+                    };
+                    let out = sys.run(&spec).ok()?;
+                    out.exit.is_success().then_some(out.stdout)
+                };
+            seed_accepted_backtest_rule_log(&log_file, "rule:draft-race", &fix_oid)?;
+            let log_before = fs::read(&log_file).ok()?;
+            let temp_id = ManualTempIdPort::new(&dir, NonZeroU32::MIN);
+
+            for (race, branch, expect_parent_survives) in [
+                (RealGitDraftRace::PreExistingBeforeBranch, "draft/preexisting", true),
+                (RealGitDraftRace::MovedBeforeRollback, "draft/moved", true),
+                (RealGitDraftRace::SymbolicRefBeforeRollback, "draft/symrace", false),
+                (RealGitDraftRace::UnmovedRollback, "draft/unmoved", false),
+            ] {
+                let flag = std::sync::Arc::new(AtomicBool::new(false));
+                let mut runner = RealGitDraftRaceRunner {
+                    sys: StdProcessRunner::with_clock(SystemClock::new()),
+                    repo_dir: repo_dir.clone(),
+                    branch: branch.to_owned(),
+                    parent_oid: parent_oid.clone(),
+                    race,
+                    interrupt_flag: std::sync::Arc::clone(&flag),
+                    setup_ok: false,
+                };
+                let cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                    fix_commit: fix_oid.clone(),
+                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                    candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned()).ok()?,
+                    repo_path: WatchRepoPath::try_new(repo_dir.to_string_lossy().into_owned())
+                        .ok()?,
+                    signal_log: Some(
+                        SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?,
+                    ),
+                    scratch_dir: Some(
+                        WatchScratchDir::try_new(scratch_dir.to_string_lossy().into_owned())
+                            .ok()?,
+                    ),
+                    rule_id: Some(RuleId::try_new("rule:draft-race".to_owned()).ok()?),
+                    stratum: WorkStratum::L1,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                    burndown_mode: BurndownMode::DraftBranch,
+                    autofix_tool: None,
+                    plan_file: None,
+                    draft_branch: Some(DraftBranchName::try_new(branch.to_owned()).ok()?),
+                    format: OutputFormat::Json,
+                }));
+                let res = execute_babl_f_with_ports_and_interrupt(
+                    &cmd,
+                    &mut runner,
+                    &ManualClock::new(),
+                    &temp_id,
+                    &flag,
+                );
+                assert_eq!(res, Err(RunnerError::Interrupted));
+                assert!(runner.setup_ok, "race setup must succeed for {branch}");
+                let ref_oid =
+                    run_git(&mut sys, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]);
+                if expect_parent_survives {
+                    assert_eq!(ref_oid.as_deref().map(str::trim), Some(parent_oid.as_str()));
+                } else if matches!(race, RealGitDraftRace::SymbolicRefBeforeRollback) {
+                    assert!(ref_oid.is_none(), "symbolic draft ref itself must be removed");
+                    assert!(
+                        run_git(&mut sys, &["rev-parse", "--verify", "refs/heads/keep-sym-target"])
+                            .is_some(),
+                        "symbolic ref rollback must never delete pointed-to branch"
+                    );
+                } else {
+                    assert!(ref_oid.is_none(), "unmoved draft branch must be rolled back");
+                }
+                assert_eq!(fs::read(&log_file).ok()?, log_before);
+            }
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn draft_rollback_on_io_error_and_pre_repair_interrupt_keeps_torn_tail() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("babl-f-draft-io-torn");
+            let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?;
+            let scratch =
+                WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned())
+                    .ok()?;
+            let fix_oid = sample_oid()?;
+            let clock = ManualClock::new();
+            let temp_id = ManualTempIdPort::new(&dir, NonZeroU32::MIN);
+            let parent_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+            let q_log = dir.join("q-signals.jsonl");
+            let explicit_rule = "custom-clippy-unwrap";
+            seed_accepted_backtest_rule_log(&q_log, explicit_rule, &fix_oid)?;
+            let clean_bytes = fs::read(&q_log).ok()?;
+            let q_log_path = SignalLogPath::try_new(q_log.to_string_lossy().into_owned()).ok()?;
+            let rule_id = RuleId::try_new(explicit_rule.to_owned()).ok()?;
+            let draft_cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                fix_commit: fix_oid,
+                detector_kind: CandidateDetectorKind::ClippyConfig,
+                candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned()).ok()?,
+                repo_path: repo,
+                signal_log: Some(q_log_path),
+                scratch_dir: Some(scratch),
+                rule_id: Some(rule_id),
+                stratum: WorkStratum::L1,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                burndown_mode: BurndownMode::DraftBranch,
+                autofix_tool: None,
+                plan_file: None,
+                draft_branch: Some(
+                    DraftBranchName::try_new("dkubb/refactor/io-rollback".to_owned()).ok()?,
+                ),
+                format: OutputFormat::Json,
+            }));
+            let make_steps = || {
+                draft_branch_steps(
+                    parent_oid,
+                    CancellableStep::Output(ok_out("")),
+                    Some(CancellableStep::Output(ok_out(
+                        "cccccccccccccccccccccccccccccccccccccccc\n",
+                    ))),
+                )
+            };
+
+            // 1. Append sync I/O failure rolls back the created draft branch with --no-deref.
+            let mut r_io = InterruptRunner::new(make_steps());
+            let io_res = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(|_| Err(std::io::Error::other("append sync fail"))),
+                || {
+                    execute_babl_f_with_ports_and_interrupt(
+                        &draft_cmd,
+                        &mut r_io,
+                        &clock,
+                        &temp_id,
+                        &AtomicBool::new(false),
+                    )
+                },
+            );
+            assert!(matches!(io_res, Err(RunnerError::Io { .. })));
+            assert!(r_io.recorded.iter().any(|spec| {
+                spec.args.as_slice().get(2..).is_some_and(|rest| {
+                    rest.iter().map(String::as_str).eq([
+                        "update-ref",
+                        "--no-deref",
+                        "-d",
+                        "refs/heads/dkubb/refactor/io-rollback",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                    ])
+                })
+            }));
+            assert_eq!(fs::read(&q_log).ok()?, clean_bytes);
+
+            // 2. Interrupt arriving before torn-tail repair leaves the torn tail byte-identical.
+            let mut torn_bytes = clean_bytes;
+            torn_bytes.extend_from_slice(b"{\"uncommitted_torn\":true");
+            fs::write(&q_log, &torn_bytes).ok()?;
+            let flag = std::sync::Arc::new(AtomicBool::new(false));
+            let mut r_torn = InterruptRunner::new(make_steps());
+            r_torn.interrupt_on_uncancellable_call = Some((5, std::sync::Arc::clone(&flag)));
+            let torn_res = execute_babl_f_with_ports_and_interrupt(
+                &draft_cmd,
+                &mut r_torn,
+                &clock,
+                &temp_id,
+                &flag,
+            );
+            assert_eq!(torn_res, Err(RunnerError::Interrupted));
+            assert_eq!(fs::read(&q_log).ok()?, torn_bytes);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

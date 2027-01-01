@@ -69,9 +69,10 @@ pub(crate) fn emit_cli_result(
 /// Execute the `sym` / `symbiote` CLI binary against process arguments and stdio.
 ///
 /// Installs a safe process-wide `SIGINT`/`SIGTERM` handler wired to a
-/// cooperative [`AtomicBool`] flag so `run-plan` stops new submissions for this
-/// run, waits a bounded time for workers to stop, and exits with status `130`
-/// without requesting cancellation or changing the saved admission state.
+/// cooperative [`AtomicBool`] flag so `run-plan`, `watch`, `review`, and
+/// `babl-f` stop new work on signal, terminate active child process groups
+/// (while completing backtest scratch cleanup), and exit with status `130`
+/// without requesting cancellation or changing saved admission state.
 pub fn run_main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let format = requested_output_format_os(raw_args.iter().cloned());

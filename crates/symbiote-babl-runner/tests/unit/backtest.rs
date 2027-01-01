@@ -27,20 +27,21 @@ use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
     BACKTEST_INLINE_PATTERN_RULE_ID, BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_RULE_STAGE_PREFIX,
     BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX,
-    BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions, BacktestEvaluation, BacktestPrograms,
-    BacktestRuntimeBins, BurndownReport, CandidateRuleFileRequirement, ClassifiedDetectorRun,
-    DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome,
-    DraftBranchCommitAction, DraftBranchName, DraftBranchRefAvailability, QueuePlanTaskDisposition,
-    RatifiedCandidateCheck, ResolvedCandidateContent, RuleFileResolution, RuleFileTargetValidity,
-    StagedRuleFile, UnratifiedRuleGuidance, admit_and_encode_backtest_event,
-    ast_grep_rule_yaml_has_fix, autofix_command_spec, autofix_tool_fits_detector,
-    build_ast_grep_inline_pattern_rule, build_backtest_event_from_summary,
-    build_maintenance_footprint, candidate_rule_file_requirement, candidate_short_digest_hex,
-    clamp_finding_count, classify_detector_outcome, classify_detector_run,
-    classify_draft_branch_ref_check, classify_queue_plan_task_outcome, classify_rule_file_target,
-    classify_unratified_rule_guidance, dag_chart_add_command_spec, dag_chart_show_command_spec,
-    decide_backtest_evaluation, decide_draft_branch_commit, decide_rule_file_resolution,
-    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_content,
+    BACKTEST_WORKTREE_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions,
+    BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins, BurndownReport,
+    CandidateRuleFileRequirement, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
+    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
+    DraftBranchRefAvailability, QueuePlanTaskDisposition, RatifiedCandidateCheck,
+    ResolvedCandidateContent, RuleFileResolution, RuleFileTargetValidity, StagedRuleFile,
+    UnratifiedRuleGuidance, admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix,
+    autofix_command_spec, autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
+    build_backtest_event_from_summary, build_maintenance_footprint,
+    candidate_rule_file_requirement, candidate_short_digest_hex, clamp_finding_count,
+    classify_detector_outcome, classify_detector_run, classify_draft_branch_ref_check,
+    classify_queue_plan_task_outcome, classify_rule_file_target, classify_unratified_rule_guidance,
+    dag_chart_add_command_spec, dag_chart_show_command_spec, decide_backtest_evaluation,
+    decide_draft_branch_commit, decide_rule_file_resolution, default_autofix_tool_for,
+    derive_burndown_task_id, derive_default_rule_id_with_content,
     derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
@@ -777,7 +778,7 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
         ];
         if !porcelain.is_empty() {
             let ok = ScriptedRunner::ok_out;
-            steps.extend([ok(""), ok(""), ok("")]);
+            steps.extend([ok(""), ok(""), ok(FIX_OID), ok("")]);
         }
         steps.extend([ScriptedRunner::ok_out(""), ScriptedRunner::ok_out("")]);
         let mut d_runner = ScriptedRunner::new(steps);
@@ -2495,6 +2496,7 @@ mod execute_babl_f_backtest_with_programs {
             ScriptedRunner::ok_out(" M src/lib.rs\0"),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(FIX_OID),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -3459,6 +3461,7 @@ mod execute_draft_branch_burndown {
                 steps.extend([
                     ScriptedRunner::ok_out(""),
                     ScriptedRunner::ok_out(""),
+                    ScriptedRunner::ok_out(FIX_OID),
                     ScriptedRunner::ok_out(""),
                 ]);
             }
@@ -3511,7 +3514,8 @@ mod execute_draft_branch_burndown {
                 );
             } else {
                 assert_eq!(report.changed_files, vec![" b/f".to_owned()]);
-                assert_eq!(&git_cmds[5][2..], ["branch", "draft/ok", "HEAD"]);
+                assert_eq!(&git_cmds[5][2..], ["rev-parse", "--verify", "HEAD"]);
+                assert_eq!(&git_cmds[6][2..], ["branch", "draft/ok", FIX_OID]);
             }
         }
         drop(fs::remove_dir_all(&dir));
@@ -3765,6 +3769,25 @@ mod execute_draft_branch_burndown {
                 ScriptedRunner::ok_out(" M a.rs\0"),
                 ok(),
                 ok(),
+                ScriptedRunner::err_out(128, "", "rev-parse failed"),
+            ],
+            vec![
+                avail(),
+                ok(),
+                env_ok(),
+                ScriptedRunner::ok_out(" M a.rs\0"),
+                ok(),
+                ok(),
+                ScriptedRunner::ok_out("not-an-oid\n"),
+            ],
+            vec![
+                avail(),
+                ok(),
+                env_ok(),
+                ScriptedRunner::ok_out(" M a.rs\0"),
+                ok(),
+                ok(),
+                ScriptedRunner::ok_out(FIX_OID),
                 ScriptedRunner::err_out(128, "", "branch raced"),
             ],
         ];
@@ -3791,6 +3814,100 @@ mod execute_draft_branch_burndown {
                 spec.args.as_slice().iter().any(|a| a == "-D" || a == "-d" || a == "-f")
             }));
         }
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn fails_closed_on_scratch_dir_and_worktree_collision() -> Result<(), String> {
+        let dir = fresh_dir("rti-draft-burndown-collision");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(54).ok_or("nz")?);
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let opts = base_opts(&dir)?;
+        let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        let avail = || ScriptedRunner::err_out(1, "", "");
+
+        // Scratch dir file error and colliding pre-existing worktree dir fail closed without removal.
+        let file_scratch = dir.join("scratch-as-file");
+        fs::write(&file_scratch, "not a dir").map_err(|e| e.to_string())?;
+        let mut r_file = ScriptedRunner::new(vec![avail()]);
+        let mut c_file = 0u32;
+        assert!(
+            execute_draft_branch_burndown(
+                &mut r_file,
+                &clock,
+                &temp_id,
+                &programs,
+                &opts,
+                &rid,
+                &file_scratch,
+                &target_dir,
+                "draft/err",
+                &mut c_file,
+            )
+            .is_err()
+        );
+        assert_eq!(c_file, 0);
+
+        let collide_temp = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(88).ok_or("nz")?);
+        let short_oid = &FIX_OID[..12];
+        let colliding_wt = dir.join(format!("{BACKTEST_WORKTREE_PREFIX}draft-{short_oid}-88-1"));
+        fs::create_dir_all(&colliding_wt).map_err(|e| e.to_string())?;
+        let sentinel = colliding_wt.join("keep.txt");
+        fs::write(&sentinel, "owner").map_err(|e| e.to_string())?;
+        let mut r_col = ScriptedRunner::new(vec![avail()]);
+        let mut c_col = 0u32;
+        assert!(
+            execute_draft_branch_burndown(
+                &mut r_col,
+                &clock,
+                &collide_temp,
+                &programs,
+                &opts,
+                &rid,
+                &dir,
+                &target_dir,
+                "draft/err",
+                &mut c_col,
+            )
+            .is_err()
+        );
+        assert_eq!(c_col, 0);
+        assert!(sentinel.exists());
+
+        let eval_temp = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(89).ok_or("nz")?);
+        let eval_wt = dir.join(format!("{BACKTEST_WORKTREE_PREFIX}pre-{short_oid}-89-1"));
+        fs::create_dir_all(&eval_wt).map_err(|e| e.to_string())?;
+        let eval_sentinel = eval_wt.join("keep.txt");
+        fs::write(&eval_sentinel, "owner").map_err(|e| e.to_string())?;
+        let mut r_eval = ScriptedRunner::new(Vec::new());
+        let mut c_eval = 0u32;
+        let fix_oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        assert!(
+            evaluate_commit_in_detached_worktree(
+                &mut r_eval,
+                &clock,
+                &eval_temp,
+                &programs,
+                &opts.repo_path,
+                &dir,
+                &target_dir,
+                "pre",
+                &fix_oid,
+                opts.detector_kind,
+                &opts.candidate,
+                opts.timeout_secs,
+                &mut c_eval,
+            )
+            .is_err()
+        );
+        assert_eq!(c_eval, 0);
+        assert!(eval_sentinel.exists());
 
         drop(fs::remove_dir_all(&dir));
         Ok(())
@@ -3880,7 +3997,7 @@ impl ProcessRunner for PlacedBacktestRunner {
                 assert!(made.is_ok(), "{made:?}");
                 return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
             }
-            ["-C", _, "worktree", "remove", "--force", path] => {
+            ["-C", _, "worktree", "remove", "--force", "--force", path] => {
                 self.removed_worktrees.push((*path).to_owned());
                 return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
             }

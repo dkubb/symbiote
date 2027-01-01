@@ -1,5 +1,7 @@
 //! Typed operational error shared across `symbiote-babl-runner` orchestration modules.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 /// Typed operational error returned by `symbiote-babl-runner` runners.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RunnerError {
@@ -33,4 +35,14 @@ pub enum RunnerError {
         /// Path to the contended signal log file.
         signal_log: String,
     },
+    /// Cooperative operator signal (`SIGINT` or `SIGTERM`) interrupted the command.
+    #[error("command interrupted by operator signal")]
+    Interrupted,
+}
+
+pub(crate) fn check_optional_interrupt(interrupt: Option<&AtomicBool>) -> Result<(), RunnerError> {
+    if interrupt.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(RunnerError::Interrupted);
+    }
+    Ok(())
 }

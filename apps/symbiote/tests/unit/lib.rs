@@ -1463,28 +1463,23 @@ mod run_cli_os_with_progress_and_interrupt {
             |_| {},
         );
 
-        let output =
-            result.map_err(|err| format!("expected pre-fix babl-f to ignore interrupt: {err}"))?;
-        assert!(output.contains("\"subcommand\": \"report\""));
+        let err = match result {
+            Err(err) => err,
+            Ok(out) => return Err(format!("expected babl-f to stop on interrupt, got: {out}")),
+        };
+        assert!(matches!(
+            err,
+            AppError::Interrupted {
+                resumability: symbiote::InterruptResumability::Clean(
+                    symbiote::BudgetStopResumability::Transient,
+                ),
+            }
+        ));
+        assert_eq!(err.cli_exit_code(), symbiote::CliExitCode::Interrupted);
         Ok(())
     }
 
-    #[test]
-    fn review_response_to_pre_set_interrupt() -> Result<(), String> {
-        static INTERRUPT_REVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = ExclusiveTempDir::create_in(
-            &std::env::temp_dir(),
-            "symbiote-lib-interrupt-review",
-            &INTERRUPT_REVIEW_COUNTER,
-            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
-        )
-        .map_err(|err| format!("review interrupt temp dir: {err}"))?;
-        let pack = dir.path().join("pack");
-        let rubrics = pack.join("rubrics");
-        fs::create_dir_all(&rubrics).map_err(|err| format!("rubrics dir: {err}"))?;
-        fs::write(
-            pack.join("babl-f.pack.yaml"),
-            r#"schema_version: 1
+    const TEST_REVIEW_PACK_YAML: &str = r#"schema_version: 1
 pack_id: signal-test-pack
 version: "2026-12-v1"
 authority_order:
@@ -1526,9 +1521,23 @@ cross_review:
       target_strata: [L1]
       focus:
         - signal-handling
-"#,
+"#;
+
+    #[test]
+    fn review_response_to_pre_set_interrupt() -> Result<(), String> {
+        static INTERRUPT_REVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = ExclusiveTempDir::create_in(
+            &std::env::temp_dir(),
+            "symbiote-lib-interrupt-review",
+            &INTERRUPT_REVIEW_COUNTER,
+            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
         )
-        .map_err(|err| format!("write pack yaml: {err}"))?;
+        .map_err(|err| format!("review interrupt temp dir: {err}"))?;
+        let pack = dir.path().join("pack");
+        let rubrics = pack.join("rubrics");
+        fs::create_dir_all(&rubrics).map_err(|err| format!("rubrics dir: {err}"))?;
+        fs::write(pack.join("babl-f.pack.yaml"), TEST_REVIEW_PACK_YAML)
+            .map_err(|err| format!("write pack yaml: {err}"))?;
         for name in ["l1.md", "l2.md", "l3.md", "l4.md"] {
             fs::write(rubrics.join(name), "# Rubric\n")
                 .map_err(|err| format!("write rubric {name}: {err}"))?;
@@ -1560,9 +1569,20 @@ cross_review:
             |_| {},
         );
 
-        let output =
-            result.map_err(|err| format!("expected pre-fix review to ignore interrupt: {err}"))?;
-        assert!(output.contains("\"pack_id\": \"signal-test-pack\""));
+        let err = match result {
+            Err(err) => err,
+            Ok(out) => return Err(format!("expected review to stop on interrupt, got: {out}")),
+        };
+        assert!(matches!(
+            err,
+            AppError::Interrupted {
+                resumability: symbiote::InterruptResumability::Clean(
+                    symbiote::BudgetStopResumability::Transient,
+                ),
+            }
+        ));
+        assert_eq!(err.cli_exit_code(), symbiote::CliExitCode::Interrupted);
+        assert!(!output_log.exists(), "review must not write signal log after interrupt");
         Ok(())
     }
 }

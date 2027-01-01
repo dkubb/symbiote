@@ -3759,6 +3759,25 @@ pub fn resolve_absolute_scratch_dir_with(
 pub fn resolve_absolute_scratch_dir(raw: &Path) -> Result<WatchScratchDir, RunnerError> {
     resolve_absolute_scratch_dir_with(raw, |path| std::path::absolute(path))
 }
+pub(crate) fn resolve_common_git_dir_with_interrupt(
+    runner: &mut dyn ProcessRunner,
+    repo_path: &WatchRepoPath,
+    timeout: CliTimeoutSecs,
+    interrupt: Option<&AtomicBool>,
+) -> Result<CommonGitDir, RunnerError> {
+    let stdout = run_git_command_with_program_with_interrupt(
+        runner,
+        "git",
+        repo_path,
+        vec!["rev-parse".to_owned(), "--git-common-dir".to_owned()],
+        timeout,
+        interrupt,
+    )?;
+    let raw_common = parse_common_git_dir(stdout)?;
+    let resolved = Path::new(repo_path.as_str()).join(raw_common.as_str());
+    parse_common_git_dir(resolved.to_string_lossy().into_owned())
+}
+
 /// Resolve the durable common Git directory (`git rev-parse --git-common-dir`)
 /// for `repo_path` through an injectable [`ProcessRunner`].
 ///
@@ -3777,15 +3796,7 @@ pub fn resolve_common_git_dir(
     repo_path: &WatchRepoPath,
     timeout: CliTimeoutSecs,
 ) -> Result<CommonGitDir, RunnerError> {
-    let stdout = run_git_command(
-        runner,
-        repo_path,
-        vec!["rev-parse".to_owned(), "--git-common-dir".to_owned()],
-        timeout,
-    )?;
-    let raw_common = parse_common_git_dir(stdout)?;
-    let resolved = Path::new(repo_path.as_str()).join(raw_common.as_str());
-    parse_common_git_dir(resolved.to_string_lossy().into_owned())
+    resolve_common_git_dir_with_interrupt(runner, repo_path, timeout, None)
 }
 
 /// Resolve the durable default `babl-f` signal log path under the common Git
@@ -3801,6 +3812,21 @@ pub fn resolve_default_signal_log_path(
     timeout: CliTimeoutSecs,
 ) -> Result<SignalLogPath, RunnerError> {
     default_signal_log_path(&resolve_common_git_dir(runner, repo_path, timeout)?)
+}
+
+pub(crate) fn resolve_signal_log_path_with_interrupt(
+    explicit: Option<&SignalLogPath>,
+    runner: &mut dyn ProcessRunner,
+    repo_path: &WatchRepoPath,
+    timeout: CliTimeoutSecs,
+    interrupt: Option<&AtomicBool>,
+) -> Result<SignalLogPath, RunnerError> {
+    if let Some(path) = explicit {
+        return Ok(path.clone());
+    }
+    default_signal_log_path(&resolve_common_git_dir_with_interrupt(
+        runner, repo_path, timeout, interrupt,
+    )?)
 }
 
 /// Resolve an explicit `--signal-log` path or fall back to the durable
@@ -3828,15 +3854,47 @@ pub(crate) fn run_git_output_with_program(
     repo_path: &WatchRepoPath,
     args: Vec<String>,
     timeout: CliTimeoutSecs,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<ProcessOutput, RunnerError> {
     let mut full_args = Vec::with_capacity(args.len() + 2);
     full_args.push("-C".to_owned());
     full_args.push(repo_path.as_str().to_owned());
     full_args.extend(args);
     let spec = build_watch_command_spec(program, full_args, None)?;
-    runner
-        .run_with_timeout(&spec, timeout)
-        .map_err(|err| RunnerError::Io { operation: "run git command", detail: err.to_string() })
+    if let Some(flag) = interrupt {
+        runner
+            .run_cancellable_with_timeout(&spec, timeout, flag)
+            .map_err(|err| RunnerError::Io {
+                operation: "run git command",
+                detail: err.to_string(),
+            })?
+            .filter(|_| !flag.load(Ordering::Acquire))
+            .ok_or(RunnerError::Interrupted)
+    } else {
+        runner.run_with_timeout(&spec, timeout).map_err(|err| RunnerError::Io {
+            operation: "run git command",
+            detail: err.to_string(),
+        })
+    }
+}
+
+pub(crate) fn run_git_command_with_program_with_interrupt(
+    runner: &mut dyn ProcessRunner,
+    program: &str,
+    repo_path: &WatchRepoPath,
+    args: Vec<String>,
+    timeout: CliTimeoutSecs,
+    interrupt: Option<&AtomicBool>,
+) -> Result<String, RunnerError> {
+    let output = run_git_output_with_program(runner, program, repo_path, args, timeout, interrupt)?;
+    if !output.exit.is_success() {
+        let stderr = output.stderr.trim_ascii();
+        return Err(RunnerError::Io {
+            operation: "run git command",
+            detail: format!("git exited with {}: {stderr}", output.exit),
+        });
+    }
+    Ok(output.stdout)
 }
 
 /// Execute a Git command against `repo_path` with an explicit executable name via `runner`.
@@ -3851,15 +3909,7 @@ pub fn run_git_command_with_program(
     args: Vec<String>,
     timeout: CliTimeoutSecs,
 ) -> Result<String, RunnerError> {
-    let output = run_git_output_with_program(runner, program, repo_path, args, timeout)?;
-    if !output.exit.is_success() {
-        let stderr = output.stderr.trim_ascii();
-        return Err(RunnerError::Io {
-            operation: "run git command",
-            detail: format!("git exited with {}: {stderr}", output.exit),
-        });
-    }
-    Ok(output.stdout)
+    run_git_command_with_program_with_interrupt(runner, program, repo_path, args, timeout, None)
 }
 
 fn run_git_command(

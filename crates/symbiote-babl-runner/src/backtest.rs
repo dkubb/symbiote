@@ -13,6 +13,7 @@
 //! already-ratified rules without ever mutating `main`.
 
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,13 +41,13 @@ use crate::babl_f::{
     BABLF_BACKTEST_PRODUCER_ID, LockedBablSignalLog, LockedSignalLogOps, ProducerHeads,
     load_babl_f_signal_log_file, next_producer_event_id,
 };
-use crate::error::RunnerError;
+use crate::error::{RunnerError, check_optional_interrupt};
 use crate::review::SignalLogPath;
 use crate::types::{OutputFormat, PlanPath};
 use crate::watch::{
     CommonGitDir, WatchRepoPath, WatchScratchDir, default_scratch_dir_under,
-    default_signal_log_path, resolve_common_git_dir, run_git_command_with_program,
-    run_git_output_with_program,
+    default_signal_log_path, resolve_common_git_dir_with_interrupt, run_git_command_with_program,
+    run_git_command_with_program_with_interrupt, run_git_output_with_program,
 };
 
 /// Subdirectory name under the system temporary directory holding per-repository `sym babl-f backtest` scratch roots.
@@ -2311,6 +2312,7 @@ fn resolve_backtest_scratch_dir(
     common_git_dir: Option<&CommonGitDir>,
     runner: &mut dyn ProcessRunner,
     temp_id: &dyn TempIdPort,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<PathBuf, RunnerError> {
     let raw = if let Some(dir) = &opts.scratch_dir {
         PathBuf::from(dir.as_str())
@@ -2321,7 +2323,12 @@ fn resolve_backtest_scratch_dir(
                 default_scratch_dir_under(common, &temp_dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)?
             }
             None => default_scratch_dir_under(
-                &resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?,
+                &resolve_common_git_dir_with_interrupt(
+                    runner,
+                    &opts.repo_path,
+                    opts.timeout_secs,
+                    interrupt,
+                )?,
                 &temp_dir,
                 BACKTEST_SCRATCH_ROOT_DIR_NAME,
             )?,
@@ -2345,7 +2352,13 @@ fn remove_scratch_worktree(
         runner,
         "git",
         repo_path,
-        vec!["worktree".to_owned(), "remove".to_owned(), "--force".to_owned(), wt_str],
+        vec![
+            "worktree".to_owned(),
+            "remove".to_owned(),
+            "--force".to_owned(),
+            "--force".to_owned(),
+            wt_str,
+        ],
         timeout,
     ));
     drop(fs::remove_dir_all(worktree_path));
@@ -2363,14 +2376,16 @@ fn resolve_parent_commit_oid(
     repo_path: &WatchRepoPath,
     fix_commit: &GitOid,
     timeout: CliTimeoutSecs,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<GitOid, RunnerError> {
     let rev = format!("{}~1^{{commit}}", fix_commit.as_str());
-    let stdout = run_git_command_with_program(
+    let stdout = run_git_command_with_program_with_interrupt(
         runner,
         "git",
         repo_path,
         vec!["rev-parse".to_owned(), "--verify".to_owned(), rev],
         timeout,
+        interrupt,
     )?;
     GitOid::try_new(&stdout).map_err(|err| {
         backtest_err("fix", format!("invalid parent commit OID from git rev-parse: {err}"))
@@ -2383,21 +2398,31 @@ fn run_with_isolated_target(
     spec: &CommandSpec,
     target_dir: &WorkingDir,
     timeout: CliTimeoutSecs,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<(ProcessOutput, u64), RunnerError> {
     let env_policy = ChildEnvPolicy::minimal()
         .with_build_cache(SharedBuildCacheMode::SharedTargetDir(target_dir.clone()));
     let started = clock.now();
-    let result = runner.run_with_env_policy(spec, &env_policy, Some(timeout), None, None);
+    let result = runner.run_with_env_policy(spec, &env_policy, Some(timeout), None, interrupt);
     let elapsed_ms = clock.now().saturating_duration_since(started);
-    let output = result
+    let output = match result
         .map_err(|err| RunnerError::Io {
             operation: "run backtest command",
             detail: format!("{err:?}"),
         })?
-        .ok_or_else(|| RunnerError::Io {
-            operation: "run backtest command",
-            detail: "command returned without captured output".to_owned(),
-        })?;
+        .filter(|_| !interrupt.is_some_and(|flag| flag.load(Ordering::Acquire)))
+    {
+        Some(output) => output,
+        None if interrupt.is_some_and(|flag| flag.load(Ordering::Acquire)) => {
+            return Err(RunnerError::Interrupted);
+        }
+        None => {
+            return Err(RunnerError::Io {
+                operation: "run backtest command",
+                detail: "command returned without captured output".to_owned(),
+            });
+        }
+    };
     Ok((output, elapsed_ms))
 }
 
@@ -2486,12 +2511,77 @@ pub fn prepare_staged_rule_file(
     )
 }
 
+fn reserve_scratch_worktree_dir(scratch_dir: &Path, wt_path: &Path) -> Result<(), RunnerError> {
+    fs::create_dir_all(scratch_dir).map_err(|err| RunnerError::Io {
+        operation: "create backtest scratch directory",
+        detail: err.to_string(),
+    })?;
+    fs::create_dir(wt_path).map_err(|err| RunnerError::Io {
+        operation: "reserve backtest scratch worktree directory",
+        detail: err.to_string(),
+    })
+}
+
 /// Pin a temporary detached worktree at `commit_oid`, run the candidate detector,
 /// and remove the scratch worktree unconditionally.
 ///
 /// Direct callers evaluating an `AstGrepRule` YAML rule file should pass the
 /// pre-staged [`StagedRuleFile::rule_spec`] returned by [`prepare_staged_rule_file`]
 /// so `ast-grep` executes the repository's candidate rule file inside old commits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper pairing detached worktree pin, detector execution, and guaranteed cleanup"
+)]
+fn evaluate_commit_in_detached_worktree_with_interrupt(
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    programs: &BacktestPrograms,
+    repo_path: &WatchRepoPath,
+    scratch_dir: &Path,
+    target_dir: &WorkingDir,
+    label: &str,
+    commit_oid: &GitOid,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    timeout: CliTimeoutSecs,
+    cleaned_worktrees: &mut u32,
+    interrupt: Option<&AtomicBool>,
+) -> Result<(ProcessOutput, u64), RunnerError> {
+    let short_oid = &commit_oid.as_str()[..12];
+    let suffix = format!("{label}-{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
+    let wt_path = scratch_dir.join(format!("{BACKTEST_WORKTREE_PREFIX}{suffix}"));
+    let wt_dir = parse_backtest_working_dir(wt_path.to_string_lossy().into_owned())?;
+    reserve_scratch_worktree_dir(scratch_dir, &wt_path)?;
+
+    let add_res = run_git_command_with_program_with_interrupt(
+        runner,
+        "git",
+        repo_path,
+        vec![
+            "worktree".to_owned(),
+            "add".to_owned(),
+            "--detach".to_owned(),
+            wt_dir.as_str().to_owned(),
+            commit_oid.as_str().to_owned(),
+        ],
+        timeout,
+        interrupt,
+    );
+    if let Err(err) = add_res {
+        remove_scratch_worktree(runner, repo_path, &wt_path, timeout);
+        *cleaned_worktrees = cleaned_worktrees.saturating_add(1);
+        return Err(err);
+    }
+
+    let spec = detector_command_spec(kind, candidate, wt_dir, programs);
+    let exec_res = run_with_isolated_target(runner, clock, &spec, target_dir, timeout, interrupt);
+
+    remove_scratch_worktree(runner, repo_path, &wt_path, timeout);
+    *cleaned_worktrees = cleaned_worktrees.saturating_add(1);
+    exec_res
+}
+
 ///
 /// # Errors
 ///
@@ -2515,36 +2605,22 @@ pub fn evaluate_commit_in_detached_worktree(
     timeout: CliTimeoutSecs,
     cleaned_worktrees: &mut u32,
 ) -> Result<(ProcessOutput, u64), RunnerError> {
-    let short_oid = &commit_oid.as_str()[..12];
-    let suffix = format!("{label}-{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
-    let wt_path = scratch_dir.join(format!("{BACKTEST_WORKTREE_PREFIX}{suffix}"));
-    let wt_dir = parse_backtest_working_dir(wt_path.to_string_lossy().into_owned())?;
-
-    let add_res = run_git_command_with_program(
+    evaluate_commit_in_detached_worktree_with_interrupt(
         runner,
-        "git",
+        clock,
+        temp_id,
+        programs,
         repo_path,
-        vec![
-            "worktree".to_owned(),
-            "add".to_owned(),
-            "--detach".to_owned(),
-            wt_dir.as_str().to_owned(),
-            commit_oid.as_str().to_owned(),
-        ],
+        scratch_dir,
+        target_dir,
+        label,
+        commit_oid,
+        kind,
+        candidate,
         timeout,
-    );
-    if let Err(err) = add_res {
-        remove_scratch_worktree(runner, repo_path, &wt_path, timeout);
-        *cleaned_worktrees = cleaned_worktrees.saturating_add(1);
-        return Err(err);
-    }
-
-    let spec = detector_command_spec(kind, candidate, wt_dir, programs);
-    let exec_res = run_with_isolated_target(runner, clock, &spec, target_dir, timeout);
-
-    remove_scratch_worktree(runner, repo_path, &wt_path, timeout);
-    *cleaned_worktrees = cleaned_worktrees.saturating_add(1);
-    exec_res
+        cleaned_worktrees,
+        None,
+    )
 }
 
 verin::verus! {
@@ -3199,12 +3275,33 @@ pub fn existing_burndown_task_matches_json(
         && GitOid::try_new(fix_oid_raw).is_ok_and(|oid| oid.as_str() == fix_oid_raw)
 }
 
+fn run_timed_command_with_interrupt(
+    runner: &mut dyn ProcessRunner,
+    spec: &CommandSpec,
+    timeout: CliTimeoutSecs,
+    operation: &'static str,
+    interrupt: Option<&AtomicBool>,
+) -> Result<ProcessOutput, RunnerError> {
+    if let Some(flag) = interrupt {
+        runner
+            .run_cancellable_with_timeout(spec, timeout, flag)
+            .map_err(|err| RunnerError::Io { operation, detail: err.to_string() })?
+            .filter(|_| !flag.load(Ordering::Acquire))
+            .ok_or(RunnerError::Interrupted)
+    } else {
+        runner
+            .run_with_timeout(spec, timeout)
+            .map_err(|err| RunnerError::Io { operation, detail: err.to_string() })
+    }
+}
+
 fn execute_queue_plan_task_burndown(
     runner: &mut dyn ProcessRunner,
     programs: &BacktestPrograms,
     opts: &BablFBacktestOptions,
     plan_file: &PlanPath,
     rule_id: &RuleId,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<BurndownReport, RunnerError> {
     let task_id_arg = derive_burndown_task_id_arg(rule_id);
     let task_id = task_id_arg.as_str().to_owned();
@@ -3218,9 +3315,13 @@ fn execute_queue_plan_task_burndown(
         title_arg,
         description_arg,
     );
-    let add_output = runner.run_with_timeout(&add_spec, opts.timeout_secs).map_err(|err| {
-        RunnerError::Io { operation: "run dag-chart burn-down task queue", detail: err.to_string() }
-    })?;
+    let add_output = run_timed_command_with_interrupt(
+        runner,
+        &add_spec,
+        opts.timeout_secs,
+        "run dag-chart burn-down task queue",
+        interrupt,
+    )?;
 
     let add_succeeded = add_output.exit.is_success();
     let duplicate_reported =
@@ -3228,7 +3329,13 @@ fn execute_queue_plan_task_burndown(
     let mut failure_detail = String::new();
     let existing_matches = if duplicate_reported {
         let show_spec = dag_chart_show_command_spec_validated(programs, plan_file, task_id_arg);
-        match runner.run_with_timeout(&show_spec, opts.timeout_secs) {
+        match run_timed_command_with_interrupt(
+            runner,
+            &show_spec,
+            opts.timeout_secs,
+            "inspect existing plan task",
+            interrupt,
+        ) {
             Ok(show_output) if show_output.exit.is_success() => {
                 let matches = existing_burndown_task_matches_json(
                     &show_output.stdout,
@@ -3255,6 +3362,7 @@ fn execute_queue_plan_task_burndown(
                 );
                 false
             }
+            Err(RunnerError::Interrupted) => return Err(RunnerError::Interrupted),
             Err(err) => {
                 failure_detail = format!("failed to inspect existing plan task `{task_id}`: {err}");
                 false
@@ -3297,6 +3405,7 @@ fn verify_draft_branch_available(
     repo_path: &WatchRepoPath,
     branch_name: &str,
     timeout: CliTimeoutSecs,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<(), RunnerError> {
     let ref_name = format!("refs/heads/{branch_name}");
     let output = run_git_output_with_program(
@@ -3305,6 +3414,7 @@ fn verify_draft_branch_available(
         repo_path,
         vec!["show-ref".to_owned(), "--verify".to_owned(), "--quiet".to_owned(), ref_name],
         timeout,
+        interrupt,
     )?;
     match classify_draft_branch_ref_check(output.exit) {
         DraftBranchRefAvailability::Available => Ok(()),
@@ -3324,36 +3434,77 @@ fn verify_draft_branch_available(
     }
 }
 
+fn rollback_created_draft_branch(
+    runner: &mut dyn ProcessRunner,
+    repo_path: &WatchRepoPath,
+    branch_name: &str,
+    expected_oid: &GitOid,
+    timeout_secs: CliTimeoutSecs,
+) {
+    let ref_name = format!("refs/heads/{branch_name}");
+    drop(run_git_command_with_program(
+        runner,
+        "git",
+        repo_path,
+        vec![
+            "update-ref".to_owned(),
+            "--no-deref".to_owned(),
+            "-d".to_owned(),
+            ref_name,
+            expected_oid.as_str().to_owned(),
+        ],
+        timeout_secs,
+    ));
+}
+
 fn commit_and_create_draft_branch(
     runner: &mut dyn ProcessRunner,
     draft_repo: &WatchRepoPath,
     rule_id: &RuleId,
     branch_name: &str,
     timeout_secs: CliTimeoutSecs,
-) -> Result<String, RunnerError> {
-    drop(run_git_command_with_program(
+    interrupt: Option<&AtomicBool>,
+) -> Result<(String, GitOid), RunnerError> {
+    drop(run_git_command_with_program_with_interrupt(
         runner,
         "git",
         draft_repo,
         vec!["add".to_owned(), "-A".to_owned()],
         timeout_secs,
+        interrupt,
     )?);
     let commit_msg = format!("Refactor apply ratified {} autofix burn-down", rule_id.as_str());
-    drop(run_git_command_with_program(
+    drop(run_git_command_with_program_with_interrupt(
         runner,
         "git",
         draft_repo,
         vec!["commit".to_owned(), "-m".to_owned(), commit_msg],
         timeout_secs,
+        interrupt,
     )?);
-    drop(run_git_command_with_program(
+    let head_stdout = run_git_command_with_program_with_interrupt(
         runner,
         "git",
         draft_repo,
-        vec!["branch".to_owned(), branch_name.to_owned(), "HEAD".to_owned()],
+        vec!["rev-parse".to_owned(), "--verify".to_owned(), "HEAD".to_owned()],
         timeout_secs,
-    )?);
-    Ok(branch_name.to_owned())
+        interrupt,
+    )?;
+    let draft_oid = GitOid::try_new(head_stdout.trim()).map_err(|err| RunnerError::Io {
+        operation: "resolve created draft commit OID",
+        detail: err.to_string(),
+    })?;
+    if let Err(err) = run_git_command_with_program(
+        runner,
+        "git",
+        draft_repo,
+        vec!["branch".to_owned(), branch_name.to_owned(), draft_oid.as_str().to_owned()],
+        timeout_secs,
+    ) {
+        check_optional_interrupt(interrupt)?;
+        return Err(err);
+    }
+    Ok((branch_name.to_owned(), draft_oid))
 }
 #[expect(
     clippy::too_many_arguments,
@@ -3372,15 +3523,23 @@ fn execute_draft_branch_burndown_with_staged_rule(
     target_dir: &WorkingDir,
     branch_name: &str,
     cleaned_worktrees: &mut u32,
-) -> Result<BurndownReport, RunnerError> {
+    interrupt: Option<&AtomicBool>,
+) -> Result<(BurndownReport, Option<(String, GitOid)>), RunnerError> {
     let short_oid = &opts.fix_commit.as_str()[..12];
     let suffix = format!("draft-{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
     let wt_path = scratch_dir.join(format!("{BACKTEST_WORKTREE_PREFIX}{suffix}"));
     let wt_dir = parse_backtest_working_dir(wt_path.to_string_lossy().into_owned())?;
 
-    verify_draft_branch_available(runner, &opts.repo_path, branch_name, opts.timeout_secs)?;
+    verify_draft_branch_available(
+        runner,
+        &opts.repo_path,
+        branch_name,
+        opts.timeout_secs,
+        interrupt,
+    )?;
+    reserve_scratch_worktree_dir(scratch_dir, &wt_path)?;
 
-    let add_res = run_git_command_with_program(
+    let add_res = run_git_command_with_program_with_interrupt(
         runner,
         "git",
         &opts.repo_path,
@@ -3392,6 +3551,7 @@ fn execute_draft_branch_burndown_with_staged_rule(
             opts.fix_commit.as_str().to_owned(),
         ],
         opts.timeout_secs,
+        interrupt,
     );
     if let Err(err) = add_res {
         remove_scratch_worktree(runner, &opts.repo_path, &wt_path, opts.timeout_secs);
@@ -3402,8 +3562,14 @@ fn execute_draft_branch_burndown_with_staged_rule(
     let wt_repo = parse_backtest_repo_path(wt_dir.as_str().to_owned());
     let work_res = wt_repo.and_then(|draft_repo| {
         let fix_spec = autofix_command_spec(tool, effective_candidate, wt_dir, programs);
-        let (fix_out, _) =
-            run_with_isolated_target(runner, clock, &fix_spec, target_dir, opts.timeout_secs)?;
+        let (fix_out, _) = run_with_isolated_target(
+            runner,
+            clock,
+            &fix_spec,
+            target_dir,
+            opts.timeout_secs,
+            interrupt,
+        )?;
         if !fix_out.exit.is_success() {
             return Err(RunnerError::Io {
                 operation: "run sandboxed autofix burn-down",
@@ -3414,7 +3580,7 @@ fn execute_draft_branch_burndown_with_staged_rule(
                 ),
             });
         }
-        let porcelain = run_git_command_with_program(
+        let porcelain = run_git_command_with_program_with_interrupt(
             runner,
             "git",
             &draft_repo,
@@ -3425,6 +3591,7 @@ fn execute_draft_branch_burndown_with_staged_rule(
                 "--untracked-files=all".to_owned(),
             ],
             opts.timeout_secs,
+            interrupt,
         )?;
         let changed_files = parse_porcelain_changed_files(&porcelain)?;
         let draft_branch = match decide_draft_branch_commit(!changed_files.is_empty()) {
@@ -3435,6 +3602,7 @@ fn execute_draft_branch_burndown_with_staged_rule(
                 rule_id,
                 branch_name,
                 opts.timeout_secs,
+                interrupt,
             )?),
         };
         Ok((draft_branch, changed_files))
@@ -3442,18 +3610,22 @@ fn execute_draft_branch_burndown_with_staged_rule(
 
     remove_scratch_worktree(runner, &opts.repo_path, &wt_path, opts.timeout_secs);
     *cleaned_worktrees = cleaned_worktrees.saturating_add(1);
-    let (draft_branch, changed_files) = work_res?;
+    let (created_draft, changed_files) = work_res?;
+    let draft_branch = created_draft.as_ref().map(|(branch, _)| branch.clone());
 
-    Ok(BurndownReport {
-        mode: BurndownMode::DraftBranch,
-        gate_status: BurndownGateStatus::Permitted,
-        candidate_check: None,
-        autofix_tool: Some(tool),
-        plan_file: None,
-        queued_task_id: None,
-        draft_branch,
-        changed_files,
-    })
+    Ok((
+        BurndownReport {
+            mode: BurndownMode::DraftBranch,
+            gate_status: BurndownGateStatus::Permitted,
+            candidate_check: None,
+            autofix_tool: Some(tool),
+            plan_file: None,
+            queued_task_id: None,
+            draft_branch,
+            changed_files,
+        },
+        created_draft,
+    ))
 }
 
 /// Execute sandboxed draft-branch autofix burn-down in an isolated detached worktree.
@@ -3520,11 +3692,12 @@ pub fn execute_draft_branch_burndown(
         target_dir,
         branch_name,
         cleaned_worktrees,
+        None,
     );
     if let Some(staged) = &staged_rule {
         drop(fs::remove_dir_all(&staged.stage_dir));
     }
-    res
+    res.map(|(report, _)| report)
 }
 
 #[derive(Clone)]
@@ -3588,8 +3761,9 @@ fn run_pre_and_post_backtest(
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
     cleaned_worktrees: &mut u32,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<EvaluatedBacktest, RunnerError> {
-    let (pre_out, pre_ms) = evaluate_commit_in_detached_worktree(
+    let (pre_out, pre_ms) = evaluate_commit_in_detached_worktree_with_interrupt(
         runner,
         clock,
         temp_id,
@@ -3603,6 +3777,7 @@ fn run_pre_and_post_backtest(
         effective_candidate,
         opts.timeout_secs,
         cleaned_worktrees,
+        interrupt,
     )?;
     let pre_classified = classify_detector_run(opts.detector_kind, &opts.candidate, &pre_out);
     if decide_backtest_evaluation(pre_classified.outcome, DetectorRunOutcome::Clean).is_none() {
@@ -3614,7 +3789,7 @@ fn run_pre_and_post_backtest(
         ));
     }
 
-    let (post_out, post_ms) = evaluate_commit_in_detached_worktree(
+    let (post_out, post_ms) = evaluate_commit_in_detached_worktree_with_interrupt(
         runner,
         clock,
         temp_id,
@@ -3628,6 +3803,7 @@ fn run_pre_and_post_backtest(
         effective_candidate,
         opts.timeout_secs,
         cleaned_worktrees,
+        interrupt,
     )?;
     let post_classified = classify_detector_run(opts.detector_kind, &opts.candidate, &post_out);
     let Some(eval) = decide_backtest_evaluation(pre_classified.outcome, post_classified.outcome)
@@ -3677,6 +3853,23 @@ fn run_pre_and_post_backtest(
     })
 }
 
+pub(crate) fn execute_babl_f_backtest_with_ports_and_interrupt(
+    opts: &BablFBacktestOptions,
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    interrupt: Option<&AtomicBool>,
+) -> Result<BablFBacktestOutput, RunnerError> {
+    execute_babl_f_backtest_with_programs_and_interrupt(
+        opts,
+        runner,
+        clock,
+        temp_id,
+        BacktestRuntimeBins::DEFAULT,
+        interrupt,
+    )
+}
+
 /// Execute `sym babl-f backtest` using injectable [`ProcessRunner`], [`ClockPort`],
 /// and [`TempIdPort`] seams.
 ///
@@ -3693,13 +3886,7 @@ pub fn execute_babl_f_backtest_with_ports(
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
 ) -> Result<BablFBacktestOutput, RunnerError> {
-    execute_babl_f_backtest_with_programs(
-        opts,
-        runner,
-        clock,
-        temp_id,
-        BacktestRuntimeBins::DEFAULT,
-    )
+    execute_babl_f_backtest_with_ports_and_interrupt(opts, runner, clock, temp_id, None)
 }
 
 fn check_ratified_candidate_for_burndown(
@@ -3853,26 +4040,31 @@ fn execute_verified_burndown(
     scratch_dir: &Path,
     target_dir: &WorkingDir,
     cleaned_worktrees: &mut u32,
-) -> Result<BurndownReport, RunnerError> {
+    interrupt: Option<&AtomicBool>,
+) -> Result<(BurndownReport, Option<(String, GitOid)>), RunnerError> {
     match plan {
-        VerifiedBurndownPlan::Disabled => Ok(BurndownReport {
-            mode: BurndownMode::Disabled,
-            gate_status: BurndownGateStatus::Disabled,
-            candidate_check: None,
-            autofix_tool: None,
-            plan_file: None,
-            queued_task_id: None,
-            draft_branch: None,
-            changed_files: Vec::new(),
-        }),
+        VerifiedBurndownPlan::Disabled => Ok((
+            BurndownReport {
+                mode: BurndownMode::Disabled,
+                gate_status: BurndownGateStatus::Disabled,
+                candidate_check: None,
+                autofix_tool: None,
+                plan_file: None,
+                queued_task_id: None,
+                draft_branch: None,
+                changed_files: Vec::new(),
+            },
+            None,
+        )),
         VerifiedBurndownPlan::QueuePlanTask { plan_file, candidate_check } => {
-            let mut report =
-                execute_queue_plan_task_burndown(runner, programs, opts, &plan_file, rule_id)?;
+            let mut report = execute_queue_plan_task_burndown(
+                runner, programs, opts, &plan_file, rule_id, interrupt,
+            )?;
             report.candidate_check = Some(candidate_check);
-            Ok(report)
+            Ok((report, None))
         }
         VerifiedBurndownPlan::DraftBranch { branch, tool, candidate_check } => {
-            let mut report = execute_draft_branch_burndown_with_staged_rule(
+            let (mut report, created_draft) = execute_draft_branch_burndown_with_staged_rule(
                 runner,
                 clock,
                 temp_id,
@@ -3885,9 +4077,10 @@ fn execute_verified_burndown(
                 target_dir,
                 branch,
                 cleaned_worktrees,
+                interrupt,
             )?;
             report.candidate_check = Some(candidate_check);
-            Ok(report)
+            Ok((report, created_draft))
         }
     }
 }
@@ -3907,33 +4100,107 @@ fn stage_required_rule_file(
 fn resolve_backtest_signal_log(
     opts: &BablFBacktestOptions,
     runner: &mut dyn ProcessRunner,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<(Option<CommonGitDir>, SignalLogPath), RunnerError> {
     if let Some(explicit) = &opts.signal_log {
         return Ok((None, explicit.clone()));
     }
-    let common = resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?;
+    let common = resolve_common_git_dir_with_interrupt(
+        runner,
+        &opts.repo_path,
+        opts.timeout_secs,
+        interrupt,
+    )?;
     let log = default_signal_log_path(&common)?;
     Ok((Some(common), log))
 }
 
-/// Execute `sym babl-f backtest` with explicitly injected executable names.
-///
-/// # Errors
-///
-/// Returns [`RunnerError`] if program resolution, candidate rule-file resolution
-/// or staging, worktree evaluation, signal persistence, or burn-down gating fails.
-pub fn execute_babl_f_backtest_with_programs(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper pairing locked signal-log admission, verified burn-down, and final durable append"
+)]
+fn persist_backtest_and_burndown<'a>(
+    opts: &'a BablFBacktestOptions,
+    signal_log: SignalLogPath,
+    parent_commit: GitOid,
+    rule_id: RuleId,
+    effective_candidate: &CandidateSpec,
+    eval: EvaluatedBacktest,
+    scratch_dir: &Path,
+    target_dir: &WorkingDir,
+    programs: &BacktestPrograms,
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    cleaned_worktrees: &mut u32,
+    interrupt: Option<&AtomicBool>,
+    resolve_plan: &dyn Fn(&SignalLog, &RuleId) -> Result<VerifiedBurndownPlan<'a>, RunnerError>,
+) -> Result<BablFBacktestOutput, RunnerError> {
+    check_optional_interrupt(interrupt)?;
+    let mut locked = LockedBablSignalLog::open(
+        Path::new(signal_log.as_str()),
+        opts.burndown_mode == BurndownMode::Disabled,
+        LockedSignalLogOps::BABL_F,
+    )?;
+    let burndown_plan = resolve_plan(locked.log(), &rule_id)?;
+    let (log_mut, heads_mut) = locked.parts_mut();
+    let (event_id, encoded) =
+        admit_and_encode_backtest_event(log_mut, heads_mut, eval.event.clone())?;
+    let (burndown, created_draft) = execute_verified_burndown(
+        burndown_plan,
+        runner,
+        clock,
+        temp_id,
+        programs,
+        opts,
+        effective_candidate,
+        &rule_id,
+        scratch_dir,
+        target_dir,
+        cleaned_worktrees,
+        interrupt,
+    )?;
+    if let Err(err) = locked.append_lines_if_not_interrupted(&[encoded.as_str()], interrupt) {
+        if let Some((ref branch, ref oid)) = created_draft {
+            rollback_created_draft_branch(runner, &opts.repo_path, branch, oid, opts.timeout_secs);
+        }
+        return Err(err);
+    }
+    drop(locked);
+
+    Ok(BablFBacktestOutput {
+        signal_log,
+        event_id,
+        fix_commit: opts.fix_commit.clone(),
+        parent_commit,
+        detector_kind: opts.detector_kind,
+        candidate: opts.candidate.clone(),
+        rule_id,
+        pre_fix_caught: eval.pre_fix_caught,
+        pre_fix_witness: eval.pre_fix_witness,
+        post_fix_false_positives: eval.post_fix_false_positives,
+        verdict: eval.verdict,
+        footprint: eval.footprint,
+        cleaned_worktrees: *cleaned_worktrees,
+        burndown,
+        event: eval.event,
+    })
+}
+
+fn execute_babl_f_backtest_with_programs_and_interrupt(
     opts: &BablFBacktestOptions,
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
     bins: BacktestRuntimeBins<'_>,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<BablFBacktestOutput, RunnerError> {
+    check_optional_interrupt(interrupt)?;
     let programs = BacktestPrograms::try_new(bins)?;
     let resolved_content =
         resolve_candidate_content(&opts.repo_path, opts.detector_kind, &opts.candidate)?;
     let rule_file_bytes = resolved_content.as_bytes();
-    let (common_git_dir, signal_log) = resolve_backtest_signal_log(opts, runner)?;
+    let (common_git_dir, signal_log) = resolve_backtest_signal_log(opts, runner, interrupt)?;
     let (preflight_log, _) = load_or_empty_signal_log(&signal_log)?;
     let candidate_digest =
         candidate_short_digest_hex(opts.detector_kind, &opts.candidate, rule_file_bytes);
@@ -3950,9 +4217,15 @@ pub fn execute_babl_f_backtest_with_programs(
     };
     let _preflight_burndown = resolve_plan(&preflight_log, &rule_id)?;
 
-    let parent_commit =
-        resolve_parent_commit_oid(runner, &opts.repo_path, &opts.fix_commit, opts.timeout_secs)?;
-    let scratch_dir = resolve_backtest_scratch_dir(opts, common_git_dir.as_ref(), runner, temp_id)?;
+    let parent_commit = resolve_parent_commit_oid(
+        runner,
+        &opts.repo_path,
+        &opts.fix_commit,
+        opts.timeout_secs,
+        interrupt,
+    )?;
+    let scratch_dir =
+        resolve_backtest_scratch_dir(opts, common_git_dir.as_ref(), runner, temp_id, interrupt)?;
     let (target_path, target_dir) =
         prepare_isolated_target_dir(&scratch_dir, &opts.fix_commit, temp_id)?;
 
@@ -3979,49 +4252,25 @@ pub fn execute_babl_f_backtest_with_programs(
             clock,
             temp_id,
             &mut cleaned_worktrees,
+            interrupt,
         )?;
-        let mut locked = LockedBablSignalLog::open(
-            Path::new(signal_log.as_str()),
-            opts.burndown_mode == BurndownMode::Disabled,
-            LockedSignalLogOps::BABL_F,
-        )?;
-        let burndown_plan = resolve_plan(locked.log(), &rule_id)?;
-        let (log_mut, heads_mut) = locked.parts_mut();
-        let (event_id, encoded) =
-            admit_and_encode_backtest_event(log_mut, heads_mut, eval.event.clone())?;
-        let burndown = execute_verified_burndown(
-            burndown_plan,
+        persist_backtest_and_burndown(
+            opts,
+            signal_log,
+            parent_commit,
+            rule_id,
+            effective_candidate,
+            eval,
+            &scratch_dir,
+            &target_dir,
+            &programs,
             runner,
             clock,
             temp_id,
-            &programs,
-            opts,
-            effective_candidate,
-            &rule_id,
-            &scratch_dir,
-            &target_dir,
             &mut cleaned_worktrees,
-        )?;
-        locked.append_line(&encoded)?;
-        drop(locked);
-
-        Ok(BablFBacktestOutput {
-            signal_log,
-            event_id,
-            fix_commit: opts.fix_commit.clone(),
-            parent_commit,
-            detector_kind: opts.detector_kind,
-            candidate: opts.candidate.clone(),
-            rule_id,
-            pre_fix_caught: eval.pre_fix_caught,
-            pre_fix_witness: eval.pre_fix_witness,
-            post_fix_false_positives: eval.post_fix_false_positives,
-            verdict: eval.verdict,
-            footprint: eval.footprint,
-            cleaned_worktrees,
-            burndown,
-            event: eval.event,
-        })
+            interrupt,
+            &resolve_plan,
+        )
     })();
 
     if let Some(stage_dir) = &staged_rule_dir {
@@ -4029,4 +4278,20 @@ pub fn execute_babl_f_backtest_with_programs(
     }
     drop(fs::remove_dir_all(&target_path));
     eval_res
+}
+
+/// Execute `sym babl-f backtest` with explicitly injected executable names.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if program resolution, candidate rule-file resolution
+/// or staging, worktree evaluation, signal persistence, or burn-down gating fails.
+pub fn execute_babl_f_backtest_with_programs(
+    opts: &BablFBacktestOptions,
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    bins: BacktestRuntimeBins<'_>,
+) -> Result<BablFBacktestOutput, RunnerError> {
+    execute_babl_f_backtest_with_programs_and_interrupt(opts, runner, clock, temp_id, bins, None)
 }
