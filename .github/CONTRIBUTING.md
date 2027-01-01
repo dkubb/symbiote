@@ -5,6 +5,9 @@
 Apply these rules across pull request titles, pull request descriptions, commit
 messages, and review comments:
 
+- **Tell one linear story:** Write top to bottom for human reading
+    comprehension first and agents second. Move in order from the situation
+    before, to what changes, to the key trade-offs and limits.
 - **Prefer direct prose:** Use concise, clear sentences without `What`, `Why`,
     or `How` boilerplate labels.
 
