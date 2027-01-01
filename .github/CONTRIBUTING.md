@@ -23,6 +23,9 @@ and
 for commits intended for publication (`[WIP]` checkpoints remain allowed on
 unshared task branches per [`AGENTS.md`](../AGENTS.md)).
 
+- Write every dash or asterisk bullet in a commit body as a single action line
+    (`- <Verb> <reason>.`) of at most 72 bytes, starting with a closed
+    `atomic-changes` verb and ending with a period. Use prose for anything else.
 - Explain why the change exists and what it does in prose. Include how it works
     only when the implementation is novel or technically important, without
     `What`, `Why`, or `How` labels.
