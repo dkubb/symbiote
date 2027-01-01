@@ -31,6 +31,7 @@ use crate::domain::{
 use crate::merge_pr::{
     CommandRunner, SystemCommandRunner, encode_branch_path_segment, parse_commit_sha_lines,
     parse_fetched_sha, parse_repo_nwo, parse_required_checks_from_branch_rules, run_checked,
+    run_checked_with_env,
 };
 
 const DEFAULT_REMOTE: &str = "origin";
@@ -119,7 +120,6 @@ pub(crate) enum WhatIfCheckVerdict {
 
 struct ReplayContext<'a> {
     repo_root: &'a Path,
-    owned_dir: &'a OwnedTempDir,
     parent_head: &'a FullGitSha,
     branch_head: &'a FullGitSha,
 }
@@ -198,7 +198,8 @@ impl Drop for OwnedTempDir {
     }
 }
 
-/// Unconditionally armed RAII guard owning one detached temporary worktree.
+/// Unconditionally armed RAII guard owning one detached temporary worktree and its
+/// shared `CARGO_TARGET_DIR`.
 ///
 /// Requires an exclusively owned [`OwnedTempDir`] token and arms on construction before
 /// invoking `git worktree add --detach`, eliminating any path collision or un-armed leak.
@@ -206,6 +207,7 @@ struct ArmedWorktreeGuard<'a, R: CommandRunner> {
     runner: &'a mut R,
     repo_root: &'a Path,
     worktree_dir: &'a Path,
+    target_dir: PathBuf,
 }
 
 impl<'a, R: CommandRunner> ArmedWorktreeGuard<'a, R> {
@@ -216,7 +218,8 @@ impl<'a, R: CommandRunner> ArmedWorktreeGuard<'a, R> {
         target_sha: &FullGitSha,
     ) -> Result<Self, String> {
         let worktree_dir = owned_dir.worktree_dir();
-        let guard = Self { runner, repo_root, worktree_dir };
+        let guard =
+            Self { runner, repo_root, worktree_dir, target_dir: worktree_dir.join("target") };
         let wt_str = guard.worktree_dir.to_string_lossy();
         drop(run_checked(
             guard.runner,
@@ -231,8 +234,28 @@ impl<'a, R: CommandRunner> ArmedWorktreeGuard<'a, R> {
         self.worktree_dir
     }
 
+    fn target_dir(&self) -> &Path {
+        &self.target_dir
+    }
+
     const fn runner(&mut self) -> &mut R {
         self.runner
+    }
+
+    fn reset_to(&mut self, target_sha: &FullGitSha) -> Result<(), String> {
+        drop(run_checked(
+            self.runner,
+            "git",
+            &["checkout", "--detach", "--force", target_sha.as_str()],
+            self.worktree_dir,
+        )?);
+        drop(run_checked(
+            self.runner,
+            "git",
+            &["clean", "-fdx", "-e", "/target"],
+            self.worktree_dir,
+        )?);
+        Ok(())
     }
 }
 
@@ -689,22 +712,30 @@ pub(crate) fn run_with_runner(
         ));
     }
 
-    let replay_ctx = ReplayContext {
-        repo_root,
-        owned_dir,
-        parent_head: &parent_head,
-        branch_head: &branch_head,
-    };
+    let replay_ctx =
+        ReplayContext { repo_root, parent_head: &parent_head, branch_head: &branch_head };
 
-    select_stage2_and_finish(
-        runner,
-        &args,
-        &parent,
+    let mut guard =
+        ArmedWorktreeGuard::create_detached(runner, repo_root, owned_dir, &grandparent_head)?;
+    let (target_kind, target_sha, reparented_head) = select_and_stage2_local(
+        &mut guard,
         &replay_ctx,
         &grandparent_head,
         &fork_point,
-        branch_commits.len(),
+        args.bisect_parent_prefix,
+    )?;
+
+    finish_after_local_stage2(
+        &mut guard,
+        &args,
+        &parent,
+        &branch_head,
         dag_chart_bin,
+        target_kind,
+        target_sha,
+        reparented_head,
+        branch_commits.len(),
+        repo_root,
     )
 }
 
@@ -756,7 +787,7 @@ fn resolve_parent_sha(
     resolve_ref_sha(runner, repo_root, &remote_ref)
 }
 
-fn replay_in_guard(
+fn replay_into_checked_out_worktree(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     ctx: &ReplayContext<'_>,
 ) -> Result<Option<FullGitSha>, String> {
@@ -775,40 +806,54 @@ fn replay_in_guard(
     Ok(Some(head))
 }
 
-fn run_local_check(runner: &mut impl CommandRunner, wt: &Path) -> Result<(), String> {
-    drop(run_checked(runner, "cargo", &["xtask", "check"], wt)?);
+fn try_stage1_replay(
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
+    ctx: &ReplayContext<'_>,
+    target_sha: &FullGitSha,
+) -> Result<Option<FullGitSha>, String> {
+    guard.reset_to(target_sha)?;
+    replay_into_checked_out_worktree(guard, ctx)
+}
+
+fn run_cargo_xtask(
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
+    xtask_args: &[&str],
+) -> Result<(), String> {
+    let target_dir = guard.target_dir().to_string_lossy().into_owned();
+    let wt = guard.worktree_dir();
+    let mut args = Vec::with_capacity(xtask_args.len() + 1);
+    args.push("xtask");
+    args.extend_from_slice(xtask_args);
+    drop(run_checked_with_env(
+        guard.runner(),
+        "cargo",
+        &args,
+        wt,
+        &[("CARGO_TARGET_DIR", target_dir.as_str())],
+    )?);
     Ok(())
 }
 
-fn run_local_test(runner: &mut impl CommandRunner, wt: &Path) -> Result<(), String> {
-    drop(run_checked(runner, "cargo", &["xtask", "test"], wt)?);
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Stage 1-2 selector passes verified state into finish_after_local_stage2 inside the RAII worktree scope"
-)]
-fn select_stage2_and_finish(
-    runner: &mut impl CommandRunner,
-    args: &TryReparentArgs,
-    parent: &GitBranchName,
+fn select_and_stage2_local(
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     ctx: &ReplayContext<'_>,
     grandparent_head: &FullGitSha,
     fork_point: &FullGitSha,
-    commit_count: usize,
-    dag_chart_bin: &str,
-) -> Result<TryReparentOutcome, String> {
+    bisect_parent_prefix: bool,
+) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
     let mut candidates = vec![(ReparentTargetKind::GrandparentHead, grandparent_head.clone())];
     if fork_point != grandparent_head {
         candidates.push((ReparentTargetKind::ForkPoint, fork_point.clone()));
     }
 
     let mut last_failure = String::new();
-    for (kind, target) in candidates {
-        let mut guard =
-            ArmedWorktreeGuard::create_detached(runner, ctx.repo_root, ctx.owned_dir, &target)?;
-        match replay_in_guard(&mut guard, ctx)? {
+    for (idx, (kind, target)) in candidates.into_iter().enumerate() {
+        let replayed = if idx == 0 {
+            replay_into_checked_out_worktree(guard, ctx)?
+        } else {
+            try_stage1_replay(guard, ctx, &target)?
+        };
+        match replayed {
             None => {
                 last_failure = format!(
                     "Stage 1 clean-apply conflict replaying onto `{}` (`{target}`)",
@@ -816,67 +861,37 @@ fn select_stage2_and_finish(
                 );
             }
             Some(reparented_head) => {
-                let wt = guard.worktree_dir();
-                if let Err(err) = run_local_check(guard.runner(), wt) {
-                    if !args.bisect_parent_prefix {
+                if let Err(err) = run_cargo_xtask(guard, &["check"]) {
+                    if !bisect_parent_prefix {
                         return Err(format!("Stage 2 local `cargo xtask check` failed: {err}"));
                     }
                     last_failure = err;
                     break;
                 }
-                if let Err(err) = run_local_test(guard.runner(), wt) {
+                if let Err(err) = run_cargo_xtask(guard, &["test"]) {
                     return Err(format!("Stage 2 local `cargo xtask test` failed: {err}"));
                 }
-                return finish_after_local_stage2(
-                    guard.runner(),
-                    args,
-                    parent,
-                    ctx.branch_head,
-                    wt,
-                    dag_chart_bin,
-                    kind,
-                    target,
-                    reparented_head,
-                    commit_count,
-                    ctx.repo_root,
-                );
+                return Ok((kind, target, reparented_head));
             }
         }
     }
 
-    if args.bisect_parent_prefix {
-        return bisect_unmerged_parent_prefix(
-            runner,
-            args,
-            parent,
-            ctx,
-            fork_point,
-            commit_count,
-            dag_chart_bin,
-            &last_failure,
-        );
+    if bisect_parent_prefix {
+        return bisect_unmerged_parent_prefix(guard, ctx, fork_point, &last_failure);
     }
 
     Err(last_failure)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bisect finishes Stage 2-3 inside the RAII worktree scope"
-)]
 fn bisect_unmerged_parent_prefix(
-    runner: &mut impl CommandRunner,
-    args: &TryReparentArgs,
-    parent: &GitBranchName,
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     ctx: &ReplayContext<'_>,
     fork_point: &FullGitSha,
-    commit_count: usize,
-    dag_chart_bin: &str,
     prior_failure: &str,
-) -> Result<TryReparentOutcome, String> {
+) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
     let range = format!("{fork_point}..{}", ctx.parent_head);
     let parent_commits = parse_commit_sha_lines(&run_checked(
-        runner,
+        guard.runner(),
         "git",
         &["rev-list", "--reverse", &range],
         ctx.repo_root,
@@ -894,15 +909,12 @@ fn bisect_unmerged_parent_prefix(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let candidate = &parent_commits[mid];
-        let mut guard =
-            ArmedWorktreeGuard::create_detached(runner, ctx.repo_root, ctx.owned_dir, candidate)?;
-        if let Some(head) = replay_in_guard(&mut guard, ctx)? {
-            let wt = guard.worktree_dir();
-            if run_local_check(guard.runner(), wt).is_ok() {
-                best = Some((candidate.clone(), head));
-                hi = mid;
-                continue;
-            }
+        if let Some(head) = try_stage1_replay(guard, ctx, candidate)?
+            && run_cargo_xtask(guard, &["check"]).is_ok()
+        {
+            best = Some((candidate.clone(), head));
+            hi = mid;
+            continue;
         }
         lo = mid + 1;
     }
@@ -913,31 +925,16 @@ fn bisect_unmerged_parent_prefix(
         ));
     };
 
-    let mut guard =
-        ArmedWorktreeGuard::create_detached(runner, ctx.repo_root, ctx.owned_dir, &best_target)?;
-    let reparented_head = replay_in_guard(&mut guard, ctx)?.ok_or_else(|| {
+    let reparented_head = try_stage1_replay(guard, ctx, &best_target)?.ok_or_else(|| {
         format!("selected parent prefix `{best_target}` failed to replay cleanly")
     })?;
-    let wt = guard.worktree_dir();
-    if let Err(err) = run_local_test(guard.runner(), wt) {
+    if let Err(err) = run_cargo_xtask(guard, &["test"]) {
         return Err(format!(
             "Stage 2 local `cargo xtask test` failed on bisected parent prefix `{best_target}`: {err}"
         ));
     }
 
-    finish_after_local_stage2(
-        guard.runner(),
-        args,
-        parent,
-        ctx.branch_head,
-        wt,
-        dag_chart_bin,
-        ReparentTargetKind::ParentPrefix,
-        best_target,
-        reparented_head,
-        commit_count,
-        ctx.repo_root,
-    )
+    Ok((ReparentTargetKind::ParentPrefix, best_target, reparented_head))
 }
 
 #[expect(
@@ -945,11 +942,10 @@ fn bisect_unmerged_parent_prefix(
     reason = "post-stage2 coordinator carries verified state into hosted CI, stage3 RTI, and collapse"
 )]
 fn finish_after_local_stage2(
-    runner: &mut impl CommandRunner,
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     args: &TryReparentArgs,
     parent: &GitBranchName,
     original_branch_head: &FullGitSha,
-    worktree_dir: &Path,
     dag_chart_bin: &str,
     target_kind: ReparentTargetKind,
     target_sha: FullGitSha,
@@ -977,7 +973,7 @@ fn finish_after_local_stage2(
 
     let temp_ref = derive_what_if_ref(&args.branch)?;
     let what_if_ci = run_stage2_what_if_ci(
-        runner,
+        guard.runner(),
         repo_root,
         &args.remote,
         &args.grandparent,
@@ -1004,26 +1000,31 @@ fn finish_after_local_stage2(
         });
     }
 
-    let rti_commits_verified =
-        match run_stage3_per_commit_rti(runner, worktree_dir, &target_sha, &reparented_head) {
-            Ok(count) => count,
-            Err(err) => {
-                delete_remote_temp_ref(runner, repo_root, &args.remote, &temp_ref);
-                return Err(err);
-            }
-        };
-
-    if let Err(err) =
-        promote_branch_cas(runner, repo_root, &args.branch, &reparented_head, original_branch_head)
+    let rti_commits_verified = match run_stage3_per_commit_rti(guard, &target_sha, &reparented_head)
     {
-        delete_remote_temp_ref(runner, repo_root, &args.remote, &temp_ref);
+        Ok(count) => count,
+        Err(err) => {
+            delete_remote_temp_ref(guard.runner(), repo_root, &args.remote, &temp_ref);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = promote_branch_cas(
+        guard.runner(),
+        repo_root,
+        &args.branch,
+        &reparented_head,
+        original_branch_head,
+    ) {
+        delete_remote_temp_ref(guard.runner(), repo_root, &args.remote, &temp_ref);
         return Err(err);
     }
 
     let dependency_removed = if let Some((task_id, dep_id)) = &args.task_edge {
-        if let Err(err) = remove_plan_dependency(runner, repo_root, dag_chart_bin, task_id, dep_id)
+        if let Err(err) =
+            remove_plan_dependency(guard.runner(), repo_root, dag_chart_bin, task_id, dep_id)
         {
-            delete_remote_temp_ref(runner, repo_root, &args.remote, &temp_ref);
+            delete_remote_temp_ref(guard.runner(), repo_root, &args.remote, &temp_ref);
             return Err(err);
         }
         Some((task_id.clone(), dep_id.clone()))
@@ -1031,7 +1032,7 @@ fn finish_after_local_stage2(
         None
     };
 
-    delete_remote_temp_ref(runner, repo_root, &args.remote, &temp_ref);
+    delete_remote_temp_ref(guard.runner(), repo_root, &args.remote, &temp_ref);
 
     Ok(TryReparentOutcome {
         branch: args.branch.clone(),
@@ -1142,21 +1143,28 @@ fn run_stage2_what_if_ci(
 }
 
 fn run_stage3_per_commit_rti(
-    runner: &mut impl CommandRunner,
-    worktree_dir: &Path,
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     target_sha: &FullGitSha,
     reparented_head: &FullGitSha,
 ) -> Result<usize, String> {
     let range = format!("{target_sha}..{reparented_head}");
+    let wt = guard.worktree_dir();
     let commits = parse_commit_sha_lines(&run_checked(
-        runner,
+        guard.runner(),
         "git",
         &["rev-list", "--reverse", &range],
-        worktree_dir,
+        wt,
     )?)?;
+    let target_dir = guard.target_dir().to_string_lossy().into_owned();
     for commit in &commits {
-        drop(run_checked(runner, "git", &["checkout", "--detach", commit.as_str()], worktree_dir)?);
-        if let Err(err) = run_checked(runner, "cargo", &["xtask", "rti"], worktree_dir) {
+        drop(run_checked(guard.runner(), "git", &["checkout", "--detach", commit.as_str()], wt)?);
+        if let Err(err) = run_checked_with_env(
+            guard.runner(),
+            "cargo",
+            &["xtask", "rti"],
+            wt,
+            &[("CARGO_TARGET_DIR", target_dir.as_str())],
+        ) {
             return Err(format!(
                 "Stage 3 per-commit `cargo xtask rti` failed on reparented commit `{commit}`: {err}"
             ));

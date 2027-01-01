@@ -1983,6 +1983,17 @@ pub(crate) fn run_checked_with_timeout(
     check_command_output(program, args, output)
 }
 
+pub(crate) fn run_checked_with_env(
+    runner: &mut (impl CommandRunner + ?Sized),
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+) -> Result<String, String> {
+    let output = runner.run_with_env(program, args, cwd, envs)?;
+    check_command_output(program, args, output)
+}
+
 pub(crate) fn parse_repo_nwo(raw: &str) -> Result<String, String> {
     RepoSlug::try_new(raw.to_owned())
         .map(RepoSlug::into_inner)
