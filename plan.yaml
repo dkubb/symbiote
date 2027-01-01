@@ -1809,6 +1809,13 @@ tasks:
   git_base_revision: 96f79aa429633cef9f59d991067dd423c41deae5
   git_head_revision: bbb4cc33b7311c70fb1545928d323cf5c1a64250
   evidence: Already landed on main via merge d42b5881e (commits b226f99a8 through bbb4cc33b). Deleted historical docs/primitive-obsession-audit.md, removed DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST from doc_refs, synced README.md, AGENTS.md, justfile, docs/architecture.md, docs/verification.md, and spec/PREFERENCES.md. Verified on 4eda151a6 with cargo xtask verify, cargo xtask docs, and cargo xtask preferences.
+- id: T-DOC-BACKFILL-CRATE-READMES
+  title: Backfill per-crate README files linked from root README
+  description: 'Maturity: publishable. Add a concise, human-first README.md to every package currently missing one (all 14 crates/*/, apps/symbiote/, and xtask/), link every package README from the root README.md, and add a cargo xtask verify ratchet so any future crate added under crates/, apps/, or xtask/ must include a README.md linked from root README.md. Acceptance: cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask docs, and cargo xtask commit-msg pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-DOC-SYNC-CURRENT-STATE-AND-PREFERENCES
 - id: T-SDLC-CONSOLIDATED-RTI-WORKFLOW
   title: Sync symbiote-sdlc with portable sdlc 2026-12-v4 consolidated RTI workflow
   description: 'Maturity: publishable. SDLC-only change. Update skills/symbiote-sdlc/SKILL.md (bump metadata.version to 2026-12-v8) and skills/symbiote-sdlc/references/gates.md (§§ 3–5) to compose portable sdlc (2026-12-v4, references/verification-and-testing.md §§ 3, 5, 8) for the consolidated rust-test-isolator (rti) workflow (--coverage --mutate, --function with generic whitespace normalization, --all-functions --jobs N --fail-fast, --verbose HEAD, --json A..B / A.. ranges, --capture-parent, exit 0/1/2 semantics, zero-mutant accounting, survivor source diffs, and default PROPTEST_RNG_SEED=0 during --coverage) while keeping symbiote-sdlc a thin Symbiote-local overlay retaining cargo xtask rti / rti-all wrappers, RTI_BIN / RTI_MUTANTS (cargo-verus-mutants), and the transitional #[path] / check_blackbox_unit_prop_imports bridge to T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS. Validate with lower-power (flash) read-back probe, dag-chart validate, cargo xtask fmt-check, cargo xtask docs, cargo xtask verify, cargo xtask commit-msg, plan_08, and app_11.'
