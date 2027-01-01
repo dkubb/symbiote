@@ -26,6 +26,9 @@ unshared task branches per [`AGENTS.md`](../AGENTS.md)).
 - Omit trailing periods on all subjects. Start non-merge subjects with a closed
     `atomic-changes` verb and avoid case-insensitive `and` or `or` tokens. Use
     `Merge <source> onto|into <target>` for merge commits.
+- End every commit with a trailer-only final paragraph containing at least one
+    `Task: <TASK-ID>` trailer, with every `Task:` ID resolving to `plan.yaml`
+    or `docs/plan-archive.yaml`.
 - Write every dash or asterisk bullet in a commit body as a single action line
     (`- <Verb> <reason>.`) of at most 72 bytes, starting with a closed
     `atomic-changes` verb and ending with a period. Use prose for anything else.
