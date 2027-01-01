@@ -366,9 +366,29 @@ fn child_temp_ref() -> WhatIfRef {
     WhatIfRef::for_branch(&branch)
 }
 
+fn delete_probe_step_for(sha: &str) -> MockStep {
+    let temp_ref = child_temp_ref();
+    let lease = format!("--force-with-lease={}:{sha}", temp_ref.full_ref());
+    let refspec = temp_ref.delete_refspec();
+    ok_step("git", &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], "")
+}
+
 fn delete_probe_step() -> MockStep {
-    let refspec = child_temp_ref().delete_refspec();
-    ok_step("git", &["push", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], "")
+    delete_probe_step_for(SHA_NEW_1)
+}
+
+fn probe_ls_remote_absent_step(temp_ref: &WhatIfRef) -> MockStep {
+    ok_step(
+        "git",
+        &["ls-remote", "--heads", crate::merge_pr::VERIFIED_REMOTE_SLOT, &temp_ref.full_ref()],
+        "",
+    )
+}
+
+fn probe_push_absent_step(temp_ref: &WhatIfRef, sha: &str) -> MockStep {
+    let lease = format!("--force-with-lease={}:", temp_ref.full_ref());
+    let refspec = format!("{sha}:{}", temp_ref.full_ref());
+    ok_step("git", &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], "")
 }
 
 fn reuse_wt_steps(target: &str) -> [MockStep; 3] {
@@ -863,7 +883,7 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
     ]);
     let mut r_pending = MockRunner::new(steps);
     let out = run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_pending)?;
-    assert_eq!(out.what_if_ci, WhatIfCiState::Dispatched);
+    assert_eq!(out.what_if_ci, WhatIfCiState::Pending);
     r_pending.assert_drained();
 
     let mut empty_rules_steps = hosted_stage2_prefix(&wt);
@@ -876,7 +896,7 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
     let mut r_empty_rules = MockRunner::new(empty_rules_steps);
     let out_empty_rules =
         run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_empty_rules)?;
-    assert_eq!(out_empty_rules.what_if_ci, WhatIfCiState::Dispatched);
+    assert_eq!(out_empty_rules.what_if_ci, WhatIfCiState::Pending);
     r_empty_rules.assert_drained();
 
     for wd_reply in [
@@ -931,7 +951,7 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     let mut r_helper_only = MockRunner::new(helper_only_steps);
     let out_helper_only =
         run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_helper_only)?;
-    assert_eq!(out_helper_only.what_if_ci, WhatIfCiState::Dispatched);
+    assert_eq!(out_helper_only.what_if_ci, WhatIfCiState::Pending);
     r_helper_only.assert_drained();
 
     let mixed_suite_json = r#"{"total_count":2,"check_runs":[{"id":1,"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"id":2,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
@@ -940,7 +960,6 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
         rules_api_step("[]"),
         wd_runs_step(SHA_NEW_1, &wd_json),
         checks_api_step(SHA_NEW_1, mixed_suite_json),
-        delete_probe_step(),
         wt_remove_step(&wt),
     ]);
     let mut r_mixed = MockRunner::new(mixed_steps);
@@ -1050,16 +1069,8 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
         rules_api_step(RULES_JSON),
         wd_runs_step(SHA_NEW_1, wd_empty_json()),
         checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
-        ok_step(
-            "git",
-            &[
-                "push",
-                "--force",
-                crate::merge_pr::VERIFIED_REMOTE_SLOT,
-                &format!("{SHA_NEW_1}:{}", child_temp_ref().full_ref()),
-            ],
-            "",
-        ),
+        probe_ls_remote_absent_step(&child_temp_ref()),
+        probe_push_absent_step(&child_temp_ref(), SHA_NEW_1),
         ok_step(
             "gh",
             &[
@@ -1174,7 +1185,7 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
             &["--file", "plan.yaml", "dependency", "remove", "T-CHILD", "T-PARENT"],
             "",
         ),
-        delete_probe_step(),
+        delete_probe_step_for(SHA_NEW_2),
         wt_remove_step(&wt),
     ]);
     let mut runner = MockRunner::new(steps);
@@ -1322,7 +1333,6 @@ fn cleans_up_temp_ref_when_cas_or_dag_chart_remove_fails() -> Result<(), String>
             &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH],
             "moved",
         ),
-        delete_probe_step(),
         wt_remove_step(&wt),
     ]);
     let mut runner_cas_fail = MockRunner::new(steps);
@@ -1555,11 +1565,8 @@ fn gates_collapse_and_push_what_if_on_empty_or_pending_ci() -> Result<(), String
             rules_api_step(RULES_JSON),
             wd_runs_step(SHA_NEW_1, &wd_body),
             checks_api_step(SHA_NEW_1, checks_json),
+            wt_remove_step(&wt),
         ]);
-        if !expect_ok {
-            steps.push(delete_probe_step());
-        }
-        steps.push(wt_remove_step(&wt));
         let mut r = MockRunner::new(steps);
         let res =
             run_with_runner(Path::new("/repo"), &args_vec(&flags), &owned, "dag-chart", &mut r);
@@ -2012,16 +2019,8 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
         rules_api_step(RULES_JSON),
         wd_runs_step(SHA_NEW_1, wd_empty_json()),
         checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
-        ok_step(
-            "git",
-            &[
-                "push",
-                "--force",
-                crate::merge_pr::VERIFIED_REMOTE_SLOT,
-                &format!("{SHA_NEW_1}:{}", long_ref.full_ref()),
-            ],
-            "",
-        ),
+        probe_ls_remote_absent_step(&long_ref),
+        probe_push_absent_step(&long_ref, SHA_NEW_1),
         ok_step(
             "gh",
             &[
@@ -2140,15 +2139,17 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
         "--push-what-if",
     ]);
     let temp_ref = child_temp_ref();
+    let lease = format!("--force-with-lease={}:", temp_ref.full_ref());
     let refspec = format!("{SHA_NEW_1}:{}", temp_ref.full_ref());
     let tails: Vec<Vec<MockStep>> = vec![
         vec![
             rules_api_step(RULES_JSON),
             wd_runs_step(SHA_NEW_1, wd_empty_json()),
             checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
+            probe_ls_remote_absent_step(&temp_ref),
             fail_step(
                 "git",
-                &["push", "--force", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
+                &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
                 "push err",
             ),
             wt_remove_step(&wt),
@@ -2157,11 +2158,8 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
             rules_api_step(RULES_JSON),
             wd_runs_step(SHA_NEW_1, wd_empty_json()),
             checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
-            ok_step(
-                "git",
-                &["push", "--force", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
-                "",
-            ),
+            probe_ls_remote_absent_step(&temp_ref),
+            ok_step("git", &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], ""),
             fail_step(
                 "gh",
                 &[
@@ -2209,7 +2207,6 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
                 &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
                 "rev err",
             ),
-            delete_probe_step(),
             wt_remove_step(&wt),
         ],
         vec![
@@ -2218,7 +2215,6 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
                 &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
                 "bad-sha",
             ),
-            delete_probe_step(),
             wt_remove_step(&wt),
         ],
         vec![
@@ -2228,7 +2224,6 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
                 SHA_NEW_1,
             ),
             fail_step("git", &["checkout", "--detach", SHA_NEW_1], "co err"),
-            delete_probe_step(),
             wt_remove_step(&wt),
         ],
     ];

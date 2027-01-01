@@ -545,18 +545,18 @@ fn enforces_xtask_verus_obligation_floor() {
         super::check_verus_obligation_floor(
             "xtask",
             "verus",
-            "verification results:: 1115 verified, 0 errors\n",
+            "verification results:: 1177 verified, 0 errors\n",
         ),
-        Ok((1115, 1115))
+        Ok((1177, 1177))
     );
     assert!(
         super::check_verus_obligation_floor(
             "xtask",
             "verus",
-            "verification results:: 1114 verified, 0 errors\n",
+            "verification results:: 1176 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("1114 < floor 1115"))
+        .is_err_and(|m| m.contains("1176 < floor 1177"))
     );
 }
 

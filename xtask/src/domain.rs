@@ -1448,16 +1448,87 @@ pub enum WhatIfCiState {
     /// Hosted what-if CI was not requested (`--push-what-if` and `--collapse` absent).
     #[verin(wire = "not-requested")]
     NotRequested,
-    /// Reparented HEAD was pushed to `dkubb/try/reparent-<slug>` and CI was dispatched.
+    /// Reparented HEAD was pushed to the probe ref and hosted CI was newly dispatched.
     #[verin(wire = "dispatched")]
     Dispatched,
+    /// Existing hosted what-if CI probe is already queued or running without duplicate dispatch.
+    #[verin(wire = "pending")]
+    Pending,
     /// All required grandparent checks passed on the reparented HEAD SHA.
     #[verin(wire = "passed")]
     Passed,
 }
 
 mod try_reparent_proofs {
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::use_type_invariant;
+
     verin::verus! {
+        /// Closed verdict class of hosted what-if CI check runs for `try-reparent`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum WhatIfVerdictKind {
+            /// No verification check runs observed on the candidate SHA yet.
+            Empty,
+            /// One or more required checks are still queued, running, or missing.
+            Pending,
+            /// All required checks passed on the candidate SHA.
+            Passed,
+            /// At least one check failed or was rejected fail-closed.
+            Failed,
+        }
+
+        /// Closed action selected by `try-reparent --push-what-if` for a hosted CI verdict.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum PushAction {
+            /// Candidate checks passed and require no new dispatch.
+            AcceptPassed,
+            /// Preserve the pending remote probe ref without duplicating dispatch.
+            PreservePending,
+            /// Push the candidate ref with lease and trigger `workflow_dispatch` CI.
+            DispatchWorkflow,
+        }
+
+        /// Closed action selected by `try-reparent --collapse` for a hosted CI verdict.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CollapseAction {
+            /// Candidate checks passed and may proceed to Stage 3 RTI and promotion.
+            AcceptPassed,
+            /// Preserve the pending remote probe ref and fail closed until green.
+            WaitOnPending,
+            /// Preserve any existing remote probe ref and require prior `--push-what-if`.
+            RequirePriorDispatch,
+            /// Delete the failed remote probe ref with lease and fail closed.
+            DeleteProbeAndFail,
+        }
+
+        /// Closed relationship between local and remote tips of the parent branch.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ParentTipRelation {
+            /// Parent exists only locally and was confirmed absent on the remote.
+            LocalOnly,
+            /// Parent exists only on the remote tracking ref.
+            RemoteOnly,
+            /// Local and remote parent refs point to the same commit SHA.
+            Equal,
+            /// Local parent ref is strictly ahead of the remote tracking ref.
+            LocalAhead,
+            /// Remote parent ref is strictly ahead of the local ref.
+            RemoteAhead,
+            /// Local and remote parent refs have diverged without ancestry.
+            Diverged,
+        }
+
+        /// Closed resolution decision for selecting the canonical parent tip.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ParentTipChoice {
+            /// Use the local `refs/heads/<parent>` commit SHA.
+            UseLocal,
+            /// Use the fetched `refs/remotes/<remote>/<parent>` commit SHA.
+            UseRemote,
+            /// Refuse to proceed because local and remote parent tips diverged.
+            RejectDiverged,
+        }
+
         /// Specification for strictly monotonic saturating deterministic committer timestamp.
         pub open spec fn spec_next_deterministic_committer_timestamp(
             prev_ts: u64,
@@ -1786,32 +1857,76 @@ mod try_reparent_proofs {
         {
         }
 
-        /// Closed relationship between local and remote tips of the parent branch.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum ParentTipRelation {
-            /// Parent exists only locally and was confirmed absent on the remote.
-            LocalOnly,
-            /// Parent exists only on the remote tracking ref.
-            RemoteOnly,
-            /// Local and remote parent refs point to the same commit SHA.
-            Equal,
-            /// Local parent ref is strictly ahead of the remote tracking ref.
-            LocalAhead,
-            /// Remote parent ref is strictly ahead of the local ref.
-            RemoteAhead,
-            /// Local and remote parent refs have diverged without ancestry.
-            Diverged,
+        /// Specification action for `try-reparent --push-what-if`.
+        pub open spec fn spec_decide_push_what_if_action(
+            verdict: WhatIfVerdictKind,
+        ) -> PushAction {
+            match verdict {
+                WhatIfVerdictKind::Passed => PushAction::AcceptPassed,
+                WhatIfVerdictKind::Pending => PushAction::PreservePending,
+                WhatIfVerdictKind::Empty | WhatIfVerdictKind::Failed => {
+                    PushAction::DispatchWorkflow
+                }
+            }
         }
 
-        /// Closed resolution decision for selecting the canonical parent tip.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum ParentTipChoice {
-            /// Use the local `refs/heads/<parent>` commit SHA.
-            UseLocal,
-            /// Use the fetched `refs/remotes/<remote>/<parent>` commit SHA.
-            UseRemote,
-            /// Refuse to proceed because local and remote parent tips diverged.
-            RejectDiverged,
+        /// Decide the hosted what-if CI probe action for `--push-what-if`.
+        ///
+        /// Proves `Passed` never re-dispatches, `Pending` preserves the remote probe without
+        /// duplicate dispatch, and `Empty` or `Failed` re-dispatches via `workflow_dispatch`.
+        #[inline]
+        #[must_use]
+        pub const fn decide_push_what_if_action(verdict: WhatIfVerdictKind) -> (out: PushAction)
+            ensures
+                out == spec_decide_push_what_if_action(verdict),
+                (verdict == WhatIfVerdictKind::Passed) ==> (out == PushAction::AcceptPassed),
+                (verdict == WhatIfVerdictKind::Pending) ==> (out == PushAction::PreservePending),
+                (verdict == WhatIfVerdictKind::Empty || verdict == WhatIfVerdictKind::Failed)
+                    ==> (out == PushAction::DispatchWorkflow),
+        {
+            match verdict {
+                WhatIfVerdictKind::Passed => PushAction::AcceptPassed,
+                WhatIfVerdictKind::Pending => PushAction::PreservePending,
+                WhatIfVerdictKind::Empty | WhatIfVerdictKind::Failed => {
+                    PushAction::DispatchWorkflow
+                }
+            }
+        }
+
+        /// Specification action for `try-reparent --collapse`.
+        pub open spec fn spec_decide_collapse_action(
+            verdict: WhatIfVerdictKind,
+        ) -> CollapseAction {
+            match verdict {
+                WhatIfVerdictKind::Passed => CollapseAction::AcceptPassed,
+                WhatIfVerdictKind::Pending => CollapseAction::WaitOnPending,
+                WhatIfVerdictKind::Empty => CollapseAction::RequirePriorDispatch,
+                WhatIfVerdictKind::Failed => CollapseAction::DeleteProbeAndFail,
+            }
+        }
+
+        /// Decide the hosted what-if CI probe action for `--collapse`.
+        ///
+        /// Proves `Empty` and `Pending` never delete remote probes, `Failed` deletes with
+        /// lease and fails closed, and `Passed` authorizes proceeding to Stage 3 RTI.
+        #[inline]
+        #[must_use]
+        pub const fn decide_collapse_action(verdict: WhatIfVerdictKind) -> (out: CollapseAction)
+            ensures
+                out == spec_decide_collapse_action(verdict),
+                (verdict == WhatIfVerdictKind::Empty || verdict == WhatIfVerdictKind::Pending)
+                    ==> out != CollapseAction::DeleteProbeAndFail,
+                (verdict == WhatIfVerdictKind::Failed)
+                    ==> (out == CollapseAction::DeleteProbeAndFail),
+                (verdict == WhatIfVerdictKind::Passed)
+                    ==> (out == CollapseAction::AcceptPassed),
+        {
+            match verdict {
+                WhatIfVerdictKind::Passed => CollapseAction::AcceptPassed,
+                WhatIfVerdictKind::Pending => CollapseAction::WaitOnPending,
+                WhatIfVerdictKind::Empty => CollapseAction::RequirePriorDispatch,
+                WhatIfVerdictKind::Failed => CollapseAction::DeleteProbeAndFail,
+            }
         }
 
         /// Specification selector for canonical parent branch tip resolution.
@@ -1852,19 +1967,6 @@ mod try_reparent_proofs {
                 }
                 ParentTipRelation::Diverged => ParentTipChoice::RejectDiverged,
             }
-        }
-
-        /// Closed verdict class of hosted what-if CI check runs for `try-reparent`.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum WhatIfVerdictKind {
-            /// No verification check runs observed on the candidate SHA yet.
-            Empty,
-            /// One or more required checks are still queued, running, or missing.
-            Pending,
-            /// All required checks passed on the candidate SHA.
-            Passed,
-            /// At least one check failed or was rejected fail-closed.
-            Failed,
         }
 
         /// Closed decision for how a check run relates to the active latest dispatch attempt.
@@ -2081,6 +2183,63 @@ mod try_reparent_proofs {
                     CheckEvidence::AnyFailed => WhatIfVerdictKind::Failed,
                     CheckEvidence::CompletePassing => WhatIfVerdictKind::Passed,
                 },
+            }
+        }
+
+        /// Closed failure classification for Stage 3 RTI and local branch promotion.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CollapseFailureKind {
+            /// Candidate commit failed verification (`cargo xtask rti` rejected the candidate).
+            CandidateRejected,
+            /// Local branch moved concurrently before CAS promotion.
+            BranchMoved,
+            /// Non-candidate infrastructure, Git, or I/O failure.
+            Infrastructure,
+        }
+
+        /// Closed remote probe disposition after a collapse failure.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ProbeDisposition {
+            /// Delete the rejected remote probe ref with a SHA-bound lease.
+            DeleteWithLease,
+            /// Preserve the passing remote probe ref for safe retry.
+            PreserveProbe,
+        }
+
+        /// Specification disposition for remote probe cleanup on collapse failure.
+        pub open spec fn spec_decide_probe_disposition(
+            kind: CollapseFailureKind,
+        ) -> ProbeDisposition {
+            match kind {
+                CollapseFailureKind::CandidateRejected => ProbeDisposition::DeleteWithLease,
+                CollapseFailureKind::BranchMoved | CollapseFailureKind::Infrastructure => {
+                    ProbeDisposition::PreserveProbe
+                }
+            }
+        }
+
+        /// Decide whether a remote probe ref should be deleted or preserved after collapse failure.
+        ///
+        /// Proves that `Infrastructure` and `BranchMoved` failures always preserve a green remote
+        /// probe ref while `CandidateRejected` always deletes the probe ref with a lease.
+        #[inline]
+        #[must_use]
+        pub const fn decide_probe_disposition(
+            kind: CollapseFailureKind,
+        ) -> (out: ProbeDisposition)
+            ensures
+                out == spec_decide_probe_disposition(kind),
+                (kind == CollapseFailureKind::Infrastructure
+                    || kind == CollapseFailureKind::BranchMoved)
+                    ==> out == ProbeDisposition::PreserveProbe,
+                (kind == CollapseFailureKind::CandidateRejected)
+                    ==> out == ProbeDisposition::DeleteWithLease,
+        {
+            match kind {
+                CollapseFailureKind::CandidateRejected => ProbeDisposition::DeleteWithLease,
+                CollapseFailureKind::BranchMoved | CollapseFailureKind::Infrastructure => {
+                    ProbeDisposition::PreserveProbe
+                }
             }
         }
     }

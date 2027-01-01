@@ -543,11 +543,11 @@ proptest! {
                 ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
             ]
         };
-        // Empty -> push + workflow run -> Dispatched
+        // Empty -> ls-remote + lease push + workflow run -> Dispatched
         let mut s_empty = stage2_prefix();
-        s_empty.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out("")]);
+        s_empty.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_empty)).is_ok());
-        // Pending -> Dispatched
+        // Pending -> preserved (WhatIfCiState::Pending)
         let mut s_pend = stage2_prefix();
         s_pend.extend([ok_out(&rules_json), ok_out(&wd_pend), ok_out(&ci_pending), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_pend)).is_ok());
@@ -572,19 +572,20 @@ proptest! {
         let mut s_wd_bad = stage2_prefix();
         s_wd_bad.extend([ok_out(&rules_json), ok_out("{bad"), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_wd_bad)).is_err());
+        // Failed on --push-what-if -> re-dispatches with ls-remote + lease push + workflow run -> Ok!
         let mut s_fail = stage2_prefix();
-        s_fail.extend([ok_out(&rules_json), ok_out(&wd_fail), ok_out(&ci_failed), ok_out(""), ok_out("")]);
-        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_fail)).is_err());
+        s_fail.extend([ok_out(&rules_json), ok_out(&wd_fail), ok_out(&ci_failed), ok_out(""), ok_out(""), ok_out(""), ok_out("")]);
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_fail)).is_ok());
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(vec![fail_out("no repo")])).is_err());
         for bad_step in [1usize, 2, 3, 4, 5] {
             let mut s = stage2_prefix();
-            let mut tail = vec![ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out("")];
+            let mut tail = vec![ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out("")];
             match bad_step {
                 1 => tail[0] = fail_out("no rules"),
                 2 => tail[2] = fail_out("no checks"),
                 3 => tail[2] = ok_out("{bad"),
-                4 => tail[3] = fail_out("push fail"),
-                _ => tail[4] = fail_out("wf fail"),
+                4 => tail[4] = fail_out("push fail"),
+                _ => tail[5] = fail_out("wf fail"),
             }
             tail.push(ok_out(""));
             s.extend(tail);
@@ -595,10 +596,10 @@ proptest! {
         let mut col_args = base_args.clone();
         col_args.push("--collapse".to_owned());
         let mut sc_e = stage2_prefix();
-        sc_e.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out("")]);
+        sc_e.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_e)).is_err());
         let mut sc_p = stage2_prefix();
-        sc_p.extend([ok_out(&rules_json), ok_out(&wd_pend), ok_out(&ci_pending), ok_out(""), ok_out("")]);
+        sc_p.extend([ok_out(&rules_json), ok_out(&wd_pend), ok_out(&ci_pending), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_p)).is_err());
         let mut sc_ok = stage2_prefix();
         sc_ok.extend([
@@ -628,11 +629,11 @@ proptest! {
             prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s)).is_err());
         }
         let mut s_bad_s3 = stage2_prefix();
-        s_bad_s3.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out(""), ok_out("")]);
+        s_bad_s3.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s_bad_s3)).is_err());
         let long_br = "a".repeat(250);
         let mut s_long = stage2_prefix();
-        s_long.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out("")]);
+        s_long.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out(""), ok_out("")]);
         prop_assert!(
             run_with_runner(
                 repo,

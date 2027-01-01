@@ -26,12 +26,14 @@ use serde::Deserialize;
 
 use crate::domain::{
     AttemptInclusion, AttemptProgress, BisectProbeOutcome, BisectWindow, CheckRunOutcomeClass,
-    CheckRunRole, FullGitSha, GateExit, GateKind, GitBranchName, GitRemoteName,
-    HeadCheckRunDecision, HeadCheckScope, ParentTipChoice, ParentTipRelation, ReparentTargetKind,
-    ReplayExit, TaskId, WhatIfCiState, WhatIfVerdictKind, classify_check_evidence,
-    classify_check_run_outcome, classify_check_run_role, classify_gate_exit, classify_replay_exit,
-    classify_suite_attempt, decide_head_check_run, next_deterministic_committer_timestamp,
-    resolve_parent_tip, summarize_attempt_verdict,
+    CheckRunRole, CollapseAction, CollapseFailureKind, FullGitSha, GateExit, GateKind,
+    GitBranchName, GitRemoteName, HeadCheckRunDecision, HeadCheckScope, ParentTipChoice,
+    ParentTipRelation, ProbeDisposition, PushAction, ReparentTargetKind, ReplayExit, TaskId,
+    WhatIfCiState, WhatIfVerdictKind, classify_check_evidence, classify_check_run_outcome,
+    classify_check_run_role, classify_gate_exit, classify_replay_exit, classify_suite_attempt,
+    decide_collapse_action, decide_head_check_run, decide_probe_disposition,
+    decide_push_what_if_action, next_deterministic_committer_timestamp, resolve_parent_tip,
+    summarize_attempt_verdict,
 };
 use crate::merge_pr::{
     CommandOutput, CommandRunner, SystemCommandRunner, VERIFIED_REMOTE_SLOT,
@@ -922,6 +924,10 @@ impl WhatIfRef {
 
     pub(crate) fn delete_refspec(&self) -> String {
         format!(":{}", self.full_ref())
+    }
+
+    pub(crate) fn lease_arg(&self, expected_sha: &FullGitSha) -> String {
+        format!("--force-with-lease={}:{expected_sha}", self.full_ref())
     }
 }
 
@@ -1921,17 +1927,16 @@ fn finish_after_local_stage2(
     };
 
     let temp_ref = WhatIfRef::for_branch(&args.branch);
-    let what_if_ci = run_stage2_what_if_ci(
-        guard.runner(),
-        repo_root,
-        verified,
-        &args.grandparent,
-        &temp_ref,
-        &reparented_head,
-        args.collapse,
-    )?;
 
     if !args.collapse {
+        let what_if_ci = run_stage2_push_what_if_ci(
+            guard.runner(),
+            repo_root,
+            verified,
+            &args.grandparent,
+            &temp_ref,
+            &reparented_head,
+        )?;
         return Ok(TryReparentOutcome {
             branch: args.branch.clone(),
             parent: parent.clone(),
@@ -1949,31 +1954,58 @@ fn finish_after_local_stage2(
         });
     }
 
+    verify_stage2_collapse_ci(
+        guard.runner(),
+        repo_root,
+        verified,
+        &args.grandparent,
+        &temp_ref,
+        &reparented_head,
+    )?;
+
     let rti_commits_verified = match run_stage3_per_commit_rti(guard, &target_sha, &reparented_head)
     {
         Ok(count) => count,
-        Err(err) => {
-            delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref);
-            return Err(err);
+        Err(failure) => {
+            return Err(handle_collapse_failure(
+                guard.runner(),
+                repo_root,
+                verified,
+                &temp_ref,
+                &reparented_head,
+                failure,
+            ));
         }
     };
 
-    if let Err(err) = promote_branch_cas(
+    if let Err(failure) = promote_branch_cas(
         guard.runner(),
         repo_root,
         &args.branch,
         &reparented_head,
         original_branch_head,
     ) {
-        delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref);
-        return Err(err);
+        return Err(handle_collapse_failure(
+            guard.runner(),
+            repo_root,
+            verified,
+            &temp_ref,
+            &reparented_head,
+            failure,
+        ));
     }
 
     let dependency_removed = if let Some((task_id, dep_id)) = &args.task_edge {
         if let Err(err) =
             remove_plan_dependency(guard.runner(), repo_root, dag_chart_bin, task_id, dep_id)
         {
-            delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref);
+            drop(delete_remote_temp_ref(
+                guard.runner(),
+                repo_root,
+                verified,
+                &temp_ref,
+                &reparented_head,
+            ));
             return Err(err);
         }
         Some((task_id.clone(), dep_id.clone()))
@@ -1981,7 +2013,7 @@ fn finish_after_local_stage2(
         None
     };
 
-    delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref);
+    drop(delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref, &reparented_head));
 
     Ok(TryReparentOutcome {
         branch: args.branch.clone(),
@@ -1993,22 +2025,66 @@ fn finish_after_local_stage2(
         reparented_head,
         commit_count,
         what_if_ref: Some(temp_ref),
-        what_if_ci,
+        what_if_ci: WhatIfCiState::Passed,
         rti_commits_verified,
         collapsed: true,
         dependency_removed,
     })
 }
 
-fn run_stage2_what_if_ci(
+/// Classified Stage 3 / promotion failure routed through [`decide_probe_disposition`].
+enum CollapseFailure {
+    CandidateRejected(String),
+    BranchMoved(String),
+    Infrastructure(String),
+}
+
+impl CollapseFailure {
+    const fn kind(&self) -> CollapseFailureKind {
+        match self {
+            Self::CandidateRejected(_) => CollapseFailureKind::CandidateRejected,
+            Self::BranchMoved(_) => CollapseFailureKind::BranchMoved,
+            Self::Infrastructure(_) => CollapseFailureKind::Infrastructure,
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::CandidateRejected(msg) | Self::BranchMoved(msg) | Self::Infrastructure(msg) => {
+                msg
+            }
+        }
+    }
+}
+
+fn handle_collapse_failure(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    verified: &VerifiedGitHubRemote,
+    temp_ref: &WhatIfRef,
+    reparented_head: &FullGitSha,
+    failure: CollapseFailure,
+) -> String {
+    let disposition = decide_probe_disposition(failure.kind());
+    let msg = failure.into_message();
+    match disposition {
+        ProbeDisposition::DeleteWithLease => {
+            match delete_remote_temp_ref(runner, repo_root, verified, temp_ref, reparented_head) {
+                Ok(()) => msg,
+                Err(cleanup_err) => format!("{msg} (cleanup warning: {cleanup_err})"),
+            }
+        }
+        ProbeDisposition::PreserveProbe => msg,
+    }
+}
+
+fn query_what_if_ci_verdict(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
     verified: &VerifiedGitHubRemote,
     grandparent: &GitBranchName,
-    temp_ref: &WhatIfRef,
     reparented_head: &FullGitSha,
-    collapse: bool,
-) -> Result<WhatIfCiState, String> {
+) -> Result<(WhatIfVerdictKind, String), String> {
     let repo_nwo = verified.repo_nwo();
     let required_checks = read_required_checks(runner, repo_root, repo_nwo, grandparent)?;
 
@@ -2031,65 +2107,194 @@ fn run_stage2_what_if_ci(
         repo_root,
     )?;
     let complete_runs = CompleteCheckRuns::parse(&check_runs_json, reparented_head)?;
-    match evaluate_complete_what_if_check_runs(&complete_runs, &required_checks, &latest_attempt) {
-        WhatIfCheckVerdict::Passed => Ok(WhatIfCiState::Passed),
-        WhatIfCheckVerdict::Failed(reason) => {
-            delete_remote_temp_ref(runner, repo_root, verified, temp_ref);
-            Err(format!(
-                "Stage 2 hosted what-if CI failed on `{reparented_head}`: {reason} (skipped Stage 3 RTI and cleaned up `{temp_ref}`)"
-            ))
-        }
-        WhatIfCheckVerdict::Empty => {
-            if collapse {
-                delete_remote_temp_ref(runner, repo_root, verified, temp_ref);
-                return Err(format!(
-                    "Stage 2 hosted what-if CI has not passed yet on `{reparented_head}`; run with `--push-what-if` first and wait for green checks before `--collapse`"
-                ));
-            }
-            let push_refspec = temp_ref.push_refspec(reparented_head);
-            drop(verified.run_git_checked(
-                runner,
-                repo_root,
-                &["push", "--force", VERIFIED_REMOTE_SLOT, &push_refspec],
-            )?);
-            let gh_repo = verified.gh_repo_arg();
-            drop(run_checked(
-                runner,
-                "gh",
-                &["workflow", "run", "ci.yml", "--repo", &gh_repo, "--ref", temp_ref.as_str()],
-                repo_root,
-            )?);
-            Ok(WhatIfCiState::Dispatched)
-        }
-        WhatIfCheckVerdict::Pending(items) => {
-            if collapse {
-                delete_remote_temp_ref(runner, repo_root, verified, temp_ref);
-                return Err(format!(
-                    "Stage 2 hosted what-if CI is still pending on `{reparented_head}` ({}); refusing `--collapse` until green",
-                    items.join(", ")
-                ));
-            }
+    let verdict =
+        evaluate_complete_what_if_check_runs(&complete_runs, &required_checks, &latest_attempt);
+    Ok(match verdict {
+        WhatIfCheckVerdict::Empty => (WhatIfVerdictKind::Empty, String::new()),
+        WhatIfCheckVerdict::Pending(items) => (WhatIfVerdictKind::Pending, items.join(", ")),
+        WhatIfCheckVerdict::Passed => (WhatIfVerdictKind::Passed, String::new()),
+        WhatIfCheckVerdict::Failed(reason) => (WhatIfVerdictKind::Failed, reason),
+    })
+}
+
+fn run_stage2_push_what_if_ci(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    verified: &VerifiedGitHubRemote,
+    grandparent: &GitBranchName,
+    temp_ref: &WhatIfRef,
+    reparented_head: &FullGitSha,
+) -> Result<WhatIfCiState, String> {
+    let (verdict_kind, _detail) =
+        query_what_if_ci_verdict(runner, repo_root, verified, grandparent, reparented_head)?;
+    match decide_push_what_if_action(verdict_kind) {
+        PushAction::AcceptPassed => Ok(WhatIfCiState::Passed),
+        PushAction::PreservePending => Ok(WhatIfCiState::Pending),
+        PushAction::DispatchWorkflow => {
+            dispatch_what_if_workflow(runner, repo_root, verified, temp_ref, reparented_head)?;
             Ok(WhatIfCiState::Dispatched)
         }
     }
+}
+
+fn verify_stage2_collapse_ci(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    verified: &VerifiedGitHubRemote,
+    grandparent: &GitBranchName,
+    temp_ref: &WhatIfRef,
+    reparented_head: &FullGitSha,
+) -> Result<(), String> {
+    let (verdict_kind, detail) =
+        query_what_if_ci_verdict(runner, repo_root, verified, grandparent, reparented_head)?;
+    match decide_collapse_action(verdict_kind) {
+        CollapseAction::AcceptPassed => Ok(()),
+        CollapseAction::WaitOnPending => Err(format!(
+            "Stage 2 hosted what-if CI is still pending on `{reparented_head}` ({detail}). Preserving remote probe ref `{temp_ref}` for retry once green"
+        )),
+        CollapseAction::DeleteProbeAndFail => {
+            let cleanup_note = match delete_remote_temp_ref(
+                runner,
+                repo_root,
+                verified,
+                temp_ref,
+                reparented_head,
+            ) {
+                Ok(()) => format!("skipped Stage 3 RTI and cleaned up `{temp_ref}`"),
+                Err(cleanup_err) => {
+                    format!("skipped Stage 3 RTI, cleanup warning: {cleanup_err}")
+                }
+            };
+            Err(format!(
+                "Stage 2 hosted what-if CI failed on `{reparented_head}`: {detail} ({cleanup_note})"
+            ))
+        }
+        CollapseAction::RequirePriorDispatch => Err(format!(
+            "Stage 2 hosted what-if CI has not passed yet on `{reparented_head}`. Run with `--push-what-if` first and wait for green checks before `--collapse` (remote probe ref `{temp_ref}` preserved if present)"
+        )),
+    }
+}
+
+/// Lease-guarded publication request binding a probe push to its pre-observed remote OID.
+struct ProbePublishRequest<'a> {
+    verified: &'a VerifiedGitHubRemote,
+    what_if_ref: &'a WhatIfRef,
+    candidate_sha: &'a FullGitSha,
+    expected_remote_oid: Option<FullGitSha>,
+}
+
+impl ProbePublishRequest<'_> {
+    fn lease_arg(&self) -> String {
+        match &self.expected_remote_oid {
+            Some(oid) => self.what_if_ref.lease_arg(oid),
+            None => format!("--force-with-lease={}:", self.what_if_ref.full_ref()),
+        }
+    }
+
+    fn execute(&self, runner: &mut impl CommandRunner, repo_root: &Path) -> Result<(), String> {
+        let lease = self.lease_arg();
+        let push_refspec = self.what_if_ref.push_refspec(self.candidate_sha);
+        drop(self.verified.run_git_checked(
+            runner,
+            repo_root,
+            &["push", &lease, VERIFIED_REMOTE_SLOT, &push_refspec],
+        )?);
+        Ok(())
+    }
+}
+
+pub(crate) fn parse_observed_probe_oid(
+    raw_ls_remote: &str,
+    expected_full_ref: &str,
+) -> Result<Option<FullGitSha>, String> {
+    let lines: Vec<&str> = raw_ls_remote.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    if lines.len() != 1 {
+        return Err(format!(
+            "unexpected multi-line `git ls-remote` output for `{expected_full_ref}`"
+        ));
+    }
+    let Some((raw_oid, raw_ref)) = lines[0].split_once('\t') else {
+        return Err(format!(
+            "malformed `git ls-remote` record `{}` for `{expected_full_ref}`",
+            lines[0]
+        ));
+    };
+    if raw_ref.trim() != expected_full_ref {
+        return Err(format!(
+            "unexpected `git ls-remote` ref `{}` while probing `{expected_full_ref}`",
+            raw_ref.trim()
+        ));
+    }
+    let oid = FullGitSha::try_new(raw_oid.trim().to_ascii_lowercase()).map_err(|err| {
+        format!(
+            "invalid OID `{}` from `git ls-remote` for `{expected_full_ref}`: {err}",
+            raw_oid.trim()
+        )
+    })?;
+    Ok(Some(oid))
+}
+
+fn observe_remote_probe_oid(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    verified: &VerifiedGitHubRemote,
+    temp_ref: &WhatIfRef,
+) -> Result<Option<FullGitSha>, String> {
+    let full_ref = temp_ref.full_ref();
+    let stdout = verified.run_git_checked(
+        runner,
+        repo_root,
+        &["ls-remote", "--heads", VERIFIED_REMOTE_SLOT, &full_ref],
+    )?;
+    parse_observed_probe_oid(&stdout, &full_ref)
+}
+
+fn dispatch_what_if_workflow(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    verified: &VerifiedGitHubRemote,
+    temp_ref: &WhatIfRef,
+    reparented_head: &FullGitSha,
+) -> Result<(), String> {
+    let expected_remote_oid = observe_remote_probe_oid(runner, repo_root, verified, temp_ref)?;
+    let publish = ProbePublishRequest {
+        verified,
+        what_if_ref: temp_ref,
+        candidate_sha: reparented_head,
+        expected_remote_oid,
+    };
+    publish.execute(runner, repo_root)?;
+    let repo_arg = verified.gh_repo_arg();
+    drop(run_checked(
+        runner,
+        "gh",
+        &["workflow", "run", "ci.yml", "--repo", &repo_arg, "--ref", temp_ref.as_str()],
+        repo_root,
+    )?);
+    Ok(())
 }
 
 fn run_stage3_per_commit_rti(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     target_sha: &FullGitSha,
     reparented_head: &FullGitSha,
-) -> Result<usize, String> {
+) -> Result<usize, CollapseFailure> {
     let range = format!("{target_sha}..{reparented_head}");
     let wt = guard.worktree_dir();
-    let commits = parse_commit_sha_lines(&run_checked(
-        guard.runner(),
-        "git",
-        &["rev-list", "--reverse", &range],
-        wt,
-    )?)?;
+    let commits = parse_commit_sha_lines(
+        &run_checked(guard.runner(), "git", &["rev-list", "--reverse", &range], wt)
+            .map_err(CollapseFailure::Infrastructure)?,
+    )
+    .map_err(CollapseFailure::Infrastructure)?;
     let target_dir = guard.target_dir().to_string_lossy().into_owned();
     for commit in &commits {
-        drop(run_checked(guard.runner(), "git", &["checkout", "--detach", commit.as_str()], wt)?);
+        drop(
+            run_checked(guard.runner(), "git", &["checkout", "--detach", commit.as_str()], wt)
+                .map_err(CollapseFailure::Infrastructure)?,
+        );
         if let Err(err) = run_checked_with_env(
             guard.runner(),
             "cargo",
@@ -2097,9 +2302,9 @@ fn run_stage3_per_commit_rti(
             wt,
             &[("CARGO_TARGET_DIR", target_dir.as_str())],
         ) {
-            return Err(format!(
+            return Err(CollapseFailure::CandidateRejected(format!(
                 "Stage 3 per-commit `cargo xtask rti` failed on reparented commit `{commit}`: {err}"
-            ));
+            )));
         }
     }
     Ok(commits.len())
@@ -2111,14 +2316,17 @@ fn promote_branch_cas(
     branch: &GitBranchName,
     reparented_head: &FullGitSha,
     original_branch_head: &FullGitSha,
-) -> Result<(), String> {
+) -> Result<(), CollapseFailure> {
     let full_ref = format!("refs/heads/{branch}");
-    drop(run_checked(
-        runner,
-        "git",
-        &["update-ref", &full_ref, reparented_head.as_str(), original_branch_head.as_str()],
-        repo_root,
-    )?);
+    drop(
+        run_checked(
+            runner,
+            "git",
+            &["update-ref", &full_ref, reparented_head.as_str(), original_branch_head.as_str()],
+            repo_root,
+        )
+        .map_err(CollapseFailure::BranchMoved)?,
+    );
     Ok(())
 }
 
@@ -2143,9 +2351,20 @@ fn delete_remote_temp_ref(
     repo_root: &Path,
     verified: &VerifiedGitHubRemote,
     temp_ref: &WhatIfRef,
-) {
+    expected_sha: &FullGitSha,
+) -> Result<(), String> {
+    let lease = temp_ref.lease_arg(expected_sha);
     let delete_refspec = temp_ref.delete_refspec();
-    drop(verified.run_git(runner, repo_root, &["push", VERIFIED_REMOTE_SLOT, &delete_refspec]));
+    drop(
+        verified
+            .run_git_checked(
+                runner,
+                repo_root,
+                &["push", &lease, VERIFIED_REMOTE_SLOT, &delete_refspec],
+            )
+            .map_err(|err| format!("failed to delete remote probe ref `{temp_ref}`: {err}"))?,
+    );
+    Ok(())
 }
 
 fn remove_temp_worktree(runner: &mut impl CommandRunner, repo_root: &Path, worktree_dir: &Path) {
