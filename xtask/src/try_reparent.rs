@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1954,35 +1954,44 @@ fn finish_after_local_stage2(
         });
     }
 
-    verify_stage2_collapse_ci(
+    let _initial_hosted = verify_stage2_collapse_ci(
         guard.runner(),
         repo_root,
         verified,
         &args.grandparent,
         &temp_ref,
         &reparented_head,
+        HostedCheckPhase::BeforeRti,
     )?;
 
-    let rti_commits_verified = match run_stage3_per_commit_rti(guard, &target_sha, &reparented_head)
-    {
-        Ok(count) => count,
-        Err(failure) => {
-            return Err(handle_collapse_failure(
-                guard.runner(),
-                repo_root,
-                verified,
-                &temp_ref,
-                &reparented_head,
-                failure,
-            ));
-        }
-    };
+    let rti_verified =
+        match run_stage3_per_commit_rti(guard, &target_sha, &reparented_head, commit_count) {
+            Ok(verified_range) => verified_range,
+            Err(failure) => {
+                return Err(handle_collapse_failure(
+                    guard.runner(),
+                    repo_root,
+                    verified,
+                    &temp_ref,
+                    &reparented_head,
+                    failure,
+                ));
+            }
+        };
+    let promotable = verify_stage2_collapse_after_rti(
+        guard.runner(),
+        repo_root,
+        verified,
+        &args.grandparent,
+        &temp_ref,
+        &rti_verified,
+    )?;
 
     if let Err(failure) = promote_branch_cas(
         guard.runner(),
         repo_root,
         &args.branch,
-        &reparented_head,
+        &promotable,
         original_branch_head,
     ) {
         return Err(handle_collapse_failure(
@@ -1990,7 +1999,7 @@ fn finish_after_local_stage2(
             repo_root,
             verified,
             &temp_ref,
-            &reparented_head,
+            promotable.head(),
             failure,
         ));
     }
@@ -2004,7 +2013,7 @@ fn finish_after_local_stage2(
                 repo_root,
                 verified,
                 &temp_ref,
-                &reparented_head,
+                promotable.head(),
             ));
             return Err(err);
         }
@@ -2013,7 +2022,7 @@ fn finish_after_local_stage2(
         None
     };
 
-    drop(delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref, &reparented_head));
+    drop(delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref, promotable.head()));
 
     Ok(TryReparentOutcome {
         branch: args.branch.clone(),
@@ -2026,10 +2035,132 @@ fn finish_after_local_stage2(
         commit_count,
         what_if_ref: Some(temp_ref),
         what_if_ci: WhatIfCiState::Passed,
-        rti_commits_verified,
+        rti_commits_verified: promotable.verified_count(),
         collapsed: true,
         dependency_removed,
     })
+}
+
+/// Proof token witnessing that Stage 2 hosted what-if CI passed for `head`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostedChecksPassed {
+    head: FullGitSha,
+}
+
+/// Validated nonempty commit range `target..head` required before running Stage 3 RTI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RtiCandidateRange {
+    head: FullGitSha,
+    commits: Vec<FullGitSha>,
+    verified_count: NonZeroUsize,
+}
+
+impl RtiCandidateRange {
+    pub(crate) fn try_new(
+        target: &FullGitSha,
+        head: FullGitSha,
+        commits: Vec<FullGitSha>,
+        expected_commit_count: usize,
+    ) -> Result<Self, String> {
+        let Some(verified_count) = NonZeroUsize::new(commits.len()) else {
+            return Err(format!(
+                "Stage 3 `git rev-list` returned zero commits for `{target}..{head}`"
+            ));
+        };
+        if commits.len() != expected_commit_count {
+            return Err(format!(
+                "Stage 3 `git rev-list` returned {} commit(s) for `{target}..{head}`, expected {expected_commit_count}",
+                commits.len()
+            ));
+        }
+        let unique: BTreeSet<&str> = commits.iter().map(FullGitSha::as_str).collect();
+        if unique.len() != commits.len() {
+            return Err(format!(
+                "Stage 3 candidate range `{target}..{head}` contains duplicate commit SHAs"
+            ));
+        }
+        if commits.iter().any(|sha| sha == target) {
+            return Err(format!(
+                "Stage 3 candidate range `{target}..{head}` unexpectedly includes target commit `{target}`"
+            ));
+        }
+        if commits.last() != Some(&head) {
+            return Err(format!(
+                "Stage 3 candidate range `{target}..{head}` terminal commit does not match candidate head `{head}`"
+            ));
+        }
+        Ok(Self { head, commits, verified_count })
+    }
+
+    pub(crate) fn commits(&self) -> &[FullGitSha] {
+        &self.commits
+    }
+
+    pub(crate) const fn head(&self) -> &FullGitSha {
+        &self.head
+    }
+
+    pub(crate) const fn verified_count(&self) -> NonZeroUsize {
+        self.verified_count
+    }
+}
+
+/// Proof token witnessing that Stage 3 per-commit RTI verified every commit in `target..head`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RtiVerifiedRange {
+    range: RtiCandidateRange,
+}
+
+impl RtiVerifiedRange {
+    const fn from_verified(range: RtiCandidateRange) -> Self {
+        Self { range }
+    }
+
+    const fn head(&self) -> &FullGitSha {
+        self.range.head()
+    }
+
+    const fn verified_count(&self) -> NonZeroUsize {
+        self.range.verified_count()
+    }
+}
+
+/// Joint proof token binding Stage 3 per-commit RTI and post-RTI Stage 2 hosted CI
+/// onto the exact candidate SHA permitted to pass to `promote_branch_cas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromotableCandidate {
+    head: FullGitSha,
+    verified_count: NonZeroUsize,
+}
+
+impl PromotableCandidate {
+    const fn head(&self) -> &FullGitSha {
+        &self.head
+    }
+
+    const fn verified_count(&self) -> usize {
+        self.verified_count.get()
+    }
+}
+
+fn verify_stage2_collapse_after_rti(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    verified: &VerifiedGitHubRemote,
+    grandparent: &GitBranchName,
+    temp_ref: &WhatIfRef,
+    rti: &RtiVerifiedRange,
+) -> Result<PromotableCandidate, String> {
+    let refreshed_hosted = verify_stage2_collapse_ci(
+        runner,
+        repo_root,
+        verified,
+        grandparent,
+        temp_ref,
+        rti.head(),
+        HostedCheckPhase::AfterRti,
+    )?;
+    Ok(PromotableCandidate { head: refreshed_hosted.head, verified_count: rti.verified_count() })
 }
 
 /// Classified Stage 3 / promotion failure routed through [`decide_probe_disposition`].
@@ -2137,6 +2268,13 @@ fn run_stage2_push_what_if_ci(
     }
 }
 
+/// Phase at which collapse verifies Stage 2 hosted CI so failure wording stays accurate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostedCheckPhase {
+    BeforeRti,
+    AfterRti,
+}
+
 fn verify_stage2_collapse_ci(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
@@ -2144,15 +2282,20 @@ fn verify_stage2_collapse_ci(
     grandparent: &GitBranchName,
     temp_ref: &WhatIfRef,
     reparented_head: &FullGitSha,
-) -> Result<(), String> {
+    phase: HostedCheckPhase,
+) -> Result<HostedChecksPassed, String> {
     let (verdict_kind, detail) =
         query_what_if_ci_verdict(runner, repo_root, verified, grandparent, reparented_head)?;
     match decide_collapse_action(verdict_kind) {
-        CollapseAction::AcceptPassed => Ok(()),
+        CollapseAction::AcceptPassed => Ok(HostedChecksPassed { head: reparented_head.clone() }),
         CollapseAction::WaitOnPending => Err(format!(
             "Stage 2 hosted what-if CI is still pending on `{reparented_head}` ({detail}). Preserving remote probe ref `{temp_ref}` for retry once green"
         )),
         CollapseAction::DeleteProbeAndFail => {
+            let action_label = match phase {
+                HostedCheckPhase::BeforeRti => "skipped Stage 3 RTI",
+                HostedCheckPhase::AfterRti => "aborted promotion after Stage 3 RTI",
+            };
             let cleanup_note = match delete_remote_temp_ref(
                 runner,
                 repo_root,
@@ -2160,9 +2303,9 @@ fn verify_stage2_collapse_ci(
                 temp_ref,
                 reparented_head,
             ) {
-                Ok(()) => format!("skipped Stage 3 RTI and cleaned up `{temp_ref}`"),
+                Ok(()) => format!("{action_label} and cleaned up `{temp_ref}`"),
                 Err(cleanup_err) => {
-                    format!("skipped Stage 3 RTI, cleanup warning: {cleanup_err}")
+                    format!("{action_label}, cleanup warning: {cleanup_err}")
                 }
             };
             Err(format!(
@@ -2281,40 +2424,64 @@ fn run_stage3_per_commit_rti(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     target_sha: &FullGitSha,
     reparented_head: &FullGitSha,
-) -> Result<usize, CollapseFailure> {
+    expected_commit_count: usize,
+) -> Result<RtiVerifiedRange, CollapseFailure> {
     let range = format!("{target_sha}..{reparented_head}");
     let wt = guard.worktree_dir();
-    let commits = parse_commit_sha_lines(
-        &run_checked(guard.runner(), "git", &["rev-list", "--reverse", &range], wt)
-            .map_err(CollapseFailure::Infrastructure)?,
+    let rev_list_out = run_checked(guard.runner(), "git", &["rev-list", "--reverse", &range], wt)
+        .map_err(CollapseFailure::Infrastructure)?;
+    let commits = parse_commit_sha_lines(&rev_list_out).map_err(CollapseFailure::Infrastructure)?;
+    let validated_range = RtiCandidateRange::try_new(
+        target_sha,
+        reparented_head.clone(),
+        commits,
+        expected_commit_count,
     )
     .map_err(CollapseFailure::Infrastructure)?;
     let target_dir = guard.target_dir().to_string_lossy().into_owned();
-    for commit in &commits {
+    for commit in validated_range.commits() {
         drop(
             run_checked(guard.runner(), "git", &["checkout", "--detach", commit.as_str()], wt)
                 .map_err(CollapseFailure::Infrastructure)?,
         );
-        if let Err(err) = run_checked_with_env(
-            guard.runner(),
-            "cargo",
-            &["xtask", "rti"],
-            wt,
-            &[("CARGO_TARGET_DIR", target_dir.as_str())],
-        ) {
-            return Err(CollapseFailure::CandidateRejected(format!(
-                "Stage 3 per-commit `cargo xtask rti` failed on reparented commit `{commit}`: {err}"
-            )));
+        let out = guard
+            .runner()
+            .run_with_env(
+                "cargo",
+                &["xtask", "rti", commit.as_str()],
+                wt,
+                &[("CARGO_TARGET_DIR", target_dir.as_str())],
+            )
+            .map_err(|err| {
+                CollapseFailure::Infrastructure(format!(
+                    "failed to spawn `cargo xtask rti` on reparented commit `{commit}`: {err}"
+                ))
+            })?;
+        match classify_gate_exit(out.status_code) {
+            GateExit::Passed => {}
+            GateExit::Rejected => {
+                return Err(CollapseFailure::CandidateRejected(format!(
+                    "Stage 3 per-commit `cargo xtask rti` failed on reparented commit `{commit}`: {}",
+                    out.stderr.trim()
+                )));
+            }
+            GateExit::Infrastructure => {
+                return Err(CollapseFailure::Infrastructure(format!(
+                    "Stage 3 per-commit `cargo xtask rti` hit an infrastructure error on reparented commit `{commit}` (status {:?}): {}",
+                    out.status_code,
+                    out.stderr.trim()
+                )));
+            }
         }
     }
-    Ok(commits.len())
+    Ok(RtiVerifiedRange::from_verified(validated_range))
 }
 
 fn promote_branch_cas(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
     branch: &GitBranchName,
-    reparented_head: &FullGitSha,
+    candidate: &PromotableCandidate,
     original_branch_head: &FullGitSha,
 ) -> Result<(), CollapseFailure> {
     let full_ref = format!("refs/heads/{branch}");
@@ -2322,7 +2489,7 @@ fn promote_branch_cas(
         run_checked(
             runner,
             "git",
-            &["update-ref", &full_ref, reparented_head.as_str(), original_branch_head.as_str()],
+            &["update-ref", &full_ref, candidate.head().as_str(), original_branch_head.as_str()],
             repo_root,
         )
         .map_err(CollapseFailure::BranchMoved)?,

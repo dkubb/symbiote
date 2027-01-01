@@ -604,7 +604,9 @@ proptest! {
         let mut sc_ok = stage2_prefix();
         sc_ok.extend([
             ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
-            ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), ok_out(""), ok_out(""),
+            ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(""), ok_out(""), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_ok)).is_ok());
 
@@ -613,7 +615,9 @@ proptest! {
         let mut sce_ok = stage2_prefix();
         sce_ok.extend([
             ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
-            ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), ok_out(""), ok_out(""), ok_out(""),
+            ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(""), ok_out(""), ok_out(""), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(sce_ok)).is_ok());
 
@@ -621,9 +625,22 @@ proptest! {
             let mut s = stage2_prefix();
             let mut tail = vec![
                 ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
-                ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), ok_out(""),
+                ok_out(&rep_sha), ok_out(""), ok_out(""),
+                ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+                ok_out(""), ok_out(""),
             ];
-            tail[3 + fail_idx] = fail_out("collapse step fail");
+            let target_idx = match fail_idx {
+                0 => 3,
+                1 => 4,
+                2 => 5,
+                3 => 9,
+                _ => 10,
+            };
+            tail[target_idx] = if fail_idx == 2 {
+                gate_reject_out("rti reject")
+            } else {
+                fail_out("collapse step fail")
+            };
             tail.extend([ok_out(""), ok_out("")]);
             s.extend(tail);
             prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s)).is_err());

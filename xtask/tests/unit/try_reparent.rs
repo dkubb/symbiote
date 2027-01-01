@@ -507,13 +507,31 @@ fn hosted_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
     steps
 }
 
+fn rti_ok_step(commit: &str) -> MockStep {
+    ok_step("cargo", &["xtask", "rti", commit], "")
+}
+
+fn rti_reject_step(commit: &str, stderr: &str) -> MockStep {
+    status_step(
+        "cargo",
+        &["xtask", "rti", commit],
+        i32::from(crate::domain::GATE_REJECTED_EXIT_CODE),
+        "",
+        stderr,
+    )
+}
+
+fn green_ci_steps(sha: &str) -> [MockStep; 3] {
+    [
+        rules_api_step(RULES_JSON),
+        wd_runs_step(sha, &wd_success_json(sha)),
+        checks_api_step(sha, CHECKS_GREEN_JSON),
+    ]
+}
+
 fn green_stage3_prefix(wt_str: &str) -> Vec<MockStep> {
     let mut steps = hosted_stage2_prefix(wt_str);
-    steps.extend([
-        rules_api_step(RULES_JSON),
-        wd_runs_step(SHA_NEW_1, &wd_success_json(SHA_NEW_1)),
-        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
-    ]);
+    steps.extend(green_ci_steps(SHA_NEW_1));
     steps
 }
 
@@ -1175,9 +1193,13 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
             &format!("{SHA_NEW_1}\n{SHA_NEW_2}\n"),
         ),
         ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
-        ok_step("cargo", &["xtask", "rti"], ""),
+        rti_ok_step(SHA_NEW_1),
         ok_step("git", &["checkout", "--detach", SHA_NEW_2], ""),
-        ok_step("cargo", &["xtask", "rti"], ""),
+        rti_ok_step(SHA_NEW_2),
+        // Post-RTI hosted CI refresh.
+        rules_api_step(RULES_JSON),
+        wd_runs_step(SHA_NEW_2, &wd_success_json(SHA_NEW_2)),
+        checks_api_step(SHA_NEW_2, CHECKS_GREEN_JSON),
         // Collapse: CAS update-ref + dag-chart dependency remove + delete temp ref.
         ok_step("git", &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_2, SHA_BRANCH], ""),
         ok_step(
@@ -1260,7 +1282,7 @@ fn rejects_stage2_ci_failure_and_stage3_rti_failure_with_temp_ref_cleanup() -> R
     rti_fail_steps.extend([
         ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], SHA_NEW_1),
         ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
-        cargo_xtask_fail_step("rti", "mutant survived"),
+        rti_reject_step(SHA_NEW_1, "mutant survived"),
         delete_probe_step(),
         wt_remove_step(&wt),
     ]);
@@ -1293,7 +1315,10 @@ fn handles_collapse_without_edge_and_cas_or_dag_chart_failures() -> Result<(), S
     steps.extend([
         ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], SHA_NEW_1),
         ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
-        cargo_xtask_ok_step("rti"),
+        rti_ok_step(SHA_NEW_1),
+    ]);
+    steps.extend(green_ci_steps(SHA_NEW_1));
+    steps.extend([
         ok_step("git", &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH], ""),
         delete_probe_step(),
         wt_remove_step(&wt),
@@ -1327,7 +1352,10 @@ fn cleans_up_temp_ref_when_cas_or_dag_chart_remove_fails() -> Result<(), String>
     steps.extend([
         ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], SHA_NEW_1),
         ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
-        cargo_xtask_ok_step("rti"),
+        rti_ok_step(SHA_NEW_1),
+    ]);
+    steps.extend(green_ci_steps(SHA_NEW_1));
+    steps.extend([
         fail_step(
             "git",
             &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH],
@@ -1365,7 +1393,10 @@ fn cleans_up_temp_ref_when_dag_chart_dependency_remove_fails() -> Result<(), Str
     steps.extend([
         ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], SHA_NEW_1),
         ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
-        cargo_xtask_ok_step("rti"),
+        rti_ok_step(SHA_NEW_1),
+    ]);
+    steps.extend(green_ci_steps(SHA_NEW_1));
+    steps.extend([
         ok_step("git", &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH], ""),
         fail_step(
             "dag-chart",
