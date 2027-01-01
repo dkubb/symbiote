@@ -503,8 +503,11 @@ fn verin_verus_covers_inert_cases_multifile_and_io_edges() -> Result<(), String>
     inner_dir.write("crates/demo/src/lib.rs", "#![verin::domain(1..=2)]\nmod extra;\n")?;
     inner_dir.write("crates/demo/src/extra.rs", "pub struct Extra;\n")?;
     assert_eq!(check_verin_crates_enable_verus(&inner_dir.path), Ok(()));
-    // Without inner attr, extra.rs is skipped in ordered_roots because lib.rs already visited it.
+    // Unverified crate with inner attr in lib.rs fails, and plain lib.rs passes without verin attrs.
+    inner_dir.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+    assert!(check_verin_crates_enable_verus(&inner_dir.path).is_err());
     inner_dir.write("crates/demo/src/lib.rs", "mod extra;\n")?;
+    inner_dir.write("crates/demo/src/main.rs", "mod extra;\nfn main() {}\n")?;
     assert_eq!(check_verin_crates_enable_verus(&inner_dir.path), Ok(()));
 
     Ok(())
@@ -529,6 +532,7 @@ fn verin_verus_covers_multifile_parse_and_permission_errors() -> Result<(), Stri
             "pub mod child;\n",
             "#[path = \"child.rs\"] mod dup_child;\n",
             "#[path = \"sub\"] mod inline_with_path { mod leaf; }\n",
+            "pub mod pub_inline { pub struct P; }\n",
             "mod missing;\n",
         ),
     )?;
@@ -536,26 +540,69 @@ fn verin_verus_covers_multifile_parse_and_permission_errors() -> Result<(), Stri
     dir.write("crates/demo/src/sub/leaf.rs", "pub struct Leaf;\n")?;
     assert_eq!(check_verin_crates_enable_verus(&dir.path), Ok(()));
 
-    // Bad Cargo.toml (invalid TOML and invalid UTF-8) when crate uses verin.
-    dir.write("crates/demo/Cargo.toml", "bad = = =")?;
-    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
-    dir.write_bytes("crates/demo/Cargo.toml", &[0xff])?;
+    // Unverified multifile crate detects verin inner attributes in child modules.
+    dir.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
     assert!(check_verin_crates_enable_verus(&dir.path).is_err());
 
-    // Restore valid Cargo.toml; invalid Rust & invalid UTF-8 in child.rs and lib.rs.
+    // Malformed or invalid UTF-8 Cargo.toml takes precedence even when src has broken Rust.
+    dir.write("crates/demo/src/child.rs", "struct Broken(")?;
+    dir.write("crates/demo/Cargo.toml", "bad = = =")?;
+    let parse_manifest_err = check_verin_crates_enable_verus(&dir.path);
+    assert!(
+        parse_manifest_err
+            .as_ref()
+            .is_err_and(|m| m.contains("failed to parse ") && m.contains("Cargo.toml")),
+        "expected Cargo.toml parse error before src scan, got: {parse_manifest_err:?}"
+    );
+    dir.write_bytes("crates/demo/Cargo.toml", &[0xff])?;
+    let read_manifest_err = check_verin_crates_enable_verus(&dir.path);
+    assert!(
+        read_manifest_err
+            .as_ref()
+            .is_err_and(|m| m.contains("failed to read ") && m.contains("Cargo.toml")),
+        "expected Cargo.toml read error before src scan, got: {read_manifest_err:?}"
+    );
+
+    // Valid verify = false manifest reports exact child.rs and lib.rs syntax and UTF-8 errors.
+    dir.write(
+        "crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n[package.metadata.verus]\nverify = false\n",
+    )?;
+    let child_syn_err = check_verin_crates_enable_verus(&dir.path);
+    assert!(
+        child_syn_err
+            .as_ref()
+            .is_err_and(|m| m.contains("failed to parse ") && m.contains("child.rs")),
+        "expected child.rs parse error, got: {child_syn_err:?}"
+    );
+    dir.write_bytes("crates/demo/src/child.rs", &[0xff])?;
+    let child_utf8_err = check_verin_crates_enable_verus(&dir.path);
+    assert!(
+        child_utf8_err
+            .as_ref()
+            .is_err_and(|m| m.contains("failed to read ") && m.contains("child.rs")),
+        "expected child.rs read error, got: {child_utf8_err:?}"
+    );
+
+    dir.write("crates/demo/src/lib.rs", "struct Broken(")?;
+    let lib_syn_err = check_verin_crates_enable_verus(&dir.path);
+    assert!(
+        lib_syn_err.as_ref().is_err_and(|m| m.contains("failed to parse ") && m.contains("lib.rs")),
+        "expected lib.rs parse error, got: {lib_syn_err:?}"
+    );
+    dir.write_bytes("crates/demo/src/lib.rs", &[0xff])?;
+    let lib_utf8_err = check_verin_crates_enable_verus(&dir.path);
+    assert!(
+        lib_utf8_err.as_ref().is_err_and(|m| m.contains("failed to read ") && m.contains("lib.rs")),
+        "expected lib.rs read error, got: {lib_utf8_err:?}"
+    );
+
+    // Valid verify = true on the same broken src skips AST scanning by design.
     dir.write(
         "crates/demo/Cargo.toml",
         "[package]\nname = \"demo\"\n[package.metadata.verus]\nverify = true\n",
     )?;
-    dir.write("crates/demo/src/child.rs", "struct Broken(")?;
-    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
-    dir.write_bytes("crates/demo/src/child.rs", &[0xff])?;
-    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
-
-    dir.write("crates/demo/src/lib.rs", "struct Broken(")?;
-    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
-    dir.write_bytes("crates/demo/src/lib.rs", &[0xff])?;
-    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
+    assert_eq!(check_verin_crates_enable_verus(&dir.path), Ok(()));
 
     #[cfg(unix)]
     {
@@ -581,6 +628,24 @@ fn verin_verus_covers_multifile_parse_and_permission_errors() -> Result<(), Stri
         assert!(res.is_err());
     }
 
+    Ok(())
+}
+
+#[test]
+fn verin_verus_rejects_unverified_apps_package() -> Result<(), String> {
+    // Unverified apps/ package defining a verin attribute fails with exact diagnostic prefix.
+    let unverified_app = TempDir::new("verin-verus-unverified-app")?;
+    unverified_app.write("apps/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+    unverified_app
+        .write("apps/demo/src/main.rs", "#[verin::domain(1..=2)] struct AppBad(u8);\n")?;
+    let app_err = check_verin_crates_enable_verus(&unverified_app.path);
+    assert!(
+        app_err.as_ref().is_err_and(|m| {
+            m.starts_with("`apps/demo` defines ")
+                && m.contains("[package.metadata.verus] verify = true")
+        }),
+        "expected exact apps/demo diagnostic, got: {app_err:?}"
+    );
     Ok(())
 }
 

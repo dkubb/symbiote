@@ -296,37 +296,89 @@ proptest! {
         dir.write("xtask/src/main.rs", "#![verin::domain(1..=2)]\nfn main() {}\n")?;
         prop_assert_eq!(check_verin_crates_enable_verus(&dir.path), Ok(()));
 
-        // Unverified crate using verin fails.
+        // Unverified crate with a verin inner attribute in a child module fails.
         dir.write(&format!("crates/{pkg}/Cargo.toml"), &format!("[package]\nname = \"{pkg}\"\n"))?;
         let unverified_err = check_verin_crates_enable_verus(&dir.path).is_err();
         prop_assert!(unverified_err);
 
-        // Invalid TOML and invalid UTF-8 Cargo.toml fail.
-        dir.write(&format!("crates/{pkg}/Cargo.toml"), "bad = = =")?;
-        let bad_toml = check_verin_crates_enable_verus(&dir.path).is_err();
-        prop_assert!(bad_toml);
-        dir.write_bytes(&format!("crates/{pkg}/Cargo.toml"), &[0xff])?;
-        let utf8_toml = check_verin_crates_enable_verus(&dir.path).is_err();
-        prop_assert!(utf8_toml);
+        // Unverified crates with root inner attr, root item attr, and child item attr all fail.
+        let unverified_root_inner = PropTempDir::new("unverified-root-inner")?;
+        unverified_root_inner.write("crates/d/Cargo.toml", "[package]\nname = \"d\"\n")?;
+        unverified_root_inner
+            .write("crates/d/src/lib.rs", "#![verin::domain(1..=2)]\npub struct R;\n")?;
+        prop_assert!(check_verin_crates_enable_verus(&unverified_root_inner.path).is_err());
 
-        // Restore valid Cargo.toml; invalid syntax & UTF-8 in child.rs, lib.rs, inline leaf, deep mod.
+        let unverified_root_item = PropTempDir::new("unverified-root-item")?;
+        unverified_root_item.write("crates/d/Cargo.toml", "[package]\nname = \"d\"\n")?;
+        unverified_root_item
+            .write("crates/d/src/lib.rs", "#[verin::domain(1..=2)] pub struct R(u8);\n")?;
+        prop_assert!(check_verin_crates_enable_verus(&unverified_root_item.path).is_err());
+
+        let unverified_child_item = PropTempDir::new("unverified-child-item")?;
+        unverified_child_item.write("crates/d/Cargo.toml", "[package]\nname = \"d\"\n")?;
+        unverified_child_item.write("crates/d/src/lib.rs", "mod ch;\n")?;
+        unverified_child_item
+            .write("crates/d/src/ch.rs", "#[verin::domain(1..=2)] pub struct Ch(u8);\n")?;
+        prop_assert!(check_verin_crates_enable_verus(&unverified_child_item.path).is_err());
+
+        // Unverified apps/ package defining a verin attribute fails with exact diagnostic prefix.
+        let unverified_app = PropTempDir::new("unverified-app")?;
+        unverified_app.write("apps/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+        unverified_app
+            .write("apps/demo/src/main.rs", "#[verin::domain(1..=2)] struct AppBad(u8);\n")?;
+        let app_err_ok = check_verin_crates_enable_verus(&unverified_app.path)
+            .as_ref()
+            .is_err_and(|m| {
+                m.starts_with("`apps/demo` defines ")
+                    && m.contains("[package.metadata.verus] verify = true")
+            });
+        prop_assert!(app_err_ok);
+
+        // Malformed or invalid UTF-8 Cargo.toml fails before broken src files are parsed.
+        dir.write(&format!("crates/{pkg}/src/child.rs"), "struct Broken(")?;
+        dir.write(&format!("crates/{pkg}/Cargo.toml"), "bad = = =")?;
+        let bad_toml = check_verin_crates_enable_verus(&dir.path);
+        prop_assert!(
+            bad_toml.as_ref().is_err_and(|m| m.contains("failed to parse ") && m.contains("Cargo.toml"))
+        );
+        dir.write_bytes(&format!("crates/{pkg}/Cargo.toml"), &[0xff])?;
+        let utf8_toml = check_verin_crates_enable_verus(&dir.path);
+        prop_assert!(
+            utf8_toml.as_ref().is_err_and(|m| m.contains("failed to read ") && m.contains("Cargo.toml"))
+        );
+
+        // Valid verify = false reports exact child.rs and lib.rs syntax and UTF-8 diagnostics.
+        dir.write(
+            &format!("crates/{pkg}/Cargo.toml"),
+            &format!("[package]\nname = \"{pkg}\"\n[package.metadata.verus]\nverify = false\n"),
+        )?;
+        let bad_child = check_verin_crates_enable_verus(&dir.path);
+        prop_assert!(
+            bad_child.as_ref().is_err_and(|m| m.contains("failed to parse ") && m.contains("child.rs"))
+        );
+        dir.write_bytes(&format!("crates/{pkg}/src/child.rs"), &[0xff])?;
+        let utf8_child = check_verin_crates_enable_verus(&dir.path);
+        prop_assert!(
+            utf8_child.as_ref().is_err_and(|m| m.contains("failed to read ") && m.contains("child.rs"))
+        );
+
+        dir.write(&format!("crates/{pkg}/src/lib.rs"), "struct Broken(")?;
+        let bad_lib = check_verin_crates_enable_verus(&dir.path);
+        prop_assert!(
+            bad_lib.as_ref().is_err_and(|m| m.contains("failed to parse ") && m.contains("lib.rs"))
+        );
+        dir.write_bytes(&format!("crates/{pkg}/src/lib.rs"), &[0xff])?;
+        let utf8_lib = check_verin_crates_enable_verus(&dir.path);
+        prop_assert!(
+            utf8_lib.as_ref().is_err_and(|m| m.contains("failed to read ") && m.contains("lib.rs"))
+        );
+
+        // Enabling verify = true on the same broken src skips AST scanning cleanly.
         dir.write(
             &format!("crates/{pkg}/Cargo.toml"),
             &format!("[package]\nname = \"{pkg}\"\n[package.metadata.verus]\nverify = true\n"),
         )?;
-        dir.write(&format!("crates/{pkg}/src/child.rs"), "struct Broken(")?;
-        let bad_child = check_verin_crates_enable_verus(&dir.path).is_err();
-        prop_assert!(bad_child);
-        dir.write_bytes(&format!("crates/{pkg}/src/child.rs"), &[0xff])?;
-        let utf8_child = check_verin_crates_enable_verus(&dir.path).is_err();
-        prop_assert!(utf8_child);
-
-        dir.write(&format!("crates/{pkg}/src/lib.rs"), "struct Broken(")?;
-        let bad_lib = check_verin_crates_enable_verus(&dir.path).is_err();
-        prop_assert!(bad_lib);
-        dir.write_bytes(&format!("crates/{pkg}/src/lib.rs"), &[0xff])?;
-        let utf8_lib = check_verin_crates_enable_verus(&dir.path).is_err();
-        prop_assert!(utf8_lib);
+        prop_assert_eq!(check_verin_crates_enable_verus(&dir.path), Ok(()));
 
         let nested = PropTempDir::new("nested-err")?;
         nested.write("crates/d/Cargo.toml", "[package]\nname = \"d\"\n")?;

@@ -21,6 +21,12 @@ use super::verin_pin::parse_crate_verus_manifest;
 /// `#[verin::domain]`, `#[verin::model]`, or `#[verin::closed_set]` enables
 /// Verus verification (`[package.metadata.verus] verify = true`) with zero
 /// allowlist exemptions.
+///
+/// Manifest validation takes precedence over source scanning: each package's
+/// `Cargo.toml` is read and parsed first (failing closed on unreadable or
+/// malformed manifests), packages declaring `[package.metadata.verus] verify = true`
+/// skip `src/` AST scanning by design, and unverified packages scan `src/`
+/// fail-closed.
 pub(crate) fn check_verin_crates_enable_verus(repo_root: &Path) -> Result<(), String> {
     let mut pkg_targets: Vec<(String, PathBuf)> = Vec::new();
     for root in ["crates", "apps"] {
@@ -48,20 +54,18 @@ pub(crate) fn check_verin_crates_enable_verus(repo_root: &Path) -> Result<(), St
     }
 
     for (rel_key, pkg_dir) in pkg_targets {
-        let src_dir = pkg_dir.join("src");
-        let uses_verin = crate_src_uses_verin_macros(&src_dir)?;
-
-        if !uses_verin {
-            continue;
-        }
-
         let manifest_path = pkg_dir.join("Cargo.toml");
         let manifest_content = fs::read_to_string(&manifest_path)
             .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
         let parsed = parse_crate_verus_manifest(&manifest_content, &toml::Table::new())
             .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
 
-        if !parsed.verus_verified {
+        if parsed.verus_verified {
+            continue;
+        }
+
+        let src_dir = pkg_dir.join("src");
+        if crate_src_uses_verin_macros(&src_dir)? {
             return Err(format!(
                 "`{rel_key}` defines `#[verin::...]` types without `[package.metadata.verus] verify = true` in `{}`",
                 manifest_path.display(),
