@@ -26,9 +26,9 @@ serde       = { version = "1.0", default-features = false, features = ["std", "d
 serde_json  = { version = "1.0", default-features = false, features = ["std"] }
 syn         = { version = "3.0", features = ["full", "visit"] }
 toml        = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
-verin       = { git = "https://github.com/dkubb/verin.git", rev = "f90debfcad6025580227f7fcb4189b6a9d97ff0b", default-features = false }
+verin       = { git = "https://github.com/dkubb/verin.git", rev = "07509e105b04991dce1bd9c4f27a2f6d915c65a5", default-features = false }
 verus_syn   = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["clone-impls", "full", "parsing", "printing"] }
-vstd        = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+vstd        = { version = "=0.0.0-2026-12-27-0304", default-features = false, features = ["alloc"], optional = true }
 yaml-rust2  = { version = "0.10", default-features = false }
 
 [dev-dependencies]

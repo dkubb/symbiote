@@ -675,7 +675,11 @@ mod endpoint_url {
 
             proptest! {
                 #[test]
-                fn delegates_to_printable_line_schema_matching_validator(_seed in 0u8..=4u8) {
+                fn delegates_to_printable_line_schema_matching_validator(
+                    lead_ws in 0usize..=65,
+                    trail_ws in 0usize..=65,
+                    body_len in prop_oneof![Just(8usize), Just(64), Just(2047), Just(2048)],
+                ) {
                     let mut gen_endpoint = ::schemars::SchemaGenerator::default();
                     let mut gen_inner = ::schemars::SchemaGenerator::default();
                     prop_assert_eq!(
@@ -701,12 +705,72 @@ mod endpoint_url {
                     prop_assert_eq!(
                         obj.and_then(|m| m.get("maxLength"))
                             .and_then(serde_json::Value::as_u64),
-                        Some(2048)
+                        Some(2112)
                     );
                     prop_assert_eq!(
                         obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                        Some(r"^[\x09\x0a\x0c\x0d ]*(?:[!-~](?:[ ]*[!-~])*[\x09\x0a\x0c\x0d ]*)?$")
+                    );
+
+                    let ser_schema = ::schemars::generate::SchemaSettings::draft2020_12()
+                        .for_serialize()
+                        .into_generator()
+                        .into_root_schema_for::<EndpointUrl>();
+                    let ser_obj = ser_schema.as_object();
+                    prop_assert_eq!(
+                        ser_obj
+                            .and_then(|m| m.get("maxLength"))
+                            .and_then(serde_json::Value::as_u64),
+                        Some(2048)
+                    );
+                    prop_assert_eq!(
+                        ser_obj
+                            .and_then(|m| m.get("pattern"))
+                            .and_then(serde_json::Value::as_str),
                         Some("^[ -~]*$")
                     );
+
+                    let url = if body_len == 8 {
+                        "http://a".to_owned()
+                    } else {
+                        format!("http://a/{}", "x".repeat(body_len - 9))
+                    };
+                    let padded = format!("{}{url}{}", " ".repeat(lead_ws), " ".repeat(trail_ws));
+                    let json = serde_json::to_string(&padded).ok();
+                    prop_assert!(json.is_some());
+                    if let Some(encoded) = json {
+                        let decoded = serde_json::from_str::<EndpointUrl>(&encoded);
+                        if padded.len() <= 2112 {
+                            prop_assert!(decoded.is_ok());
+                            if let Ok(parsed) = decoded {
+                                prop_assert_eq!(parsed.as_str(), url.as_str());
+                                let serialized = serde_json::to_value(&parsed).ok();
+                                prop_assert_eq!(
+                                    serialized.as_ref().and_then(serde_json::Value::as_str),
+                                    Some(url.as_str())
+                                );
+                                prop_assert!(parsed.as_str().len() <= 2048);
+                            }
+                        } else {
+                            prop_assert!(decoded.is_err());
+                        }
+                    }
+
+                    // Pin the exact 2112 / 2113-byte ingress slack boundary.
+                    let max_url = format!("http://a/{}", "x".repeat(2048 - 9));
+                    let at_cap = format!("{}{max_url}", " ".repeat(64));
+                    let over_cap = format!("{}{max_url}", " ".repeat(65));
+                    let at_cap_json = serde_json::to_string(&at_cap).ok();
+                    let over_cap_json = serde_json::to_string(&over_cap).ok();
+                    let at_cap_ok = at_cap_json.as_deref().is_some_and(|raw| {
+                        serde_json::from_str::<EndpointUrl>(raw)
+                            .is_ok_and(|parsed| parsed.as_str() == max_url)
+                    });
+                    let over_cap_rejected = over_cap_json
+                        .as_deref()
+                        .is_some_and(|raw| serde_json::from_str::<EndpointUrl>(raw).is_err());
+                    prop_assert!(at_cap_ok);
+                    prop_assert!(over_cap_rejected);
                 }
             }
         }

@@ -678,10 +678,24 @@ mod endpoint_url {
                 );
                 assert_eq!(
                     obj.and_then(|m| m.get("maxLength")).and_then(serde_json::Value::as_u64),
-                    Some(2048)
+                    Some(2112)
                 );
                 assert_eq!(
                     obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                    Some(r"^[\x09\x0a\x0c\x0d ]*(?:[!-~](?:[ ]*[!-~])*[\x09\x0a\x0c\x0d ]*)?$")
+                );
+
+                let ser_schema = ::schemars::generate::SchemaSettings::draft2020_12()
+                    .for_serialize()
+                    .into_generator()
+                    .into_root_schema_for::<EndpointUrl>();
+                let ser_obj = ser_schema.as_object();
+                assert_eq!(
+                    ser_obj.and_then(|m| m.get("maxLength")).and_then(serde_json::Value::as_u64),
+                    Some(2048)
+                );
+                assert_eq!(
+                    ser_obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
                     Some("^[ -~]*$")
                 );
             }

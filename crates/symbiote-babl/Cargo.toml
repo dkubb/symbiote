@@ -27,7 +27,7 @@ symbiote-event-log = { path = "../symbiote-event-log", default-features = false 
 symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }
 thiserror          = { workspace = true }
 verin              = { workspace = true }
-vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+vstd               = { version = "=0.0.0-2026-12-27-0304", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 proptest   = { version = "1.6", default-features = false, features = ["std"] }

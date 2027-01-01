@@ -38,7 +38,7 @@ symbiote-provider-contract = { path = "../symbiote-provider-contract" }
 symbiote-runtime           = { path = "../symbiote-runtime", features = ["serde"] }
 thiserror                  = { workspace = true }
 verin                      = { workspace = true, features = ["serde", "schemars"] }
-vstd                       = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+vstd                       = { version = "=0.0.0-2026-12-27-0304", default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs", "poll"] }

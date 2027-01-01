@@ -683,7 +683,7 @@ verin::verus! {
     /// length `8..=2048` and single-line printable characters, and requires an
     /// `http://` or `https://` scheme with a valid host, optional port, and no
     /// `#fragment`.
-    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, verin::Value)]
     pub struct EndpointUrl(ValidEndpointUrlStr);
 
     #[cfg(verus_keep_ghost)]
@@ -854,7 +854,6 @@ impl schemars::JsonSchema for EndpointUrl {
     }
 }
 
-impl verin::Value for EndpointUrl {}
 impl verin::WireInjective for EndpointUrl {}
 impl verin::NonNullWire for EndpointUrl {}
 

@@ -98,7 +98,7 @@ verin::verus! {
 
     /// Validated non-empty, NUL-free instruction payload sent to a CLI or HTTP
     /// provider (`1..=131_072` UTF-8 bytes).
-    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, verin::Value)]
     pub struct PromptText {
         inner: String,
     }
@@ -349,7 +349,6 @@ impl schemars::JsonSchema for PromptText {
     }
 }
 
-impl verin::Value for PromptText {}
 impl verin::WireInjective for PromptText {}
 impl verin::NonNullWire for PromptText {}
 

@@ -884,7 +884,7 @@ verin::verus! {
     }
 
     /// Bounded non-empty, NUL-free UTF-8 JSON HTTP request body (`1..=1_048_576` bytes).
-    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, verin::Value)]
     pub struct HttpBody {
         inner: String,
     }
@@ -1131,7 +1131,6 @@ impl schemars::JsonSchema for HttpBody {
     }
 }
 
-impl verin::Value for HttpBody {}
 impl verin::WireInjective for HttpBody {}
 impl verin::NonNullWire for HttpBody {}
 

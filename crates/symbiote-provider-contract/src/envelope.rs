@@ -38,8 +38,8 @@ pub struct ProviderResponseDto {
 pub enum ExpansionDto {
     /// Reference to a named `Pattern` registered in a `PatternCatalog`.
     PatternRef {
-        /// Raw `PatternId` string validated through [`PatternId::try_new`].
-        #[schemars(with = "PatternId")]
+        /// Raw `PatternId` string validated strictly in canonical form.
+        #[schemars(schema_with = "canonical_pattern_id_schema")]
         id: String,
         /// Optional raw `PatternVersion` validated through [`PatternVersion::try_new`].
         #[schemars(default, with = "Option<PatternVersion>")]
@@ -47,6 +47,14 @@ pub enum ExpansionDto {
     },
     /// Untrusted inline JSON value validated strictly through [`WorkflowNet::try_new`].
     InlineWorkflow(#[schemars(with = "WorkflowNet<CapabilityId, GuardTag>")] serde_json::Value),
+}
+
+/// Emit the canonical post-normalization [`PatternId`] schema so wire validation
+/// matches [`parse_provider_response`], which rejects untrimmed `PatternRef.id`
+/// values.
+fn canonical_pattern_id_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut ser_gen = generator.settings().clone().for_serialize().into_generator();
+    <PatternId as schemars::JsonSchema>::json_schema(&mut ser_gen)
 }
 
 pub(crate) struct StrictJsonValue(pub(crate) serde_json::Value);
