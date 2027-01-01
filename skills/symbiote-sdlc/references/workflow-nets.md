@@ -131,10 +131,11 @@ tasks:
       Stage 4 mechanical cargo xtask rti and cargo xtask gate --level
       publishable --base HEAD^1 cargo mutants --in-diff fallback. Prefix every
       line in context_delta with "LENS-CODE-DESIGN:" and return at most five
-      concrete unresolved or undispositioned findings (file, line, provenance
-      [diff-introduced | inherited], consequence, minimal fix) or
-      "LENS-CODE-DESIGN: VERDICT: CLEAN" when zero unresolved or
-      undispositioned findings remain.
+      concrete unresolved or undispositioned findings in the schema (file,
+      line, provenance [diff-introduced | inherited], consequence, leftmost
+      prevention rung [Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose],
+      structural fix) or "LENS-CODE-DESIGN: VERDICT: CLEAN" when zero
+      unresolved or undispositioned findings remain.
     status: pending
     git_worktree_path: /absolute/path/to/provider-review-worktree
   - id: LENS-SPECS-PROOFS
@@ -153,8 +154,10 @@ tasks:
       grinding to Stage 4 mechanical cargo xtask rti and cargo xtask gate
       --level publishable --base HEAD^1 cargo mutants --in-diff fallback.
       Prefix every line in context_delta with "LENS-SPECS-PROOFS:" and return
-      at most five concrete unresolved or undispositioned findings (tagging
-      provenance [diff-introduced | inherited]) or
+      at most five concrete unresolved or undispositioned findings in the
+      schema (file, line, provenance [diff-introduced | inherited],
+      consequence, leftmost prevention rung [Types/Verin -> Proofs/Verus ->
+      Lints -> Tests -> Prose], structural fix) or
       "LENS-SPECS-PROOFS: VERDICT: CLEAN" when zero unresolved or
       undispositioned findings remain.
     status: pending
@@ -175,9 +178,11 @@ tasks:
       undispositioned inherited flaws for triage, and suppress a listed
       inherited flaw only while the current diff leaves it out of scope. Prefix
       every line in context_delta with "LENS-SCOPE-PREFS:" and return at most
-      five concrete unresolved or undispositioned findings (tagging provenance
-      [diff-introduced | inherited]) or "LENS-SCOPE-PREFS: VERDICT: CLEAN" when
-      zero unresolved or undispositioned findings remain.
+      five concrete unresolved or undispositioned findings in the schema (file,
+      line, provenance [diff-introduced | inherited], consequence, leftmost
+      prevention rung [Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose],
+      structural fix) or "LENS-SCOPE-PREFS: VERDICT: CLEAN" when zero
+      unresolved or undispositioned findings remain.
     status: pending
     git_worktree_path: /absolute/path/to/provider-review-worktree
 ```
