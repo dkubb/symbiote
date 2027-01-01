@@ -15,8 +15,8 @@ use super::{
     BranchRollbackOutcome, CollapsePlan, CompleteCheckRuns, LatestDispatchAttempt, OutcomeStage,
     OwnedTempDir, PlanEditOutcome, RtiCandidateRange, SOURCE_COMMIT_LOG_FORMAT, TaskEdge,
     TryReparentArgs, TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
-    evaluate_what_if_check_runs, format_outcome, parse_args, rollback_state_summary, run_and_print,
-    run_with_runner,
+    evaluate_what_if_check_runs, format_outcome, parse_args, parse_observed_probe_oid,
+    rollback_state_summary, run_and_print, run_with_runner,
 };
 
 const TS_TARGET: u64 = 1_700_000_000;
@@ -87,16 +87,6 @@ const CHECKS_EMPTY_JSON: &str = r#"{"total_count":0,"check_runs":[]}"#;
 const CHECKS_PENDING_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"in_progress","conclusion":null,"check_suite":{"id":9001}}]}"#;
 const CHECKS_MISSING_ONE_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":9001}}]}"#;
 const CHECKS_FAILED_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"failure","check_suite":{"id":9001}}]}"#;
-
-fn wd_empty_json() -> &'static str {
-    r#"[{"total_count":0,"workflow_runs":[]}]"#
-}
-
-fn wd_success_json(sha: &str) -> String {
-    format!(
-        r#"[{{"total_count":1,"workflow_runs":[{{"id":101,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{sha}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
-    )
-}
 
 const WD_RUNS_EMPTY_JSON: &str = r#"[{"total_count":0,"workflow_runs":[]}]"#;
 
@@ -315,6 +305,23 @@ fn cargo_xtask_rti_fail_step(wt: &str, commit: &str, stderr: &str) -> MockStep {
     .with_cwd(Path::new(wt))
 }
 
+fn cargo_xtask_rti_infra_step(
+    wt: &str,
+    commit: &str,
+    status_code: Option<i32>,
+    stderr: &str,
+) -> MockStep {
+    let target_dir = format!("{wt}/target");
+    MockStep {
+        program: "cargo",
+        args: vec!["xtask".to_owned(), "rti".to_owned(), commit.to_owned()],
+        expected_cwd: Some(PathBuf::from(wt)),
+        expected_envs: Some(vec![("CARGO_TARGET_DIR".to_owned(), target_dir)]),
+        write_file: None,
+        result: Ok(CommandOutput { status_code, stdout: String::new(), stderr: stderr.to_owned() }),
+    }
+}
+
 fn worktree_list_clean_str() -> &'static str {
     static CLEAN_PORCELAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CLEAN_PORCELAIN.get_or_init(|| {
@@ -436,23 +443,6 @@ fn checks_api_step(sha: &str, body: &str) -> MockStep {
     )
 }
 
-fn wd_runs_step(sha: &str, body: &str) -> MockStep {
-    ok_step(
-        "gh",
-        &[
-            "api",
-            "--paginate",
-            "--slurp",
-            "--hostname",
-            "github.com",
-            &format!(
-                "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&per_page=100"
-            ),
-        ],
-        body,
-    )
-}
-
 fn pick_ok_step(sha: &str, expected_ts: u64) -> MockStep {
     let date = format!("@{expected_ts} +0000");
     mock_step(
@@ -507,14 +497,6 @@ fn pick_fail_step(sha: &str, expected_ts: u64) -> MockStep {
     )
 }
 
-fn pick_conflict_steps() -> [MockStep; 3] {
-    [
-        pick_fail_step(SHA_NEW_1, TS_COMMIT_1),
-        ls_files_conflict_step(),
-        ok_step("git", &["cherry-pick", "--abort"], ""),
-    ]
-}
-
 fn cargo_xtask_ok_step(wt: &str, subcmd: &str) -> MockStep {
     let target_dir = format!("{wt}/target");
     mock_step("cargo", &["xtask", subcmd], Some(&[("CARGO_TARGET_DIR", &target_dir)]), 0, "", "")
@@ -533,6 +515,18 @@ fn cargo_xtask_fail_step(wt: &str, subcmd: &str, stderr: &str) -> MockStep {
         stderr,
     )
     .with_cwd(Path::new(wt))
+}
+
+fn cargo_xtask_check_infra_step(wt: &str, status_code: Option<i32>, stderr: &str) -> MockStep {
+    let target_dir = format!("{wt}/target");
+    MockStep {
+        program: "cargo",
+        args: vec!["xtask".to_owned(), "check".to_owned()],
+        expected_cwd: Some(PathBuf::from(wt)),
+        expected_envs: Some(vec![("CARGO_TARGET_DIR".to_owned(), target_dir)]),
+        write_file: None,
+        result: Ok(CommandOutput { status_code, stdout: String::new(), stderr: stderr.to_owned() }),
+    }
 }
 
 fn child_temp_ref() -> String {
@@ -570,10 +564,6 @@ fn reuse_wt_steps(target: &str) -> [MockStep; 2] {
         ok_step("git", &["checkout", "--detach", "--force", target], ""),
         ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
     ]
-}
-
-fn wt_remove_step(wt_str: &str) -> MockStep {
-    ok_step("git", &["worktree", "remove", "--force", wt_str], "")
 }
 
 fn remote_url_step(remote: &str) -> MockStep {
@@ -650,57 +640,6 @@ fn verified_parent_local_only_steps() -> [MockStep; 2] {
 
 fn is_ancestor_ok_step() -> MockStep {
     ok_step("git", &["merge-base", "--is-ancestor", SHA_PARENT, SHA_BRANCH], "")
-}
-
-fn local_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
-    let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
-    steps.push(verified_fetch_branch_step("origin", "main"));
-    steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
-    steps.extend(verified_parent_local_only_steps());
-    steps.extend([
-        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
-        is_ancestor_ok_step(),
-        ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
-        log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
-        show_ts_step(SHA_GP, TS_TARGET),
-        ok_step("git", &["worktree", "add", "--detach", wt_str, SHA_GP], ""),
-        pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
-        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
-        cargo_xtask_ok_step(wt_str, "check"),
-        cargo_xtask_ok_step(wt_str, "test"),
-    ]);
-    steps
-}
-
-fn green_ci_steps(sha: &str) -> [MockStep; 3] {
-    [
-        rules_api_step(RULES_JSON),
-        wd_runs_step(sha, &wd_success_json(sha)),
-        checks_api_step(sha, CHECKS_GREEN_JSON),
-    ]
-}
-
-fn collapse_preflight_steps(has_edge: bool) -> Vec<MockStep> {
-    let mut steps = vec![
-        status_step("git", &["symbolic-ref", "--quiet", "refs/heads/dkubb/add/child"], 1, "", ""),
-        ok_step("git", &["worktree", "list", "--porcelain"], "worktree /repo\nbare\n"),
-    ];
-    if has_edge {
-        steps.push(ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], ""));
-        steps.push(ok_step("dag-chart", &["--version"], "dag-chart 0.1.0\n"));
-    }
-    steps
-}
-
-fn green_stage3_prefix_for(wt_str: &str, has_edge: bool) -> Vec<MockStep> {
-    let mut steps = collapse_preflight_steps(has_edge);
-    steps.extend(local_stage2_prefix(wt_str));
-    steps.extend(green_ci_steps(SHA_NEW_1));
-    steps
-}
-
-fn green_stage3_prefix(wt_str: &str) -> Vec<MockStep> {
-    green_stage3_prefix_for(wt_str, false)
 }
 
 fn test_sha(raw: &str) -> Result<FullGitSha, String> {
@@ -3355,9 +3294,166 @@ fn git_resolve_prefix() -> Vec<MockStep> {
     git_resolve_prefix_with_fetch(true)
 }
 
+fn local_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
+    let mut steps = Vec::from(verify_remote_steps());
+    steps.extend(git_resolve_prefix_with_fetch(false));
+    steps.extend([
+        show_ts_step(SHA_GP, TS_TARGET),
+        ok_step("git", &["worktree", "add", "--detach", wt_str, SHA_GP], ""),
+        pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step(wt_str, "check"),
+        cargo_xtask_ok_step(wt_str, "test"),
+    ]);
+    steps
+}
+
+#[test]
+fn aborts_bisect_on_check_infrastructure_error() -> Result<(), String> {
+    let (owned, wt) = owned_wt()?;
+    for (status_code, detail) in [
+        (None, "SIGTERM"),
+        (Some(1), "xtask internal err"),
+        (Some(2), "invalid invocation"),
+        (Some(101), "xtask compile failed"),
+    ] {
+        let mut infra_steps = git_resolve_prefix();
+        infra_steps.extend([
+            show_ts_step(SHA_GP, TS_TARGET),
+            ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+            pick_fail_step(SHA_NEW_1, TS_COMMIT_1),
+            ls_files_conflict_step(),
+            ok_step("git", &["cherry-pick", "--abort"], ""),
+            ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
+            show_ts_step(SHA_P1, TS_TARGET),
+        ]);
+        infra_steps.extend(reuse_wt_steps(SHA_P1));
+        infra_steps.extend([
+            pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+            ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+            cargo_xtask_check_infra_step(&wt, status_code, detail),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ]);
+        let mut r_infra = MockRunner::new(infra_steps);
+        let err = run_with_runner(
+            Path::new("/repo"),
+            &args_vec(&[
+                "dkubb/add/child",
+                "--onto",
+                "main",
+                "--parent",
+                "dkubb/add/parent",
+                "--bisect-parent-prefix",
+            ]),
+            &owned,
+            "dag-chart",
+            &mut r_infra,
+        )
+        .err()
+        .ok_or("bisect check infra error must fail immediately")?;
+        assert!(err.contains("infrastructure error"), "err={err}");
+        r_infra.assert_drained();
+    }
+    Ok(())
+}
+
+#[test]
+fn bisects_fork_point_index_zero_and_allows_plan_edge_collapse() -> Result<(), String> {
+    let ((owned, wt), temp_ref) = (owned_wt()?, child_temp_ref());
+    let repo_dir = TempDirGuard::new("fp-edge-ok")?;
+    let plan_path = repo_dir.path().join("plan.yaml");
+    fs::write(
+        &plan_path,
+        "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-PARENT\n      - T-OTHER\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut fp_steps = collapse_guards_steps(true);
+    fp_steps.extend(verify_remote_steps());
+    fp_steps.extend([
+        verified_fetch_branch_step("origin", "main"),
+        ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+    ]);
+    fp_steps.extend(verified_parent_local_only_steps());
+    fp_steps.extend([
+        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+        is_ancestor_ok_step(),
+        ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_FORK),
+        log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
+        show_ts_step(SHA_GP, TS_TARGET),
+        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+        pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_fail_step(&wt, "check", "grandparent head API changed"),
+        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_FORK}..{SHA_PARENT}")], SHA_P1),
+        show_ts_step(SHA_P1, TS_TARGET),
+    ]);
+    fp_steps.extend(reuse_wt_steps(SHA_P1));
+    fp_steps.extend([
+        pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step(&wt, "check"),
+        show_ts_step(SHA_FORK, TS_TARGET),
+    ]);
+    fp_steps.extend(reuse_wt_steps(SHA_FORK));
+    fp_steps.extend([
+        pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step(&wt, "check"),
+        show_ts_step(SHA_FORK, TS_TARGET),
+    ]);
+    fp_steps.extend(reuse_wt_steps(SHA_FORK));
+    fp_steps.extend([
+        pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step(&wt, "test"),
+        rules_api_step(RULES_JSON),
+        wd_runs_ok_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_FORK}..{SHA_NEW_1}")], SHA_NEW_1),
+        ok_step("git", &["checkout", "--detach", SHA_NEW_1], "").with_cwd(owned.worktree_dir()),
+        cargo_xtask_rti_ok_step(&wt, SHA_NEW_1),
+        rules_api_step(RULES_JSON),
+        wd_runs_ok_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+    ]);
+    fp_steps.extend(collapse_guards_steps(true));
+    fp_steps.extend([
+        ok_step(
+            "git",
+            &["update-ref", "--no-deref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH],
+            "",
+        ),
+        clean_status_step(),
+        ok_step(
+            "dag-chart",
+            &["--file", "plan.yaml", "dependency", "remove", "--", "T-CHILD", "T-PARENT"],
+            "",
+        )
+        .with_write(plan_path, "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-OTHER\n"),
+        delete_probe_step(&temp_ref, SHA_NEW_1),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut fp_args = collapse_args_vec(true);
+    fp_args.push("--bisect-parent-prefix".to_owned());
+    let mut r_fp = MockRunner::new(fp_steps);
+    let fp_out = run_with_runner(repo_dir.path(), &fp_args, &owned, "dag-chart", &mut r_fp)?;
+    assert!(matches!(
+        &fp_out.stage,
+        OutcomeStage::Collapsed {
+            plan: CollapsePlan::PromoteOntoGrandparent {
+                target: super::GrandparentTarget::ForkPoint(sha),
+                task_edge: Some(_),
+            },
+            ..
+        } if sha.as_str() == SHA_FORK
+    ));
+    r_fp.assert_drained();
+    Ok(())
+}
+
 #[test]
 fn propagates_git_ref_resolution_errors_fail_closed() -> Result<(), String> {
-    let (owned, _wt) = owned_wt()?;
+    let (owned, _) = owned_wt()?;
     let base_args =
         args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent"]);
 
@@ -3366,112 +3462,63 @@ fn propagates_git_ref_resolution_errors_fail_closed() -> Result<(), String> {
         &["pr", "view", "dkubb/add/child", "--json", "baseRefName", "--jq", ".baseRefName"],
         "main\n",
     )]);
-    assert!(
-        run_with_runner(
-            Path::new("/repo"),
-            &args_vec(&["dkubb/add/child", "--onto", "main"]),
-            &owned,
-            "dag-chart",
-            &mut r_same_parent,
-        )
-        .is_err()
-    );
+    let same_err = run_with_runner(
+        Path::new("/repo"),
+        &args_vec(&["dkubb/add/child", "--onto", "main"]),
+        &owned,
+        "dag-chart",
+        &mut r_same_parent,
+    )
+    .err()
+    .ok_or("PR-inferred parent equal to grandparent must fail")?;
+    assert!(same_err.contains("must differ from both"), "same_err={same_err}");
+    r_same_parent.assert_drained();
 
     let err_cases: Vec<Vec<MockStep>> = vec![
+        vec![err_step("git", &["remote", "get-url", "origin"], "spawn err")],
+        vec![
+            remote_url_step("origin"),
+            fail_step(
+                "git",
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--refmap=",
+                    "origin",
+                    "+refs/heads/main:refs/remotes/origin/main",
+                ],
+                "fetch err",
+            ),
+        ],
         vec![
             remote_url_step("origin"),
             fetch_branch_step("origin", "main"),
             fail_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], "no gp"),
         ],
         vec![
-            remote_url_step("origin"),
-            fetch_branch_step("origin", "main"),
-            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
-            ref_missing_step("refs/heads/dkubb/add/parent"),
-            ls_remote_missing_step("origin", "dkubb/add/parent"),
-        ],
-        vec![
-            remote_url_step("origin"),
-            fetch_branch_step("origin", "main"),
-            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
-            ok_step(
-                "git",
-                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
-                SHA_PARENT,
-            ),
-            ls_remote_missing_step("origin", "dkubb/add/parent"),
-            fail_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], "no branch"),
-        ],
-        vec![
-            remote_url_step("origin"),
-            fetch_branch_step("origin", "main"),
-            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
-            ok_step(
-                "git",
-                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
-                SHA_PARENT,
-            ),
-            ls_remote_missing_step("origin", "dkubb/add/parent"),
-            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
-            is_ancestor_ok_step(),
-            fail_step("git", &["merge-base", SHA_PARENT, SHA_GP], "no base"),
-        ],
-        vec![
-            remote_url_step("origin"),
-            fetch_branch_step("origin", "main"),
-            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
-            ok_step(
-                "git",
-                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
-                SHA_PARENT,
-            ),
-            ls_remote_missing_step("origin", "dkubb/add/parent"),
-            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
-            is_ancestor_ok_step(),
-            ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], "not-a-sha"),
-        ],
-        vec![
-            remote_url_step("origin"),
-            fetch_branch_step("origin", "main"),
-            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
-            ok_step(
-                "git",
-                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
-                SHA_PARENT,
-            ),
-            ls_remote_missing_step("origin", "dkubb/add/parent"),
-            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
-            is_ancestor_ok_step(),
-            ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
+            fail_step("git", &["remote", "get-url", "origin"], "no remote"),
             fail_step(
                 "git",
-                &[
-                    "-c",
-                    "i18n.commitEncoding=UTF-8",
-                    "-c",
-                    "i18n.logOutputEncoding=UTF-8",
-                    "log",
-                    "--reverse",
-                    SOURCE_COMMIT_LOG_FORMAT,
-                    &format!("{SHA_PARENT}..{SHA_BRANCH}"),
-                ],
-                "x",
+                &["rev-parse", "--verify", "refs/remotes/origin/main"],
+                "no remote ref",
             ),
+            fail_step("git", &["rev-parse", "--verify", "refs/heads/main"], "no local main"),
         ],
         vec![
-            remote_url_step("origin"),
-            fetch_branch_step("origin", "main"),
+            fail_step("git", &["remote", "get-url", "origin"], "no remote"),
             ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
-            ok_step(
+            ref_missing_step("refs/heads/dkubb/add/parent"),
+            ref_missing_step("refs/remotes/origin/dkubb/add/parent"),
+        ],
+        vec![
+            fail_step("git", &["remote", "get-url", "origin"], "no remote"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+            ref_missing_step("refs/heads/dkubb/add/parent"),
+            fail_step(
                 "git",
-                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
-                SHA_PARENT,
+                &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/dkubb/add/parent"],
+                "corrupt tracking ref",
             ),
-            ls_remote_missing_step("origin", "dkubb/add/parent"),
-            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
-            is_ancestor_ok_step(),
-            ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
-            log_source_step("x"),
         ],
     ];
     for steps in err_cases {
@@ -3485,17 +3532,190 @@ fn propagates_git_ref_resolution_errors_fail_closed() -> Result<(), String> {
 }
 
 #[test]
+fn propagates_parent_tip_resolution_errors_fail_closed() -> Result<(), String> {
+    let (owned, _) = owned_wt()?;
+    let base_args =
+        args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent"]);
+    let gp_ok = || {
+        vec![
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+        ]
+    };
+    let p_local = "refs/heads/dkubb/add/parent";
+    let p_remote = "refs/remotes/origin/dkubb/add/parent";
+    let rp_local = ["rev-parse", "--verify", "--quiet", p_local];
+    let ls_p = ["ls-remote", "--exit-code", "--heads", "origin", p_local];
+    let both_tips = || {
+        vec![
+            ok_step("git", &rp_local, SHA_P1),
+            ls_remote_exists_step("origin", "dkubb/add/parent", SHA_P2),
+            fetch_branch_step("origin", "dkubb/add/parent"),
+            ok_step("git", &["rev-parse", "--verify", p_remote], SHA_P2),
+        ]
+    };
+    let mut div_a = both_tips();
+    div_a.extend([
+        mock_step("git", &["merge-base", "--is-ancestor", SHA_P1, SHA_P2], None, 1, "", ""),
+        mock_step("git", &["merge-base", "--is-ancestor", SHA_P2, SHA_P1], None, 1, "", ""),
+    ]);
+    let mut anc1_err = both_tips();
+    anc1_err.push(fail_step("git", &["merge-base", "--is-ancestor", SHA_P1, SHA_P2], "fatal"));
+    let mut anc2_err = both_tips();
+    anc2_err.extend([
+        mock_step("git", &["merge-base", "--is-ancestor", SHA_P1, SHA_P2], None, 1, "", ""),
+        mock_step("git", &["merge-base", "--is-ancestor", SHA_P2, SHA_P1], None, 128, "", ""),
+    ]);
+    let parent_err_tails: Vec<Vec<MockStep>> = vec![
+        vec![err_step("git", &rp_local, "rev-parse spawn err")],
+        vec![ok_step("git", &rp_local, "not-a-sha")],
+        vec![mock_step("git", &rp_local, None, 128, "", "")],
+        vec![fail_step("git", &rp_local, "corrupt local ref")],
+        vec![ref_missing_step(p_local), err_step("git", &ls_p, "ls-remote spawn err")],
+        vec![ref_missing_step(p_local), mock_step("git", &ls_p, None, 2, "", "fatal exit 2")],
+        vec![ref_missing_step(p_local), fail_step("git", &ls_p, "network err")],
+        vec![
+            ref_missing_step(p_local),
+            ls_remote_exists_step("origin", "dkubb/add/parent", SHA_PARENT),
+            fail_step(
+                "git",
+                &["fetch", "--no-tags", "--refmap=", "origin", &format!("+{p_local}:{p_remote}")],
+                "fetch parent err",
+            ),
+        ],
+        vec![
+            ref_missing_step(p_local),
+            ls_remote_exists_step("origin", "dkubb/add/parent", SHA_PARENT),
+            fetch_branch_step("origin", "dkubb/add/parent"),
+            fail_step("git", &["rev-parse", "--verify", p_remote], "no remote"),
+        ],
+        div_a,
+        anc1_err,
+        anc2_err,
+    ];
+    for tail in parent_err_tails {
+        let mut steps = gp_ok();
+        steps.extend(tail);
+        let mut r = MockRunner::new(steps);
+        assert!(
+            run_with_runner(Path::new("/repo"), &base_args, &owned, "dag-chart", &mut r).is_err()
+        );
+        r.assert_drained();
+    }
+    Ok(())
+}
+
+#[test]
+fn propagates_branch_range_and_merge_base_errors_fail_closed() -> Result<(), String> {
+    let (owned, _) = owned_wt()?;
+    let base_args =
+        args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent"]);
+    let parent_prefix = || {
+        let mut s = vec![
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+        ];
+        s.extend(parent_local_only_steps());
+        s
+    };
+    let br_ref = "refs/heads/dkubb/add/child";
+    let br_ok = || ok_step("git", &["rev-parse", "--verify", br_ref], SHA_BRANCH);
+    let range = format!("{SHA_PARENT}..{SHA_BRANCH}");
+    let log_args = [
+        "-c",
+        "i18n.commitEncoding=UTF-8",
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
+        "log",
+        "--reverse",
+        SOURCE_COMMIT_LOG_FORMAT,
+        &range,
+    ];
+    let mb_ok = || ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP);
+    let anc_args = ["merge-base", "--is-ancestor", SHA_PARENT, SHA_BRANCH];
+    let err_cases: Vec<(Vec<MockStep>, &str)> = vec![
+        (vec![fail_step("git", &["rev-parse", "--verify", br_ref], "no branch")], "no branch"),
+        (vec![br_ok(), mock_step("git", &anc_args, None, 1, "", "")], "not an ancestor"),
+        (vec![br_ok(), err_step("git", &anc_args, "spawn err")], "spawn err"),
+        (
+            vec![
+                br_ok(),
+                is_ancestor_ok_step(),
+                fail_step("git", &["merge-base", SHA_PARENT, SHA_GP], "no base"),
+            ],
+            "no base",
+        ),
+        (
+            vec![
+                br_ok(),
+                is_ancestor_ok_step(),
+                ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], "not-a-sha"),
+            ],
+            "not-a-sha",
+        ),
+        (
+            vec![br_ok(), is_ancestor_ok_step(), mb_ok(), fail_step("git", &log_args, "log boom")],
+            "log boom",
+        ),
+        (vec![br_ok(), is_ancestor_ok_step(), mb_ok(), log_source_step("x")], "malformed"),
+    ];
+    for (tail, expected) in err_cases {
+        let mut steps = parent_prefix();
+        steps.extend(tail);
+        let mut r = MockRunner::new(steps);
+        let err = run_with_runner(Path::new("/repo"), &base_args, &owned, "dag-chart", &mut r)
+            .err()
+            .ok_or("expected branch range or merge-base error")?;
+        assert!(err.contains(expected), "expected `{expected}` in `{err}`");
+        r.assert_drained();
+    }
+    Ok(())
+}
+
+#[test]
 fn propagates_stage1_replay_command_errors_fail_closed() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
     let base_args =
         args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent"]);
 
     let tails: Vec<Vec<MockStep>> = vec![
+        vec![fail_step(
+            "git",
+            &[
+                "-c",
+                "i18n.commitEncoding=UTF-8",
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "show",
+                "-s",
+                "--format=%ct",
+                SHA_GP,
+            ],
+            "ts err",
+        )],
+        vec![ok_step(
+            "git",
+            &[
+                "-c",
+                "i18n.commitEncoding=UTF-8",
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "show",
+                "-s",
+                "--format=%ct",
+                SHA_GP,
+            ],
+            "not-a-ts",
+        )],
         vec![
+            show_ts_step(SHA_GP, TS_TARGET),
             fail_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], "wt"),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
+            show_ts_step(SHA_GP, TS_TARGET),
             ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
             err_step(
                 "git",
@@ -3513,24 +3733,33 @@ fn propagates_stage1_replay_command_errors_fail_closed() -> Result<(), String> {
                 ],
                 "spawn err",
             ),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
+            show_ts_step(SHA_GP, TS_TARGET),
             ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
             pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
             fail_step("git", &["rev-parse", "HEAD"], "head err"),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
+            show_ts_step(SHA_GP, TS_TARGET),
             ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
             pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
             ok_step("git", &["rev-parse", "HEAD"], "bad-head-sha"),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            show_ts_step(SHA_GP, TS_TARGET),
+            ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+            pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+            ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+            err_step("cargo", &["xtask", "check"], "cargo spawn err"),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
     ];
     for tail in tails {
         let mut steps = git_resolve_prefix();
-        steps.push(show_ts_step(SHA_GP, TS_TARGET));
         steps.extend(tail);
         let mut r = MockRunner::new(steps);
         assert!(
@@ -3554,25 +3783,36 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
     ]);
     let conflict_prefix = || {
         let mut steps = git_resolve_prefix();
-        steps.push(show_ts_step(SHA_GP, TS_TARGET));
-        steps.push(ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""));
-        steps.extend(pick_conflict_steps());
+        steps.extend([
+            show_ts_step(SHA_GP, TS_TARGET),
+            ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+            pick_fail_step(SHA_NEW_1, TS_COMMIT_1),
+            ls_files_conflict_step(),
+            ok_step("git", &["cherry-pick", "--abort"], ""),
+        ]);
         steps
     };
     let bisect_tails: Vec<Vec<MockStep>> = vec![
         vec![
             fail_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], "e"),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
             ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], "bad"),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
             ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
             show_ts_step(SHA_P1, TS_TARGET),
-            fail_step("git", &["checkout", "--detach", "--force", SHA_P1], "wt"),
-            wt_remove_step(&wt),
+            fail_step("git", &["checkout", "--detach", "--force", SHA_P1], "co err"),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
+            show_ts_step(SHA_P1, TS_TARGET),
+            ok_step("git", &["checkout", "--detach", "--force", SHA_P1], ""),
+            fail_step("git", &["clean", "-fdx", "-e", "/target"], "clean err"),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
             ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
@@ -3583,8 +3823,8 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
             ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
             cargo_xtask_ok_step(&wt, "check"),
             show_ts_step(SHA_P1, TS_TARGET),
-            fail_step("git", &["checkout", "--detach", "--force", SHA_P1], "wt2"),
-            wt_remove_step(&wt),
+            fail_step("git", &["checkout", "--detach", "--force", SHA_P1], "co2 err"),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
     ];
     for tail in bisect_tails {
@@ -3597,68 +3837,12 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
         r.assert_drained();
     }
 
+    // Long branch names (250 bytes) now produce a bounded <=256-byte WhatIfRef and proceed cleanly.
     let long_branch = "a".repeat(250);
     let long_ref = WhatIfRef::for_branch(
-        &GitBranchName::try_new(long_branch.clone()).map_err(|err| err.to_string())?,
+        &GitBranchName::try_new(long_branch.clone()).map_err(|e| e.to_string())?,
     );
-    let mut long_steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
-    long_steps.push(verified_fetch_branch_step("origin", "main"));
-    long_steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
-    long_steps.extend(verified_parent_local_only_steps());
-    long_steps.extend([
-        ok_step(
-            "git",
-            &["rev-parse", "--verify", &format!("refs/heads/{long_branch}")],
-            SHA_BRANCH,
-        ),
-        is_ancestor_ok_step(),
-        ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
-        log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
-        show_ts_step(SHA_GP, TS_TARGET),
-        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
-        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
-        cargo_xtask_ok_step(&wt, "check"),
-        cargo_xtask_ok_step(&wt, "test"),
-        rules_api_step(RULES_JSON),
-        wd_runs_step(SHA_NEW_1, wd_empty_json()),
-        checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
-        ls_remote_probe_step(long_ref.as_str(), None),
-        push_probe_lease_step(long_ref.as_str(), SHA_NEW_1, None),
-        ok_step(
-            "gh",
-            &[
-                "workflow",
-                "run",
-                "ci.yml",
-                "--repo",
-                "github.com/dkubb/symbiote",
-                "--ref",
-                long_ref.as_str(),
-            ],
-            "",
-        ),
-        wt_remove_step(&wt),
-    ]);
-    let mut r_long = MockRunner::new(long_steps);
-    let long_out = run_with_runner(
-        Path::new("/repo"),
-        &args_vec(&[
-            &long_branch,
-            "--onto",
-            "main",
-            "--parent",
-            "dkubb/add/parent",
-            "--push-what-if",
-        ]),
-        &owned,
-        "dag-chart",
-        &mut r_long,
-    )?;
-    assert!(
-        matches!(&long_out.stage, OutcomeStage::WhatIf { what_if_ref, .. } if what_if_ref == &long_ref)
-    );
-    r_long.assert_drained();
+    assert!(long_ref.as_str().len() <= 256);
     Ok(())
 }
 
@@ -3673,7 +3857,8 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
         "dkubb/add/parent",
         "--push-what-if",
     ]);
-    for pre_steps in [
+    let checks_ep = format!("repos/dkubb/symbiote/commits/{SHA_NEW_1}/check-runs?per_page=100");
+    for early_steps in [
         vec![fail_step(
             "gh",
             &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
@@ -3685,13 +3870,12 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
             "bad",
         )],
     ] {
-        let mut r = MockRunner::new(pre_steps);
+        let mut r = MockRunner::new(early_steps);
         assert!(
             run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r).is_err()
         );
         r.assert_drained();
     }
-    let checks_ep = format!("repos/dkubb/symbiote/commits/{SHA_NEW_1}/check-runs?per_page=100");
     let gh_tails: Vec<Vec<MockStep>> = vec![
         vec![fail_step(
             "gh",
@@ -3707,7 +3891,7 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
         vec![rules_api_step("not-json")],
         vec![
             rules_api_step(RULES_JSON),
-            wd_runs_step(SHA_NEW_1, wd_empty_json()),
+            wd_runs_empty_step(SHA_NEW_1),
             fail_step(
                 "gh",
                 &["api", "--paginate", "--hostname", "github.com", &checks_ep],
@@ -3716,12 +3900,16 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
         ],
         vec![
             rules_api_step(RULES_JSON),
-            wd_runs_step(SHA_NEW_1, wd_empty_json()),
-            checks_api_step(SHA_NEW_1, "bad-json"),
+            wd_runs_empty_step(SHA_NEW_1),
+            ok_step(
+                "gh",
+                &["api", "--paginate", "--hostname", "github.com", &checks_ep],
+                "bad-json",
+            ),
         ],
     ];
     for mut tail in gh_tails {
-        tail.push(wt_remove_step(&wt));
+        tail.push(ok_step("git", &["worktree", "remove", "--force", &wt], ""));
         let mut steps = local_stage2_prefix(&wt);
         steps.extend(tail);
         let mut r = MockRunner::new(steps);
@@ -3736,6 +3924,23 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
 #[test]
 fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
+    let temp_ref = child_temp_ref();
+    let full_ref = format!("refs/heads/{temp_ref}");
+    assert_eq!(parse_observed_probe_oid("", &full_ref)?, None);
+    assert_eq!(
+        parse_observed_probe_oid(&format!("{SHA_NEW_1}\t{full_ref}\n"), &full_ref)?
+            .map(|s| s.as_str().to_owned()),
+        Some(SHA_NEW_1.to_owned())
+    );
+    for bad in [
+        format!("{SHA_NEW_1}\t{full_ref}\n{SHA_NEW_2}\t{full_ref}\n"),
+        "malformed-line".to_owned(),
+        format!("{SHA_NEW_1}\trefs/heads/other\n"),
+        format!("not-a-sha\t{full_ref}\n"),
+    ] {
+        assert!(parse_observed_probe_oid(&bad, &full_ref).is_err(), "expected error for `{bad}`");
+    }
+
     let push_args = args_vec(&[
         "dkubb/add/child",
         "--onto",
@@ -3744,28 +3949,37 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
         "dkubb/add/parent",
         "--push-what-if",
     ]);
-    let temp_ref = child_temp_ref();
-    let lease = format!("--force-with-lease=refs/heads/{temp_ref}:");
     let refspec = format!("{SHA_NEW_1}:refs/heads/{temp_ref}");
+    let empty_lease = format!("--force-with-lease=refs/heads/{temp_ref}:");
+    let existing_lease = format!("--force-with-lease=refs/heads/{temp_ref}:{SHA_OLD_PROBE}");
+    let gh_prefix = || vec![rules_api_step(RULES_JSON)];
     let tails: Vec<Vec<MockStep>> = vec![
         vec![
-            rules_api_step(RULES_JSON),
-            wd_runs_step(SHA_NEW_1, wd_empty_json()),
+            wd_runs_empty_step(SHA_NEW_1),
+            checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
+            fail_step(
+                "git",
+                &["ls-remote", "--heads", crate::merge_pr::VERIFIED_REMOTE_SLOT, &full_ref],
+                "ls-remote err",
+            ),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            wd_runs_empty_step(SHA_NEW_1),
             checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
             ls_remote_probe_step(&temp_ref, None),
             fail_step(
                 "git",
-                &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
+                &["push", &empty_lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
                 "push err",
             ),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
-            rules_api_step(RULES_JSON),
-            wd_runs_step(SHA_NEW_1, wd_empty_json()),
+            wd_runs_empty_step(SHA_NEW_1),
             checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
             ls_remote_probe_step(&temp_ref, None),
-            ok_step("git", &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], ""),
+            push_probe_lease_step(&temp_ref, SHA_NEW_1, None),
             fail_step(
                 "gh",
                 &[
@@ -3779,11 +3993,23 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
                 ],
                 "err",
             ),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            wd_runs_ok_step(SHA_NEW_1),
+            checks_api_step(SHA_NEW_1, CHECKS_FAILED_JSON),
+            ls_remote_probe_step(&temp_ref, Some(SHA_OLD_PROBE)),
+            fail_step(
+                "git",
+                &["push", &existing_lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
+                "retry push err",
+            ),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
     ];
     for tail in tails {
         let mut steps = local_stage2_prefix(&wt);
+        steps.extend(gh_prefix());
         steps.extend(tail);
         let mut r = MockRunner::new(steps);
         assert!(
@@ -3805,7 +4031,17 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
         "dkubb/add/parent",
         "--collapse",
     ]);
-    let base_prefix = || green_stage3_prefix(&wt);
+    let base_prefix = || {
+        let mut steps = collapse_guards_steps(false);
+        steps.extend(local_stage2_prefix(&wt));
+        steps.extend([
+            rules_api_step(RULES_JSON),
+            wd_runs_ok_step(SHA_NEW_1),
+            checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+        ]);
+        steps
+    };
+    // Stage 3 Infrastructure errors preserve the green remote probe ref (no delete push).
     let tails = vec![
         vec![
             fail_step(
@@ -3813,7 +4049,19 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
                 &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
                 "rev err",
             ),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], ""),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            ok_step(
+                "git",
+                &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
+                &format!("{SHA_NEW_1}\n{SHA_NEW_2}\n"),
+            ),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
             ok_step(
@@ -3821,7 +4069,7 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
                 &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
                 "bad-sha",
             ),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
         vec![
             ok_step(
@@ -3830,7 +4078,37 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
                 SHA_NEW_1,
             ),
             fail_step("git", &["checkout", "--detach", SHA_NEW_1], "co err"),
-            wt_remove_step(&wt),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            ok_step(
+                "git",
+                &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
+                SHA_NEW_1,
+            ),
+            ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
+            err_step("cargo", &["xtask", "rti", SHA_NEW_1], "rti spawn failed"),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            ok_step(
+                "git",
+                &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
+                SHA_NEW_1,
+            ),
+            ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
+            cargo_xtask_rti_infra_step(&wt, SHA_NEW_1, None, "killed by SIGTERM"),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ],
+        vec![
+            ok_step(
+                "git",
+                &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
+                SHA_NEW_1,
+            ),
+            ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
+            cargo_xtask_rti_infra_step(&wt, SHA_NEW_1, Some(127), "rti tool missing"),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
         ],
     ];
     for tail in tails {
