@@ -10,15 +10,25 @@ use symbiote_adapter_cli::{
 };
 use symbiote_runtime::{ClockPort, MonotonicInstant};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::int;
+use vstd::prelude::{Seq, int, seq};
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 use super::types::is_sensitive_header_name;
+#[cfg(verus_keep_ghost)]
+use super::types::{
+    spec_http_bytes_nul_free, spec_http_bytes_printable_ascii, spec_http_header_name_bytes,
+};
 use super::wrappers::{remaining_budget_ms, shortest_http_budget_ms};
 use super::{
-    HttpHeaderValue, HttpRequest, HttpResponse, HttpResponseBody, HttpStatusCode, HttpStopStatus,
-    TransportError,
+    HttpBody, HttpHeaderName, HttpHeaderPlainValue, HttpHeaderValue, HttpRequest, HttpResponse,
+    HttpResponseBody, HttpStatusCode, HttpStopStatus, TransportError,
 };
-use crate::config::{MAX_TIMEOUT_SECS, TimeoutSecs, timeout_secs_from_u16};
+#[cfg(verus_keep_ghost)]
+use crate::config::spec_http_scheme_bytes;
+use crate::config::{
+    BearerToken, EndpointUrl, GeminiApiKey, MAX_TIMEOUT_SECS, TimeoutSecs, timeout_secs_from_u16,
+};
 
 /// Canonical `curl` exit code for operation timeout (`CURLE_OPERATION_TIMEDOUT`).
 const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
@@ -298,24 +308,387 @@ pub(super) fn map_curl_stop_status(status: ProcessStopStatus) -> HttpStopStatus 
     }
 }
 
-pub(super) fn escape_curl_config_value(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+verin::verus! {
+    /// Spec expansion of one non-NUL scalar into a double-quoted `curl -K -` config value.
+    pub(super) open spec fn spec_escape_curl_char(ch: char) -> Seq<char> {
         match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            other => escaped.push(other),
+            '\\' => seq!['\\', '\\'],
+            '"' => seq!['\\', '"'],
+            '\n' => seq!['\\', 'n'],
+            '\r' => seq!['\\', 'r'],
+            '\t' => seq!['\\', 't'],
+            other => seq![other],
         }
     }
-    escaped
+
+    /// Spec expansion of a scalar sequence for a double-quoted `curl -K -` config value.
+    pub(super) open spec fn spec_escape_curl_chars(chars: Seq<char>) -> Seq<char>
+        decreases chars.len(),
+    {
+        if chars.len() == 0 {
+            Seq::empty()
+        } else {
+            spec_escape_curl_chars(chars.drop_last()) + spec_escape_curl_char(chars.last())
+        }
+    }
+
+    /// Spec predicate asserting `chars` contains no embedded NUL (`'\0'`) scalar.
+    pub(super) open spec fn spec_chars_nul_free(chars: Seq<char>) -> bool {
+        forall|i: int| 0 <= i < chars.len() ==> (#[trigger] chars[i]) != '\0'
+    }
+
+    /// Spec predicate asserting `chars` contains no raw NUL or unescaped line/tab controls.
+    pub(super) open spec fn spec_escaped_curl_chars_safe(chars: Seq<char>) -> bool {
+        forall|i: int|
+            0 <= i < chars.len() ==> {
+                let c = #[trigger] chars[i];
+                c != '\0' && c != '\n' && c != '\r' && c != '\t'
+            }
+    }
+
+    proof fn lemma_encode_scalar_nul_free_iff_nonzero(ch: char)
+        ensures
+            spec_http_bytes_nul_free(vstd::utf8::encode_scalar(ch as u32)) <==> ch != '\0',
+    {
+        let cp = ch as u32;
+        let bytes = vstd::utf8::encode_scalar(cp);
+        if cp <= 0x7f {
+            assert(bytes == seq![vstd::utf8::leading_byte_width_1(cp)]);
+            assert((cp as u8) == 0u8 <==> cp == 0u32) by (bit_vector)
+                requires cp <= 0x7fu32;
+            assert(vstd::utf8::leading_byte_width_1(cp) == (cp as u8)) by (bit_vector)
+                requires cp <= 0x7fu32;
+            assert(bytes[0] == vstd::utf8::leading_byte_width_1(cp));
+        } else if cp <= 0x7ff {
+            assert(bytes.len() == 2);
+            assert(vstd::utf8::leading_byte_width_2(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+        } else if cp <= 0xffff {
+            assert(bytes.len() == 3);
+            assert(vstd::utf8::leading_byte_width_3(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::second_last_continuation_byte(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+        } else {
+            assert(bytes.len() == 4);
+            assert(vstd::utf8::leading_byte_width_4(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::third_last_continuation_byte(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::second_last_continuation_byte(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+        }
+    }
+
+    proof fn lemma_encode_utf8_singleton(ch: char)
+        ensures
+            vstd::utf8::encode_utf8(seq![ch]) =~= vstd::utf8::encode_scalar(ch as u32),
+    {
+        let s = seq![ch];
+        vstd::utf8::encode_utf8_first_scalar(s);
+        assert(s.skip(1) =~= Seq::empty());
+        assert(vstd::utf8::encode_utf8(Seq::empty()) =~= Seq::empty());
+    }
+
+    proof fn lemma_escape_curl_char_utf8_bytes_bound(ch: char)
+        ensures
+            vstd::utf8::encode_utf8(spec_escape_curl_char(ch)).len()
+                <= 2 * vstd::utf8::encode_scalar(ch as u32).len(),
+    {
+        let escaped = spec_escape_curl_char(ch);
+        let raw_scalar = vstd::utf8::encode_scalar(ch as u32);
+        match ch {
+            '\\' | '"' | '\n' | '\r' | '\t' => {
+                assert(raw_scalar.len() == 1);
+                let tail = escaped.skip(1);
+                assert(tail =~= seq![escaped[1]]);
+                vstd::utf8::encode_utf8_first_scalar(escaped);
+                lemma_encode_utf8_singleton(escaped[1]);
+                assert(vstd::utf8::encode_scalar(escaped[0] as u32).len() == 1);
+                assert(vstd::utf8::encode_scalar(escaped[1] as u32).len() == 1);
+                assert(vstd::utf8::encode_utf8(escaped).len() == 2);
+            }
+            _ => {
+                assert(escaped =~= seq![ch]);
+                lemma_encode_utf8_singleton(ch);
+            }
+        }
+    }
+
+    proof fn lemma_escape_curl_chars_utf8_bytes_bound(chars: Seq<char>)
+        ensures
+            vstd::utf8::encode_utf8(spec_escape_curl_chars(chars)).len()
+                <= 2 * vstd::utf8::encode_utf8(chars).len(),
+        decreases chars.len(),
+    {
+        if chars.len() > 0 {
+            let prefix = chars.drop_last();
+            let last = chars.last();
+            let last_seq = seq![last];
+            assert(chars =~= prefix + last_seq);
+            lemma_encode_utf8_singleton(last);
+            vstd::utf8::encode_utf8_concat(prefix, last_seq);
+            vstd::utf8::encode_utf8_concat(
+                spec_escape_curl_chars(prefix),
+                spec_escape_curl_char(last),
+            );
+            lemma_escape_curl_chars_utf8_bytes_bound(prefix);
+            lemma_escape_curl_char_utf8_bytes_bound(last);
+        }
+    }
+
+    proof fn lemma_nul_free_bytes_iff_nul_free_chars(chars: Seq<char>)
+        ensures
+            spec_http_bytes_nul_free(vstd::utf8::encode_utf8(chars))
+                <==> spec_chars_nul_free(chars),
+        decreases chars.len(),
+    {
+        if chars.len() > 0 {
+            let first = chars[0];
+            let rest = chars.drop_first();
+            let first_bytes = vstd::utf8::encode_scalar(first as u32);
+            let rest_bytes = vstd::utf8::encode_utf8(rest);
+            let all_bytes = vstd::utf8::encode_utf8(chars);
+            assert(all_bytes == first_bytes + rest_bytes);
+            lemma_encode_scalar_nul_free_iff_nonzero(first);
+            lemma_nul_free_bytes_iff_nul_free_chars(rest);
+
+            if spec_http_bytes_nul_free(all_bytes) {
+                assert(spec_http_bytes_nul_free(first_bytes)) by {
+                    assert forall|k: int| 0 <= k < first_bytes.len()
+                        implies (#[trigger] first_bytes[k]) != 0u8 by {
+                        assert(first_bytes[k] == all_bytes[k]);
+                    };
+                };
+                assert(spec_http_bytes_nul_free(rest_bytes)) by {
+                    assert forall|k: int| 0 <= k < rest_bytes.len()
+                        implies (#[trigger] rest_bytes[k]) != 0u8 by {
+                        assert(rest_bytes[k] == all_bytes[first_bytes.len() + k]);
+                    };
+                };
+                assert forall|i: int| 0 <= i < chars.len() implies (#[trigger] chars[i]) != '\0' by {
+                    if i > 0 {
+                        assert(chars[i] == rest[i - 1]);
+                    }
+                };
+            }
+            if spec_chars_nul_free(chars) {
+                assert(first != '\0');
+                assert(spec_chars_nul_free(rest)) by {
+                    assert forall|i: int| 0 <= i < rest.len() implies (#[trigger] rest[i]) != '\0' by {
+                        assert(rest[i] == chars[i + 1]);
+                    };
+                };
+                assert forall|k: int| 0 <= k < all_bytes.len()
+                    implies (#[trigger] all_bytes[k]) != 0u8 by {
+                    if k < first_bytes.len() {
+                        assert(all_bytes[k] == first_bytes[k]);
+                    } else {
+                        assert(all_bytes[k] == rest_bytes[k - first_bytes.len()]);
+                    }
+                };
+            }
+        }
+    }
+
+    fn escape_nul_free_curl_config_value(raw: &str) -> (out: String)
+        requires
+            spec_chars_nul_free(raw@),
+        ensures
+            out@ == spec_escape_curl_chars(raw@),
+            spec_escaped_curl_chars_safe(out@),
+            out@.len() <= 2 * raw@.len(),
+    {
+        let mut escaped = String::new();
+        let mut chars = raw.chars();
+        #[cfg(verus_keep_ghost)]
+        let ghost mut consumed: int = 0;
+
+        loop
+            invariant_except_break
+                chars.remaining() == raw@.skip(consumed),
+                chars.obeys_prophetic_iter_laws(),
+            invariant
+                0 <= consumed <= raw@.len(),
+                spec_chars_nul_free(raw@),
+                escaped@ == spec_escape_curl_chars(raw@.take(consumed)),
+                spec_escaped_curl_chars_safe(escaped@),
+                escaped@.len() <= 2 * consumed,
+            ensures
+                consumed == raw@.len(),
+                escaped@ == spec_escape_curl_chars(raw@),
+                spec_escaped_curl_chars_safe(escaped@),
+                escaped@.len() <= 2 * raw@.len(),
+            decreases raw@.len() - consumed,
+        {
+            match chars.next() {
+                None => {
+                    proof {
+                        assert(consumed == raw@.len());
+                        assert(raw@.take(consumed) =~= raw@);
+                    }
+                    break;
+                }
+                Some(ch) => {
+                    #[cfg(verus_keep_ghost)]
+                    let ghost prev = escaped@;
+                    proof {
+                        assert(raw@[consumed] == ch);
+                        assert(ch != '\0');
+                        assert(raw@.take(consumed + 1).drop_last() =~= raw@.take(consumed));
+                        assert(raw@.take(consumed + 1).last() == ch);
+                    }
+                    match ch {
+                        '\\' => {
+                            escaped.push('\\');
+                            escaped.push('\\');
+                        }
+                        '"' => {
+                            escaped.push('\\');
+                            escaped.push('"');
+                        }
+                        '\n' => {
+                            escaped.push('\\');
+                            escaped.push('n');
+                        }
+                        '\r' => {
+                            escaped.push('\\');
+                            escaped.push('r');
+                        }
+                        '\t' => {
+                            escaped.push('\\');
+                            escaped.push('t');
+                        }
+                        other => escaped.push(other),
+                    }
+                    proof {
+                        let added = spec_escape_curl_char(ch);
+                        assert(escaped@ =~= prev + added);
+                        consumed = consumed + 1;
+                        assert(escaped@ =~= spec_escape_curl_chars(raw@.take(consumed)));
+                        assert forall|i: int| 0 <= i < escaped@.len() implies {
+                            let c = #[trigger] escaped@[i];
+                            c != '\0' && c != '\n' && c != '\r' && c != '\t'
+                        } by {
+                            if i < prev.len() {
+                                assert(escaped@[i] == prev[i]);
+                            } else {
+                                assert(escaped@[i] == added[i - prev.len()]);
+                            }
+                        };
+                    }
+                }
+            }
+        }
+        escaped
+    }
+
+    /// Closed set of Verus-verified NUL-free values permitted inside double-quoted
+    /// `curl -K -` stdin config entries.
+    #[derive(Clone, Copy)]
+    pub(super) enum CurlConfigValue<'a> {
+        /// Validated single-line HTTP or HTTPS endpoint URL.
+        EndpointUrl(&'a EndpointUrl),
+        /// Validated ASCII token HTTP header name.
+        HeaderName(&'a HttpHeaderName),
+        /// Validated single-line non-secret HTTP header value.
+        HeaderPlainValue(&'a HttpHeaderPlainValue),
+        /// Sealed single-line bearer authentication token.
+        BearerToken(&'a BearerToken),
+        /// Sealed single-line Gemini API key.
+        GeminiApiKey(&'a GeminiApiKey),
+        /// Bounded non-empty NUL-free HTTP request body.
+        HttpBody(&'a HttpBody),
+    }
+
+    impl CurlConfigValue<'_> {
+        /// Spec UTF-8 byte sequence carried by this validated curl config value.
+        pub(super) open spec fn spec_bytes(self) -> Seq<u8> {
+            match self {
+                CurlConfigValue::EndpointUrl(url) => url@,
+                CurlConfigValue::HeaderName(name) => name@,
+                CurlConfigValue::HeaderPlainValue(value) => value@,
+                CurlConfigValue::BearerToken(token) => token@,
+                CurlConfigValue::GeminiApiKey(key) => key@,
+                CurlConfigValue::HttpBody(body) => body@,
+            }
+        }
+
+        /// Variant-specific validity contract preserved by [`Self::as_str`].
+        pub(super) open spec fn spec_value_valid(self, bytes: Seq<u8>) -> bool {
+            match self {
+                CurlConfigValue::EndpointUrl(_) => {
+                    8 <= bytes.len()
+                        && bytes.len() <= 2048
+                        && spec_http_bytes_printable_ascii(bytes)
+                        && spec_http_scheme_bytes(bytes)
+                }
+                CurlConfigValue::HeaderName(_) => {
+                    1 <= bytes.len()
+                        && bytes.len() <= 128
+                        && spec_http_header_name_bytes(bytes)
+                }
+                CurlConfigValue::HeaderPlainValue(_) => {
+                    1 <= bytes.len()
+                        && bytes.len() <= 4096
+                        && spec_http_bytes_printable_ascii(bytes)
+                }
+                CurlConfigValue::BearerToken(_) => {
+                    1 <= bytes.len()
+                        && bytes.len() <= 4096
+                        && spec_http_bytes_printable_ascii(bytes)
+                }
+                CurlConfigValue::GeminiApiKey(_) => {
+                    1 <= bytes.len()
+                        && bytes.len() <= 4096
+                        && spec_http_bytes_printable_ascii(bytes)
+                }
+                CurlConfigValue::HttpBody(_) => {
+                    1 <= bytes.len()
+                        && bytes.len() <= 1_048_576
+                        && spec_http_bytes_nul_free(bytes)
+                }
+            }
+        }
+
+        /// Borrow the validated NUL-free UTF-8 text of this curl config value.
+        pub(super) fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self.spec_bytes(),
+                1 <= vstd::utf8::encode_utf8(out@).len(),
+                vstd::utf8::encode_utf8(out@).len() <= 1_048_576,
+                spec_http_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+                self.spec_value_valid(vstd::utf8::encode_utf8(out@)),
+        {
+            match self {
+                CurlConfigValue::EndpointUrl(url) => url.as_str(),
+                CurlConfigValue::HeaderName(name) => name.as_str(),
+                CurlConfigValue::HeaderPlainValue(value) => value.as_str(),
+                CurlConfigValue::BearerToken(token) => token.expose_secret(),
+                CurlConfigValue::GeminiApiKey(key) => key.expose_secret(),
+                CurlConfigValue::HttpBody(body) => body.as_str(),
+            }
+        }
+    }
+
+    /// Escape one validated NUL-free value for a double-quoted `curl -K -` config entry.
+    pub(super) fn escape_curl_config_value(value: CurlConfigValue<'_>) -> (out: String)
+        ensures
+            out@ == spec_escape_curl_chars(vstd::utf8::decode_utf8(value.spec_bytes())),
+            spec_escaped_curl_chars_safe(out@),
+            vstd::utf8::encode_utf8(out@).len() <= 2 * value.spec_bytes().len(),
+            vstd::utf8::encode_utf8(out@).len() <= 2 * 1_048_576,
+    {
+        let raw = value.as_str();
+        proof {
+            vstd::utf8::encode_utf8_decode_utf8(raw@);
+            lemma_nul_free_bytes_iff_nul_free_chars(raw@);
+            lemma_escape_curl_chars_utf8_bytes_bound(raw@);
+        }
+        escape_nul_free_curl_config_value(raw)
+    }
 }
 
 pub(super) fn build_curl_stdin_config(request: &HttpRequest) -> String {
     let mut cfg = String::new();
-    let escaped_url = escape_curl_config_value(request.url.as_str());
+    let escaped_url = escape_curl_config_value(CurlConfigValue::EndpointUrl(&request.url));
     let _ = writeln!(cfg, "url = \"{escaped_url}\"");
 
     let has_content_type = request
@@ -327,18 +700,22 @@ pub(super) fn build_curl_stdin_config(request: &HttpRequest) -> String {
     }
 
     for header in request.headers.iter() {
-        let escaped_name = escape_curl_config_value(header.name.as_str());
+        let escaped_name = escape_curl_config_value(CurlConfigValue::HeaderName(&header.name));
         let escaped_value = match &header.value {
-            HttpHeaderValue::Plain(value) => escape_curl_config_value(value.as_str()),
-            HttpHeaderValue::Bearer(token) => {
-                format!("Bearer {}", escape_curl_config_value(token.expose_secret()))
+            HttpHeaderValue::Plain(value) => {
+                escape_curl_config_value(CurlConfigValue::HeaderPlainValue(value))
             }
-            HttpHeaderValue::ApiKey(key) => escape_curl_config_value(key.expose_secret()),
+            HttpHeaderValue::Bearer(token) => {
+                format!("Bearer {}", escape_curl_config_value(CurlConfigValue::BearerToken(token)))
+            }
+            HttpHeaderValue::ApiKey(key) => {
+                escape_curl_config_value(CurlConfigValue::GeminiApiKey(key))
+            }
         };
         let _ = writeln!(cfg, "header = \"{escaped_name}: {escaped_value}\"");
     }
 
-    let escaped_body = escape_curl_config_value(request.body.as_str());
+    let escaped_body = escape_curl_config_value(CurlConfigValue::HttpBody(&request.body));
     let _ = writeln!(cfg, "data-raw = \"{escaped_body}\"");
     cfg
 }
@@ -365,3 +742,7 @@ pub(super) fn parse_curl_stdout(stdout: &str) -> Result<HttpResponse, TransportE
     })?;
     Ok(HttpResponse { status_code, body })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/curl_codec.rs"]
+mod tests;

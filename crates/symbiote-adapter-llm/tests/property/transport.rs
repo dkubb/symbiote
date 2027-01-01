@@ -1255,9 +1255,9 @@ mod full_transport_contracts {
     use symbiote_runtime::{ClockPort as _, ManualClock};
 
     use super::super::curl_codec::{
-        build_curl_command_spec, build_curl_command_spec_with_limit, build_curl_stdin_config,
-        encode_curl_stdin_with_limit, escape_curl_config_value, interpret_curl_output,
-        map_curl_stop_status, map_process_error, parse_curl_stdout,
+        CurlConfigValue, build_curl_command_spec, build_curl_command_spec_with_limit,
+        build_curl_stdin_config, encode_curl_stdin_with_limit, escape_curl_config_value,
+        interpret_curl_output, map_curl_stop_status, map_process_error, parse_curl_stdout,
         prepare_curl_dispatch_with_clock_and_limit, validate_transport_security,
     };
     use super::super::ports::adopt_transport_failure_stop_handle;
@@ -1868,8 +1868,12 @@ mod full_transport_contracts {
             prop_assert_eq!(map_curl_stop_status(ProcessStopStatus::StillRunning), HttpStopStatus::StillRunning);
             prop_assert_eq!(map_curl_stop_status(ProcessStopStatus::Inconclusive), HttpStopStatus::Inconclusive);
 
-            let esc = escape_curl_config_value("a\\b\"c\nd\re\tf");
+            let esc_body = HttpBody::from_str("a\\b\"c\nd\re\tf")
+                .map_err(|err| TestCaseError::fail(format!("valid HttpBody failed: {err}")))?;
+            let esc = escape_curl_config_value(CurlConfigValue::HttpBody(&esc_body));
             prop_assert_eq!(esc, r#"a\\b\"c\nd\re\tf"#);
+            let esc_url = escape_curl_config_value(CurlConfigValue::EndpointUrl(&https_url));
+            prop_assert_eq!(esc_url, https_url.as_str());
             let cfg_with_ct = build_curl_stdin_config(&HttpRequest {
                 url: https_url,
                 headers: HttpHeaders::for_gemini_json_request(Some(api_key)),
