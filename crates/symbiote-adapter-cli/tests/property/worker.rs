@@ -1285,6 +1285,10 @@ mod batch_c4_worker_contracts {
         fn diagnostics_prepare_and_schema_temp_enforce_all_worker_contracts(
             tag in "[a-z0-9]{1,8}",
             exit_code_raw in 1u8..=255,
+            ctx_left in "[a-z0-9]{1,8}",
+            ctx_right in "[a-z0-9]{1,8}",
+            steer_left in "[a-z0-9]{1,8}",
+            steer_right in "[a-z0-9]{1,8}",
         ) {
             // 1. worker/diagnostics.rs: all CliFailureClass, CliFailureSummary, CliFailureDiagnostic, sanitize_single_line,
             //    diagnostic_from_process_error, CompletedTelemetryCache & FailureDiagnosticCache!
@@ -1448,13 +1452,52 @@ mod batch_c4_worker_contracts {
                 );
                 prop_assert!(matches!(prep_agy, Ok(PreparedCliJob::Command { .. })), "agy prepares command with working_dir");
             }
-            let nul_err = PromptText::try_new("sekrit\0prompt".to_owned());
-            prop_assert!(nul_err.is_err());
-            if let Err(err) = nul_err {
-                let msg = err.to_string();
-                prop_assert!(msg.contains("NUL byte"), "{msg}");
-                prop_assert!(!msg.contains("sekrit"), "{msg}");
-            }
+            let nul_ctx = Context::try_new(vec![format!("{ctx_left}\0{ctx_right}")])
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let nul_steer = symbiote_runtime::SteeringGuidance::try_new(format!(
+                "{steer_left}\0{steer_right}"
+            ))
+            .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let nul_job = DispatchedJob {
+                job_id: JobId::const_new::<9>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<1>(), nul_ctx),
+                deadline_epoch_ms: None,
+            };
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(
+                r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+            );
+            let mut worker = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+            prop_assert_eq!(
+                worker.dispatch_with_guidance(nul_job, core::slice::from_ref(&nul_steer)),
+                Ok(())
+            );
+            prop_assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<9>() })
+            );
+            let done = worker.poll_report();
+            prop_assert!(
+                matches!(
+                    done,
+                    Some(WorkerReport::Succeeded { job, .. }) if job == JobId::const_new::<9>()
+                ),
+                "{done:?}"
+            );
+            let recorded = worker.runner().recorded();
+            prop_assert_eq!(recorded.len(), 1);
+            prop_assert!(recorded[0].args.iter().all(|arg| !arg.as_str().contains('\0')));
+            let sent_prompt = recorded[0]
+                .args
+                .iter()
+                .find_map(|arg| arg.as_str().strip_prefix("--print="))
+                .ok_or_else(|| TestCaseError::fail("expected --print= argument"))?;
+            let expected_ctx = format!("\"{ctx_left}\\u0000{ctx_right}\"");
+            let expected_steer = format!("\"{steer_left}\\0{steer_right}\"");
+            prop_assert!(sent_prompt.contains(&expected_ctx), "{sent_prompt}");
+            prop_assert!(sent_prompt.contains(&expected_steer), "{sent_prompt}");
             // RenderedCliJob::first_ask for Synthetic -> None, and FirstAsk::again when prompt overflows MAX_PROMPT_BYTES -> None!
             prop_assert!(RenderedCliJob::Synthetic(syn_out).first_ask().is_none());
             if let Ok(max_p) = PromptText::try_new("a".repeat(MAX_PROMPT_BYTES)) {

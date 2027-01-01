@@ -1834,10 +1834,44 @@ mod cli_worker_port {
                     Some(CliFailureClass::PollFailed)
                 );
 
-                let nul_err = PromptText::try_new("secret\0prompt".to_owned())
-                    .expect_err("PromptText with NUL must fail closed at construction");
-                assert!(nul_err.to_string().contains("NUL byte"), "{nul_err}");
-                assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
+                // Worker-level NUL-bearing context and steering guidance render into a valid
+                // NUL-free CommandSpec without failing or leaking raw NUL bytes to the CLI.
+                let nul_job = make_job(
+                    JobId::const_new::<2>(),
+                    CapabilityId::const_new::<1>(),
+                    vec!["ctx-left\0ctx-right"],
+                );
+                let nul_steering = symbiote_runtime::SteeringGuidance::try_new(
+                    "steer-left\0steer-right".to_owned(),
+                )
+                .expect("steering");
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(
+                    r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+                );
+                let mut worker = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+                assert_eq!(
+                    worker.dispatch_with_guidance(nul_job, core::slice::from_ref(&nul_steering)),
+                    Ok(())
+                );
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+                );
+                assert!(matches!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Succeeded { job, .. }) if job == JobId::const_new::<2>()
+                ));
+                let recorded = worker.runner().recorded();
+                assert_eq!(recorded.len(), 1);
+                assert!(recorded[0].args.iter().all(|arg| !arg.as_str().contains('\0')));
+                let sent_prompt = recorded[0]
+                    .args
+                    .iter()
+                    .find_map(|arg| arg.as_str().strip_prefix("--print="))
+                    .expect("agy prompt arg");
+                assert!(sent_prompt.contains(r#""ctx-left\u0000ctx-right""#));
+                assert!(sent_prompt.contains(r#""steer-left\0steer-right""#));
             });
             assert_eq!(checked, Some(()));
         }
