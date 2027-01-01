@@ -1,5 +1,6 @@
 //! Bounded command, exit, and timeout domain types for local CLI execution.
 
+use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -7,11 +8,12 @@ use core::num::NonZeroU16;
 use core::ops::Deref;
 use core::str::FromStr;
 use core::time::Duration;
+use std::ffi::OsStr;
 
 use symbiote_kernel::PathText;
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View};
+use vstd::prelude::{Seq, View, int, reveal_strlit, use_type_invariant};
 
 /// Default per-job wall-clock timeout in seconds for local CLI processes (`300`).
 pub const DEFAULT_CLI_TIMEOUT_SECS: u16 = 300;
@@ -343,10 +345,10 @@ verin::verus! {
     }
 }
 
-/// Maximum number of command-line arguments permitted in [`CommandArgs`].
-pub const MAX_COMMAND_ARGS: usize = 128;
-
 verin::verus! {
+    /// Maximum number of command-line arguments permitted in [`CommandArgs`].
+    pub const MAX_COMMAND_ARGS: usize = 128;
+
     /// Maximum UTF-8 byte length permitted in [`CommandStdin`] (`4 MiB`).
     ///
     /// Sized strictly above the worst-case escaped `curl -K -` stdin config
@@ -408,8 +410,14 @@ impl ProgramName {
     /// Built-in `PATH`-resolved `curl` executable (`"curl"`).
     pub const CURL: Self = Self(ProgramNameRepr::Builtin("curl"));
 
-    /// POSIX shell that the containment self-test runs (`"/bin/sh"`).
-    pub(super) const POSIX_SHELL: Self = Self(ProgramNameRepr::Builtin("/bin/sh"));
+    /// POSIX shell executable (`"/bin/sh"`).
+    pub const POSIX_SHELL: Self = Self(ProgramNameRepr::Builtin("/bin/sh"));
+
+    /// System process-signaling helper executable (`"/bin/kill"`).
+    pub const KILL: Self = Self(ProgramNameRepr::Builtin("/bin/kill"));
+
+    /// System process-table inspection helper executable (`"/bin/ps"`).
+    pub const PS: Self = Self(ProgramNameRepr::Builtin("/bin/ps"));
 
     /// Validate `raw` and construct a [`ProgramName`].
     ///
@@ -683,24 +691,239 @@ impl CommandChar {
     }
 }
 
-const fn is_nul_free(mut bytes: &[u8]) -> bool {
-    while let [first, rest @ ..] = bytes {
-        if *first == 0 {
-            return false;
-        }
-        bytes = rest;
+verin::verus! {
+    /// Spec predicate asserting `bytes` contains no embedded NUL (`0x00`) byte.
+    pub open spec fn spec_cli_bytes_nul_free(bytes: Seq<u8>) -> bool {
+        forall|i: int| 0 <= i < bytes.len() ==> (#[trigger] bytes[i]) != 0u8
     }
-    true
+
+    pub(crate) proof fn lemma_cli_ascii_encode_utf8_len(chars: Seq<char>)
+        requires
+            forall|i: int| 0 <= i < chars.len() ==> ((#[trigger] chars[i]) as u32) < 0x80,
+        ensures
+            vstd::utf8::encode_utf8(chars).len() == chars.len(),
+            forall|i: int|
+                0 <= i < chars.len()
+                    ==> (#[trigger] vstd::utf8::encode_utf8(chars)[i]) == (chars[i] as u8),
+        decreases chars.len(),
+    {
+        if chars.len() > 0 {
+            vstd::utf8::encode_utf8_first_scalar(chars);
+            let cp = chars[0] as u32;
+            assert(vstd::utf8::leading_byte_width_1(cp) == (cp as u8)) by (bit_vector)
+                requires cp < 0x80u32;
+            lemma_cli_ascii_encode_utf8_len(chars.skip(1));
+        }
+    }
+
+    /// Return `true` iff `bytes` contains no embedded NUL (`0x00`) byte.
+    fn bytes_are_nul_free(bytes: &[u8]) -> (out: bool)
+        ensures
+            out <==> spec_cli_bytes_nul_free(bytes@),
+    {
+        let mut i: usize = 0;
+        while i < bytes.len()
+            invariant
+                0 <= i <= bytes.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] bytes@[j]) != 0u8,
+            decreases bytes.len() - i,
+        {
+            if bytes[i] == 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Validated single command-line argument guaranteed free of embedded NUL (`\0`) bytes.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CommandArg {
+        inner: String,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for CommandArg {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            vstd::utf8::encode_utf8(self.inner@)
+        }
+    }
+
+    impl CommandArg {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(self.inner@))
+        }
+
+        /// Validate `raw` against embedded NUL bytes inside Verus and construct [`CommandArg`].
+        fn try_new_verified(raw: String) -> (out: Option<Self>)
+            ensures
+                out is Some <==> spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(raw@)),
+                out matches Some(arg) ==> arg@ == vstd::utf8::encode_utf8(raw@),
+        {
+            #[expect(
+                clippy::redundant_as_str,
+                reason = "Verus specs str::as_bytes on String via as_str"
+            )]
+            if bytes_are_nul_free(raw.as_str().as_bytes()) {
+                Some(Self { inner: raw })
+            } else {
+                None
+            }
+        }
+
+        /// Construct [`CommandArg`] infallibly from a validated NUL-free
+        /// [`symbiote_provider_contract::PromptText`], preserving its Verus NUL-freedom proof.
+        #[must_use]
+        pub fn from_prompt(prompt: &symbiote_provider_contract::PromptText) -> (out: Self)
+            ensures
+                out@ == prompt@,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = prompt.as_str();
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Construct [`CommandArg`] infallibly from a reserved [`crate::provider::BuiltInOption`],
+        /// proving every built-in CLI flag wire token is NUL-free inside Verus.
+        #[must_use]
+        pub(crate) fn from_built_in_option(option: crate::provider::BuiltInOption) -> (out: Self)
+            ensures
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = option.wire_str();
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Borrow the underlying NUL-free argument string.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(self);
+            }
+            self.inner.as_str()
+        }
+
+        /// Consume this [`CommandArg`] and return the underlying NUL-free `String`.
+        #[inline]
+        #[must_use]
+        pub fn into_inner(self) -> (out: String)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            self.inner
+        }
+    }
 }
 
-/// Validated single command-line argument guaranteed free of embedded NUL (`\0`) bytes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommandArg(String);
+impl Clone for CommandArg {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl Deref for CommandArg {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CommandArg {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<OsStr> for CommandArg {
+    #[inline]
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(self.as_str())
+    }
+}
+
+impl AsRef<std::path::Path> for CommandArg {
+    #[inline]
+    fn as_ref(&self) -> &std::path::Path {
+        std::path::Path::new(self.as_str())
+    }
+}
+
+impl Borrow<str> for CommandArg {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for CommandArg {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<str> for CommandArg {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CommandArg {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for CommandArg {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl serde::Serialize for CommandArg {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
 
 impl<Role, const MAX_BYTES: usize> From<&PathText<Role, MAX_BYTES>> for CommandArg {
     fn from(path: &PathText<Role, MAX_BYTES>) -> Self {
         // PathText excludes all control characters, including NUL.
-        Self(path.as_str().to_owned())
+        Self { inner: path.as_str().to_owned() }
+    }
+}
+
+impl From<&symbiote_provider_contract::PromptText> for CommandArg {
+    #[inline]
+    fn from(prompt: &symbiote_provider_contract::PromptText) -> Self {
+        Self::from_prompt(prompt)
+    }
+}
+
+impl From<crate::provider::BuiltInOption> for CommandArg {
+    #[inline]
+    fn from(option: crate::provider::BuiltInOption) -> Self {
+        Self::from_built_in_option(option)
     }
 }
 
@@ -712,10 +935,8 @@ impl CommandArg {
     /// Returns [`CommandArgsError`] if `raw` contains a NUL (`\0`) byte, without
     /// echoing the argument contents.
     pub fn try_new(raw: String) -> Result<Self, CommandArgsError> {
-        if !is_nul_free(raw.as_bytes()) {
-            return Err(CommandArgsError("command argument contains a NUL byte".to_owned()));
-        }
-        Ok(Self(raw))
+        Self::try_new_verified(raw)
+            .ok_or_else(|| CommandArgsError("command argument contains a NUL byte".to_owned()))
     }
 
     /// Construct [`CommandArg`] from a compile-time `&'static str` verified to contain no NUL byte.
@@ -735,12 +956,13 @@ impl CommandArg {
     #[must_use]
     pub fn from_static<S: StaticCommandArg>() -> Self {
         const {
-            assert!(
-                is_nul_free(S::VALUE.as_bytes()),
-                "static command argument must not contain a NUL byte"
-            );
+            let mut bytes = S::VALUE.as_bytes();
+            while let [first, rest @ ..] = bytes {
+                assert!(*first != 0, "static command argument must not contain a NUL byte");
+                bytes = rest;
+            }
         }
-        Self(S::VALUE.to_owned())
+        Self { inner: S::VALUE.to_owned() }
     }
 
     /// Construct [`CommandArg`] infallibly from any [`verin::DomainType`] whose
@@ -826,68 +1048,54 @@ impl CommandArg {
         const {
             let () = <D::Predicate as NulFreeStrPredicate<M>>::ASSERT_NO_NUL;
         }
-        Self(value.as_refined().as_inner().clone())
+        Self { inner: value.as_refined().as_inner().clone() }
     }
 
     /// Construct [`CommandArg`] infallibly from a [`serde_json::Value`], whose RFC 8259
     /// JSON serialization escapes control characters and never emits a raw NUL byte.
     #[must_use]
     pub fn from_json(value: &serde_json::Value) -> Self {
-        Self(value.to_string())
+        Self { inner: value.to_string() }
     }
 
     /// Concatenate a fixed-size sequence of validated NUL-free [`CommandArg`] parts.
     #[must_use]
     pub fn concat<const N: usize>(parts: [Self; N]) -> Self {
-        let total_len = parts.iter().map(|part| part.0.len()).sum();
+        let total_len = parts.iter().map(|part| part.inner.len()).sum();
         let mut combined = String::with_capacity(total_len);
         for part in parts {
-            combined.push_str(&part.0);
+            combined.push_str(&part.inner);
         }
-        Self(combined)
+        Self { inner: combined }
     }
 
     /// Iterate over the validated non-NUL characters of this argument.
     pub fn chars(&self) -> impl Iterator<Item = CommandChar> + '_ {
-        self.0.chars().map(CommandChar)
+        self.inner.chars().map(CommandChar)
     }
 
     /// Append one validated non-NUL [`CommandChar`] to this argument.
     pub fn push_char(&mut self, ch: CommandChar) {
-        self.0.push(ch.0);
+        self.inner.push(ch.0);
     }
 
     /// Remove and return the last [`CommandChar`], if any.
     pub fn pop(&mut self) -> Option<CommandChar> {
-        self.0.pop().map(CommandChar)
-    }
-
-    /// Borrow the underlying NUL-free argument string.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Consume this [`CommandArg`] and return the underlying NUL-free `String`.
-    #[inline]
-    #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0
+        self.inner.pop().map(CommandChar)
     }
 }
 
 impl From<u32> for CommandArg {
     #[inline]
     fn from(value: u32) -> Self {
-        Self(value.to_string())
+        Self { inner: value.to_string() }
     }
 }
 
 impl From<u64> for CommandArg {
     #[inline]
     fn from(value: u64) -> Self {
-        Self(value.to_string())
+        Self { inner: value.to_string() }
     }
 }
 

@@ -101,6 +101,110 @@ impl BuiltInOption {
     }
 }
 
+verin::verus! {
+    impl BuiltInOption {
+        /// Return the canonical NUL-free CLI flag string verified inside Verus
+        /// and compile-time locked to [`BuiltInOption::as_str`].
+        #[must_use]
+        pub(crate) const fn wire_str(self) -> (out: &'static str)
+            ensures
+                crate::runner::types::spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            match self {
+                Self::Sandbox => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--sandbox");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--sandbox"@);
+                    }
+                    "--sandbox"
+                }
+                Self::Mode => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--mode");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--mode"@);
+                    }
+                    "--mode"
+                }
+                Self::Model => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--model");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--model"@);
+                    }
+                    "--model"
+                }
+                Self::Print => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--print");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--print"@);
+                    }
+                    "--print"
+                }
+                Self::OutputFormat => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--output-format");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--output-format"@);
+                    }
+                    "--output-format"
+                }
+                Self::Json => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--json");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--json"@);
+                    }
+                    "--json"
+                }
+                Self::Color => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--color");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--color"@);
+                    }
+                    "--color"
+                }
+                Self::JsonSchema => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--json-schema");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--json-schema"@);
+                    }
+                    "--json-schema"
+                }
+                Self::OutputSchema => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--output-schema");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--output-schema"@);
+                    }
+                    "--output-schema"
+                }
+                Self::Ephemeral => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--ephemeral");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--ephemeral"@);
+                    }
+                    "--ephemeral"
+                }
+            }
+        }
+    }
+}
+
+const _: () = {
+    let members = BuiltInOption::members();
+    let mut i = 0;
+    while i < members.len() {
+        let a = members[i].wire_str().as_bytes();
+        let b = members[i].as_str().as_bytes();
+        assert!(
+            a.len() == b.len(),
+            "BuiltInOption::wire_str length must match BuiltInOption::as_str"
+        );
+        let mut j = 0;
+        while j < a.len() {
+            assert!(a[j] == b[j], "BuiltInOption::wire_str bytes must match BuiltInOption::as_str");
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
 /// What Symbiote sets or records itself, so that no extra argument may set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReservedFor {

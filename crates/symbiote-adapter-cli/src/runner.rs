@@ -17,7 +17,7 @@ mod ports;
 mod process_group;
 mod run_end;
 mod streams;
-mod types;
+pub(crate) mod types;
 mod wrappers;
 
 use core::fmt;
