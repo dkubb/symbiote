@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v20"
+  version: "2026-12-v21"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -60,9 +60,10 @@ contradictions to Dan instead of choosing silently):
     1. **SDLC Friction, Defect Telemetry, Preferences & Lint Candidates**:
        observed friction, structured defect catches from this session
        (`severity: S0|S1|S2|S3`, `caught_at`, `fixed_at` or `open (<T-BUG-ID>)`,
-       `shift_left_candidate` — or `none caught`), candidate preferences, and
-       Clippy or `xtask verify` ideas (or `none observed`, never self-applied
-       mid-task).
+       `shift_left_candidate` — or `none caught`), one-line **Ladder Decision**
+       records per bug fix and Stage 2 review finding class, candidate
+       preferences, and Clippy or `xtask verify` ideas (or `none observed`,
+       never self-applied mid-task).
 
 ## Utilities and Local References
 
@@ -108,9 +109,11 @@ strictly an existing feature failing an intended contract — never an unpropose
 capability or imperative-harness stereotype; Symbiote targets the minimum
 declarative Petri-net primitive set, simpler by design than model-driven
 imperative loops; exhaust the current featureset first, never add features
-speculatively, and align new features with Dan's intent), five-rung shift-left
-ladder `Types -> Proofs -> Lints -> Tests -> Prose` per `spec/PREFERENCES.md`
-§1, four-stage convergence (`cargo xtask gate --level provisional` +
+speculatively, and align new features with Dan's intent), universal five-rung
+shift-left ladder `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`
+(covering bug fixes and every Stage 2 review finding, with Ladder Decisions and
+Second-Patch Leftward Jump) per `spec/PREFERENCES.md` §1, four-stage
+convergence (`cargo xtask gate --level provisional` +
 `lint`/`verify`/conditional `docs`/`verus` during Stage 1 → focused
 single-skill review with the other two model families **in parallel** with
 coverage-only `"$RTI_BIN" --coverage` across the unverified Stage 2 range in
@@ -195,17 +198,43 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   `./tests/integration/`, and `./tests/property/` following
   `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`
   ([`references/gates.md`](references/gates.md) §4).
-- **Bug-fix shift-left gate & async sibling fan-out** (`sdlc`
-  `references/recursive-improvement.md` §2): apply `surface-hardening` along
-  `spec/PREFERENCES.md` §1 (`Types -> Proofs -> Lints -> Tests -> Prose`).
-  Before patching, answer: *"Which leftmost practical rung makes this bug
-  unrepresentable (Types), proves its invariant (Proofs), blocks it statically
-  (Lints), or verifies the remaining runtime behavior with regression tests
-  (Tests), capturing residual judgment in Prose only when mechanization is not
-  yet practical?"* and *"What twin stores, readers, or callers share the same
-  invariant?"* Land the fix with compiler-enforced callers and same-module
-  twins atomically, and register an async `T-SWEEP-*` task in `plan.yaml` via
-  `dag-chart` (`<5 min` fast-disprove `ast-grep` probe at `<fix-commit>~1`).
+- **Universal finding-to-ladder gate & async sibling fan-out** (`sdlc`
+  `references/recursive-improvement.md` §2): apply `surface-hardening`
+  (`references/failure-to-rule.md` and `references/proof-migration.md`) and
+  `state-space-minimization` along `spec/PREFERENCES.md` §1
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`) not only to
+  initial bug fixes, but to **every Stage 2 review finding** before patching.
+  Before patching, prefer changing to a design that eliminates the bug class
+  up-front (`#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`,
+  Rust sum type or typestate token, or `verin::verus!` proof) whenever doing
+  so causes zero regressions elsewhere instead of layering defensive runtime
+  `if`-branches, respecting the pure-vs-boundary guardrail (pure domain
+  invariants, state transitions, parsers, join algebras, and cross-field
+  contracts vs. raw OS/filesystem/subprocess/network I/O and external untyped
+  AST types such as `syn::Item` or `syn::Attribute`). Enforce **burden of
+  proof on rightward rungs** by recording a one-line **Ladder Decision** per
+  finding class in every bug fix and Stage 2 remediation handoff (explicitly
+  recording whether the finding shifted left and why any retained runtime guard
+  remains necessary regardless of chosen rung):
+
+  ```text
+  Finding -> Shifted left? (yes: <from> -> <to> | no: stayed at <rung>) -> Chosen rung (Types/Verin | Proofs/Verus | Lints | Tests | Prose) -> Rightward rationale (if not Types/Proofs: why Types/Proofs cannot eliminate this class without regressions, or boundary/structural exemption) -> Retained runtime guards (none | why each remaining guard is still necessary).
+  ```
+
+  Enforce the **Second-Patch Leftward Jump rule** (`spec/PREFERENCES.md` §1):
+  if a Stage 2 review round reports a second defect in the same state machine,
+  parser, or guard patched in an earlier round, adding another local
+  `if`-branch is forbidden — compare against the prior Ladder Decision and move
+  strictly leftward to a stronger applicable rung permitted by the
+  pure-vs-boundary guardrail (closed sum type, `#[verin::model]`, typestate
+  token, or `verin::verus!` proof for pure surfaces, or extracting pure
+  decisions into a typed core or promoting to `Lints` at I/O or AST
+  boundaries), or escalate to the operator if no strictly stronger applicable
+  rung exists or shifting left risks regressions. Check twin stores, readers,
+  and callers sharing the same invariant, land the fix with compiler-enforced
+  callers and same-module twins atomically, and for confirmed production bugs
+  register an async `T-SWEEP-*` task in `plan.yaml` via `dag-chart` (`<5 min`
+  fast-disprove `ast-grep` probe at `<fix-commit>~1`).
 - **Conventions, `now`-only docs, and immediate capture**: report new refactor
   conventions in `Outputs` §5 for a separate SDLC commit (or enforce them via a
   mechanical gate; never edit `spec/PREFERENCES.md` inside a product PR). Keep
@@ -231,9 +260,13 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   `cargo xtask gate --level provisional` (plus `lint`, `verify`, and
   conditional `docs`/`verus`) during Stage 1, converge code via focused
   single-skill cross-model review with the other two model families in parallel
-  with direct `"$RTI_BIN" --coverage` (plus E2E/DST checks as soon as their
-  input commit exists; fixing review findings before remaining coverage gaps)
-  in Stage 2, shape canonical atomic commits
+  with direct coverage-only `"$RTI_BIN" --coverage` (plus E2E/DST checks as
+  soon as their input commit exists, fixing review findings through the
+  universal finding-to-ladder gate before remaining coverage gaps, and leaving
+  mechanical test-mutant grinding to Stage 4 per-commit `cargo xtask rti` and
+  `cargo xtask gate --level publishable --base HEAD^1` `cargo mutants --in-diff`
+  fallback once code and proof surfaces stabilize) in Stage 2, shape canonical
+  atomic commits
   (`PRE_TREE == REVIEWED_TREE == POST_TREE`) and pass focused `git-review` +
   `atomic-changes` in Stage 3, and in Stage 4 run per-commit `publishable`
   gates (including direct `cargo xtask rti --jobs 4 --verbose HEAD`, or
@@ -279,9 +312,18 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   only current `main` (zero ADRs or stale historical snapshots). Every new
   preference, check, or allowlist carries provenance (`stratum`, `origin_task`,
   `enforcement_owner`, `Revisit when:`).
-- Confirmed bug fixes followed `Types -> Proofs -> Lints -> Tests -> Prose`,
-  updated twins, queued `T-SWEEP-*` (or closed via `<fix-commit>~1` probe), and
-  escalated `>= 2` clusters to `T-ARCH-*` or `T-RATCHET-*`. Every defect caught
+- Confirmed bug fixes and Stage 2 review findings followed the universal
+  finding-to-ladder gate
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), applied
+  `surface-hardening` (`references/failure-to-rule.md` and
+  `references/proof-migration.md`) and `state-space-minimization`, recorded a
+  one-line **Ladder Decision** per finding class, obeyed the Second-Patch
+  Leftward Jump rule and pure-vs-boundary guardrail, triaged inherited flaws
+  separately under `spec/PREFERENCES.md` §4 (`promote cleanly`, tracked
+  `plan.yaml` task ID, or `Outputs` §5 for unproposed features), updated twins,
+  queued `T-SWEEP-*` for confirmed production bugs (or closed via
+  `<fix-commit>~1` probe), and escalated `>= 2` clusters to `T-ARCH-*` or
+  `T-RATCHET-*`. Every defect caught
   in the session (pre-merge or post-merge) recorded `severity` (`S0`–`S3`),
   `caught_at`, `fixed_at` (or `open (<T-BUG-ID>)`), and `shift_left_candidate`
   in `Outputs` §5 (with `Severity`, `caught_at`, and `shift_left_candidate` on

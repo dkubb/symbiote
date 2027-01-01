@@ -237,11 +237,13 @@ Process every DST failure in this exact five-step order, keeping triage and
     - Begin in the task worktree with the smallest failing reproduction (such
         as a `#[should_panic]` expected-fail TDD Red contract test) before
         editing production code.
-    - Answer the **bug-fix shift-left gate and twins check**
+    - Answer the **universal finding-to-ladder gate and twins check**
         (`spec/PREFERENCES.md` § 1:
-        `Types -> Proofs -> Lints -> Tests -> Prose`), land the strongest
-        practical fix alongside compiler-enforced callers and same-module
-        twins, and remove `#[should_panic]` in the atomic fix commit.
+        `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), record the
+        one-line **Ladder Decision** per finding class, land the strongest
+        practical structural fix alongside compiler-enforced callers and
+        same-module twins, and remove `#[should_panic]` in the atomic fix
+        commit.
     - Keep Gherkin `.feature` specs (100% `@TAG` bindings), `verin`/Verus
         proofs (zero escapes, zero auto-chosen triggers), and Rust in lockstep,
         verifying 100.00% 4-axis coverage (`cargo xtask coverage --fixed` and

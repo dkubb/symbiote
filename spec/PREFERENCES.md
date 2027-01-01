@@ -38,7 +38,11 @@ stratum rubric plus compact hard constraints:
     return value. Omit redundant clauses that only restate a type or its type
     invariant. Always declare a `#[verifier::type_invariant]` whenever a smart
     constructor constrains inner values more tightly than the raw inner types
-    permit.
+    permit. Respect the pure-vs-boundary guardrail below: raw OS, filesystem,
+    subprocess, or network I/O and external untyped AST inputs (such as
+    `syn::Item` or `syn::Attribute`) use fail-closed runtime validation at the
+    boundary, while pure domain invariants on validated values retain full
+    `verin` and Verus type and proof obligations.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-MODEL-STATE-SPACE-MINIMIZE` (ratified in `55324492`,
       `79dda6d2`).
@@ -164,25 +168,30 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` `cargo xtask coverage --fixed` or
       `cargo xtask coverage --property` is extended to non-default feature sets
       (such as `symbiote-atlas/routing`) or replaced by per-function RTI in CI.
-- **Shift-left bug-prevention ladder:** When you fix a bug, design a new
-    boundary, or graduate a recurring preference, first apply
-    `surface-hardening`, then move guarantees as far left as practical along
-    one unified five-rung shift-left ladder
-    (`Types -> Proofs -> Lints -> Tests -> Prose`, adopted from portable `sdlc`
-    `2026-12-v6`):
-    1. **Types:** Make impossible states unrepresentable via tighter
-       `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, sealed
-       visibility, and typestates. Prefer fixing a bug by tightening the type,
-       closed enum, or typestate so the buggy state fails to compile rather
-       than layering a runtime guard onto a loose representation. When a
-       tighter representation causes an existing bug to fail compilation, land
-       the representation change and the fix together in one atomic commit.
-    1. **Proofs:** Encode universal semantic invariants over values,
-       arithmetic, and state transitions in Verus `requires`, `ensures`,
-       `#[verifier::type_invariant]`, and lemmas (plus sparing Lean at
-       cross-cutting edges). Prefer encoding buggy state invariants in Verus so
-       invalid transitions fail verification rather than relying only on
-       runtime guards.
+- **Shift-left bug-prevention ladder:** When you fix a bug, remediate any
+    Stage 2 review finding, design a new boundary, or graduate a recurring
+    preference, first apply `surface-hardening`
+    (`references/failure-to-rule.md` and `references/proof-migration.md`) and
+    `state-space-minimization`, then move guarantees as far left as practical
+    along one unified five-rung shift-left ladder
+    (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`, adopted from
+    portable `sdlc` `2026-12-v6`):
+    1. **Types (`Types/Verin`):** Make impossible states unrepresentable via
+       tighter `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`,
+       sealed visibility, Rust sum types, and proof-carrying typestate tokens.
+       Prefer fixing a bug or Stage 2 finding by tightening the type, closed
+       enum, or typestate so the buggy state fails to compile rather than
+       layering a defensive runtime `if`-guard onto a loose representation.
+       When a tighter representation causes an existing bug to fail
+       compilation, land the representation change and the fix together in one
+       atomic commit.
+    1. **Proofs (`Proofs/Verus`):** Encode universal semantic invariants over
+       values, arithmetic, pure helpers, parsers, join algebras, cross-field
+       contracts, and state transitions in `verin::verus!` `requires`,
+       `ensures`, `#[verifier::type_invariant]`, and lemmas (plus sparing Lean
+       at cross-cutting edges). Prefer encoding buggy state invariants in
+       Verus so invalid transitions fail verification rather than relying only
+       on runtime guards.
     1. **Lints:** Block clean structural, architectural, and API-misuse
        patterns statically across all current and future code using Clippy
        (`disallowed-methods`, workspace lints) and native `syn`
@@ -194,18 +203,72 @@ stratum rubric plus compact hard constraints:
        Proofs.
     1. **Tests:** Verify remaining semantic runtime behavior with fixed
        unit/integration tests, property tests, isolated `cargo xtask rti`
-       mutation testing, and DST, and graduate discovered invariants leftward.
+       mutation testing, `cargo xtask gate --level publishable --base HEAD^1`
+       `cargo mutants --in-diff` fallback (`docs/verification.md`), and DST,
+       and graduate discovered invariants leftward. Stage 2 LLM review focuses
+       on design and class elimination while Stage 2 RTI stays coverage-only,
+       leaving mechanical test-mutant grinding to Stage 4 per-commit
+       `cargo xtask rti --jobs 4 --verbose HEAD` (and the publishable
+       `cargo xtask gate --level publishable --base HEAD^1`
+       `cargo mutants --in-diff` fallback) once code and proof surfaces
+       stabilize.
     1. **Prose:** Record residual preferences, rubrics, skills, and review
        guidance (`spec/PREFERENCES.md`, `skills/*`) that cannot yet be
        mechanized. Prose cannot be mechanized completely at the limit, yet it
        stays on the ladder because it nudges humans and agents in the right
        direction while marking rules that have not yet graduated leftward.
+
+    Apply four operational guardrails across this five-rung ladder:
+
+    - **Pure-vs-boundary guardrail:** Propose `Types/Verin` or `Proofs/Verus`
+      only for pure domain invariants, state transitions, parsers, join
+      algebras, and cross-field contracts — never demand Verus proofs over raw
+      OS, filesystem, subprocess, or network I/O or external untyped AST types
+      (such as `syn::Item` or `syn::Attribute`), where `Lints` or `Tests`
+      remain the right leftmost prevention rung (with fail-closed runtime
+      guards placed in the structural fix, while pure invariants on validated
+      return values keep full `verin`/Verus obligations).
+    - **Provenance triage (`diff-introduced` vs. `inherited`):** Stage 2
+      reviewers tag every finding with provenance (`diff-introduced` or
+      `inherited`) and never propose a defensive runtime `if`-patch when a
+      `verin` type, Rust sum type or typestate token, or `verin::verus!` proof
+      can eliminate the class without regressions. Fixers triage `inherited`
+      findings strictly under §4 (Bug vs. Missing Feature): promote cleanly
+      in-PR, defer with a tracked `plan.yaml` task ID (`T-BUG-*` strictly when
+      an existing contract is violated, or an authorized hardening,
+      refactoring, or docs task ID otherwise), or route unproposed feature
+      ideas to Dan in `Outputs` §5 without blocking `VERDICT: CLEAN`. Carry
+      each deferred `inherited` finding's disposition (tracked `plan.yaml` task
+      ID or `Outputs` §5 reference, plus out-of-scope rationale) into
+      subsequent sweeps, suppressing it only while the current diff leaves it
+      out of scope.
+    - **Burden of proof on rightward rungs (Ladder Decision):** Every bug fix
+      and Stage 2 remediation handoff records a one-line **Ladder Decision**
+      per finding class stating whether the fix shifted left (or stayed at its
+      original rung), the chosen rung, why `Types/Proofs` cannot eliminate the
+      class without regressions (or citing the pure-vs-boundary or
+      structural-lint exemption) whenever choosing a rightward rung, and why
+      any retained runtime guard remains necessary regardless of chosen rung.
+    - **Second-Patch Leftward Jump:** If a Stage 2 review round reports a
+      second defect in the same state machine, parser, or guard patched in an
+      earlier round, adding another local `if`-branch is forbidden. Compare
+      against the prior Ladder Decision and move strictly leftward to a
+      stronger applicable rung permitted by the pure-vs-boundary guardrail (for
+      pure surfaces: closed sum type, `#[verin::model]`, typestate token, or
+      `verin::verus!` proof, and for boundary surfaces: extract pure decisions
+      into a typed core to reach `Types/Verin` or `Proofs/Verus`, or promote to
+      `Lints` when statically checkable). Escalate to the operator if no
+      strictly stronger applicable rung exists (such as a same-rung `Tests`
+      repair) or if shifting left risks regressions.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
-      `T-SDLC-BUG-SHIFT-LEFT-LADDER` and folding
-      `T-BUG-BUDGET-STATUS-AND-FLOOD`).
-    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
-      pre-context and post-context review) (`active`).
+      `T-SDLC-BUG-SHIFT-LEFT-LADDER`, folding
+      `T-BUG-BUDGET-STATUS-AND-FLOOD`, and expanded to every Stage 2 review
+      finding in `T-SDLC-SURFACE-HARDEN-REVIEW-FEEDBACK`).
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/workflow-nets.md`,
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`, and
+      `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` domain types, Verus proofs, and deterministic lints
       exhaustively prevent in-repo bug classes and remaining defects occur
       strictly at external I/O boundaries.

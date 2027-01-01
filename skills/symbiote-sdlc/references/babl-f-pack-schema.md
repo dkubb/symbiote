@@ -33,7 +33,7 @@ Fresh workers load:
 ```yaml
 schema_version: 1
 pack_id: symbiote-sdlc
-version: "2026-12-v20"
+version: "2026-12-v21"
 authority_order:
   - explicit_owner_intent_and_preferences
   - living_behavioral_specs
@@ -224,6 +224,7 @@ cross_review:
       target_strata: [L1, L2, L3, L4]
       focus:
         - shift-left-gate-and-twins
+        - offensive-verin-verus-shift-left
         - contract-and-glossary-parity
         - bug-vs-feature-scope-and-now-only
       triage_route: "plan.yaml (confirmed bugs and authorized work) / Outputs section 5 (unproposed feature ideas to Dan)"
@@ -239,6 +240,7 @@ cross_review:
       focus:
         - generative-empirical-counterexamples
         - analytical-grammar-and-sibling-audit
+        - offensive-verin-verus-shift-left
         - identical-tree-clean-convergence
       triage_route: "plan.yaml (confirmed bugs and authorized work) / Outputs section 5 (unproposed feature ideas to Dan)"
     - id: sop-read-back-reviewer

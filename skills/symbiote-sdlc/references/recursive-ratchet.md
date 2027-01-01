@@ -135,18 +135,73 @@ qualifies):
   metrics, and unconditional default routing through `sym` are
   `planned (T-WORKFLOW-REVIEWS-THROUGH-SYM)`).
 - **Review focus & triage**: run Stage 2 lenses focused on `code-review`,
-  `daas`, `data-modelling`, `.feature`/Verus contracts, `spec/GLOSSARY.md`,
-  `spec/PREFERENCES.md`, and `sdlc`
-  `references/verification-and-testing.md` §6 (reverse spec-completeness),
-  reserving `git-review` and `atomic-changes` for the dedicated Stage 3
-  [`workflow-nets.md`](workflow-nets.md) §3 history pass once code stops
-  changing. For every bug fix, audit the bug-fix shift-left gate and twins
-  check (`spec/PREFERENCES.md` §1: `Types -> Proofs -> Lints -> Tests -> Prose`):
-  *"Which leftmost practical rung makes this bug unrepresentable (Types), proves
-  its invariant (Proofs), blocks it statically (Lints), or verifies the
-  remaining runtime behavior with regression tests (Tests) while reserving Prose
-  for residual judgment, and did you update all twin stores, readers, or callers
-  together?"* For `xtask`,
+  `daas`, `data-modelling`, `state-space-minimization`, `surface-hardening`
+  (`references/failure-to-rule.md` and `references/proof-migration.md`),
+  `.feature`/Verus contracts, `spec/GLOSSARY.md`, `spec/PREFERENCES.md`, and
+  `sdlc` `references/verification-and-testing.md` §6 (reverse
+  spec-completeness), reserving `git-review` and `atomic-changes` for the
+  dedicated Stage 3 [`workflow-nets.md`](workflow-nets.md) §3 history pass
+  once code stops changing. Keep Stage 2 LLM review focused on design,
+  contracts, and class elimination while Stage 2 RTI stays coverage-only —
+  once code and proof surfaces stabilize, leave mechanical test-mutant
+  grinding to Stage 4 per-commit `cargo xtask rti --jobs 4 --verbose HEAD`
+  (and the `cargo xtask gate --level publishable --base HEAD^1`
+  `cargo mutants --in-diff` fallback per `docs/verification.md`) rather than
+  multi-round LLM hand-tracing.
+  Stage 2 lenses (`LENS-CODE-DESIGN` and `LENS-SPECS-PROOFS`) audit diffs
+  offensively for raw primitives (including changed function signatures),
+  illegal `bool`/`Option` pairs, raw `usize`/`String` closed sets, correlated
+  field sets, cross-field runtime `if` checks, nontrivial loops, and pure
+  helpers, state machines, or join algebras that can promote left into
+  `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`,
+  proof-carrying typestate tokens, or `verin::verus!`, reporting findings in
+  the provenance-tagged schema
+  `(file, line, provenance, consequence, leftmost prevention rung, structural fix)`
+  (where `provenance` is `diff-introduced` or `inherited` and the rung follows
+  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`) and never
+  proposing a defensive runtime `if`-patch when a `verin` type, Rust sum
+  type/typestate token, or `verin::verus!` proof eliminates the class without
+  regressions. Enforce the **mandatory pure-vs-boundary guardrail**
+  (`spec/PREFERENCES.md` §1): propose `Types/Verin` or `Proofs/Verus` only for
+  pure domain invariants, state transitions, parsers, join algebras, and
+  cross-field contracts — never demand Verus proofs over raw
+  OS/filesystem/subprocess/network I/O or external untyped AST types (such as
+  `syn::Item` or `syn::Attribute`), where `Lints` or `Tests` remain the right
+  leftmost prevention rung (with fail-closed runtime guards in the structural
+  fix, while pure invariants on validated return values retain full
+  `verin`/Verus obligations).
+  Apply the **Universal Finding-to-Ladder Gate** not only to initial bug fixes
+  but to **every Stage 2 review finding** before patching: run
+  `surface-hardening` (`references/failure-to-rule.md` +
+  `references/proof-migration.md`) and `state-space-minimization` along
+  `spec/PREFERENCES.md` §1
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), update all twin
+  stores, readers, and callers together, triage `inherited` findings separately
+  under `spec/PREFERENCES.md` §4 (promote cleanly in-PR, defer with a tracked
+  `plan.yaml` task ID using `T-BUG-*` strictly for contract violations or an
+  authorized hardening/refactoring/docs task otherwise, or route unproposed
+  features to Dan in `Outputs` §5, carrying each deferred disposition (tracked
+  `plan.yaml` task ID or `Outputs` §5 reference, plus out-of-scope rationale)
+  into subsequent sweeps), enforce **burden of proof on rightward rungs** with
+  a one-line **Ladder Decision** per finding class
+  (recording whether it shifted left and why any retained runtime guard remains
+  necessary regardless of chosen rung):
+
+  ```text
+  Finding -> Shifted left? (yes: <from> -> <to> | no: stayed at <rung>) -> Chosen rung (Types/Verin | Proofs/Verus | Lints | Tests | Prose) -> Rightward rationale (if not Types/Proofs: why Types/Proofs cannot eliminate this class without regressions, or boundary/structural exemption) -> Retained runtime guards (none | why each remaining guard is still necessary).
+  ```
+
+  Enforce the canonical **Second-Patch Leftward Jump rule**
+  (`spec/PREFERENCES.md` §1): if a Stage 2 review round reports a second defect
+  in the same state machine, parser, or guard patched in an earlier round,
+  adding another local `if`-branch is forbidden — compare against the prior
+  Ladder Decision and move strictly leftward to a stronger applicable rung
+  permitted by the pure-vs-boundary guardrail (closed sum type,
+  `#[verin::model]`, typestate token, or `verin::verus!` proof for pure
+  surfaces, or extracting pure decisions into a typed core or promoting to
+  `Lints` at boundary surfaces), or escalate to the operator if no strictly
+  stronger applicable rung exists or shifting left risks regressions. For
+  `xtask`,
   audit the parsing hierarchy (`syn`/`serde_json` → `regex-lite` `LazyLock`
   with `regex-review` → hand scanning). Audit `T-BUG-*` additions against
   `spec/PREFERENCES.md` §4 (confirm each cites an existing feature failing its
@@ -218,8 +273,9 @@ qualifies):
   or post-milestone sweeps, validate candidate detectors in detached
   `<fix-commit>~1` worktrees, graduate proven DST oracles into `verin`/Verus
   with compile/construction exit witnesses, and promote rules leftward along
-  `spec/PREFERENCES.md` §1 (`Types -> Proofs -> Lints -> Tests -> Prose` —
-  reserving `skills/symbiote-sdlc/` strictly for cross-skill composition and
+  `spec/PREFERENCES.md` §1
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose` — reserving
+  `skills/symbiote-sdlc/` strictly for cross-skill composition and
   Symbiote-local bindings). Obtain Dan's ratification, bump `metadata.version`
   in `SKILL.md`, run `read-back`, and prune rules whose cost exceeds their
   value.
