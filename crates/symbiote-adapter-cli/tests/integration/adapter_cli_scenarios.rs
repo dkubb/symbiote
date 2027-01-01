@@ -3969,11 +3969,10 @@ fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
     let json_err = serde_json::from_str::<CommandArgs>(r#"["secret\u0000arg"]"#)
         .expect_err("NUL byte in JSON CommandArgs must fail closed");
     assert!(!json_err.to_string().contains("secret"), "{json_err}");
-    let nul_prompt = symbiote_provider_contract::PromptText::try_new("secret\0prompt".to_owned())
-        .expect("nul prompt");
-    let spec_nul_err = build_command_spec(&CliProviderConfig::agy(), &nul_prompt)
-        .expect_err("NUL byte in agy prompt must fail closed");
-    assert!(!spec_nul_err.to_string().contains("secret"), "{spec_nul_err}");
+    let nul_prompt_err =
+        symbiote_provider_contract::PromptText::try_new("secret\0prompt".to_owned())
+            .expect_err("NUL byte in PromptText must fail closed");
+    assert!(!nul_prompt_err.to_string().contains("secret"), "{nul_prompt_err}");
     let prompt: symbiote_provider_contract::PromptText = "hi".parse().expect("prompt");
     let mut passed_on: Vec<Vec<String>> = Vec::new();
     for (mut config, extra) in [

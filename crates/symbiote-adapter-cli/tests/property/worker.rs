@@ -1448,18 +1448,12 @@ mod batch_c4_worker_contracts {
                 );
                 prop_assert!(matches!(prep_agy, Ok(PreparedCliJob::Command { .. })), "agy prepares command with working_dir");
             }
-            if let Ok(nul_p) = PromptText::try_new("sekrit\0prompt".to_owned()) {
-                let nul_agy = prepare_cli_job(
-                    &CliProviderConfig::agy(),
-                    RenderedCliJob::Prompt { prompt: nul_p, instructions: None, working_dir: None, answer_rule: AnswerRule::AnyOutcome },
-                    &mut || Err(io::Error::other("unused")),
-                );
-                prop_assert!(nul_agy.is_err());
-                if let Err(diag) = nul_agy {
-                    prop_assert_eq!(diag.class(), CliFailureClass::ValidationRejected);
-                    prop_assert!(diag.summary().contains("NUL byte"), "{}", diag.summary());
-                    prop_assert!(!diag.summary().contains("sekrit"), "{}", diag.summary());
-                }
+            let nul_err = PromptText::try_new("sekrit\0prompt".to_owned());
+            prop_assert!(nul_err.is_err());
+            if let Err(err) = nul_err {
+                let msg = err.to_string();
+                prop_assert!(msg.contains("NUL byte"), "{msg}");
+                prop_assert!(!msg.contains("sekrit"), "{msg}");
             }
             // RenderedCliJob::first_ask for Synthetic -> None, and FirstAsk::again when prompt overflows MAX_PROMPT_BYTES -> None!
             prop_assert!(RenderedCliJob::Synthetic(syn_out).first_ask().is_none());

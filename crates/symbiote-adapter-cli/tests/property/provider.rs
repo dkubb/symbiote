@@ -162,23 +162,12 @@ mod build_command_spec {
                     prop_assert_eq!(decoded, Some(codex_spec.args));
                 }
 
-                if let Ok(nul_prompt) = PromptText::try_new(format!("sekrit-{prompt_raw}\0end")) {
-                    let agy_nul = build_command_spec(&agy_cfg, &nul_prompt);
-                    prop_assert!(agy_nul.is_err());
-                    if let Err(err) = agy_nul {
-                        let msg = err.to_string();
-                        prop_assert!(msg.contains("NUL byte"), "{msg}");
-                        prop_assert!(!msg.contains("sekrit"), "{msg}");
-                    }
-                    let codex_nul = build_command_spec(&codex_cfg, &nul_prompt);
-                    prop_assert!(codex_nul.is_ok());
-                    if let Ok(spec) = codex_nul {
-                        let encoded = serde_json::to_string(&spec.args).ok();
-                        let decoded = encoded.as_deref().and_then(|s| {
-                            serde_json::from_str::<crate::runner::CommandArgs>(s).ok()
-                        });
-                        prop_assert_eq!(decoded, Some(spec.args));
-                    }
+                let nul_err = PromptText::try_new(format!("sekrit-{prompt_raw}\0end"));
+                prop_assert!(nul_err.is_err());
+                if let Err(err) = nul_err {
+                    let msg = err.to_string();
+                    prop_assert!(msg.contains("NUL byte"), "{msg}");
+                    prop_assert!(!msg.contains("sekrit"), "{msg}");
                 }
             }
         }

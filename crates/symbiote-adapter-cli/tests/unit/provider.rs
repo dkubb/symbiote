@@ -857,19 +857,10 @@ mod build_command_spec {
             assert_eq!(decoded, spec.args);
         }
 
-        let nul_prompt = PromptText::try_new("secret\0prompt".to_owned()).expect("prompt");
-        let agy_err = build_command_spec(&CliProviderConfig::agy(), &nul_prompt)
-            .expect_err("agy must reject NUL in prompt");
-        assert!(agy_err.to_string().contains("NUL byte"), "{agy_err}");
-        assert!(!agy_err.to_string().contains("secret"), "{agy_err}");
-
-        let codex_nul = build_command_spec(&CliProviderConfig::codex(), &nul_prompt)
-            .expect("codex streams prompt via stdin");
-        assert_eq!(codex_nul.stdin.as_str(), "secret\0prompt");
-        let encoded = serde_json::to_string(&codex_nul.args).expect("encode codex args");
-        let decoded: crate::runner::CommandArgs =
-            serde_json::from_str(&encoded).expect("decode codex args");
-        assert_eq!(decoded, codex_nul.args);
+        let nul_err = PromptText::try_new("secret\0prompt".to_owned())
+            .expect_err("PromptText must reject embedded NUL");
+        assert!(nul_err.to_string().contains("NUL byte"), "{nul_err}");
+        assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
     }
 
     #[test]

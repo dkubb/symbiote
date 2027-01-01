@@ -5,13 +5,13 @@ Feature: Shared provider wire contract, strict JSON Schemas, instruction renderi
   rendering, strict duplicate-key-free JSON parsing, and fail-closed redacting
   ACL validation shared by local CLI and HTTP provider adapters.
 
-  Rule: Instruction text enforces the 1..=131072 byte bound and schema profiles form a closed wire set
+  Rule: Instruction text enforces the 1..=131072 NUL-free byte bound and schema profiles form a closed wire set
 
     @PC-01
-    Scenario: PromptText enforces byte bounds and ResponseSchemaProfile exposes closed wire names
-      Given boundary UTF-8 instruction byte lengths (0, 1, 131072, and 131073) and candidate schema profile strings
-      When PromptText construction and ResponseSchemaProfile wire parsing validate each input
-      Then PromptText rejects empty and 131073-byte payloads while accepting 1-byte and 131072-byte payloads
+    Scenario: PromptText enforces NUL-free byte bounds and ResponseSchemaProfile exposes closed wire names
+      Given boundary UTF-8 instruction byte lengths (0, 1, 131072, and 131073), embedded NUL payloads in Rust and JSON, and candidate schema profile strings
+      When PromptText construction, JSON decoding, and ResponseSchemaProfile wire parsing validate each input
+      Then PromptText rejects empty, 131073-byte, and NUL-bearing payloads without echoing instruction text while accepting 1-byte and 131072-byte NUL-free payloads
       And ResponseSchemaProfile accepts only "standard" and "openai-strict" and rejects unknown wire strings
 
   Rule: Standard and OpenAI strict JSON Schemas satisfy strict structured-output invariants including recursive references

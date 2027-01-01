@@ -19,4 +19,4 @@ pub use crate::envelope::{
     provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
     serde_json_error_summary,
 };
-pub use crate::prompt::{MAX_PROMPT_BYTES, PromptText};
+pub use crate::prompt::{MAX_PROMPT_BYTES, PromptText, PromptTextError};

@@ -421,18 +421,12 @@ mod command_args {
                         prop_assert_eq!(decoded, Some(spec.args));
                     }
 
-                    if let Ok(nul_prompt) = PromptText::try_new(format!("sekrit-{prompt_raw}\0tail")) {
-                        let agy_err = build_command_spec_with_output_schema(
-                            &CliProviderConfig::agy(),
-                            &nul_prompt,
-                            None,
-                        );
-                        prop_assert!(agy_err.is_err());
-                        if let Err(err) = agy_err {
-                            let msg = err.to_string();
-                            prop_assert!(msg.contains("command argument 8"), "{msg}");
-                            prop_assert!(!msg.contains("sekrit"), "{msg}");
-                        }
+                    let nul_err = PromptText::try_new(format!("sekrit-{prompt_raw}\0tail"));
+                    prop_assert!(nul_err.is_err());
+                    if let Err(err) = nul_err {
+                        let msg = err.to_string();
+                        prop_assert!(msg.contains("NUL byte"), "{msg}");
+                        prop_assert!(!msg.contains("sekrit"), "{msg}");
                     }
                 }
             }

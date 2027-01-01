@@ -324,26 +324,11 @@ mod command_args {
                 assert_eq!(decoded, spec.args);
             }
 
-            // Embedded NUL in PromptText fails closed for agy without echoing prompt contents.
-            let nul_prompt = PromptText::try_new("secret\0prompt".to_owned()).expect("prompt");
-            let err =
-                build_command_spec_with_output_schema(&CliProviderConfig::agy(), &nul_prompt, None)
-                    .expect_err("agy prompt with NUL must fail closed");
-            assert!(err.to_string().contains("command argument 8"), "{err}");
-            assert!(!err.to_string().contains("secret"), "{err}");
-
-            // Codex streams prompts over stdin so its argv stays NUL-free and round-trips serde.
-            let codex_nul = build_command_spec_with_output_schema(
-                &CliProviderConfig::codex(),
-                &nul_prompt,
-                None,
-            )
-            .expect("codex streams prompt via stdin");
-            assert_eq!(codex_nul.stdin.as_str(), "secret\0prompt");
-            let encoded = serde_json::to_string(&codex_nul.args).expect("serialize codex args");
-            let decoded: CommandArgs =
-                serde_json::from_str(&encoded).expect("deserialize codex args");
-            assert_eq!(decoded, codex_nul.args);
+            // Embedded NUL in PromptText fails closed at construction without echoing contents.
+            let nul_err = PromptText::try_new("secret\0prompt".to_owned())
+                .expect_err("PromptText with NUL must fail closed");
+            assert!(nul_err.to_string().contains("NUL byte"), "{nul_err}");
+            assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
         }
     }
 
