@@ -178,12 +178,13 @@ stratum rubric plus compact hard constraints:
        runtime `if`-guard onto a loose representation. When a tighter
        representation causes an existing bug to fail compilation, land the
        representation change and the fix together in one atomic commit.
-    1. **Proofs (`Proofs/Verus`):** Encode universal semantic invariants over values,
-       arithmetic, and state transitions in Verus `requires`, `ensures`,
-       `#[verifier::type_invariant]`, and lemmas (plus sparing Lean at
-       cross-cutting edges). Prefer encoding buggy state invariants in Verus so
-       invalid transitions fail verification rather than relying only on
-       runtime guards.
+    1. **Proofs (`Proofs/Verus`):** Encode universal semantic invariants over
+       values, arithmetic, pure helpers, parsers, join algebras, cross-field
+       contracts, and state transitions in `verin::verus!` `requires`,
+       `ensures`, `#[verifier::type_invariant]`, and lemmas (plus sparing Lean
+       at cross-cutting edges). Prefer encoding buggy state invariants in
+       Verus so invalid transitions fail verification rather than relying only
+       on runtime guards.
     1. **Lints:** Block clean structural, architectural, and API-misuse
        patterns statically across all current and future code using Clippy
        (`disallowed-methods`, workspace lints) and native `syn`
