@@ -13,6 +13,8 @@ mod dst_cov;
 mod dst_mutants;
 mod gate;
 mod hygiene;
+#[cfg_attr(not(test), expect(dead_code, reason = "merge-pr --show-line uses the rules next"))]
+mod merge_line;
 mod merge_pr;
 mod preferences;
 mod primitive_audit;

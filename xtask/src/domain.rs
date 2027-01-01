@@ -765,6 +765,11 @@ pub struct PullRequestNumber(NonZeroU32);
 const _: () =
     assert!(std::mem::size_of::<Option<PullRequestNumber>>() == std::mem::size_of::<u32>());
 
+/// Validated place of a pull request in the merge line (`1..=u32::MAX`).
+#[verin::domain(1..=4_294_967_295)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QueuePlace(NonZeroU32);
+
 /// Typed error returned when a Git branch name violates Git refname safety rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InvalidGitBranchNameError;
@@ -3202,6 +3207,39 @@ verin::verus! {
         /// Construct a [`PullRequestNumber`] from a raw non-zero `u32`.
         #[inline]
         #[must_use]
+        pub fn from_u32(raw: u32) -> (out: Option<Self>)
+            ensures
+                (raw >= 1) <==> out is Some,
+                out matches Some(val) ==> val@ == raw,
+        {
+            let nz = NonZeroU32::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    impl QueuePlace {
+        /// Return the place in the merge line (`>= 1`).
+        #[inline]
+        #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                out >= 1,
+        {
+            self.as_inner().get()
+        }
+
+        /// Construct a [`QueuePlace`] from a raw non-zero `u32`.
+        #[inline]
+        #[must_use]
+        #[cfg_attr(not(test), expect(dead_code, reason = "merge-pr --show-line reads places next"))]
         pub fn from_u32(raw: u32) -> (out: Option<Self>)
             ensures
                 (raw >= 1) <==> out is Some,

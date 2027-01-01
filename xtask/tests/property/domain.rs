@@ -8,8 +8,8 @@ use super::{
     AxisCounts, CoverageAxis, CoverageFloor, CoverageSuite, CoverageSuiteSelection, CoverageTotals,
     CrateEdge, CrateTier, DstConfluenceTrials, DstSeedCount, GitOid, InvalidGitBranchNameError,
     LeadingDashError, MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs,
-    NoLeadingDash, PullRequestNumber, ScenarioTag, SourceColumnNumber, SourceLineNumber,
-    StaticCrateEdge, TierDependencyKind, ValidGitBranchName, WorkStratum,
+    NoLeadingDash, PullRequestNumber, QueuePlace, ScenarioTag, SourceColumnNumber,
+    SourceLineNumber, StaticCrateEdge, TierDependencyKind, ValidGitBranchName, WorkStratum,
 };
 
 proptest! {
@@ -376,6 +376,11 @@ proptest! {
             prop_assert!(DstConfluenceTrials::try_new(ok_trials).is_ok());
             prop_assert_eq!(DstConfluenceTrials::from_str("1").map(DstConfluenceTrials::into_inner), Ok(ok_trials));
         }
+        prop_assert_eq!(QueuePlace::from_u32(0), None);
+        prop_assert_eq!(QueuePlace::from_u32(7).map(QueuePlace::as_u32), Some(7));
+        prop_assert_eq!(QueuePlace::from_str("7").map(|place| place.to_string()), Ok("7".to_owned()));
+        prop_assert_eq!(QueuePlace::from_str("7").map(|place| place.into_inner().get()), Ok(7));
+        prop_assert!(QueuePlace::from_str("0").is_err());
         prop_assert!(PullRequestNumber::from_str("0").is_err());
         prop_assert!(PullRequestNumber::from_str("abc").is_err());
         if let Some(ok_pr) = NonZeroU32::new(1) {
