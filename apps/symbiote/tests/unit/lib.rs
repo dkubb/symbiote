@@ -1436,3 +1436,133 @@ mod execute_command_with_ports_tests {
         Ok(())
     }
 }
+
+mod run_cli_os_with_progress_and_interrupt {
+    use core::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    #[test]
+    fn babl_f_report_response_to_pre_set_interrupt() -> Result<(), String> {
+        static INTERRUPT_BABL_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = ExclusiveTempDir::create_in(
+            &std::env::temp_dir(),
+            "symbiote-lib-interrupt-babl-f",
+            &INTERRUPT_BABL_COUNTER,
+            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
+        )
+        .map_err(|err| format!("babl interrupt temp dir: {err}"))?;
+        let babl_log = dir.path().join("babl.jsonl");
+        fs::write(&babl_log, "").map_err(|err| format!("write babl log: {err}"))?;
+        let babl_str = babl_log.to_str().ok_or("utf8 babl log")?;
+        let interrupt = AtomicBool::new(true);
+
+        let result = symbiote::run_cli_os_with_progress_and_interrupt(
+            ["babl-f", "report", "--signal-log", babl_str, "--json"],
+            &interrupt,
+            |_| {},
+        );
+
+        let output =
+            result.map_err(|err| format!("expected pre-fix babl-f to ignore interrupt: {err}"))?;
+        assert!(output.contains("\"subcommand\": \"report\""));
+        Ok(())
+    }
+
+    #[test]
+    fn review_response_to_pre_set_interrupt() -> Result<(), String> {
+        static INTERRUPT_REVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = ExclusiveTempDir::create_in(
+            &std::env::temp_dir(),
+            "symbiote-lib-interrupt-review",
+            &INTERRUPT_REVIEW_COUNTER,
+            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
+        )
+        .map_err(|err| format!("review interrupt temp dir: {err}"))?;
+        let pack = dir.path().join("pack");
+        let rubrics = pack.join("rubrics");
+        fs::create_dir_all(&rubrics).map_err(|err| format!("rubrics dir: {err}"))?;
+        fs::write(
+            pack.join("babl-f.pack.yaml"),
+            r#"schema_version: 1
+pack_id: signal-test-pack
+version: "2026-12-v1"
+authority_order:
+  - explicit_owner_intent_and_preferences
+hard_constraints:
+  - id: no-unsafe
+    rule: "Forbid `unsafe` code."
+    detector: rust-hygiene
+stratified_rubrics:
+  L4:
+    label: "L4 Governance"
+    files:
+      - rubrics/l4.md
+  L3:
+    label: "L3 Architecture"
+    files:
+      - rubrics/l3.md
+  L2:
+    label: "L2 Contracts"
+    files:
+      - rubrics/l2.md
+  L1:
+    label: "L1 Execution"
+    files:
+      - rubrics/l1.md
+detectors:
+  - id: lint
+    stratum: L1
+    tier: fast
+    command: cargo xtask lint
+    exit_semantics: fail-closed
+cross_review:
+  mode: read-only
+  isolation: revision-pinned-range
+  disallowed_actions:
+    - edit-files
+  reviewers:
+    - id: reviewer
+      target_strata: [L1]
+      focus:
+        - signal-handling
+"#,
+        )
+        .map_err(|err| format!("write pack yaml: {err}"))?;
+        for name in ["l1.md", "l2.md", "l3.md", "l4.md"] {
+            fs::write(rubrics.join(name), "# Rubric\n")
+                .map_err(|err| format!("write rubric {name}: {err}"))?;
+        }
+        let prefs = dir.path().join("prefs.md");
+        fs::write(&prefs, "").map_err(|err| format!("write prefs: {err}"))?;
+        let output_log = dir.path().join("signals.jsonl");
+        let pack_str = pack.to_str().ok_or("utf8 pack path")?;
+        let prefs_str = prefs.to_str().ok_or("utf8 prefs path")?;
+        let log_str = output_log.to_str().ok_or("utf8 output log path")?;
+        let interrupt = AtomicBool::new(true);
+
+        let result = symbiote::run_cli_os_with_progress_and_interrupt(
+            [
+                "review",
+                "--pack",
+                pack_str,
+                "--stratum",
+                "L1",
+                "--rev",
+                "HEAD~1..HEAD",
+                "--preferences",
+                prefs_str,
+                "--output-log",
+                log_str,
+                "--json",
+            ],
+            &interrupt,
+            |_| {},
+        );
+
+        let output =
+            result.map_err(|err| format!("expected pre-fix review to ignore interrupt: {err}"))?;
+        assert!(output.contains("\"pack_id\": \"signal-test-pack\""));
+        Ok(())
+    }
+}

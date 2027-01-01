@@ -5,7 +5,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use symbiote_adapter_cli::{
-    CommandArgs, CommandSpec, CommandStdin, ProcessRunner as _, ProgramName, StdProcessRunner,
+    CommandArgs, CommandSpec, CommandStdin, ExitCode, ProcessExit, ProcessRunner as _, ProgramName,
+    StdProcessRunner,
 };
 use symbiote_runtime::SystemClock;
 
@@ -66,8 +67,9 @@ impl Drop for Place {
     }
 }
 
-/// What the programs told that `sym` started, when the signal came during the first one.
-fn told_around_a_signal(place: &Place, args: &[&str]) -> Result<Vec<String>, String> {
+/// What the programs told that `sym` started and the exit status of `sym` when the signal came
+/// during the first command.
+fn run_around_a_signal(place: &Place, args: &[&str]) -> Result<(Vec<String>, ProcessExit), String> {
     let bin = env!("CARGO_BIN_EXE_sym");
     let mut words = ["-c", SCRIPT, "sh"].map(str::to_owned).to_vec();
     words.extend([place.0.to_string_lossy().into_owned(), bin.to_owned()]);
@@ -79,9 +81,15 @@ fn told_around_a_signal(place: &Place, args: &[&str]) -> Result<Vec<String>, Str
         working_dir: None,
     };
     let mut runner = StdProcessRunner::with_clock(SystemClock::new());
-    let _ended = runner.run(&spec).map_err(|err| format!("script: {err}"))?;
+    let ended = runner.run(&spec).map_err(|err| format!("script: {err}"))?;
     let told = fs::read_to_string(Path::new(&place.text("told")));
-    Ok(told.map_err(|err| format!("told: {err}"))?.lines().map(str::to_owned).collect())
+    let lines = told.map_err(|err| format!("told: {err}"))?.lines().map(str::to_owned).collect();
+    Ok((lines, ended.exit))
+}
+
+/// What the programs told that `sym` started, when the signal came during the first one.
+fn told_around_a_signal(place: &Place, args: &[&str]) -> Result<Vec<String>, String> {
+    run_around_a_signal(place, args).map(|(told, _exit)| told)
 }
 
 /// Known flaw: `T-BUG-SIGNALS-DO-NOT-STOP-COMMANDS`. Remove `should_panic` with the fix.
@@ -115,4 +123,94 @@ fn a_backtest_starts_no_command_after_a_signal() {
     let started = told.iter().filter(|line| line.starts_with("started")).count();
     assert!(started > 0, "sym started no command");
     assert_eq!(started, 1, "sym goes on after SIGTERM: {told:?}");
+}
+
+/// Minimal valid `babl-f.pack.yaml` so `sym review` reaches its `git` calls cleanly.
+const REVIEW_PACK_YAML: &str = r#"schema_version: 1
+pack_id: signal-test-pack
+version: "2026-12-v1"
+authority_order:
+  - explicit_owner_intent_and_preferences
+hard_constraints:
+  - id: no-unsafe
+    rule: "Forbid `unsafe` code."
+    detector: rust-hygiene
+stratified_rubrics:
+  L4:
+    label: "L4 Governance"
+    files:
+      - rubrics/l4.md
+  L3:
+    label: "L3 Architecture"
+    files:
+      - rubrics/l3.md
+  L2:
+    label: "L2 Contracts"
+    files:
+      - rubrics/l2.md
+  L1:
+    label: "L1 Execution"
+    files:
+      - rubrics/l1.md
+detectors:
+  - id: lint
+    stratum: L1
+    tier: fast
+    command: cargo xtask lint
+    exit_semantics: fail-closed
+cross_review:
+  mode: read-only
+  isolation: revision-pinned-range
+  disallowed_actions:
+    - edit-files
+  reviewers:
+    - id: reviewer
+      target_strata: [L1]
+      focus:
+        - signal-handling
+"#;
+
+#[test]
+fn review_response_to_sigterm() -> Result<(), String> {
+    let place = Place::new("review").map_err(|err| err.to_string())?;
+    let pack = place.0.join("pack");
+    let rubrics = pack.join("rubrics");
+    fs::create_dir_all(&rubrics).map_err(|err| format!("rubrics dir: {err}"))?;
+    fs::write(pack.join("babl-f.pack.yaml"), REVIEW_PACK_YAML)
+        .map_err(|err| format!("pack yaml: {err}"))?;
+    for name in ["l1.md", "l2.md", "l3.md", "l4.md"] {
+        fs::write(rubrics.join(name), "# Rubric\n")
+            .map_err(|err| format!("rubric {name}: {err}"))?;
+    }
+    let prefs = place.text("prefs.md");
+    fs::write(&prefs, "").map_err(|err| format!("prefs: {err}"))?;
+    let log = place.text("signals.jsonl");
+    let pack_str = pack.to_string_lossy().into_owned();
+    let args = [
+        "review",
+        "--pack",
+        &pack_str,
+        "--stratum",
+        "L1",
+        "--rev",
+        "HEAD~1..HEAD",
+        "--preferences",
+        &prefs,
+        "--output-log",
+        &log,
+    ];
+    let (told, exit) = run_around_a_signal(&place, &args)?;
+    let started = told.iter().filter(|line| line.starts_with("started")).count();
+    assert_eq!(told.first().map(String::as_str), Some("started git"), "no git started: {told:?}");
+    assert!(started > 1, "expected pre-fix review to keep running git after SIGTERM: {told:?}");
+    assert!(
+        told.iter().any(|line| line == "ended git"),
+        "expected pre-fix review to let git finish after SIGTERM: {told:?}"
+    );
+    assert_ne!(
+        exit,
+        ProcessExit::Exited(ExitCode::from(130)),
+        "pre-fix review unexpectedly exited 130"
+    );
+    Ok(())
 }
