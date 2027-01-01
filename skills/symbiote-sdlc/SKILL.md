@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v19"
+  version: "2026-12-v20"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -22,7 +22,7 @@ triggers:
 
 # Symbiote SDLC (`symbiote-sdlc`)
 
-Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v14`) and
+Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v15`) and
 `daas`. Portable rules live in `sdlc`. This SOP binds only Symbiote's crates,
 `dag-chart` and `plan.yaml` workflow, `verin`/Verus laws, and `cargo xtask`
 gates.
@@ -66,7 +66,7 @@ contradictions to Dan instead of choosing silently):
 
 ## Utilities and Local References
 
-Compose focused skills for their owned methods: `sdlc` (`2026-12-v14`), `daas`,
+Compose focused skills for their owned methods: `sdlc` (`2026-12-v15`), `daas`,
 `dag-chart`, `code-review`, `data-modelling`, `state-space-minimization`,
 `state-space-minimization-formal`, `asd-ste100`
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
@@ -252,6 +252,12 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
 
 - Return the 5-part `Outputs` handoff and fold any parent Q&A back into durable
   docs before closing.
+- Maintain the **weakness ledger** (`spec/PREFERENCES.md` §4): capture a fast
+  executable witness ASAP for every bug or CI failure, run recent-failure
+  witnesses early in foundation/preflight checks (or in parallel with
+  `Fail-Fast Cancel`), and burn the ledger down continuously by retiring a
+  witness only once automated types, Verus proofs, lints, or permanent checks
+  eliminate the entire failure class.
 - Run pre-finalization two-tier cross-model review (`recursive-ratchet.md` §4)
   on non-trivial `publishable` PRs, trip `T-ARCH-*`/`T-RATCHET-*` at `>= 2`
   recurrences, and verify every contract clause before marking `completed`.
@@ -279,7 +285,9 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   in the session (pre-merge or post-merge) recorded `severity` (`S0`–`S3`),
   `caught_at`, `fixed_at` (or `open (<T-BUG-ID>)`), and `shift_left_candidate`
   in `Outputs` §5 (with `Severity`, `caught_at`, and `shift_left_candidate` on
-  new `T-BUG-*` entries and `fixed_at` at closure). Unit and property coverage
+  new `T-BUG-*` entries and `fixed_at` at closure). Every bug or CI failure
+  entered the weakness ledger as a fast executable witness retired only once an
+  automated mechanism prevents the entire class. Unit and property coverage
   did not regress; DST coverage and canaries did not regress when run
   (otherwise reported `not run`, except where
   [`references/dst-hunt-loop.md`](references/dst-hunt-loop.md) §§ 2, 5 require

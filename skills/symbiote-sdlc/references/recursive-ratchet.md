@@ -1,6 +1,6 @@
 # Recursive SDLC Ratchet and Provenance
 
-Compose portable `sdlc` (`2026-12-v14`, `references/architectures.md` §11 and
+Compose portable `sdlc` (`2026-12-v15`, `references/architectures.md` §11 and
 `references/recursive-improvement.md` §§ 1–8) for four-signal defect-convergence
 tracking, polling-first external signal plugins, three-tier service tooling, CI
 staging-artifact telemetry archiving, anti-self-grading, parent Q&A fold-back,
@@ -208,9 +208,12 @@ qualifies):
   with fail-closed GitHub artifact pruning) are
   `planned (T-ARCH-EXTERNAL-EVENT-CONTRACT)` through
   `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
-- **Ratchet bindings**: track all four defect-convergence signals per
-  `spec/PREFERENCES.md` §4 (`Outputs` §5, `plan.yaml`, `cargo xtask dst-canary`,
-  and `xtask` negative-control tests). Register async `T-SWEEP-*` tasks on
+- **Ratchet bindings**: track all four defect-convergence signals and burn down
+  the **weakness ledger** per `spec/PREFERENCES.md` §4 (`Outputs` §5,
+  `plan.yaml`, `cargo xtask dst-canary`, `xtask` negative-control tests, and
+  fast executable fault witnesses retired only once automated types, proofs,
+  lints, or permanent checks eliminate the whole class). Register async
+  `T-SWEEP-*` tasks on
   confirmed production bugs, `T-ARCH-*`/`T-RATCHET-*` tasks on `>= 2` clusters
   or post-milestone sweeps, validate candidate detectors in detached
   `<fix-commit>~1` worktrees, graduate proven DST oracles into `verin`/Verus

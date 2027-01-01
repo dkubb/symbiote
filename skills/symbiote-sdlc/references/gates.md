@@ -27,7 +27,13 @@ Symbiote gate bindings:
   `cargo xtask verify`.
 - **CI staging, telemetry & exact-SHA promotion**: `.github/workflows/ci.yml`
   runs on `pull_request` and `workflow_dispatch` (no duplicate `push` run on
-  `main`). Each CI gate job (`ci`, `coverage`, `deny`) exports a Zstd-compressed
+  `main`). Keep zero-build and sub-10s weakness-ledger witnesses (lints,
+  forbidden matches, `cargo xtask verify` checks) in `Fast Preflight Gate` and
+  local foundation checks, and run compiled recent-failure witnesses early or
+  in parallel wired to `Fail-Fast Cancel` (`spec/PREFERENCES.md` §4), retiring
+  each witness only once automated types, proofs, lints, or permanent checks
+  prevent the whole class. Each CI gate job (`ci`, `coverage`, `deny`) exports
+  a Zstd-compressed
   telemetry bundle (`ci-telemetry-<job>`) containing `ci-step-timings.json`,
   nextest JUnit XML reports, and coverage summaries when
   `SYMBIOTE_CI_TELEMETRY_DIR` is set. Ingesting those bundles into S3

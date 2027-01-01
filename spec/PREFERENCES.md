@@ -474,6 +474,43 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` Symbiote persists structured defect-convergence telemetry
       in a database and mechanically enforces `Severity: S0|S1|S2|S3` and
       shift-left trend checks in `cargo xtask verify`.
+- **Weakness ledger (fault-witness burn-down queue) and parallel fast-canary:**
+    Compose portable `sdlc` (`2026-12-v15`,
+    `references/recursive-improvement.md` §1) so every discovered bug or CI
+    failure immediately enters an executable **weakness ledger** that is burned
+    down continuously:
+    1. **Immediate executable witness:** Capture the smallest fast witness ASAP
+       in any of the five shapes: characterization witness (until backfilled
+       into unit/property/integration coverage), should-fail-but-passes /
+       expected-failure contract (such as
+       `core_helper_ensures_manifest_lists_every_exported_helper`),
+       should-pass-but-fails regression witness, lint or forbidden-match check,
+       or deterministic timing/interleaving witness capturing a currently
+       possible bad schedule until types and Verus proofs make it impossible.
+    1. **Temporal locality and parallel fast-fail execution:** What failed
+       before is most likely to fail again. Run zero-build or sub-10s
+       witnesses (lints, forbidden matches, `cargo xtask verify` checks) in
+       `Fast Preflight Gate` and local foundation checks before heavy jobs
+       start, and execute compiled fault-witness tests early or in parallel
+       alongside longer CI/coverage jobs wired to `Fail-Fast Cancel` so
+       recurring failures abort slow builds in seconds without losing fan-out
+       on green runs.
+    1. **Strict automated-prevention retirement rule:** Never delete an active
+       weakness-ledger witness merely because a one-off patch turned it green.
+       Retire a ledger entry only when an automated mechanism prevents the
+       entire failure class (`verin` types + `verin::verus!` proofs making the
+       state or timing unrepresentable, or a permanent Clippy, `xtask verify`,
+       or full-suite invariant).
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-WEAKNESS-LEDGER-FAST-CANARY`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/gates.md`,
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`) and
+      `.github/workflows/ci.yml` (`Fast Preflight Gate`, `Fail-Fast Cancel`)
+      (`active`).
+    - `Revisit when:` `.github/workflows/ci.yml` adds a dedicated parallel
+      Fast-Canary workflow job and `cargo xtask verify` enforces a
+      machine-indexed weakness-ledger registry directly.
 - **Prevention-first work prioritization:** Stabilize and harden existing
     functionality before extending the system with new features, prioritizing
     prevention and faster detection ahead of point-by-point fixes in this exact
