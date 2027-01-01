@@ -145,13 +145,6 @@ fn wd_failed_json(sha: &str) -> String {
     )
 }
 
-fn verified_attempt(suite_id: u64, progress: VerifiedProgress) -> LatestDispatchAttempt {
-    let Some(nz) = NonZeroU64::new(suite_id) else {
-        panic!("suite_id must be nonzero");
-    };
-    LatestDispatchAttempt::verified(nz, progress, BTreeSet::new())
-}
-
 struct MockStep {
     program: &'static str,
     args: Vec<String>,
@@ -500,7 +493,7 @@ fn is_ancestor_ok_step() -> MockStep {
     ok_step("git", &["merge-base", "--is-ancestor", SHA_PARENT, SHA_BRANCH], "")
 }
 
-fn hosted_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
+fn local_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
     let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
     steps.push(verified_fetch_branch_step("origin", "main"));
     steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
@@ -556,7 +549,7 @@ fn collapse_preflight_steps(has_edge: bool) -> Vec<MockStep> {
 
 fn green_stage3_prefix_for(wt_str: &str, has_edge: bool) -> Vec<MockStep> {
     let mut steps = collapse_preflight_steps(has_edge);
-    steps.extend(hosted_stage2_prefix(wt_str));
+    steps.extend(local_stage2_prefix(wt_str));
     steps.extend(green_ci_steps(SHA_NEW_1));
     steps
 }
@@ -933,22 +926,54 @@ fn rejects_cancelled_or_empty_latest_attempt_even_with_unrelated_green_suite() -
 
 #[test]
 fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() -> Result<(), String> {
-    let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
+    let head = test_sha(SHA_NEW_1)?;
     let required = BTreeSet::from(["CI Gate".to_owned(), "Coverage Gate".to_owned()]);
-    let absent = LatestDispatchAttempt::absent();
-    let ok_attempt = verified_attempt(9001, VerifiedProgress::Succeeded);
+    let empty_attempt = LatestDispatchAttempt::absent();
+    let wd_attempt = attempt_for(&[9001], AttemptProgress::CompletedSuccess);
+    // Unrelated check_suite.id (e.g. from pull_request) or missing check_suite never passes without dispatch.
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"total_count":2,"check_runs":[
-                {"id":1,"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":7777}},
-                {"id":2,"name":"Coverage Gate","status":"completed","conclusion":"success","check_suite":{"id":7777}}
+            r#"{"total_count":3,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":7777}},
+                {"id":2,"name":"CI Gate","status":"completed","conclusion":"success"},
+                {"id":3,"name":"Coverage Gate","status":"completed","conclusion":"success"}
             ]}"#,
             &head,
             &required,
-            &absent,
+            &empty_attempt,
         ),
         Ok(WhatIfCheckVerdict::Empty)
     );
+    assert_eq!(
+        evaluate_what_if_check_runs(
+            r#"{"total_count":3,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"},
+                {"id":2,"name":"CI Gate","status":"completed","conclusion":"success"},
+                {"id":3,"name":"Coverage Gate","status":"completed","conclusion":"success"}
+            ]}"#,
+            &head,
+            &required,
+            &empty_attempt,
+        ),
+        Ok(WhatIfCheckVerdict::Empty)
+    );
+    // Verified workflow_dispatch suite with co-occurring Merge Conflict Gate SKIPPED and SUCCESS passes cleanly.
+    assert_eq!(
+        evaluate_what_if_check_runs(
+            r#"{"total_count":4,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
+                {"id":2,"name":"Merge Conflict Gate","status":"completed","conclusion":"success","check_suite":{"id":9001}},
+                {"id":3,"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":9001}},
+                {"id":4,"name":"Coverage Gate","status":"completed","conclusion":"success","check_suite":{"id":9001}}
+            ]}"#,
+            &head,
+            &required,
+            &wd_attempt,
+        ),
+        Ok(WhatIfCheckVerdict::Passed)
+    );
+    // Skipped Merge Conflict Gate and helpers from a verified workflow_dispatch suite with zero
+    // required checks return Pending (never Empty).
     assert_eq!(
         evaluate_what_if_check_runs(
             r#"{"total_count":3,"check_runs":[
@@ -958,19 +983,32 @@ fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() -> R
             ]}"#,
             &head,
             &BTreeSet::new(),
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Pending(vec![
             "awaiting verification gates for workflow_dispatch run".to_owned(),
         ]))
     );
+    // Unverified ignored fail-fast helpers alone with zero required checks still return Empty.
+    assert_eq!(
+        evaluate_what_if_check_runs(
+            r#"{"total_count":1,"check_runs":[
+                {"id":1,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped"}
+            ]}"#,
+            &head,
+            &BTreeSet::new(),
+            &empty_attempt,
+        ),
+        Ok(WhatIfCheckVerdict::Empty)
+    );
+    // If Merge Conflict Gate is explicitly required and has no passing run, SKIPPED fails closed.
     let req_with_merge_conflict = BTreeSet::from(["Merge Conflict Gate".to_owned()]);
     assert!(matches!(
         evaluate_what_if_check_runs(
             r#"{"total_count":1,"check_runs":[{"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#,
             &head,
             &req_with_merge_conflict,
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Failed(_))
     ));
@@ -979,19 +1017,19 @@ fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() -> R
             r#"{"total_count":1,"check_runs":[{"id":1,"name":"Other Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#,
             &head,
             &required,
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Failed(_))
     ));
-    assert!(evaluate_what_if_check_runs("not-json", &head, &required, &absent).is_err());
+    assert!(evaluate_what_if_check_runs("not-json", &head, &required, &empty_attempt).is_err());
     Ok(())
 }
 
 #[test]
 fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() -> Result<(), String>
 {
-    let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
-    let ok_attempt = verified_attempt(9001, VerifiedProgress::Succeeded);
+    let head = test_sha(SHA_NEW_1)?;
+    let wd_attempt = attempt_for(&[9001], AttemptProgress::CompletedSuccess);
     assert_eq!(
         evaluate_what_if_check_runs(
             r#"{"total_count":2,"check_runs":[
@@ -1000,7 +1038,7 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
             ]}"#,
             &head,
             &BTreeSet::new(),
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Pending(vec![
             "awaiting verification gates for workflow_dispatch run".to_owned(),
@@ -1014,7 +1052,7 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
             ]}"#,
             &head,
             &BTreeSet::new(),
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Passed)
     );
@@ -1027,7 +1065,7 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
             ]}"#,
             &head,
             &req_ci,
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate".to_owned()]))
     );
@@ -1038,7 +1076,7 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
             ]}"#,
             &head,
             &BTreeSet::new(),
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Pending(vec![
             "awaiting verification gates for workflow_dispatch run".to_owned(),
@@ -1050,21 +1088,170 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
 #[test]
 fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<(), String> {
     let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
+    // Newer (run_number, run_attempt) = (2, 1) wins even when its check_suite_id (9001) is lower than older (1, 1) (9500).
     let wd_json = format!(
         r#"[
-            {{"total_count":3,"workflow_runs":[
-                {{"id":101,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}},
-                {{"id":102,"run_number":2,"run_attempt":1,"event":"pull_request","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9002}},
-                {{"id":103,"run_number":3,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_2}","status":"completed","conclusion":"success","check_suite_id":9003}}
+            {{"total_count":5,"workflow_runs":[
+                {{"id":10,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"failure","check_suite_id":9500}},
+                {{"id":11,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}},
+                {{"id":14,"run_number":1,"run_attempt":2,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"in_progress","conclusion":null,"check_suite_id":9000}},
+                {{"id":12,"run_number":3,"run_attempt":1,"event":"pull_request","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9002}},
+                {{"id":13,"run_number":4,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_2}","status":"completed","conclusion":"success","check_suite_id":9003}}
             ]}}
         ]"#
     );
-    let parsed = LatestDispatchAttempt::parse(&wd_json, &head)?;
-    assert!(parsed.is_verified_dispatch_suite(9001));
-    assert!(!parsed.is_verified_dispatch_suite(9002));
-    assert!(LatestDispatchAttempt::parse("[]", &head).is_err());
-    assert!(LatestDispatchAttempt::parse("bad", &head).is_err());
+    let parsed_attempt = LatestDispatchAttempt::parse(&wd_json, &head)?;
+    assert_eq!(
+        parsed_attempt,
+        LatestDispatchAttempt::verified(
+            NonZeroU64::new(9001).ok_or("nonzero")?,
+            VerifiedProgress::Succeeded,
+            BTreeSet::from([
+                NonZeroU64::new(9000).ok_or("nonzero")?,
+                NonZeroU64::new(9500).ok_or("nonzero")?,
+            ]),
+        )
+    );
+    assert!(parsed_attempt.is_verified_dispatch_suite(9001));
+    assert!(parsed_attempt.is_verified_dispatch_suite(9000));
+    assert!(parsed_attempt.is_verified_dispatch_suite(9500));
+    assert!(!parsed_attempt.is_verified_dispatch_suite(9002));
+    assert!(!parsed_attempt.is_verified_dispatch_suite(0));
+    assert!(!LatestDispatchAttempt::absent().is_verified_dispatch_suite(9001));
+    // Re-run (1, 2) reusing suite 9001 supersedes failed (1, 1); same-key multi-run preserves in_progress/failure.
+    let wd_rerun_ok = format!(
+        r#"[{{"total_count":2,"workflow_runs":[
+            {{"id":18,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"failure","check_suite_id":9001}},
+            {{"id":19,"run_number":1,"run_attempt":2,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}
+        ]}}]"#
+    );
+    assert_eq!(
+        LatestDispatchAttempt::parse(&wd_rerun_ok, &head)?,
+        attempt_for(&[9001], AttemptProgress::CompletedSuccess)
+    );
+    let wd_newer_failed = format!(
+        r#"[{{"total_count":2,"workflow_runs":[
+            {{"id":30,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}},
+            {{"id":31,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"cancelled","check_suite_id":9002}}
+        ]}}]"#
+    );
+    assert_eq!(
+        LatestDispatchAttempt::parse(&wd_newer_failed, &head)?,
+        attempt_for(&[9001, 9002], AttemptProgress::CompletedFailed)
+    );
+    let wd_same_key_mix = format!(
+        r#"[{{"total_count":3,"workflow_runs":[
+            {{"id":25,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9002}},
+            {{"id":26,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"cancelled","check_suite_id":9002}},
+            {{"id":27,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"in_progress","conclusion":null,"check_suite_id":9002}}
+        ]}}]"#
+    );
+    assert_eq!(
+        LatestDispatchAttempt::parse(&wd_same_key_mix, &head)?,
+        attempt_for(&[9002], AttemptProgress::InProgress)
+    );
+    let wd_same_key_ok_fail = format!(
+        r#"[{{"total_count":2,"workflow_runs":[
+            {{"id":28,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"cancelled","check_suite_id":9002}},
+            {{"id":29,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9002}}
+        ]}}]"#
+    );
+    assert_eq!(
+        LatestDispatchAttempt::parse(&wd_same_key_ok_fail, &head)?,
+        attempt_for(&[9002], AttemptProgress::CompletedFailed)
+    );
+    let wd_in_prog = format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":20,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"in_progress","conclusion":null,"check_suite_id":9002}}]}}]"#
+    );
+    assert_eq!(
+        LatestDispatchAttempt::parse(&wd_in_prog, &head)?,
+        attempt_for(&[9002], AttemptProgress::InProgress)
+    );
+    let wd_cancelled = format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":21,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"cancelled","check_suite_id":9002}}]}}]"#
+    );
+    assert_eq!(
+        LatestDispatchAttempt::parse(&wd_cancelled, &head)?,
+        attempt_for(&[9002], AttemptProgress::CompletedFailed)
+    );
+    let wd_missing_conc = format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":22,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":null,"check_suite_id":9002}}]}}]"#
+    );
+    assert_eq!(
+        LatestDispatchAttempt::parse(&wd_missing_conc, &head)?,
+        LatestDispatchAttempt::verified(
+            NonZeroU64::new(9002).ok_or("nonzero")?,
+            VerifiedProgress::Failed {
+                detail: "latest workflow_dispatch attempt finished with `missing conclusion`"
+                    .to_owned(),
+            },
+            BTreeSet::new(),
+        )
+    );
+    Ok(())
+}
 
+#[test]
+fn rejects_malformed_workflow_dispatch_and_check_run_payloads() -> Result<(), String> {
+    let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
+    for bad_wd in [
+        "[]".to_owned(),
+        "bad".to_owned(),
+        r#"[{"workflow_runs":[]}]"#.to_owned(),
+        format!(
+            r#"[{{"total_count":2,"workflow_runs":[{{"id":1,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"id":1,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":0}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"id":1,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success"}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"id":1,"run_number":0,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"id":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"id":1,"run_number":1,"run_attempt":0,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"id":1,"run_number":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":2,"workflow_runs":[{{"id":1,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}},{{"id":2,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9002}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"id":0,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+        ),
+        format!(
+            r#"[{{"total_count":1,"workflow_runs":[{{"id":10,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}},{{"total_count":1,"workflow_runs":[{{"id":10,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"failure","check_suite_id":9001}}]}}]"#
+        ),
+    ] {
+        assert!(LatestDispatchAttempt::parse(&bad_wd, &head).is_err(), "bad_wd={bad_wd}");
+    }
+    // Check-runs parser requires nonzero IDs, rejects conflicting duplicate IDs, and deduplicates identical overlap rows.
+    for bad_cr in [
+        r#"{"total_count":1,"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"success"}]}"#,
+        r#"{"total_count":1,"check_runs":[{"id":0,"name":"CI Gate","status":"completed","conclusion":"success"}]}"#,
+        "{\"total_count\":1,\"check_runs\":[{\"id\":7,\"name\":\"CI Gate\",\"status\":\"completed\",\"conclusion\":\"success\"}]}\n{\"total_count\":1,\"check_runs\":[{\"id\":7,\"name\":\"CI Gate\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}",
+    ] {
+        assert!(CompleteCheckRuns::parse(bad_cr, &head).is_err(), "bad_cr={bad_cr}");
+    }
+    let dedup_cr = "{\"total_count\":1,\"check_runs\":[{\"id\":7,\"name\":\"CI Gate\",\"status\":\"completed\",\"conclusion\":\"success\",\"check_suite\":{\"id\":9001}}]}\n{\"total_count\":1,\"check_runs\":[{\"id\":7,\"name\":\"CI Gate\",\"status\":\"completed\",\"conclusion\":\"success\",\"check_suite\":{\"id\":9001}}]}";
+    assert!(CompleteCheckRuns::parse(dedup_cr, &head).is_ok());
+    Ok(())
+}
+
+#[test]
+fn binds_stage2_workflow_dispatch_runs_before_check_runs() -> Result<(), String> {
+    let wd_json = format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":11,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+    );
     let (owned, wt) = owned_wt()?;
     let push_args = args_vec(&[
         "dkubb/add/child",
@@ -1078,24 +1265,32 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
         "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={SHA_NEW_1}&event=workflow_dispatch&per_page=100"
     );
     let skipped_only_json = r#"{"total_count":1,"check_runs":[{"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
-    let mut steps = hosted_stage2_prefix(&wt);
+    let mut steps = local_stage2_prefix(&wt);
     steps.extend([
         rules_api_step(RULES_JSON),
-        wd_runs_step(SHA_NEW_1, &wd_json),
+        ok_step(
+            "gh",
+            &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_ep],
+            &wd_json,
+        ),
         checks_api_step(SHA_NEW_1, skipped_only_json),
-        wt_remove_step(&wt),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
     ]);
     let mut r_pending = MockRunner::new(steps);
     let out = run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_pending)?;
     assert!(matches!(out.stage, OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Pending, .. }));
     r_pending.assert_drained();
 
-    let mut empty_rules_steps = hosted_stage2_prefix(&wt);
+    let mut empty_rules_steps = local_stage2_prefix(&wt);
     empty_rules_steps.extend([
         rules_api_step("[]"),
-        wd_runs_step(SHA_NEW_1, &wd_json),
+        ok_step(
+            "gh",
+            &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_ep],
+            &wd_json,
+        ),
         checks_api_step(SHA_NEW_1, skipped_only_json),
-        wt_remove_step(&wt),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
     ]);
     let mut r_empty_rules = MockRunner::new(empty_rules_steps);
     let out_empty_rules =
@@ -1112,10 +1307,18 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
             &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_ep],
             "api err",
         ),
-        wd_runs_step(SHA_NEW_1, "{bad"),
+        ok_step(
+            "gh",
+            &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_ep],
+            "{bad",
+        ),
     ] {
-        let mut err_steps = hosted_stage2_prefix(&wt);
-        err_steps.extend([rules_api_step(RULES_JSON), wd_reply, wt_remove_step(&wt)]);
+        let mut err_steps = local_stage2_prefix(&wt);
+        err_steps.extend([
+            rules_api_step(RULES_JSON),
+            wd_reply,
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ]);
         let mut r_err = MockRunner::new(err_steps);
         assert!(
             run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_err)
@@ -1148,7 +1351,7 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     let wd_json = wd_success_json(SHA_NEW_1);
 
     let helper_only_json = r#"{"total_count":1,"check_runs":[{"id":1,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
-    let mut helper_only_steps = hosted_stage2_prefix(&wt);
+    let mut helper_only_steps = local_stage2_prefix(&wt);
     helper_only_steps.extend([
         rules_api_step("[]"),
         wd_runs_step(SHA_NEW_1, &wd_json),
@@ -1166,7 +1369,7 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
 
     let mixed_suite_json = r#"{"total_count":2,"check_runs":[{"id":1,"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"id":2,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
     let mut mixed_steps = collapse_preflight_steps(false);
-    mixed_steps.extend(hosted_stage2_prefix(&wt));
+    mixed_steps.extend(local_stage2_prefix(&wt));
     mixed_steps.extend([
         rules_api_step("[]"),
         wd_runs_step(SHA_NEW_1, &wd_json),
@@ -1452,7 +1655,7 @@ fn rejects_stage2_ci_failure_and_stage3_rti_failure_with_temp_ref_cleanup() -> R
 
     // 1. Stage 2 what-if CI failed -> deletes temp ref, skips Stage 3 RTI.
     let mut ci_fail_steps = collapse_preflight_steps(false);
-    ci_fail_steps.extend(hosted_stage2_prefix(&wt));
+    ci_fail_steps.extend(local_stage2_prefix(&wt));
     ci_fail_steps.extend([
         rules_api_step(RULES_JSON),
         wd_runs_step(SHA_NEW_1, &wd_failed_json(SHA_NEW_1)),
@@ -1818,7 +2021,7 @@ fn gates_collapse_and_push_what_if_on_empty_or_pending_ci() -> Result<(), String
         ),
     ] {
         let mut steps = if !expect_ok { collapse_preflight_steps(false) } else { Vec::new() };
-        steps.extend(hosted_stage2_prefix(&wt));
+        steps.extend(local_stage2_prefix(&wt));
         steps.extend([
             rules_api_step(RULES_JSON),
             wd_runs_step(SHA_NEW_1, &wd_body),
@@ -2377,7 +2580,7 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
     ];
     for mut tail in gh_tails {
         tail.push(wt_remove_step(&wt));
-        let mut steps = hosted_stage2_prefix(&wt);
+        let mut steps = local_stage2_prefix(&wt);
         steps.extend(tail);
         let mut r = MockRunner::new(steps);
         assert!(
@@ -2438,7 +2641,7 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
         ],
     ];
     for tail in tails {
-        let mut steps = hosted_stage2_prefix(&wt);
+        let mut steps = local_stage2_prefix(&wt);
         steps.extend(tail);
         let mut r = MockRunner::new(steps);
         assert!(
