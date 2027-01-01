@@ -18,6 +18,15 @@ use super::{
     probe_helper_exit_code, read_all, spawn_helper_with_pipe, wait_for_with, waited,
 };
 use crate::runner::output_reader::ReadyPipe;
+use crate::runner::{CommandArgs, ProgramName};
+
+fn program(raw: &str) -> ProgramName {
+    ProgramName::from_str(raw).expect("valid test program name")
+}
+
+fn sh_args(script: &str) -> CommandArgs {
+    CommandArgs::from_array(["-c".to_owned(), script.to_owned()]).expect("valid sh args")
+}
 
 fn timed_out_error() -> TypedHelperError {
     TypedHelperError { kind: ProbeHelperError::TimedOut, io: io::ErrorKind::TimedOut.into() }
@@ -74,8 +83,9 @@ mod ask {
         #[test]
         fn bounded_helpers_enforce_timeout_output_cap_and_stuck_ceiling(exit_code in 0u8..=3) {
             let cmd = format!("exit {exit_code}");
+            let empty = CommandArgs::empty();
             prop_assert_eq!(
-                probe_helper_exit_code("/bin/sh", &["-c", &cmd], Duration::from_secs(2)).ok(),
+                probe_helper_exit_code(&ProgramName::POSIX_SHELL, &sh_args(&cmd), Duration::from_secs(2)).ok(),
                 Some(Some(i32::from(exit_code)))
             );
 
@@ -86,17 +96,20 @@ mod ask {
                 most_stuck: 2,
                 stuck: Mutex::new(Vec::new()),
             };
-            let out = helpers_ok.ask("/bin/sh", &["-c", "printf hi"], Reads::Stdout);
+            let out = helpers_ok.ask(&ProgramName::POSIX_SHELL, &sh_args("printf hi"), Reads::Stdout);
             prop_assert!(out.is_ok());
             if let Ok(ans) = out {
                 prop_assert!(ans.succeeded);
                 prop_assert_eq!(ans.text, "hi");
             }
-            let err_out = helpers_ok.ask("/bin/sh", &["-c", "printf er >&2"], Reads::Stderr);
+            let err_out =
+                helpers_ok.ask(&ProgramName::POSIX_SHELL, &sh_args("printf er >&2"), Reads::Stderr);
             prop_assert!(err_out.is_ok());
             // Missing binary fails spawn and returns Err without adding a stuck child.
             prop_assert!(
-                helpers_ok.ask("/nonexistent/symbiote-helper-bin", &[], Reads::Stdout).is_err()
+                helpers_ok
+                    .ask(&program("/nonexistent/symbiote-helper-bin"), &empty, Reads::Stdout)
+                    .is_err()
             );
             // Stopping a helper child that already exited is a no-op and does not enqueue it.
             if let Ok(mut exited_child) =
@@ -113,7 +126,9 @@ mod ask {
                 most_stuck: 2,
                 stuck: Mutex::new(Vec::new()),
             };
-            prop_assert!(helpers_zero.ask("/bin/sh", &["-c", "sleep 1"], Reads::Stdout).is_err());
+            prop_assert!(
+                helpers_zero.ask(&ProgramName::POSIX_SHELL, &sh_args("sleep 1"), Reads::Stdout).is_err()
+            );
             // Re-checking still_stuck() after stop() exercises stuck.retain_mut!
             let _ = helpers_zero.still_stuck();
 
@@ -123,10 +138,12 @@ mod ask {
                 most_stuck: 0,
                 stuck: Mutex::new(Vec::new()),
             };
-            prop_assert!(helpers_full.ask("/bin/sh", &["-c", "exit 0"], Reads::Stdout).is_err());
+            prop_assert!(
+                helpers_full.ask(&ProgramName::POSIX_SHELL, &sh_args("exit 0"), Reads::Stdout).is_err()
+            );
             let full_phrase = helpers_full.ask_with_timeout_typed(
-                "/tmp/wrote too much/ps",
-                &[],
+                &program("/tmp/wrote too much/ps"),
+                &empty,
                 Reads::Stdout,
                 Duration::from_secs(5),
             );
@@ -136,8 +153,8 @@ mod ask {
             );
             let pipe_err = spawn_helper_with_pipe(
                 Err(io::Error::other("emfile")),
-                "/no/such/helper",
-                &[],
+                &program("/no/such/helper"),
+                &empty,
                 Reads::Stdout,
             );
             prop_assert_eq!(pipe_err.err().map(|err| err.kind), Some(ProbeHelperError::IoFailed));
@@ -149,8 +166,8 @@ mod ask {
                 stuck: Mutex::new(Vec::new()),
             };
             let manual_zero_res = manual_zero.ask_with_timeout_typed(
-                "/bin/sh",
-                &["-c", "exit 0"],
+                &ProgramName::POSIX_SHELL,
+                &sh_args("exit 0"),
                 Reads::Stdout,
                 Duration::ZERO,
             );
@@ -228,6 +245,38 @@ mod ask {
     }
 }
 
+mod probe_helper_exit_code {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn returns_exact_exit_code_and_rejects_missing_program(exit_code in 0u8..=3) {
+            let cmd = format!("exit {exit_code}");
+            prop_assert_eq!(
+                probe_helper_exit_code(
+                    &ProgramName::POSIX_SHELL,
+                    &sh_args(&cmd),
+                    Duration::from_secs(2),
+                )
+                .ok(),
+                Some(Some(i32::from(exit_code)))
+            );
+            let missing = probe_helper_exit_code(
+                &program("/no/such/helper"),
+                &CommandArgs::empty(),
+                Duration::from_secs(2),
+            );
+            prop_assert_eq!(missing.err().map(|err| err.kind()), Some(io::ErrorKind::NotFound));
+            let bad_program = format!("/bin/sh\0{exit_code}");
+            let bad_arg = format!("exit\0{exit_code}");
+            prop_assert!(ProgramName::try_new(bad_program).is_err());
+            prop_assert!(CommandArgs::from_array(["-c".to_owned(), bad_arg]).is_err());
+        }
+    }
+}
+
 mod probe_helper_stdout {
     use super::*;
 
@@ -262,37 +311,38 @@ mod probe_helper_stdout {
         fn returns_exact_exit_code_and_stdout_or_typed_error(exit_code in 0u8..=3) {
             let payload = format!("row-{exit_code}");
             let cmd = format!("printf '%s' '{payload}'; exit {exit_code}");
+            let empty = CommandArgs::empty();
             let res = symbiote_adapter_cli::probe_helper_stdout(
-                "/bin/sh",
-                &["-c", &cmd],
+                &ProgramName::POSIX_SHELL,
+                &sh_args(&cmd),
                 Duration::from_secs(2),
             );
             prop_assert_eq!(res, Ok((Some(i32::from(exit_code)), payload)));
 
             let missing = symbiote_adapter_cli::probe_helper_stdout(
-                "/no/such/helper",
-                &[],
+                &program("/no/such/helper"),
+                &empty,
                 Duration::from_secs(2),
             );
             prop_assert_eq!(missing, Err(ProbeHelperError::SpawnFailed));
 
             let enotdir = symbiote_adapter_cli::probe_helper_stdout(
-                "/bin/sh/not-a-dir",
-                &[],
+                &program("/bin/sh/not-a-dir"),
+                &empty,
                 Duration::from_secs(2),
             );
             prop_assert_eq!(enotdir, Err(ProbeHelperError::SpawnFailed));
 
             let phrase = symbiote_adapter_cli::probe_helper_stdout(
-                "/no/such/wrote too much/ps",
-                &[],
+                &program("/no/such/wrote too much/ps"),
+                &empty,
                 Duration::from_secs(2),
             );
             prop_assert_eq!(phrase, Err(ProbeHelperError::SpawnFailed));
 
             let timed_out = symbiote_adapter_cli::probe_helper_stdout(
-                "/bin/sh",
-                &["-c", "exit 0"],
+                &ProgramName::POSIX_SHELL,
+                &sh_args("exit 0"),
                 Duration::ZERO,
             );
             prop_assert_eq!(timed_out, Err(ProbeHelperError::TimedOut));

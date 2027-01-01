@@ -4006,6 +4006,56 @@ fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
     assert_eq!(passed_on, Vec::<Vec<String>>::new(), "passed on");
 }
 
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-06`).
+#[test]
+fn acli_06_bounded_probe_helpers_require_validated_program_and_args() {
+    use symbiote_adapter_cli::{CommandArgs, ProgramName};
+
+    // NUL-bearing program names and arguments fail closed at construction before execution.
+    let prog_err = ProgramName::try_new("/bin/pref\0suff".to_owned())
+        .expect_err("NUL byte in ProgramName must fail closed");
+    assert!(!prog_err.to_string().contains("pref"), "{prog_err}");
+    assert!(!prog_err.to_string().contains("suff"), "{prog_err}");
+
+    let args_err = CommandArgs::try_new(vec!["-c".to_owned(), "echo pref\0suff".to_owned()])
+        .expect_err("NUL byte in CommandArgs must fail closed");
+    assert!(args_err.to_string().contains("command argument 2"), "{args_err}");
+    assert!(!args_err.to_string().contains("pref"), "{args_err}");
+    assert!(!args_err.to_string().contains("suff"), "{args_err}");
+
+    #[cfg(unix)]
+    {
+        use core::time::Duration;
+
+        use symbiote_adapter_cli::{
+            ProbeHelperError, probe_helper_exit_code, probe_helper_stdout, static_command_arg,
+        };
+
+        type ProbeExitFn =
+            fn(&ProgramName, &CommandArgs, Duration) -> Result<Option<i32>, std::io::Error>;
+        type ProbeStdoutResult = Result<(Option<i32>, String), ProbeHelperError>;
+        type ProbeStdoutFn = fn(&ProgramName, &CommandArgs, Duration) -> ProbeStdoutResult;
+
+        // Compile-time signature check: both helper probes accept only validated ProgramName and CommandArgs.
+        let _: ProbeExitFn = probe_helper_exit_code;
+        let _: ProbeStdoutFn = probe_helper_stdout;
+
+        let args = CommandArgs::from_validated_array([
+            static_command_arg!("-c"),
+            static_command_arg!("printf ok"),
+        ]);
+        let exit = probe_helper_exit_code(&ProgramName::POSIX_SHELL, &args, Duration::from_secs(5))
+            .expect("valid probe_helper_exit_code must run");
+        assert_eq!(exit, Some(0));
+
+        let (code, stdout) =
+            probe_helper_stdout(&ProgramName::POSIX_SHELL, &args, Duration::from_secs(5))
+                .expect("valid probe_helper_stdout must run");
+        assert_eq!(code, Some(0));
+        assert_eq!(stdout, "ok");
+    }
+}
+
 #[test]
 fn recorded_prompt_is_the_prompt_that_was_sent_after_a_catalog_change() {
     use symbiote_kernel::ArtifactDigest;

@@ -63,6 +63,7 @@ Feature: Local CLI provider adapter for agy and codex
       And every option that Symbiote passes, and the listed other extra CLI arguments that set the sandbox, execution or approval mode, working directory, model, instructions, prompt, or output of either provider are refused with an error that says what Symbiote controls and names a setting to use instead if there is one
       And extra CLI arguments come after every argument that Symbiote passes, so that an option among them cannot take the instruction text as its value
       And command arguments and extra CLI arguments reject embedded NUL bytes at construction and JSON decoding without echoing argument contents
+      And bounded probe helpers require validated ProgramName and CommandArgs so NUL-bearing helper commands are unrepresentable
 
   Rule: Shared structured response schema and instruction rendering remain closed and deterministic
 

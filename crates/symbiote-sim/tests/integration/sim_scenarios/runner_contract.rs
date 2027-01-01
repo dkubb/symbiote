@@ -566,7 +566,7 @@ fn group_alive(pid_file: &std::path::Path) -> Result<bool, SimError> {
 
 fn pid_group_alive(pid: u32) -> Result<bool, SimError> {
     let group_id = ProbePgid::try_from_u32(pid).ok_or_else(|| fail("runner_group_no_pid"))?;
-    probe_process_group_alive("/bin/ps", group_id)
+    probe_process_group_alive(&ProgramName::PS, group_id)
         .map(ProcessGroupProbeStatus::is_alive)
         .map_err(|_| fail("runner_group_probe"))
 }

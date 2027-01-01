@@ -370,7 +370,14 @@ fn is_gone(file: &Path, field: &'static str) -> Result<bool, SimError> {
         return Ok(false);
     }
     let limit = Duration::from_secs(60);
-    let code = probe_helper_exit_code("/bin/sh", &["-c", PROBE, "sh", pid.trim()], limit)
+    let args = CommandArgs::from_array([
+        "-c".to_owned(),
+        PROBE.to_owned(),
+        "sh".to_owned(),
+        pid.trim().to_owned(),
+    ])
+    .map_err(|_| fail("children_no_ps"))?;
+    let code = probe_helper_exit_code(&ProgramName::POSIX_SHELL, &args, limit)
         .map_err(|_| fail("children_no_ps"))?;
     check(matches!(code, Some(0 | 1)), "children_no_ps")?;
     check(code == Some(0), field)?;

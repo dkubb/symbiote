@@ -15,6 +15,7 @@ use symbiote_runtime::{ClockPort, SystemClock};
 
 use super::output_reader::ReadyPipe;
 use super::system_clock;
+use super::types::{CommandArgs, ProgramName};
 
 /// Maximum wall-clock wait for a system helper (`/bin/kill`, `/bin/ps`) to answer.
 ///
@@ -94,23 +95,23 @@ pub(crate) struct Answer {
 ///
 /// Missing or timed-out answers always return `Err` and must never be interpreted as
 /// "the target process or process group is gone".
-pub(crate) fn ask(program: &str, args: &[&str], reads: Reads) -> io::Result<Answer> {
+pub(crate) fn ask(program: &ProgramName, args: &CommandArgs, reads: Reads) -> io::Result<Answer> {
     HELPERS.ask_with_timeout(program, args, reads, HELPERS.answer_within)
 }
 
 /// Run a small system helper command with an explicit wall-clock timeout and return its exit code.
 ///
-/// Uses the shared bounded helper runner (4 MiB output cap, max-64 stuck-helper limit,
-/// clean environment, and null stdin) so probe helpers outside `symbiote-adapter-cli`
-/// cannot block indefinitely.
+/// Requires validated NUL-free [`ProgramName`] and [`CommandArgs`] and uses the shared
+/// bounded helper runner (4 MiB output cap, max-64 stuck-helper limit, clean environment,
+/// and null stdin) so probe helpers outside `symbiote-adapter-cli` cannot block indefinitely.
 ///
 /// # Errors
 ///
 /// Returns an [`io::Error`] (including [`io::ErrorKind::TimedOut`] when `timeout` expires)
 /// if the helper cannot be spawned, produces too much output, or fails to exit in time.
 pub fn probe_helper_exit_code(
-    program: &str,
-    args: &[&str],
+    program: &ProgramName,
+    args: &CommandArgs,
     timeout: Duration,
 ) -> io::Result<Option<i32>> {
     HELPERS
@@ -121,8 +122,9 @@ pub fn probe_helper_exit_code(
 /// Run a small system helper command with an explicit wall-clock timeout and
 /// return its exit code and captured standard output.
 ///
-/// Uses the shared bounded helper runner (4 MiB output cap, max-64 stuck-helper
-/// limit, clean environment, and null stdin) so probe helpers outside
+/// Requires validated NUL-free [`ProgramName`] and [`CommandArgs`] and uses the
+/// shared bounded helper runner (4 MiB output cap, max-64 stuck-helper limit,
+/// clean environment, and null stdin) so probe helpers outside
 /// `symbiote-adapter-cli` cannot block indefinitely.
 ///
 /// # Errors
@@ -131,8 +133,8 @@ pub fn probe_helper_exit_code(
 /// wall-clock timeout, 4 MiB output-cap refusal, stuck-helper limit refusal,
 /// and other OS I/O errors without string-matching error messages.
 pub fn probe_helper_stdout(
-    program: &str,
-    args: &[&str],
+    program: &ProgramName,
+    args: &CommandArgs,
     timeout: Duration,
 ) -> Result<(Option<i32>, String), ProbeHelperError> {
     HELPERS
@@ -143,14 +145,14 @@ pub fn probe_helper_stdout(
 
 impl<Clk: ClockPort> Helpers<Clk> {
     #[cfg(test)]
-    fn ask(&self, program: &str, args: &[&str], reads: Reads) -> io::Result<Answer> {
+    fn ask(&self, program: &ProgramName, args: &CommandArgs, reads: Reads) -> io::Result<Answer> {
         self.ask_with_timeout(program, args, reads, self.answer_within)
     }
 
     fn ask_with_timeout(
         &self,
-        program: &str,
-        args: &[&str],
+        program: &ProgramName,
+        args: &CommandArgs,
         reads: Reads,
         answer_within: Duration,
     ) -> io::Result<Answer> {
@@ -160,8 +162,8 @@ impl<Clk: ClockPort> Helpers<Clk> {
 
     fn ask_with_timeout_raw(
         &self,
-        program: &str,
-        args: &[&str],
+        program: &ProgramName,
+        args: &CommandArgs,
         reads: Reads,
         answer_within: Duration,
     ) -> io::Result<(ExitStatus, String)> {
@@ -170,8 +172,8 @@ impl<Clk: ClockPort> Helpers<Clk> {
 
     fn ask_with_timeout_typed(
         &self,
-        program: &str,
-        args: &[&str],
+        program: &ProgramName,
+        args: &CommandArgs,
         reads: Reads,
         answer_within: Duration,
     ) -> Result<(ExitStatus, String), TypedHelperError> {
@@ -255,8 +257,8 @@ fn waited(answer: io::Result<Option<ExitStatus>>) -> Waited {
 
 fn spawn_helper_with_pipe(
     pipe: io::Result<(io::PipeReader, io::PipeWriter)>,
-    program: &str,
-    args: &[&str],
+    program: &ProgramName,
+    args: &CommandArgs,
     reads: Reads,
 ) -> Result<(io::PipeReader, Child), TypedHelperError> {
     let (reader, writer) = match pipe {
@@ -272,8 +274,8 @@ fn spawn_helper_with_pipe(
         clippy::disallowed_methods,
         reason = "bounded helper runner is the designated OS Command::new composition root for timeout- and byte-capped helpers"
     )]
-    let mut command = Command::new(program);
-    let _ = command.env_clear().args(args).stdin(Stdio::null());
+    let mut command = Command::new(program.as_str());
+    let _ = command.env_clear().args(args.as_slice()).stdin(Stdio::null());
     match command.stdout(stdout).stderr(stderr).spawn() {
         Ok(child) => Ok((reader, child)),
         Err(io) => Err(TypedHelperError { kind: ProbeHelperError::SpawnFailed, io }),

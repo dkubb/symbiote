@@ -36,13 +36,17 @@ fn arb_scan_state() -> impl Strategy<Value = PsRowScanState> {
 fn own_pgid() -> Option<ProbePgid> {
     use core::time::Duration;
 
-    let pid = std::process::id().to_string();
-    let (code, stdout) = symbiote_adapter_cli::probe_helper_stdout(
-        "/bin/ps",
-        &["-o", "pgid=", "-p", &pid],
-        Duration::from_secs(5),
-    )
-    .ok()?;
+    use symbiote_adapter_cli::{CommandArg, CommandArgs, ProgramName, static_command_arg};
+
+    let args = CommandArgs::from_validated_array([
+        static_command_arg!("-o"),
+        static_command_arg!("pgid="),
+        static_command_arg!("-p"),
+        CommandArg::from(std::process::id()),
+    ]);
+    let (code, stdout) =
+        symbiote_adapter_cli::probe_helper_stdout(&ProgramName::PS, &args, Duration::from_secs(5))
+            .ok()?;
     if code != Some(0) {
         return None;
     }
@@ -50,13 +54,22 @@ fn own_pgid() -> Option<ProbePgid> {
 }
 
 #[cfg(all(feature = "adapters", unix))]
-fn false_bin() -> &'static str {
-    if std::path::Path::new("/usr/bin/false").exists() { "/usr/bin/false" } else { "/bin/false" }
+fn prog(raw: &str) -> symbiote_adapter_cli::ProgramName {
+    symbiote_adapter_cli::ProgramName::from_str(raw).expect("valid test program")
 }
 
 #[cfg(all(feature = "adapters", unix))]
-fn true_bin() -> &'static str {
-    if std::path::Path::new("/usr/bin/true").exists() { "/usr/bin/true" } else { "/bin/true" }
+fn false_bin() -> symbiote_adapter_cli::ProgramName {
+    prog(if std::path::Path::new("/usr/bin/false").exists() {
+        "/usr/bin/false"
+    } else {
+        "/bin/false"
+    })
+}
+
+#[cfg(all(feature = "adapters", unix))]
+fn true_bin() -> symbiote_adapter_cli::ProgramName {
+    prog(if std::path::Path::new("/usr/bin/true").exists() { "/usr/bin/true" } else { "/bin/true" })
 }
 
 mod process_group_probe_status {
@@ -148,7 +161,25 @@ mod probe_pgid {
 mod ps_dialect {
     use super::*;
 
-    mod ps_args {
+    proptest! {
+        #[test]
+        fn closed_set_round_trips_wire_names_and_host_dialect(idx in 0usize..PsDialect::COUNT) {
+            let dialect = PsDialect::members()[idx];
+            prop_assert_eq!(dialect.index(), idx);
+            prop_assert_eq!(PsDialect::parse(dialect.as_str()), Ok(dialect));
+            prop_assert_eq!(PsDialect::from_str(dialect.as_str()), Ok(dialect));
+            prop_assert_eq!(dialect.to_string(), dialect.as_str());
+            prop_assert!(PsDialect::parse("bad").is_err());
+            prop_assert!(PsDialect::from_str("bad").is_err());
+            #[cfg(target_os = "linux")]
+            prop_assert_eq!(HOST_PS_DIALECT, PsDialect::LinuxNlwp);
+            #[cfg(not(target_os = "linux"))]
+            prop_assert_eq!(HOST_PS_DIALECT, PsDialect::BsdTwoColumn);
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod command_args {
         use super::*;
 
         proptest! {
@@ -159,17 +190,8 @@ mod ps_dialect {
                     PsDialect::BsdTwoColumn => &["-e", "-o", "pgid=", "-o", "stat="],
                     PsDialect::LinuxNlwp => &["-e", "-o", "pgid=", "-o", "nlwp=", "-o", "stat="],
                 };
-                prop_assert_eq!(dialect.ps_args(), expected);
-                prop_assert_eq!(dialect.index(), idx);
-                prop_assert_eq!(PsDialect::parse(dialect.as_str()), Ok(dialect));
-                prop_assert_eq!(PsDialect::from_str(dialect.as_str()), Ok(dialect));
-                prop_assert_eq!(dialect.to_string(), dialect.as_str());
-                prop_assert!(PsDialect::parse("bad").is_err());
-                prop_assert!(PsDialect::from_str("bad").is_err());
-                #[cfg(target_os = "linux")]
-                prop_assert_eq!(HOST_PS_DIALECT, PsDialect::LinuxNlwp);
-                #[cfg(not(target_os = "linux"))]
-                prop_assert_eq!(HOST_PS_DIALECT, PsDialect::BsdTwoColumn);
+                let args = dialect.command_args();
+                prop_assert_eq!(args.as_slice(), expected);
             }
         }
     }
@@ -650,11 +672,12 @@ mod classify_ps_process_group_probe {
 #[cfg(all(feature = "adapters", unix))]
 mod probe_process_group_alive {
     use proptest::prelude::*;
+    use symbiote_adapter_cli::ProgramName;
     use symbiote_sim::{
         OracleError, ProbePgid, ProcessGroupProbeStatus, probe_process_group_alive,
     };
 
-    use super::{false_bin, own_pgid, true_bin};
+    use super::{false_bin, own_pgid, prog, true_bin};
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2))]
@@ -670,25 +693,25 @@ mod probe_process_group_alive {
             } else {
                 ProcessGroupProbeStatus::Alive
             };
-            prop_assert_eq!(probe_process_group_alive("/bin/ps", target), Ok(expected));
+            prop_assert_eq!(probe_process_group_alive(&ProgramName::PS, target), Ok(expected));
             prop_assert_eq!(
-                probe_process_group_alive("/nonexistent-symbiote-probe-ps", own),
+                probe_process_group_alive(&prog("/nonexistent-symbiote-probe-ps"), own),
                 Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
             );
             prop_assert_eq!(
-                probe_process_group_alive("/bin/sh/not-a-dir", own),
+                probe_process_group_alive(&prog("/bin/sh/not-a-dir"), own),
                 Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
             );
             prop_assert_eq!(
-                probe_process_group_alive("/nonexistent/wrote too much/ps", own),
+                probe_process_group_alive(&prog("/nonexistent/wrote too much/ps"), own),
                 Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
             );
             prop_assert_eq!(
-                probe_process_group_alive(false_bin(), own),
+                probe_process_group_alive(&false_bin(), own),
                 Err(OracleError::StateMismatch { field: "process_group_probe_error" })
             );
             prop_assert_eq!(
-                probe_process_group_alive(true_bin(), own),
+                probe_process_group_alive(&true_bin(), own),
                 Err(OracleError::StateMismatch { field: "process_group_probe_empty_output" })
             );
         }
@@ -702,11 +725,12 @@ mod probe_process_group_alive_with_timeout {
     use core::time::Duration;
 
     use proptest::prelude::*;
+    use symbiote_adapter_cli::ProgramName;
     use symbiote_sim::{
         OracleError, ProbePgid, ProcessGroupProbeStatus, probe_process_group_alive_with_timeout,
     };
 
-    use super::{false_bin, own_pgid, true_bin};
+    use super::{false_bin, own_pgid, prog, true_bin};
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2))]
@@ -724,35 +748,35 @@ mod probe_process_group_alive_with_timeout {
                 ProcessGroupProbeStatus::Alive
             };
             prop_assert_eq!(
-                probe_process_group_alive_with_timeout("/bin/ps", target, generous),
+                probe_process_group_alive_with_timeout(&ProgramName::PS, target, generous),
                 Ok(expected)
             );
             prop_assert_eq!(
-                probe_process_group_alive_with_timeout("/bin/ps", own, Duration::ZERO),
+                probe_process_group_alive_with_timeout(&ProgramName::PS, own, Duration::ZERO),
                 Err(OracleError::StateMismatch { field: "process_group_probe_timeout" })
             );
             prop_assert_eq!(
-                probe_process_group_alive_with_timeout("/nonexistent-symbiote-probe-ps", own, generous),
+                probe_process_group_alive_with_timeout(&prog("/nonexistent-symbiote-probe-ps"), own, generous),
                 Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
             );
             prop_assert_eq!(
-                probe_process_group_alive_with_timeout("/bin/sh/not-a-dir", own, generous),
+                probe_process_group_alive_with_timeout(&prog("/bin/sh/not-a-dir"), own, generous),
                 Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
             );
             prop_assert_eq!(
                 probe_process_group_alive_with_timeout(
-                    "/nonexistent/wrote too much/ps",
+                    &prog("/nonexistent/wrote too much/ps"),
                     own,
                     generous,
                 ),
                 Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
             );
             prop_assert_eq!(
-                probe_process_group_alive_with_timeout(false_bin(), own, generous),
+                probe_process_group_alive_with_timeout(&false_bin(), own, generous),
                 Err(OracleError::StateMismatch { field: "process_group_probe_error" })
             );
             prop_assert_eq!(
-                probe_process_group_alive_with_timeout(true_bin(), own, generous),
+                probe_process_group_alive_with_timeout(&true_bin(), own, generous),
                 Err(OracleError::StateMismatch { field: "process_group_probe_empty_output" })
             );
         }
