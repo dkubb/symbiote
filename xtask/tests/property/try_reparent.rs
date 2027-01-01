@@ -12,8 +12,8 @@ use serde_json::json;
 
 use super::{
     CollapsePlan, CompleteCheckRuns, GrandparentTarget, LatestDispatchAttempt, OutcomeStage,
-    OwnedTempDir, OwnedTempDirError, PlanEditOutcome, TaskEdge, TryReparentArgs, TryReparentMode,
-    VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, classify_plan_edit_outcome,
+    OwnedTempDir, OwnedTempDirError, PlanEditOutcome, RtiCandidateRange, TaskEdge, TryReparentArgs,
+    TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, classify_plan_edit_outcome,
     count_plan_yaml_edge_matches, evaluate_what_if_check_runs, find_active_worktree_for_branch,
     format_outcome, next_deterministic_committer_timestamp, parse_args, parse_bisect_start,
     parse_observed_probe_oid, parse_rebase_head_name, parse_rebase_update_refs,
@@ -28,6 +28,7 @@ use crate::merge_pr::{CommandOutput, CommandRunner};
 enum ScriptedReply {
     Output(CommandOutput),
     Error(String),
+    Panic(&'static str),
 }
 
 struct RecordedCall {
@@ -120,6 +121,7 @@ impl CommandRunner for ScriptedRunner {
         match self.responses.pop_front() {
             Some(ScriptedReply::Output(out)) => Ok(out),
             Some(ScriptedReply::Error(err)) => Err(err),
+            Some(ScriptedReply::Panic(msg)) => std::panic::resume_unwind(Box::new(msg)),
             None => Err(String::new()),
         }
     }
@@ -1022,11 +1024,13 @@ proptest! {
             })
         };
         let gp_sha = sha('1');
+        let fp_sha = sha('2');
         let pa_sha = sha('3');
         let br_sha = sha('4');
         let rep_sha = sha('5');
         let p1_sha = sha('6');
         let p2_sha = sha('7');
+        let p3_sha = sha('8');
         let temp_ref_child = GitBranchName::try_new("child".to_owned())
             .ok()
             .map(|b| WhatIfRef::for_branch(&b))
@@ -1037,9 +1041,14 @@ proptest! {
             "parameters": {"required_status_checks": [{"context": "CI Gate"}]}
         }]).to_string();
         let ci_passed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}]}).to_string();
+        let ci_failed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure", "check_suite": {"id": 9001}}]}).to_string();
+        let ci_pending = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "in_progress", "check_suite": {"id": 9001}}]}).to_string();
         let ci_empty = json!({"total_count": 0, "check_runs": []}).to_string();
         let wd_empty = r#"[{"total_count":0,"workflow_runs":[]}]"#;
         let wd_ok = json!([{"total_count": 1, "workflow_runs": [{"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": rep_sha, "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
+        let wd_in_prog_rep = json!([{"total_count": 1, "workflow_runs": [{"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": rep_sha, "status": "in_progress", "conclusion": null, "check_suite_id": 9001}]}]).to_string();
+        let wd_failed_rep = json!([{"total_count": 1, "workflow_runs": [{"id": 102, "run_number": 2, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": rep_sha, "status": "completed", "conclusion": "failure", "check_suite_id": 9002}]}]).to_string();
+        let ls_unmerged = || ok_out("100644 deadbeef 1\tf.rs\n");
 
         let br_meta = format!("{br_sha}\x1fDev\x1fdev@example.com\x1f1700000010\n");
         let target_ts = "1700000000\n";
@@ -1321,6 +1330,667 @@ proptest! {
             fail_out("no remote"), ok_out(&gp_sha), ref_missing_out(), fail_out("bad remote tracking"),
         ]);
         prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_pa_no_local_err).is_err());
+
+        // 2) Parent inference errors: gh failure, invalid branch name, equal to child
+        let mut r_gh_err = ScriptedRunner::new(vec![fail_out("no pr")]);
+        let gh_err = run_with_runner(repo, &["child".to_owned(), "--onto=main".to_owned()], wt, "dc", &mut r_gh_err).err();
+        prop_assert!(gh_err.as_deref().is_some_and(|e| e.contains("no pr")) && r_gh_err.is_drained());
+        let mut r_bad_p = ScriptedRunner::new(vec![ok_out("bad..parent")]);
+        let bad_p_err = run_with_runner(repo, &["child".to_owned(), "--onto=main".to_owned()], wt, "dc", &mut r_bad_p).err();
+        prop_assert!(bad_p_err.as_deref().is_some_and(|e| e.contains("bad..parent") || e.contains("invalid")) && r_bad_p.is_drained());
+        let mut r_eq_p = ScriptedRunner::new(vec![ok_out("child")]);
+        let eq_p_err = run_with_runner(repo, &["child".to_owned(), "--onto=main".to_owned()], wt, "dc", &mut r_eq_p).err();
+        prop_assert!(eq_p_err.as_deref().is_some_and(|e| e.contains("must differ from both")) && r_eq_p.is_drained());
+
+        // 3) Empty branch commits beyond parent + early rev-parse/is-ancestor/merge-base/log failures
+        let mut r_empty_br = ScriptedRunner::new(vec![
+            ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&gp_sha), ok_out(""),
+        ]);
+        let empty_br_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_empty_br).err();
+        prop_assert!(empty_br_err.as_deref().is_some_and(|e| e.contains("has no commits beyond parent")) && r_empty_br.is_drained());
+        let mut r_anc_spawn = ScriptedRunner::new(vec![
+            ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), err_out("anc spawn"),
+        ]);
+        let anc_spawn_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_anc_spawn).err();
+        prop_assert!(anc_spawn_err.as_deref().is_some_and(|e| e.contains("anc spawn")) && r_anc_spawn.is_drained());
+        let mut r_anc_false = ScriptedRunner::new(vec![
+            ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ref_missing_out(),
+        ]);
+        let anc_false_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_anc_false).err();
+        prop_assert!(anc_false_err.as_deref().is_some_and(|e| e.contains("not an ancestor")) && r_anc_false.is_drained());
+        for fail_idx in 0..6 {
+            let mut seq = vec![ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&gp_sha), ok_out(&br_meta)];
+            if fail_idx == 1 {
+                seq = vec![ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ref_missing_out(), ok_out(&pa_sha), ok_out(""), fail_out("boom remote")];
+            } else {
+                let slot = if fail_idx == 0 { 2 } else { 3 + fail_idx };
+                seq.truncate(slot + 1);
+                seq[slot] = fail_out("boom");
+            }
+            let mut r = ScriptedRunner::new(seq);
+            let err = run_with_runner(repo, &base_args, wt, "dc", &mut r).err();
+            prop_assert!(err.as_deref().is_some_and(|e| e.contains("boom")) && r.is_drained());
+        }
+
+        // 4) Conflict on gp_head -> fallback to fork_point reuses worktree -> succeeds! Also conflict on both -> Err!
+        let mut r_fp = ScriptedRunner::new(vec![
+            ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&fp_sha), ok_out(&br_meta),
+            ok_out(target_ts), ok_out(""), fail_out("conflict"), ls_unmerged(), ok_out(""), // gp_head fails, aborts, keeps worktree
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), // fork_point reuses worktree (checkout + clean)
+        ]);
+        let out_fp = run_with_runner(repo, &base_args, wt, "dc", &mut r_fp);
+        prop_assert!(out_fp.is_ok() && r_fp.is_drained());
+        let fp_aborts = r_fp.calls_with_prefix("git", &["cherry-pick", "--abort"]);
+        prop_assert_eq!(fp_aborts.len(), 1);
+        prop_assert_eq!(fp_aborts[0].cwd.as_path(), owned.worktree_dir());
+        prop_assert_ne!(fp_aborts[0].cwd.as_path(), repo);
+        if let Ok(o) = out_fp {
+            let is_fp = matches!(
+                o.stage,
+                OutcomeStage::Local { target_kind: ReparentTargetKind::ForkPoint, .. }
+            );
+            prop_assert!(is_fp);
+        }
+
+        let mut r_both_conf = ScriptedRunner::new(vec![
+            ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&fp_sha), ok_out(&br_meta),
+            ok_out(target_ts), ok_out(""), fail_out("c1"), ls_unmerged(), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), fail_out("c2"), ls_unmerged(), ok_out(""),
+            ok_out(""), // RAII drop removes worktree once
+        ]);
+        let both_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_both_conf).err();
+        prop_assert!(both_err.as_deref().is_some_and(|e| e.contains("fork-point")) && r_both_conf.is_drained());
+        let both_aborts = r_both_conf.calls_with_prefix("git", &["cherry-pick", "--abort"]);
+        prop_assert_eq!(both_aborts.len(), 2);
+        prop_assert!(both_aborts.iter().all(|c| c.cwd.as_path() == owned.worktree_dir()));
+
+        // 5) Stage 1 target ts err / bad ts / worktree add err / cherry-pick spawn err / rev-parse HEAD err / local check err / cargo spawn err / local test err
+        let local_prefix = || vec![ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&gp_sha), ok_out(&br_meta)];
+        let mut s_ts_err = local_prefix();
+        s_ts_err.push(fail_out("ts fail"));
+        let mut r_ts_err = ScriptedRunner::new(s_ts_err);
+        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_ts_err).is_err() && r_ts_err.is_drained());
+        let mut s_ts_bad = local_prefix();
+        s_ts_bad.push(ok_out("not-a-ts"));
+        let mut r_ts_bad = ScriptedRunner::new(s_ts_bad);
+        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_ts_bad).is_err() && r_ts_bad.is_drained());
+        let mut s_wt_err = local_prefix();
+        s_wt_err.extend([ok_out(target_ts), fail_out("wt add fail"), ok_out("")]);
+        let mut r_wt_err = ScriptedRunner::new(s_wt_err);
+        let wt_add_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_wt_err).err();
+        prop_assert!(wt_add_err.as_deref().is_some_and(|e| e.contains("wt add fail")) && r_wt_err.is_drained());
+        prop_assert!(r_wt_err.has_call("git", &["worktree", "remove", "--force", &wt_str]));
+        let mut s_cp_spawn = local_prefix();
+        s_cp_spawn.extend([ok_out(target_ts), ok_out(""), err_out("spawn err"), ok_out("")]);
+        let mut r_cp_spawn = ScriptedRunner::new(s_cp_spawn);
+        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_cp_spawn).is_err());
+        prop_assert!(r_cp_spawn.is_drained());
+        let cp_calls = r_cp_spawn.calls_with_prefix("git", &["-c", "commit.gpgsign=false"]);
+        prop_assert_eq!(cp_calls.len(), 1);
+        prop_assert_eq!(
+            &cp_calls[0].envs,
+            &vec![
+                ("GIT_COMMITTER_NAME".to_owned(), "Dev".to_owned()),
+                ("GIT_COMMITTER_EMAIL".to_owned(), "dev@example.com".to_owned()),
+                ("GIT_COMMITTER_DATE".to_owned(), "@1700000010 +0000".to_owned()),
+            ]
+        );
+        // Panic unwind RAII Drop check: TempWorktreeGuard removes worktree during unwind
+        let mut s_unwind = local_prefix();
+        s_unwind.extend([ok_out(target_ts), ok_out(""), ScriptedReply::Panic("sim unwind"), ok_out("")]);
+        let mut r_unwind = ScriptedRunner::new(s_unwind);
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(run_with_runner(repo, &base_args, wt, "dc", &mut r_unwind));
+        }));
+        prop_assert!(unwind_res.is_err() && r_unwind.is_drained());
+        prop_assert_eq!(r_unwind.calls_with_prefix("git", &["worktree", "remove", "--force"]).len(), 1);
+        let expect_err_drained =
+            |script: Vec<ScriptedReply>, args: &[String], expected_substr: &str| -> Result<(), TestCaseError> {
+                let mut r = ScriptedRunner::new(script);
+                let err = run_with_runner(repo, args, wt, "dc", &mut r).err();
+                prop_assert!(
+                    err.as_deref().is_some_and(|e| e.contains(expected_substr)),
+                    "expected `{expected_substr}` in {err:?}"
+                );
+                prop_assert!(r.is_drained(), "script runner not drained for `{expected_substr}`");
+                Ok(())
+            };
+        let mut s_head_err = local_prefix();
+        s_head_err.extend([ok_out(target_ts), ok_out(""), ok_out(""), fail_out("bad head"), ok_out("")]);
+        expect_err_drained(s_head_err, &base_args, "bad head")?;
+        let reject_out = |s: &str| {
+            ScriptedReply::Output(CommandOutput {
+                status_code: Some(3),
+                stdout: String::new(),
+                stderr: s.to_owned(),
+            })
+        };
+        let outer_cargo_err_out = |s: &str| {
+            ScriptedReply::Output(CommandOutput {
+                status_code: Some(101),
+                stdout: String::new(),
+                stderr: s.to_owned(),
+            })
+        };
+        let signal_out = |s: &str| {
+            ScriptedReply::Output(CommandOutput {
+                status_code: None,
+                stdout: String::new(),
+                stderr: s.to_owned(),
+            })
+        };
+        let mut s_chk_fail = local_prefix();
+        s_chk_fail.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), reject_out("check fail"), ok_out("")]);
+        expect_err_drained(s_chk_fail, &base_args, "check fail")?;
+        let mut s_chk_infra = local_prefix();
+        s_chk_infra.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), signal_out("killed"), ok_out("")]);
+        let mut r_chk_infra = ScriptedRunner::new(s_chk_infra);
+        let chk_infra_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_chk_infra).err();
+        prop_assert!(chk_infra_err.as_deref().is_some_and(|e| e.contains("infrastructure error")) && r_chk_infra.is_drained());
+        let mut s_chk_101 = local_prefix();
+        s_chk_101.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), outer_cargo_err_out("xtask build failed"), ok_out("")]);
+        let mut r_chk_101 = ScriptedRunner::new(s_chk_101);
+        let chk_101_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_chk_101).err();
+        prop_assert!(chk_101_err.as_deref().is_some_and(|e| e.contains("outer Cargo build")) && r_chk_101.is_drained());
+        let mut s_chk_spawn = local_prefix();
+        s_chk_spawn.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), err_out("cargo spawn"), ok_out("")]);
+        expect_err_drained(s_chk_spawn, &base_args, "cargo spawn")?;
+        let mut s_tst_fail = local_prefix();
+        s_tst_fail.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), fail_out("test fail"), ok_out("")]);
+        expect_err_drained(s_tst_fail, &base_args, "test fail")?;
+        let mut s_tst_spawn = local_prefix();
+        s_tst_spawn.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), err_out("cargo test spawn"), ok_out("")]);
+        let mut r_tst_spawn = ScriptedRunner::new(s_tst_spawn);
+        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_tst_spawn).is_err() && r_tst_spawn.is_drained());
+        // Fork-point timestamp read failure propagates cleanly through `try_stage1_replay`
+        let s_fp_ts_err = vec![
+            ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha),
+            ok_out(""), ok_out(&fp_sha), ok_out(&br_meta),
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            fail_out("fp ts err"), ok_out(""),
+        ];
+        let mut r_fp_ts_err = ScriptedRunner::new(s_fp_ts_err);
+        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_fp_ts_err).is_err() && r_fp_ts_err.is_drained());
+
+        // 6) --bisect-parent-prefix: empty parent commits, no passing prefix, ForkPoint discovery, passing prefix, infra abort
+        let mut bisect_args = base_args.clone();
+        bisect_args.push("--bisect-parent-prefix".to_owned());
+        // Empty unmerged parent commits after local check fails
+        let mut s_b_empty = local_prefix();
+        s_b_empty.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), reject_out("chk fail"), ok_out(""), ok_out("")]);
+        expect_err_drained(s_b_empty, &bisect_args, "No unmerged parent commits")?;
+        // rev-list err
+        let mut s_b_rl_err = local_prefix();
+        s_b_rl_err.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), reject_out("chk fail"), fail_out("rl fail"), ok_out("")]);
+        expect_err_drained(s_b_rl_err, &bisect_args, "rl fail")?;
+        // 2 parent commits: mid=1 fails check, lo=2 ends -> no passing prefix
+        let two_parents = format!("{p1_sha}\n{p2_sha}\n");
+        let mut s_b_none = local_prefix();
+        s_b_none.extend([
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), reject_out("chk fail"),
+            ok_out(&two_parents),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), reject_out("mid1 fail"),
+            ok_out(""), // RAII drop
+        ]);
+        expect_err_drained(s_b_none, &bisect_args, "no passing prefix")?;
+        // Bisect aborts immediately on check infrastructure error (signal None or exit 1)
+        for infra_reply in [signal_out("sigkill"), fail_out("xtask tool err")] {
+            let mut s_b_infra = local_prefix();
+            s_b_infra.extend([
+                ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+                ok_out(&p1_sha),
+                ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), infra_reply,
+                ok_out(""),
+            ]);
+            let mut r_b_infra = ScriptedRunner::new(s_b_infra);
+            let err = run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_infra).err();
+            prop_assert!(err.as_deref().is_some_and(|e| e.contains("infrastructure error")) && r_b_infra.is_drained());
+        }
+        // Grandparent head check fails (exit 2), ForkPoint (index 0 in bisect) passes -> discovers ForkPoint!
+        let s_b_fp = vec![
+            ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha),
+            ok_out(""), ok_out(&fp_sha), ok_out(&br_meta),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), reject_out("gp head broke"),
+            ok_out(&p1_sha),
+            // Candidates [0: fp_sha, 1: p1_sha]: mid=1 passes, mid=0 passes -> selects ForkPoint!
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(""),
+        ];
+        let mut r_b_fp = ScriptedRunner::new(s_b_fp);
+        let b_fp_res = run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_fp);
+        let is_fp = matches!(
+            b_fp_res,
+            Ok(ref o) if matches!(
+                &o.stage,
+                OutcomeStage::Local { target_kind: ReparentTargetKind::ForkPoint, target_sha }
+                    if target_sha.as_str() == fp_sha.as_str()
+            )
+        );
+        prop_assert!(is_fp && r_b_fp.is_drained());
+        // 3 parent commits: mid=1 (p2) fails check -> lo=2, mid=2 (p3) passes -> kills `hi - lo` -> `hi + lo` mutant!
+        let three_parents = format!("{p1_sha}\n{p2_sha}\n{p3_sha}\n");
+        let mut s_b3_ok = local_prefix();
+        s_b3_ok.extend([
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&three_parents),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), reject_out("p2 fail"),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(""), // RAII drop
+        ]);
+        let mut r_b3 = ScriptedRunner::new(s_b3_ok);
+        let b3_res = run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b3);
+        prop_assert!(b3_res.is_ok() && r_b3.is_drained());
+        if let Ok(o) = b3_res {
+            let is_p3 = matches!(
+                &o.stage,
+                OutcomeStage::Local { target_kind: ReparentTargetKind::ParentPrefix, target_sha }
+                    if target_sha.as_str() == p3_sha.as_str()
+            );
+            prop_assert!(is_p3);
+        }
+        prop_assert_eq!(r_b3.calls_with_prefix("git", &["worktree", "add"]).len(), 1);
+        prop_assert!(r_b3.has_call("git", &["clean", "-fdx", "-e", "/target"]));
+
+        // 3 parent commits where BOTH P2 and P1 pass -> asserts P2 -> P1 -> P1 sequence and final P1 target!
+        let mut s_b3_shorter = local_prefix();
+        s_b3_shorter.extend([
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&three_parents),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(""), // RAII drop
+        ]);
+        let mut r_b3_shorter = ScriptedRunner::new(s_b3_shorter);
+        let b3_shorter_res = run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b3_shorter);
+        prop_assert!(b3_shorter_res.is_ok() && r_b3_shorter.is_drained());
+        let b3_co_targets: Vec<&str> = r_b3_shorter
+            .calls_with_prefix("git", &["checkout", "--detach", "--force"])
+            .iter()
+            .filter_map(|c| c.args.last().map(String::as_str))
+            .collect();
+        prop_assert_eq!(b3_co_targets, vec![p2_sha.as_str(), p1_sha.as_str(), p1_sha.as_str()]);
+        if let Ok(o) = b3_shorter_res {
+            let is_p1 = matches!(
+                &o.stage,
+                OutcomeStage::Local { target_kind: ReparentTargetKind::ParentPrefix, target_sha }
+                    if target_sha.as_str() == p1_sha.as_str()
+            );
+            prop_assert!(is_p1);
+        }
+
+        // ParentPrefix + task_edge refused before hosted CI / Stage 3 / mutation
+        let mut bisect_edge_args = bisect_args.clone();
+        bisect_edge_args.extend(["--collapse".to_owned(), "--task=T-C".to_owned(), "--dep=T-P".to_owned()]);
+        let mut s_b_edge = vec![
+            not_sym_out(), ok_out(&wt_clean_main), ok_out(""), ok_out("dag-chart 0.1.0\n"),
+            ok_out("dkubb/symbiote"), ok_out(gh_url), ok_out(gh_url),
+        ];
+        s_b_edge.extend([
+            ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&gp_sha), ok_out(&br_meta),
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&p1_sha),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(""),
+        ]);
+        let mut r_b_edge = ScriptedRunner::new(s_b_edge);
+        let b_edge_err = run_with_runner(repo, &bisect_edge_args, wt, "dc", &mut r_b_edge).err();
+        prop_assert!(b_edge_err.as_deref().is_some_and(|e| e.contains("still requires parent prefix")));
+        prop_assert!(r_b_edge.is_drained() && r_b_edge.calls_with_prefix("gh", &["api"]).is_empty());
+
+        // 2 parent commits: mid=1 passes check (hi=1), mid=0 conflicts (lo=1) -> replay best & test passes!
+        let mut s_b_ok = local_prefix();
+        s_b_ok.extend([
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&two_parents),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), fail_out("p1 conf"), ls_unmerged(), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(""), // RAII drop
+        ]);
+        let b_res = run_with_runner(repo, &bisect_args, wt, "dc", &mut ScriptedRunner::new(s_b_ok));
+        prop_assert!(b_res.is_ok());
+        if let Ok(o) = b_res {
+            let is_pp = matches!(
+                o.stage,
+                OutcomeStage::Local { target_kind: ReparentTargetKind::ParentPrefix, .. }
+            );
+            prop_assert!(is_pp);
+        }
+        // Bisect final replay conflict + bisect final test failure + bisect checkout/clean reuse errors
+        let mut s_b_final_conf = local_prefix();
+        s_b_final_conf.extend([
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&p1_sha),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), fail_out("final conf"), ls_unmerged(), ok_out(""),
+            ok_out(""),
+        ]);
+        expect_err_drained(s_b_final_conf, &bisect_args, "failed to replay cleanly")?;
+        let mut s_b_final_tst = local_prefix();
+        s_b_final_tst.extend([
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&p1_sha),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("final test fail"),
+            ok_out(""),
+        ]);
+        expect_err_drained(s_b_final_tst, &bisect_args, "final test fail")?;
+        let mut s_b_co_err = local_prefix();
+        s_b_co_err.extend([
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&p1_sha),
+            ok_out(target_ts), fail_out("co err"),
+            ok_out(""),
+        ]);
+        expect_err_drained(s_b_co_err, &bisect_args, "co err")?;
+        let mut s_b_clean_err = local_prefix();
+        s_b_clean_err.extend([
+            ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&p1_sha),
+            ok_out(target_ts), ok_out(""), fail_out("clean err"),
+            ok_out(""),
+        ]);
+        expect_err_drained(s_b_clean_err, &bisect_args, "clean err")?;
+
+        // 7) --push-what-if paths: remote verification, paginated rules, Empty, Pending, Failed, Passed, plus API errors
+        let mut wif_args = base_args.clone();
+        wif_args.push("--push-what-if".to_owned());
+        // Mismatched GitHub repo and distinct fetch/push URLs fail closed before fetch/push
+        let mut r_fork = ScriptedRunner::new(vec![
+            ok_out("dkubb/symbiote"),
+            ok_out("https://github.com/other/fork.git\n"),
+            ok_out("https://github.com/other/fork.git\n"),
+        ]);
+        let fork_err = run_with_runner(repo, &wif_args, wt, "dc", &mut r_fork).err();
+        prop_assert!(fork_err.as_deref().is_some_and(|e| e.contains("does not match GitHub repository")));
+        prop_assert!(r_fork.is_drained() && r_fork.calls_with_prefix("git", &["fetch"]).is_empty());
+        let mut r_pushurl = ScriptedRunner::new(vec![
+            ok_out("dkubb/symbiote"),
+            ok_out(gh_url),
+            ok_out("https://github.com/other/fork.git\n"),
+        ]);
+        let pushurl_err = run_with_runner(repo, &wif_args, wt, "dc", &mut r_pushurl).err();
+        prop_assert!(pushurl_err.as_deref().is_some_and(|e| e.contains("differs from push URL")));
+        prop_assert!(r_pushurl.is_drained() && r_pushurl.calls_with_prefix("git", &["fetch"]).is_empty());
+
+        let stage2_prefix = || {
+            vec![
+                ok_out("dkubb/symbiote"), ok_out(gh_url), ok_out(gh_url),
+                ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&gp_sha), ok_out(&br_meta),
+                ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ]
+        };
+        // Paginated branch rules: page 2 introduces extra required check -> Pending
+        let two_page_rules = format!(
+            "{rules_json}\n{}",
+            json!([{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "Page2 Check"}]}}])
+        );
+        let mut s_page2 = stage2_prefix();
+        s_page2.extend([ok_out(&two_page_rules), ok_out(&wd_ok), ok_out(&ci_passed), ok_out("")]);
+        let mut r_page2 = ScriptedRunner::new(s_page2);
+        let o_page2 = run_with_runner(repo, &wif_args, wt, "dc", &mut r_page2);
+        let is_page2_pending = matches!(
+            o_page2,
+            Ok(ref o) if matches!(o.stage, OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Pending, .. })
+        );
+        prop_assert!(is_page2_pending && r_page2.is_drained());
+        prop_assert!(r_page2.has_call(
+            "gh",
+            &[
+                "api",
+                "--paginate",
+                "--hostname",
+                "github.com",
+                "repos/dkubb/symbiote/rules/branches/main?per_page=100",
+            ],
+        ));
+        // Empty -> ls-remote + lease-guarded push + workflow run -> Dispatched
+        let mut s_empty = stage2_prefix();
+        s_empty.extend([ok_out(&rules_json), ok_out(wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out(""), ok_out("")]);
+        let mut r_we = ScriptedRunner::new(s_empty);
+        let o_we = run_with_runner(repo, &wif_args, wt, "dc", &mut r_we);
+        prop_assert!(o_we.is_ok() && r_we.is_drained());
+        let empty_lease = format!("--force-with-lease=refs/heads/{temp_ref_child}:");
+        let push_refspec = format!("{rep_sha}:refs/heads/{temp_ref_child}");
+        prop_assert_eq!(r_we.verified_push_count(&empty_lease, &push_refspec), 1);
+        // Hosted `gh pr view` passes `--repo <nwo>` when `--parent` is omitted
+        let mut s_hosted_pr = vec![
+            ok_out("dkubb/symbiote"), ok_out(gh_url), ok_out(gh_url),
+            ok_out("parent\n"),
+            ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&gp_sha),
+            ok_out(&br_meta), ok_out(target_ts), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(""),
+        ];
+        let mut r_hosted_pr = ScriptedRunner::new(std::mem::take(&mut s_hosted_pr));
+        let hosted_pr_args: Vec<String> = ["child", "--onto", "main", "--push-what-if"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        prop_assert!(run_with_runner(repo, &hosted_pr_args, wt, "dc", &mut r_hosted_pr).is_ok() && r_hosted_pr.is_drained());
+        prop_assert!(r_hosted_pr.has_call("gh", &["pr", "view", "child", "--repo", "github.com/dkubb/symbiote", "--json", "baseRefName", "--jq", ".baseRefName"]));
+        // Green CI under --push-what-if -> WhatIfCiState::Passed (zero push, zero workflow run, formatted output)
+        let mut s_pass = stage2_prefix();
+        s_pass.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out("")]);
+        let mut r_wpass = ScriptedRunner::new(s_pass);
+        let o_wpass = run_with_runner(repo, &wif_args, wt, "dc", &mut r_wpass);
+        let is_wpass = matches!(
+            o_wpass,
+            Ok(ref o) if matches!(o.stage, OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Passed, .. })
+                && format_outcome(o).contains("what-if CI: passed")
+        );
+        prop_assert!(
+            is_wpass
+                && r_wpass.is_drained()
+                && r_wpass.calls_with_prefix("git", &["push"]).is_empty()
+                && r_wpass.calls_with_prefix("gh", &["workflow"]).is_empty()
+        );
+        // Pending rows -> exact WhatIfCiState::Pending + drained + zero push!
+        let ci_mc_skipped = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}]}).to_string();
+        let wd_runs_ok = json!([{"total_count": 1, "workflow_runs": [{"id": 1, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": rep_sha, "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
+        let ci_helper_only = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}]}).to_string();
+        let ci_mixed_suite = json!({"total_count": 2, "check_runs": [
+            {"id": 1, "name": "External Lint", "status": "completed", "conclusion": "success", "check_suite": {"id": 7777}},
+            {"id": 2, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
+        ]}).to_string();
+        for (rules_rep, wd_rep, checks_rep) in [
+            (rules_json.as_str(), wd_in_prog_rep.as_str(), ci_pending.as_str()),
+            (rules_json.as_str(), wd_runs_ok.as_str(), ci_mc_skipped.as_str()),
+            ("[]", wd_runs_ok.as_str(), ci_helper_only.as_str()),
+            ("[]", wd_runs_ok.as_str(), ci_mixed_suite.as_str()),
+        ] {
+            let mut s_p = stage2_prefix();
+            s_p.extend([ok_out(rules_rep), ok_out(wd_rep), ok_out(checks_rep), ok_out("")]);
+            let mut r_p = ScriptedRunner::new(s_p);
+            let o_p = run_with_runner(repo, &wif_args, wt, "dc", &mut r_p);
+            let is_pending = matches!(
+                o_p,
+                Ok(ref o) if matches!(o.stage, OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Pending, .. })
+            );
+            prop_assert!(
+                is_pending
+                    && r_p.is_drained()
+                    && r_p.calls_with_prefix("git", &["push"]).is_empty()
+            );
+        }
+        // Workflow dispatch runs API failure and invalid JSON fail closed before check-runs fetch
+        let mut s_wd_err = stage2_prefix();
+        s_wd_err.extend([ok_out(&rules_json), fail_out("wd err"), ok_out("")]);
+        expect_err_drained(s_wd_err, &wif_args, "wd err")?;
+        let mut s_wd_bad = stage2_prefix();
+        s_wd_bad.extend([ok_out(&rules_json), ok_out("{bad"), ok_out("")]);
+        expect_err_drained(s_wd_bad, &wif_args, "workflow_dispatch runs JSON")?;
+        // Failed under --push-what-if -> observes distinct stale remote OID (`old_probe_sha` != `rep_sha`),
+        // re-pushes with that exact lease, and re-dispatches CI!
+        let old_probe_sha = sha('0');
+        prop_assert_ne!(&old_probe_sha, &rep_sha);
+        let distinct_lease_arg = format!("--force-with-lease=refs/heads/{temp_ref_child}:{old_probe_sha}");
+        let existing_probe_line = format!("{old_probe_sha}\trefs/heads/{temp_ref_child}\n");
+        let mut s_fail_retry = stage2_prefix();
+        s_fail_retry.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_failed), ok_out(&existing_probe_line), ok_out(""), ok_out(""), ok_out("")]);
+        let mut r_wf = ScriptedRunner::new(s_fail_retry);
+        let o_wf = run_with_runner(repo, &wif_args, wt, "dc", &mut r_wf);
+        prop_assert!(o_wf.is_ok() && r_wf.is_drained());
+        if let Ok(o) = o_wf {
+            let is_dispatched = matches!(
+                o.stage,
+                OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Dispatched, .. }
+            );
+            prop_assert!(is_dispatched);
+        }
+        prop_assert_eq!(r_wf.verified_push_count(&distinct_lease_arg, &push_refspec), 1);
+        prop_assert!(r_wf.has_call("gh", &["workflow", "run", "ci.yml", "--repo", "github.com/dkubb/symbiote", "--ref", &temp_ref_child]));
+        // Failed under --push-what-if where re-push errors -> Err
+        let mut s_fail_retry_err = stage2_prefix();
+        s_fail_retry_err.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_failed), ok_out(""), fail_out("push fail"), ok_out("")]);
+        let mut r_fail_retry_err = ScriptedRunner::new(s_fail_retry_err);
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_fail_retry_err).is_err() && r_fail_retry_err.is_drained());
+        // Early repo view failure and verified remote fetch/ls-remote errors before worktree
+        let mut r_no_repo = ScriptedRunner::new(vec![fail_out("no repo")]);
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_no_repo).is_err() && r_no_repo.is_drained());
+        let mut r_vfetch_err = ScriptedRunner::new(vec![
+            ok_out("dkubb/symbiote"),
+            ok_out(gh_url),
+            ok_out(gh_url),
+            fail_out("verified fetch fail"),
+        ]);
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_vfetch_err).is_err() && r_vfetch_err.is_drained());
+        let mut r_vls_err = ScriptedRunner::new(vec![
+            ok_out("dkubb/symbiote"),
+            ok_out(gh_url),
+            ok_out(gh_url),
+            ok_out(""),
+            ok_out(&gp_sha),
+            ok_out(&pa_sha),
+            err_out("verified ls-remote spawn err"),
+        ]);
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_vls_err).is_err() && r_vls_err.is_drained());
+        // API & publish errors (branch rules, check runs, bad json, ls-remote err, push err, workflow err)
+        for bad_step in 0usize..6 {
+            let mut s = stage2_prefix();
+            let mut tail = match bad_step {
+                0 => vec![fail_out("no rules")],
+                1 => vec![ok_out(&rules_json), ok_out(wd_empty), fail_out("no checks")],
+                2 => vec![ok_out(&rules_json), ok_out(wd_empty), ok_out("{bad")],
+                3 => vec![ok_out(&rules_json), ok_out(wd_empty), ok_out(&ci_empty), fail_out("ls err")],
+                4 => vec![ok_out(&rules_json), ok_out(wd_empty), ok_out(&ci_empty), ok_out(""), fail_out("push fail")],
+                _ => vec![ok_out(&rules_json), ok_out(wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), fail_out("wf fail")],
+            };
+            tail.push(ok_out("")); // worktree remove
+            s.extend(tail);
+            let mut r = ScriptedRunner::new(s);
+            prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r).is_err() && r.is_drained());
+        }
+
+        // 8) --collapse paths with pre-worktree guards, re-verified guards, post-promotion check, and rollback
+        let wt_clean = wt_clean_main.as_str();
+        let col_guards = |with_edge: bool| {
+            let mut g = vec![not_sym_out(), ok_out(wt_clean)];
+            if with_edge {
+                g.extend([ok_out(""), ok_out("dag-chart 0.1.0\n")]);
+            }
+            g
+        };
+        let col_prefix = |with_edge: bool| {
+            let mut v = col_guards(with_edge);
+            v.extend(stage2_prefix());
+            v
+        };
+        let mut col_args = base_args.clone();
+        col_args.push("--collapse".to_owned());
+        // Collapse fails closed on mismatched remote repo before fetch/worktree
+        let mut sc_fork = col_guards(false);
+        sc_fork.extend([
+            ok_out("dkubb/symbiote"),
+            ok_out("https://github.com/other/fork.git\n"),
+            ok_out("https://github.com/other/fork.git\n"),
+        ]);
+        let mut r_cfork = ScriptedRunner::new(sc_fork);
+        let cfork_err = run_with_runner(repo, &col_args, wt, "dc", &mut r_cfork).err();
+        prop_assert!(cfork_err.as_deref().is_some_and(|e| e.contains("does not match GitHub repository")) && r_cfork.is_drained());
+        // RtiCandidateRange::try_new enforces non-empty/count/distinct/target-exclusion/terminal invariants BEFORE RTI
+        {
+            let gp_tok = FullGitSha::try_new(gp_sha.clone()).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let h1_tok = FullGitSha::try_new(rep_sha.clone()).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let h2_tok = FullGitSha::try_new(sha('e')).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let range_ok = RtiCandidateRange::try_new(&gp_tok, h1_tok.clone(), vec![h1_tok.clone()], 1);
+            prop_assert!(range_ok.as_ref().is_ok_and(|c| c.head() == &h1_tok && c.verified_count().get() == 1));
+            prop_assert!(RtiCandidateRange::try_new(&gp_tok, h1_tok.clone(), Vec::new(), 1).is_err());
+            prop_assert!(RtiCandidateRange::try_new(&gp_tok, h1_tok.clone(), vec![h1_tok.clone()], 2).is_err());
+            prop_assert!(RtiCandidateRange::try_new(&gp_tok, h1_tok.clone(), vec![h1_tok.clone(), h1_tok.clone()], 2).is_err());
+            prop_assert!(RtiCandidateRange::try_new(&gp_tok, h1_tok.clone(), vec![gp_tok.clone(), h1_tok.clone()], 2).is_err());
+            prop_assert!(RtiCandidateRange::try_new(&gp_tok, h1_tok, vec![h2_tok], 1).is_err());
+        }
+        // Collapse with wrong terminal SHA in Stage 3 rev-list fails fast BEFORE invoking RTI and preserves probe
+        let wrong_term_sha = sha('e');
+        let mut sc_term = col_prefix(false);
+        sc_term.extend([
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&wrong_term_sha),
+            ok_out(""),
+        ]);
+        let mut r_cterm = ScriptedRunner::new(sc_term);
+        let cterm_err = run_with_runner(repo, &col_args, wt, "dc", &mut r_cterm).err();
+        prop_assert!(cterm_err.as_deref().is_some_and(|e| e.contains("terminal commit does not match")) && r_cterm.is_drained());
+        prop_assert!(
+            r_cterm.calls_with_prefix("cargo", &["xtask", "rti"]).is_empty()
+                && r_cterm.calls_with_prefix("git", &["update-ref"]).is_empty()
+                && r_cterm.calls_with_prefix("git", &["push"]).is_empty()
+        );
+        // Post-RTI hosted CI refresh: green -> pending blocks promotion and preserves remote probe ref
+        let mut sc_refresh_pend = col_prefix(false);
+        sc_refresh_pend.extend([
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_in_prog_rep), ok_out(&ci_pending),
+            ok_out(""),
+        ]);
+        let mut r_cref = ScriptedRunner::new(sc_refresh_pend);
+        let cref_err = run_with_runner(repo, &col_args, wt, "dc", &mut r_cref).err();
+        prop_assert!(
+            cref_err.as_deref().is_some_and(|e| e.contains("still pending") && e.contains("Preserving remote probe"))
+                && r_cref.is_drained()
+        );
+        prop_assert!(r_cref.calls_with_prefix("git", &["update-ref"]).is_empty() && r_cref.calls_with_prefix("git", &["push"]).is_empty());
+        // Post-RTI hosted CI refresh: green -> failed (cleanup ok & cleanup err) never claims "skipped Stage 3 RTI"
+        for (del_reply, expect_sub) in [
+            (ok_out(""), "aborted promotion after Stage 3 RTI and cleaned up"),
+            (fail_out("lease err"), "aborted promotion after Stage 3 RTI, cleanup warning:"),
+        ] {
+            let mut sc_rf = col_prefix(false);
+            sc_rf.extend([
+                ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+                ok_out(&rep_sha), ok_out(""), ok_out(""),
+                ok_out(&rules_json), ok_out(&wd_failed_rep), ok_out(&ci_empty),
+                del_reply,
+                ok_out(""),
+            ]);
+            let mut r_rf = ScriptedRunner::new(sc_rf);
+            let rf_err = run_with_runner(repo, &col_args, wt, "dc", &mut r_rf).err();
+            prop_assert!(
+                rf_err.as_deref().is_some_and(|e| e.contains(expect_sub) && !e.contains("skipped Stage 3 RTI"))
+                    && r_rf.is_drained()
+            );
+        }
+        // Post-RTI hosted CI refresh: green -> empty blocks promotion and preserves probe
+        let mut sc_re = col_prefix(false);
+        sc_re.extend([
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(wd_empty), ok_out(&ci_empty),
+            ok_out(""),
+        ]);
+        let mut r_re = ScriptedRunner::new(sc_re);
+        let re_err = run_with_runner(repo, &col_args, wt, "dc", &mut r_re).err();
+        prop_assert!(
+            re_err.as_deref().is_some_and(|e| e.contains("has not passed yet") && !e.contains("skipped Stage 3 RTI"))
+                && r_re.is_drained()
+                && r_re.calls_with_prefix("git", &["push"]).is_empty()
+        );
 
     }
 }
