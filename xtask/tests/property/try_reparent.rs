@@ -6,9 +6,9 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::{
-    WhatIfCheckVerdict, derive_what_if_ref, evaluate_what_if_check_runs, format_outcome,
-    next_temp_worktree_path, parse_args, parse_workflow_dispatch_check_suite_ids,
-    resolve_dag_chart_bin, run, run_and_print, run_with_runner,
+    OwnedTempDir, WhatIfCheckVerdict, derive_what_if_ref, evaluate_what_if_check_runs,
+    format_outcome, parse_args, parse_workflow_dispatch_check_suite_ids, resolve_dag_chart_bin,
+    run, run_and_print, run_with_runner,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
@@ -95,12 +95,14 @@ proptest! {
         use_equals in any::<bool>(),
         bisect in any::<bool>(),
     ) {
-        // resolve_dag_chart_bin & next_temp_worktree_path
+        // resolve_dag_chart_bin & OwnedTempDir
         prop_assert_eq!(resolve_dag_chart_bin(None), "dag-chart");
         prop_assert_eq!(resolve_dag_chart_bin(Some("/bin/dc")), "/bin/dc");
-        let p1 = next_temp_worktree_path();
-        let p2 = next_temp_worktree_path();
-        prop_assert_ne!(p1, p2);
+        let p1 = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())
+            .map_err(TestCaseError::fail)?;
+        let p2 = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())
+            .map_err(TestCaseError::fail)?;
+        prop_assert_ne!(p1.worktree_dir(), p2.worktree_dir());
 
         // Top-level run() fails cleanly on invalid args
         prop_assert!(run(Path::new("."), &["--bad".to_owned()]).is_err());
@@ -375,7 +377,9 @@ proptest! {
     ) {
         let _ = hex_seed;
         let repo = Path::new("/tmp/repo");
-        let wt = Path::new("/tmp/wt");
+        let owned = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())
+            .map_err(TestCaseError::fail)?;
+        let wt = &owned;
         let gp_sha = sha('1');
         let fp_sha = sha('2');
         let pa_sha = sha('3');

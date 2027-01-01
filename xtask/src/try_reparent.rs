@@ -16,6 +16,8 @@
 
 use std::collections::BTreeSet;
 use std::env;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -117,18 +119,144 @@ pub(crate) enum WhatIfCheckVerdict {
 
 struct ReplayContext<'a> {
     repo_root: &'a Path,
-    worktree_dir: &'a Path,
+    owned_dir: &'a OwnedTempDir,
     parent_head: &'a FullGitSha,
     branch_head: &'a FullGitSha,
 }
 
+/// Error returned when atomically allocating an exclusive temporary directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedTempDirError {
+    AlreadyExists,
+    Other(String),
+}
+
+/// Exclusively-owned temporary directory token created atomically via `fs::create_dir`.
+///
+/// Refuses to reuse any pre-existing directory path so `ArmedWorktreeGuard` can only
+/// create and remove a detached worktree (`<owned>/wt`) inside a directory owned solely
+/// by this invocation.
+pub(crate) struct OwnedTempDir {
+    path: PathBuf,
+    worktree_dir: PathBuf,
+}
+
+impl OwnedTempDir {
+    /// Atomically allocate a new exclusive directory under `base_dir` with bounded retries.
+    pub(crate) fn create_exclusive_in(base_dir: &Path) -> Result<Self, String> {
+        let pid = std::process::id();
+        Self::create_exclusive_with(base_dir, 64, &mut || {
+            let seq = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            format!("symbiote-try-reparent-{pid}-{seq}")
+        })
+    }
+
+    pub(crate) fn create_exclusive_with(
+        base_dir: &Path,
+        max_attempts: usize,
+        next_name: &mut dyn FnMut() -> String,
+    ) -> Result<Self, String> {
+        for _ in 0..max_attempts {
+            let candidate = base_dir.join(next_name());
+            match Self::create_exclusive_at(candidate) {
+                Ok(dir) => return Ok(dir),
+                Err(OwnedTempDirError::AlreadyExists) => {}
+                Err(OwnedTempDirError::Other(err)) => return Err(err),
+            }
+        }
+        Err(format!(
+            "failed to allocate an exclusive temporary worktree directory under `{}` after {max_attempts} attempts",
+            base_dir.display()
+        ))
+    }
+
+    /// Atomically create a single exclusive directory at `path`, refusing existing paths.
+    pub(crate) fn create_exclusive_at(path: PathBuf) -> Result<Self, OwnedTempDirError> {
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                let worktree_dir = path.join("wt");
+                Ok(Self { path, worktree_dir })
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Err(OwnedTempDirError::AlreadyExists)
+            }
+            Err(err) => Err(OwnedTempDirError::Other(format!(
+                "failed to create exclusive temporary directory `{}`: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    pub(crate) fn worktree_dir(&self) -> &Path {
+        &self.worktree_dir
+    }
+}
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+/// Unconditionally armed RAII guard owning one detached temporary worktree.
+///
+/// Requires an exclusively owned [`OwnedTempDir`] token and arms on construction before
+/// invoking `git worktree add --detach`, eliminating any path collision or un-armed leak.
+struct ArmedWorktreeGuard<'a, R: CommandRunner> {
+    runner: &'a mut R,
+    repo_root: &'a Path,
+    worktree_dir: &'a Path,
+}
+
+impl<'a, R: CommandRunner> ArmedWorktreeGuard<'a, R> {
+    fn create_detached(
+        runner: &'a mut R,
+        repo_root: &'a Path,
+        owned_dir: &'a OwnedTempDir,
+        target_sha: &FullGitSha,
+    ) -> Result<Self, String> {
+        let worktree_dir = owned_dir.worktree_dir();
+        let guard = Self { runner, repo_root, worktree_dir };
+        let wt_str = guard.worktree_dir.to_string_lossy();
+        drop(run_checked(
+            guard.runner,
+            "git",
+            &["worktree", "add", "--detach", &wt_str, target_sha.as_str()],
+            guard.repo_root,
+        )?);
+        Ok(guard)
+    }
+
+    const fn worktree_dir(&self) -> &'a Path {
+        self.worktree_dir
+    }
+
+    const fn runner(&mut self) -> &mut R {
+        self.runner
+    }
+}
+
+impl<R: CommandRunner> Drop for ArmedWorktreeGuard<'_, R> {
+    fn drop(&mut self) {
+        remove_temp_worktree(self.runner, self.repo_root, self.worktree_dir);
+    }
+}
+
 /// Entrypoint for `cargo xtask try-reparent`.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    run_with_temp_root(repo_root, extra_args, &env::temp_dir())
+}
+
+fn run_with_temp_root(
+    repo_root: &Path,
+    extra_args: &[String],
+    temp_root: &Path,
+) -> Result<(), String> {
     let mut runner = SystemCommandRunner::new(GateKind::Mutation);
-    let worktree_dir = next_temp_worktree_path();
+    let owned_dir = OwnedTempDir::create_exclusive_in(temp_root)?;
     let env_bin = env::var("DAG_CHART_BIN").ok();
     let dag_chart_bin = resolve_dag_chart_bin(env_bin.as_deref());
-    run_and_print(repo_root, extra_args, &worktree_dir, dag_chart_bin, &mut runner)
+    run_and_print(repo_root, extra_args, &owned_dir, dag_chart_bin, &mut runner)
 }
 
 fn resolve_dag_chart_bin(override_val: Option<&str>) -> &str {
@@ -138,18 +266,13 @@ fn resolve_dag_chart_bin(override_val: Option<&str>) -> &str {
 pub(crate) fn run_and_print(
     repo_root: &Path,
     extra_args: &[String],
-    worktree_dir: &Path,
+    owned_dir: &OwnedTempDir,
     dag_chart_bin: &str,
     runner: &mut impl CommandRunner,
 ) -> Result<(), String> {
-    let outcome = run_with_runner(repo_root, extra_args, worktree_dir, dag_chart_bin, runner)?;
+    let outcome = run_with_runner(repo_root, extra_args, owned_dir, dag_chart_bin, runner)?;
     print!("{}", format_outcome(&outcome));
     Ok(())
-}
-
-fn next_temp_worktree_path() -> PathBuf {
-    let seq = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    env::temp_dir().join(format!("symbiote-try-reparent-{}-{seq}", std::process::id()))
 }
 
 /// Parse CLI arguments for `cargo xtask try-reparent`.
@@ -531,7 +654,7 @@ fn evaluate_parsed_what_if_check_runs(
 pub(crate) fn run_with_runner(
     repo_root: &Path,
     extra_args: &[String],
-    worktree_dir: &Path,
+    owned_dir: &OwnedTempDir,
     dag_chart_bin: &str,
     runner: &mut impl CommandRunner,
 ) -> Result<TryReparentOutcome, String> {
@@ -568,34 +691,21 @@ pub(crate) fn run_with_runner(
 
     let replay_ctx = ReplayContext {
         repo_root,
-        worktree_dir,
+        owned_dir,
         parent_head: &parent_head,
         branch_head: &branch_head,
     };
 
-    let (target_kind, target_sha, reparented_head) = select_and_stage2_local(
-        runner,
-        &replay_ctx,
-        &grandparent_head,
-        &fork_point,
-        args.bisect_parent_prefix,
-    )?;
-
-    let result = finish_after_local_stage2(
+    select_stage2_and_finish(
         runner,
         &args,
         &parent,
-        &branch_head,
-        worktree_dir,
-        dag_chart_bin,
-        target_kind,
-        target_sha,
-        reparented_head,
+        &replay_ctx,
+        &grandparent_head,
+        &fork_point,
         branch_commits.len(),
-        repo_root,
-    );
-    remove_temp_worktree(runner, repo_root, worktree_dir);
-    result
+        dag_chart_bin,
+    )
 }
 
 fn resolve_parent_branch(
@@ -646,29 +756,20 @@ fn resolve_parent_sha(
     resolve_ref_sha(runner, repo_root, &remote_ref)
 }
 
-fn try_stage1_replay(
-    runner: &mut impl CommandRunner,
+fn replay_in_guard(
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     ctx: &ReplayContext<'_>,
-    target_sha: &FullGitSha,
 ) -> Result<Option<FullGitSha>, String> {
-    let wt_str = ctx.worktree_dir.to_string_lossy();
-    drop(run_checked(
-        runner,
-        "git",
-        &["worktree", "add", "--detach", &wt_str, target_sha.as_str()],
-        ctx.repo_root,
-    )?);
-
+    let wt = guard.worktree_dir();
     let range = format!("{}..{}", ctx.parent_head, ctx.branch_head);
-    let pick = runner.run("git", &["cherry-pick", &range], ctx.worktree_dir)?;
+    let pick = guard.runner().run("git", &["cherry-pick", &range], wt)?;
     if !pick.success() {
-        drop(runner.run("git", &["cherry-pick", "--abort"], ctx.worktree_dir));
-        remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
+        drop(guard.runner().run("git", &["cherry-pick", "--abort"], wt));
         return Ok(None);
     }
 
     let head = parse_fetched_sha(
-        &run_checked(runner, "git", &["rev-parse", "HEAD"], ctx.worktree_dir)?,
+        &run_checked(guard.runner(), "git", &["rev-parse", "HEAD"], wt)?,
         "reparented HEAD",
     )?;
     Ok(Some(head))
@@ -684,13 +785,20 @@ fn run_local_test(runner: &mut impl CommandRunner, wt: &Path) -> Result<(), Stri
     Ok(())
 }
 
-fn select_and_stage2_local(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stage 1-2 selector passes verified state into finish_after_local_stage2 inside the RAII worktree scope"
+)]
+fn select_stage2_and_finish(
     runner: &mut impl CommandRunner,
+    args: &TryReparentArgs,
+    parent: &GitBranchName,
     ctx: &ReplayContext<'_>,
     grandparent_head: &FullGitSha,
     fork_point: &FullGitSha,
-    bisect_parent_prefix: bool,
-) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
+    commit_count: usize,
+    dag_chart_bin: &str,
+) -> Result<TryReparentOutcome, String> {
     let mut candidates = vec![(ReparentTargetKind::GrandparentHead, grandparent_head.clone())];
     if fork_point != grandparent_head {
         candidates.push((ReparentTargetKind::ForkPoint, fork_point.clone()));
@@ -698,7 +806,9 @@ fn select_and_stage2_local(
 
     let mut last_failure = String::new();
     for (kind, target) in candidates {
-        match try_stage1_replay(runner, ctx, &target)? {
+        let mut guard =
+            ArmedWorktreeGuard::create_detached(runner, ctx.repo_root, ctx.owned_dir, &target)?;
+        match replay_in_guard(&mut guard, ctx)? {
             None => {
                 last_failure = format!(
                     "Stage 1 clean-apply conflict replaying onto `{}` (`{target}`)",
@@ -706,36 +816,64 @@ fn select_and_stage2_local(
                 );
             }
             Some(reparented_head) => {
-                if let Err(err) = run_local_check(runner, ctx.worktree_dir) {
-                    remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
-                    if !bisect_parent_prefix {
+                let wt = guard.worktree_dir();
+                if let Err(err) = run_local_check(guard.runner(), wt) {
+                    if !args.bisect_parent_prefix {
                         return Err(format!("Stage 2 local `cargo xtask check` failed: {err}"));
                     }
                     last_failure = err;
                     break;
                 }
-                if let Err(err) = run_local_test(runner, ctx.worktree_dir) {
-                    remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
+                if let Err(err) = run_local_test(guard.runner(), wt) {
                     return Err(format!("Stage 2 local `cargo xtask test` failed: {err}"));
                 }
-                return Ok((kind, target, reparented_head));
+                return finish_after_local_stage2(
+                    guard.runner(),
+                    args,
+                    parent,
+                    ctx.branch_head,
+                    wt,
+                    dag_chart_bin,
+                    kind,
+                    target,
+                    reparented_head,
+                    commit_count,
+                    ctx.repo_root,
+                );
             }
         }
     }
 
-    if bisect_parent_prefix {
-        return bisect_unmerged_parent_prefix(runner, ctx, fork_point, &last_failure);
+    if args.bisect_parent_prefix {
+        return bisect_unmerged_parent_prefix(
+            runner,
+            args,
+            parent,
+            ctx,
+            fork_point,
+            commit_count,
+            dag_chart_bin,
+            &last_failure,
+        );
     }
 
     Err(last_failure)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bisect finishes Stage 2-3 inside the RAII worktree scope"
+)]
 fn bisect_unmerged_parent_prefix(
     runner: &mut impl CommandRunner,
+    args: &TryReparentArgs,
+    parent: &GitBranchName,
     ctx: &ReplayContext<'_>,
     fork_point: &FullGitSha,
+    commit_count: usize,
+    dag_chart_bin: &str,
     prior_failure: &str,
-) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
+) -> Result<TryReparentOutcome, String> {
     let range = format!("{fork_point}..{}", ctx.parent_head);
     let parent_commits = parse_commit_sha_lines(&run_checked(
         runner,
@@ -756,10 +894,11 @@ fn bisect_unmerged_parent_prefix(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let candidate = &parent_commits[mid];
-        if let Some(head) = try_stage1_replay(runner, ctx, candidate)? {
-            let ok = run_local_check(runner, ctx.worktree_dir).is_ok();
-            remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
-            if ok {
+        let mut guard =
+            ArmedWorktreeGuard::create_detached(runner, ctx.repo_root, ctx.owned_dir, candidate)?;
+        if let Some(head) = replay_in_guard(&mut guard, ctx)? {
+            let wt = guard.worktree_dir();
+            if run_local_check(guard.runner(), wt).is_ok() {
                 best = Some((candidate.clone(), head));
                 hi = mid;
                 continue;
@@ -774,17 +913,31 @@ fn bisect_unmerged_parent_prefix(
         ));
     };
 
-    let reparented_head = try_stage1_replay(runner, ctx, &best_target)?.ok_or_else(|| {
+    let mut guard =
+        ArmedWorktreeGuard::create_detached(runner, ctx.repo_root, ctx.owned_dir, &best_target)?;
+    let reparented_head = replay_in_guard(&mut guard, ctx)?.ok_or_else(|| {
         format!("selected parent prefix `{best_target}` failed to replay cleanly")
     })?;
-    if let Err(err) = run_local_test(runner, ctx.worktree_dir) {
-        remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
+    let wt = guard.worktree_dir();
+    if let Err(err) = run_local_test(guard.runner(), wt) {
         return Err(format!(
             "Stage 2 local `cargo xtask test` failed on bisected parent prefix `{best_target}`: {err}"
         ));
     }
 
-    Ok((ReparentTargetKind::ParentPrefix, best_target, reparented_head))
+    finish_after_local_stage2(
+        guard.runner(),
+        args,
+        parent,
+        ctx.branch_head,
+        wt,
+        dag_chart_bin,
+        ReparentTargetKind::ParentPrefix,
+        best_target,
+        reparented_head,
+        commit_count,
+        ctx.repo_root,
+    )
 }
 
 #[expect(
