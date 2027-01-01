@@ -293,19 +293,19 @@ jobs:
             . -> target
             xtask -> target
           env-vars: VERUS_Z3_PATH
-      - name: Cache mado 0.4.0
+      - name: Cache mado 0.5.1
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cargo/bin/mado
-          key: mado-0.4.0-${{ runner.os }}-${{ runner.arch }}
-      - name: Install mado 0.4.0
+          key: mado-0.5.1-${{ runner.os }}-${{ runner.arch }}
+      - name: Install mado 0.5.1
         run: |
           if [[ ! -x "${HOME}/.cargo/bin/mado" ]]; then
               tmp="$(mktemp --directory)"
               trap 'rm --force --recursive "${tmp}"' EXIT
               curl --fail --location --output "${tmp}/mado.tar.gz" --show-error --silent \
-                  "https://github.com/akiomik/mado/releases/download/v0.4.0/mado-Linux-gnu-x86_64.tar.gz"
-              printf '%s  %s\n' "cb540bf0af659b7add3507f57bcd4025f2b6382d1509fb56bf9dd3f624eed380" "${tmp}/mado.tar.gz" | sha256sum --check -
+                  "https://github.com/akiomik/mado/releases/download/v0.5.1/mado-Linux-gnu-x86_64.tar.gz"
+              printf '%s  %s\n' "3fa358fa5584d181da305160dfc1edea9ae7c6cb3dc2a70613f5e24746e9bc68" "${tmp}/mado.tar.gz" | sha256sum --check -
               tar --directory "${tmp}" --extract --file "${tmp}/mado.tar.gz" --gzip mado
               install --mode 0755 "${tmp}/mado" "${HOME}/.cargo/bin/mado"
           fi
@@ -448,19 +448,19 @@ jobs:
         uses: taiki-e/install-action@v2.91.16
         with:
           tool: cargo-nextest@0.9.152
-      - name: Cache mado 0.4.0
+      - name: Cache mado 0.5.1
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cargo/bin/mado
-          key: mado-0.4.0-${{ runner.os }}-${{ runner.arch }}
-      - name: Install mado 0.4.0
+          key: mado-0.5.1-${{ runner.os }}-${{ runner.arch }}
+      - name: Install mado 0.5.1
         run: |
           if [[ ! -x "${HOME}/.cargo/bin/mado" ]]; then
               tmp="$(mktemp --directory)"
               trap 'rm --force --recursive "${tmp}"' EXIT
               curl --fail --location --output "${tmp}/mado.tar.gz" --show-error --silent \
-                  "https://github.com/akiomik/mado/releases/download/v0.4.0/mado-Linux-gnu-x86_64.tar.gz"
-              printf '%s  %s\n' "cb540bf0af659b7add3507f57bcd4025f2b6382d1509fb56bf9dd3f624eed380" "${tmp}/mado.tar.gz" | sha256sum --check -
+                  "https://github.com/akiomik/mado/releases/download/v0.5.1/mado-Linux-gnu-x86_64.tar.gz"
+              printf '%s  %s\n' "3fa358fa5584d181da305160dfc1edea9ae7c6cb3dc2a70613f5e24746e9bc68" "${tmp}/mado.tar.gz" | sha256sum --check -
               tar --directory "${tmp}" --extract --file "${tmp}/mado.tar.gz" --gzip mado
               install --mode 0755 "${tmp}/mado" "${HOME}/.cargo/bin/mado"
           fi
