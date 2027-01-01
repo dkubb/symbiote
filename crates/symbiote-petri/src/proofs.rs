@@ -29,14 +29,12 @@ verin::verus! {
         ensures
             out == spec_pair_has_conflict(a, b),
     {
-        if a.0 != b.0 && a.1 == b.1 {
-            match (a.2, b.2) {
+        a.0 != b.0
+            && a.1 == b.1
+            && match (a.2, b.2) {
                 (Some(ga), Some(gb)) => ga == gb,
                 _ => true,
             }
-        } else {
-            false
-        }
     }
 
     /// Search for a conflicting pair with left index in `[a_lo..a_hi)` and right index in `[b_lo..b_hi)`.

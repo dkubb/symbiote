@@ -3358,7 +3358,7 @@ mod execute_watch_with_ports {
             drop(fs::remove_dir_all(&dir));
         }
 
-        /// When printed failures exceed MAX_PARSED_DST_FAILURES, watch records round-robin
+        /// When printed failures exceed `MAX_PARSED_DST_FAILURES`, watch records round-robin
         /// witnesses across failing tracks, appends an explicit overflow notice, and advances
         /// the seed window.
         #[test]

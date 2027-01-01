@@ -592,17 +592,14 @@ pub(super) fn proc_mountinfo_has_unrestricted_visibility(mountinfo: &str) -> boo
             return false;
         };
         let _source = right_fields.next();
-        let unrestricted = if fstype == "proc" {
-            right_fields.next().is_some_and(|super_opts| {
+        let unrestricted = fstype == "proc"
+            && right_fields.next().is_some_and(|super_opts| {
                 mount_opts
                     .split(',')
                     .chain(super_opts.split(','))
                     .filter_map(|opt| opt.strip_prefix("hidepid="))
                     .all(|value| matches!(value, "0" | "off"))
-            })
-        } else {
-            false
-        };
+            });
         if mounts.insert(mount_id, (parent_id, unrestricted)).is_some() {
             return false;
         }

@@ -197,6 +197,12 @@ or nested checkout refuses fail-closed for both unset and matching
 - **No repeated type-checks in `ci`:** `cargo xtask ci` relies on `lint` to
     type-check the default, unified, and `xtask` builds, and adds only the
     isolated single-feature checks from `cargo xtask check`.
+- **Toolchain and Verus MSRV:** `rust-toolchain.toml` and CI pin stable Rust
+    `1.101.0` for formatting, linting, builds, and tests. Package
+    `rust-version` stays at `1.100.1` because Verus embeds `rustc 1.100.1` and
+    `cargo-verus` fails when a manifest requires a newer `rust-version`. The CI
+    `ci` job installs `1.100.1` alongside `1.101.0` so `cargo-verus` can run
+    with its embedded compiler ABI.
 - **One Verus pass per crate:** `cargo xtask verus` verifies each Verus-enabled
     package once under its largest declared feature combination (`verus` plus
     any declared `serde`, `schemars`, and `routing` features), running one pass

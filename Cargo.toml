@@ -9,6 +9,7 @@ verin     = { git = "https://github.com/dkubb/verin.git", rev = "f90debfcad60255
 
 [workspace.package]
 edition      = "2024"
+# Retained at 1.100.1 because Verus embeds rustc 1.100.1.
 rust-version = "1.100.1"
 license      = "MIT OR Apache-2.0"
 authors      = ["Dan Kubb <dan.kubb@gmail.com>"]
