@@ -593,48 +593,63 @@ proptest! {
         }
 
         // 8) --collapse paths
+        let collapse_preflight = |has_edge: bool| {
+            let mut v = vec![status_out(1, "", ""), ok_out("worktree /tmp/repo\nbare\n")];
+            if has_edge {
+                v.extend([ok_out(""), ok_out("dag-chart 0.1.0\n")]);
+            }
+            v
+        };
         let mut col_args = base_args.clone();
         col_args.push("--collapse".to_owned());
-        let mut sc_e = stage2_prefix();
+        let mut sc_e = collapse_preflight(false);
+        sc_e.extend(stage2_prefix());
         sc_e.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_e)).is_err());
-        let mut sc_p = stage2_prefix();
+        let mut sc_p = collapse_preflight(false);
+        sc_p.extend(stage2_prefix());
         sc_p.extend([ok_out(&rules_json), ok_out(&wd_pend), ok_out(&ci_pending), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_p)).is_err());
-        let mut sc_ok = stage2_prefix();
+        let mut sc_ok = collapse_preflight(false);
+        sc_ok.extend(stage2_prefix());
         sc_ok.extend([
             ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
             ok_out(&rep_sha), ok_out(""), ok_out(""),
             ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
-            ok_out(""), ok_out(""), ok_out(""),
         ]);
+        sc_ok.extend(collapse_preflight(false));
+        sc_ok.extend([ok_out(""), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_ok)).is_ok());
 
         let mut col_edge_args = col_args;
         col_edge_args.extend(["--task=T-C".to_owned(), "--dep=T-P".to_owned()]);
-        let mut sce_ok = stage2_prefix();
+        let mut sce_ok = collapse_preflight(true);
+        sce_ok.extend(stage2_prefix());
         sce_ok.extend([
             ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
             ok_out(&rep_sha), ok_out(""), ok_out(""),
             ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
-            ok_out(""), ok_out(""), ok_out(""), ok_out(""),
         ]);
+        sce_ok.extend(collapse_preflight(true));
+        sce_ok.extend([ok_out(""), ok_out(""), ok_out(""), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(sce_ok)).is_ok());
 
         for fail_idx in 0..5 {
-            let mut s = stage2_prefix();
+            let mut s = collapse_preflight(true);
+            s.extend(stage2_prefix());
             let mut tail = vec![
                 ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
                 ok_out(&rep_sha), ok_out(""), ok_out(""),
                 ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
-                ok_out(""), ok_out(""),
             ];
+            tail.extend(collapse_preflight(true));
+            tail.extend([ok_out(""), ok_out(""), ok_out("")]);
             let target_idx = match fail_idx {
                 0 => 3,
                 1 => 4,
                 2 => 5,
-                3 => 9,
-                _ => 10,
+                3 => 13,
+                _ => 15,
             };
             tail[target_idx] = if fail_idx == 2 {
                 gate_reject_out("rti reject")
@@ -645,7 +660,8 @@ proptest! {
             s.extend(tail);
             prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s)).is_err());
         }
-        let mut s_bad_s3 = stage2_prefix();
+        let mut s_bad_s3 = collapse_preflight(true);
+        s_bad_s3.extend(stage2_prefix());
         s_bad_s3.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s_bad_s3)).is_err());
         let long_br = "a".repeat(250);

@@ -1189,6 +1189,15 @@ pub(crate) fn run_with_runner(
     runner: &mut impl CommandRunner,
 ) -> Result<TryReparentOutcome, String> {
     let args = parse_args(extra_args)?;
+    if args.collapse {
+        let _preflight = verify_collapse_local_guards(
+            runner,
+            repo_root,
+            &args.branch,
+            args.task_edge.is_some(),
+            dag_chart_bin,
+        )?;
+    }
     let verified_remote = if args.push_what_if {
         Some(VerifiedGitHubRemote::verify(runner, repo_root, &args.remote)?)
     } else {
@@ -1987,13 +1996,17 @@ fn finish_after_local_stage2(
         &rti_verified,
     )?;
 
-    if let Err(failure) = promote_branch_cas(
+    let preflight = verify_collapse_local_guards(
         guard.runner(),
         repo_root,
         &args.branch,
-        &promotable,
-        original_branch_head,
-    ) {
+        args.task_edge.is_some(),
+        dag_chart_bin,
+    )?;
+
+    if let Err(failure) =
+        promote_branch_cas(guard.runner(), repo_root, original_branch_head, &preflight, &promotable)
+    {
         return Err(handle_collapse_failure(
             guard.runner(),
             repo_root,
@@ -2005,6 +2018,7 @@ fn finish_after_local_stage2(
     }
 
     let dependency_removed = if let Some((task_id, dep_id)) = &args.task_edge {
+        let _clean = verify_clean_working_tree(guard.runner(), repo_root)?;
         if let Err(err) =
             remove_plan_dependency(guard.runner(), repo_root, dag_chart_bin, task_id, dep_id)
         {
@@ -2477,19 +2491,409 @@ fn run_stage3_per_commit_rti(
     Ok(RtiVerifiedRange::from_verified(validated_range))
 }
 
-fn promote_branch_cas(
+struct CleanWorkingTree(());
+
+/// Proof-carrying non-symbolic local branch ref (`refs/heads/<branch>`).
+struct DirectBranchRef(String);
+
+impl DirectBranchRef {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Proof-carrying token confirming local collapse preconditions were verified.
+///
+/// Intentionally omits [`CleanWorkingTree`] so post-promotion `plan.yaml` mutation must
+/// obtain a fresh cleanliness proof after `git update-ref --no-deref`.
+struct CollapsePreflight {
+    direct_ref: DirectBranchRef,
+}
+
+impl CollapsePreflight {
+    const fn direct_ref(&self) -> &DirectBranchRef {
+        &self.direct_ref
+    }
+}
+
+fn verify_collapse_local_guards(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
     branch: &GitBranchName,
-    candidate: &PromotableCandidate,
+    mutates_plan_yaml: bool,
+    dag_chart_bin: &str,
+) -> Result<CollapsePreflight, String> {
+    let direct_ref = verify_not_symbolic_branch_ref(runner, repo_root, branch)?;
+    verify_branch_not_checked_out(runner, repo_root, branch)?;
+    if mutates_plan_yaml {
+        let _clean = verify_clean_working_tree(runner, repo_root)?;
+        verify_dag_chart_available(runner, repo_root, dag_chart_bin)?;
+    }
+    Ok(CollapsePreflight { direct_ref })
+}
+
+fn verify_not_symbolic_branch_ref(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    branch: &GitBranchName,
+) -> Result<DirectBranchRef, String> {
+    let full_ref = QualifiedGitRef::local_head(branch);
+    let out = runner.run("git", &["symbolic-ref", "--quiet", full_ref.as_str()], repo_root)?;
+    if out.success() {
+        return Err(format!(
+            "refusing to promote branch `{branch}` because `{}` is a symbolic ref",
+            full_ref.as_str()
+        ));
+    }
+    if out.status_code == Some(1) && !has_non_hint_stderr(&out.stderr) {
+        return Ok(DirectBranchRef(full_ref.0));
+    }
+    Err(format!(
+        "failed to verify symbolic-ref status for `{}`: {}",
+        full_ref.as_str(),
+        out.stderr.trim()
+    ))
+}
+
+fn verify_branch_not_checked_out(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    branch: &GitBranchName,
+) -> Result<(), String> {
+    let wt_list = run_checked(runner, "git", &["worktree", "list", "--porcelain"], repo_root)?;
+    if let Some(conflict_path) = find_active_worktree_for_branch(&wt_list, branch)? {
+        return Err(format!(
+            "refusing to promote branch `{branch}` because it is checked out, rebasing, or bisecting in active worktree `{conflict_path}`"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_dag_chart_available(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    dag_chart_bin: &str,
+) -> Result<(), String> {
+    drop(run_checked(runner, dag_chart_bin, &["--version"], repo_root)?);
+    Ok(())
+}
+
+fn verify_clean_working_tree(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+) -> Result<CleanWorkingTree, String> {
+    let status = run_checked(
+        runner,
+        "git",
+        &["status", "--porcelain", "--untracked-files=normal"],
+        repo_root,
+    )?;
+    if !status.trim().is_empty() {
+        return Err(format!(
+            "refusing to mutate `plan.yaml` because checkout `{}` has a dirty working tree. Commit or stash local changes before running `--collapse` with `--task` and `--dep`",
+            repo_root.display()
+        ));
+    }
+    Ok(CleanWorkingTree(()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorktreeHead<'a> {
+    Branch(&'a str),
+    Detached,
+    Bare,
+}
+
+struct WorktreeBlockBuilder<'a> {
+    path: &'a str,
+    head: Option<WorktreeHead<'a>>,
+    prunable: bool,
+}
+
+struct WorktreeBlock<'a> {
+    path: &'a str,
+    head: WorktreeHead<'a>,
+    prunable: bool,
+}
+
+impl<'a> WorktreeBlockBuilder<'a> {
+    fn set_head(&mut self, head: WorktreeHead<'a>, line_kind: &str) -> Result<(), String> {
+        if self.head.is_some() {
+            return Err(format!(
+                "malformed `git worktree list --porcelain`: duplicate or conflicting `{line_kind}` head line for `{}`",
+                self.path
+            ));
+        }
+        self.head = Some(head);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<WorktreeBlock<'a>, String> {
+        let head = self.head.ok_or_else(|| {
+            format!(
+                "malformed `git worktree list --porcelain`: worktree `{}` is missing a `branch`, `detached`, or `bare` head line",
+                self.path
+            )
+        })?;
+        Ok(WorktreeBlock { path: self.path, head, prunable: self.prunable })
+    }
+}
+
+/// Proof-carrying set of branch refs currently owned by an in-progress Git
+/// operation (`rebase-merge/head-name`, `rebase-apply/head-name`,
+/// `rebase-merge/update-refs`, and `BISECT_START`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OperationOwnedRefs {
+    refs: BTreeSet<String>,
+}
+
+impl OperationOwnedRefs {
+    fn contains(&self, target_ref: &str) -> bool {
+        self.refs.contains(target_ref)
+    }
+}
+
+pub(crate) fn parse_bisect_start(raw: &str, label: &str) -> Result<BTreeSet<String>, String> {
+    let mut lines = raw.lines();
+    let Some(first) = lines.next() else {
+        return Err(format!("malformed `{label}`: empty bisect start record"));
+    };
+    if lines.next().is_some() {
+        return Err(format!("malformed `{label}`: expected a single bisect start line"));
+    }
+    let trimmed = first.trim();
+    if trimmed.is_empty() {
+        return Err(format!("malformed `{label}`: empty bisect start record"));
+    }
+    let mut refs = BTreeSet::new();
+    if trimmed == "HEAD" {
+        return Ok(refs);
+    }
+    let branch = GitBranchName::try_new(trimmed.to_owned())
+        .map_err(|err| format!("malformed `{label}`: invalid branch `{trimmed}`: {err}"))?;
+    refs.insert(format!("refs/heads/{branch}"));
+    if trimmed.starts_with("refs/") {
+        refs.insert(branch.as_str().to_owned());
+    }
+    Ok(refs)
+}
+
+pub(crate) fn parse_rebase_head_name(raw: &str, label: &str) -> Result<Option<String>, String> {
+    let mut lines = raw.lines();
+    let Some(first) = lines.next() else {
+        return Err(format!("malformed `{label}`: empty head-name record"));
+    };
+    if lines.next().is_some() {
+        return Err(format!("malformed `{label}`: expected a single head-name line"));
+    }
+    let trimmed = first.trim();
+    if trimmed == "detached HEAD" {
+        return Ok(None);
+    }
+    if trimmed.starts_with("refs/") {
+        return Ok(Some(trimmed.to_owned()));
+    }
+    Err(format!("malformed `{label}`: unexpected head-name `{trimmed}`"))
+}
+
+pub(crate) fn parse_rebase_update_refs(raw: &str, label: &str) -> Result<BTreeSet<String>, String> {
+    let lines: Vec<&str> = raw.lines().collect();
+    let (chunks, remainder) = lines.as_chunks::<3>();
+    if !remainder.is_empty() {
+        return Err(format!(
+            "malformed `{label}`: expected 3-line ref records, found {} line(s)",
+            lines.len()
+        ));
+    }
+    let mut refs = BTreeSet::new();
+    for &[raw_ref, raw_before, raw_after] in chunks {
+        let ref_name = raw_ref.trim();
+        if !ref_name.starts_with("refs/") {
+            return Err(format!("malformed `{label}`: invalid update-ref `{ref_name}`"));
+        }
+        FullGitSha::try_new(raw_before.trim().to_owned()).map_err(|err| {
+            format!("malformed `{label}`: invalid before OID for `{ref_name}`: {err}")
+        })?;
+        FullGitSha::try_new(raw_after.trim().to_owned()).map_err(|err| {
+            format!("malformed `{label}`: invalid after OID for `{ref_name}`: {err}")
+        })?;
+        refs.insert(ref_name.to_owned());
+    }
+    Ok(refs)
+}
+
+fn resolve_worktree_git_dir(wt_path: &Path) -> Result<PathBuf, String> {
+    let dot_git = wt_path.join(".git");
+    if dot_git.is_dir() {
+        return Ok(dot_git);
+    }
+    let raw = fs::read_to_string(&dot_git).map_err(|err| {
+        format!("failed to read `{}` for active worktree operation check: {err}", dot_git.display())
+    })?;
+    let dir_part = raw
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("malformed `.git` pointer in `{}`", dot_git.display()))?;
+    let path = Path::new(dir_part);
+    if path.is_absolute() { Ok(path.to_path_buf()) } else { Ok(wt_path.join(path)) }
+}
+
+fn read_operation_owned_refs(git_dir: &Path) -> Result<OperationOwnedRefs, String> {
+    let mut refs = BTreeSet::new();
+    for rel in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        let head_path = git_dir.join(rel);
+        if head_path.exists() {
+            let content = fs::read_to_string(&head_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", head_path.display()))?;
+            if let Some(head_ref) = parse_rebase_head_name(&content, rel)? {
+                refs.insert(head_ref);
+            }
+        }
+    }
+    let update_refs_path = git_dir.join("rebase-merge/update-refs");
+    if update_refs_path.exists() {
+        let content = fs::read_to_string(&update_refs_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", update_refs_path.display()))?;
+        refs.extend(parse_rebase_update_refs(&content, "rebase-merge/update-refs")?);
+    }
+    let bisect_start_path = git_dir.join("BISECT_START");
+    if bisect_start_path.exists() {
+        let content = fs::read_to_string(&bisect_start_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", bisect_start_path.display()))?;
+        refs.extend(parse_bisect_start(&content, "BISECT_START")?);
+    }
+    Ok(OperationOwnedRefs { refs })
+}
+
+fn check_worktree_block(
+    block: &WorktreeBlock<'_>,
+    target_ref: &str,
+) -> Result<Option<String>, String> {
+    match block.head {
+        WorktreeHead::Bare => Ok(None),
+        WorktreeHead::Branch(branch_ref) if branch_ref == target_ref => {
+            Ok(Some(block.path.to_owned()))
+        }
+        WorktreeHead::Branch(_) | WorktreeHead::Detached => {
+            if block.prunable {
+                return Ok(None);
+            }
+            let git_dir = resolve_worktree_git_dir(Path::new(block.path))?;
+            let owned = read_operation_owned_refs(&git_dir)?;
+            if owned.contains(target_ref) {
+                return Ok(Some(block.path.to_owned()));
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn find_active_worktree_for_branch(
+    porcelain: &str,
+    branch: &GitBranchName,
+) -> Result<Option<String>, String> {
+    let target_ref = format!("refs/heads/{branch}");
+    let mut current: Option<WorktreeBlockBuilder<'_>> = None;
+    let mut saw_worktree = false;
+    for line in porcelain.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(builder) = current.take() {
+                let block = builder.finish()?;
+                if let Some(conflict) = check_worktree_block(&block, &target_ref)? {
+                    return Ok(Some(conflict));
+                }
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if current.is_some() {
+                return Err(
+                    "malformed `git worktree list --porcelain`: missing blank separator before `worktree`"
+                        .to_owned(),
+                );
+            }
+            let path_trimmed = path.trim();
+            if path_trimmed.is_empty() {
+                return Err(
+                    "malformed `git worktree list --porcelain`: empty worktree path".to_owned()
+                );
+            }
+            current =
+                Some(WorktreeBlockBuilder { path: path_trimmed, head: None, prunable: false });
+            saw_worktree = true;
+        } else if let Some(branch_ref) = line.strip_prefix("branch ") {
+            let Some(block) = current.as_mut() else {
+                return Err(
+                    "malformed `git worktree list --porcelain`: `branch` line before `worktree`"
+                        .to_owned(),
+                );
+            };
+            let branch_trimmed = branch_ref.trim();
+            if !branch_trimmed.starts_with("refs/") {
+                return Err(format!(
+                    "malformed `git worktree list --porcelain`: invalid branch ref `{branch_trimmed}`"
+                ));
+            }
+            block.set_head(WorktreeHead::Branch(branch_trimmed), "branch")?;
+        } else if trimmed == "detached" {
+            let Some(block) = current.as_mut() else {
+                return Err(
+                    "malformed `git worktree list --porcelain`: `detached` line before `worktree`"
+                        .to_owned(),
+                );
+            };
+            block.set_head(WorktreeHead::Detached, "detached")?;
+        } else if trimmed == "bare" {
+            let Some(block) = current.as_mut() else {
+                return Err(
+                    "malformed `git worktree list --porcelain`: `bare` line before `worktree`"
+                        .to_owned(),
+                );
+            };
+            block.set_head(WorktreeHead::Bare, "bare")?;
+        } else if trimmed == "prunable" || line.starts_with("prunable ") {
+            let Some(block) = current.as_mut() else {
+                return Err(
+                    "malformed `git worktree list --porcelain`: `prunable` line before `worktree`"
+                        .to_owned(),
+                );
+            };
+            block.prunable = true;
+        }
+    }
+    if let Some(builder) = current {
+        let block = builder.finish()?;
+        if let Some(conflict) = check_worktree_block(&block, &target_ref)? {
+            return Ok(Some(conflict));
+        }
+    }
+    if !saw_worktree {
+        return Err("`git worktree list --porcelain` returned zero worktrees".to_owned());
+    }
+    Ok(None)
+}
+
+fn promote_branch_cas(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
     original_branch_head: &FullGitSha,
+    preflight: &CollapsePreflight,
+    candidate: &PromotableCandidate,
 ) -> Result<(), CollapseFailure> {
-    let full_ref = format!("refs/heads/{branch}");
     drop(
         run_checked(
             runner,
             "git",
-            &["update-ref", &full_ref, candidate.head().as_str(), original_branch_head.as_str()],
+            &[
+                "update-ref",
+                "--no-deref",
+                preflight.direct_ref().as_str(),
+                candidate.head().as_str(),
+                original_branch_head.as_str(),
+            ],
             repo_root,
         )
         .map_err(CollapseFailure::BranchMoved)?,

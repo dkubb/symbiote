@@ -529,10 +529,27 @@ fn green_ci_steps(sha: &str) -> [MockStep; 3] {
     ]
 }
 
-fn green_stage3_prefix(wt_str: &str) -> Vec<MockStep> {
-    let mut steps = hosted_stage2_prefix(wt_str);
+fn collapse_preflight_steps(has_edge: bool) -> Vec<MockStep> {
+    let mut steps = vec![
+        status_step("git", &["symbolic-ref", "--quiet", "refs/heads/dkubb/add/child"], 1, "", ""),
+        ok_step("git", &["worktree", "list", "--porcelain"], "worktree /repo\nbare\n"),
+    ];
+    if has_edge {
+        steps.push(ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], ""));
+        steps.push(ok_step("dag-chart", &["--version"], "dag-chart 0.1.0\n"));
+    }
+    steps
+}
+
+fn green_stage3_prefix_for(wt_str: &str, has_edge: bool) -> Vec<MockStep> {
+    let mut steps = collapse_preflight_steps(has_edge);
+    steps.extend(hosted_stage2_prefix(wt_str));
     steps.extend(green_ci_steps(SHA_NEW_1));
     steps
+}
+
+fn green_stage3_prefix(wt_str: &str) -> Vec<MockStep> {
+    green_stage3_prefix_for(wt_str, false)
 }
 
 #[test]
@@ -973,7 +990,8 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     r_helper_only.assert_drained();
 
     let mixed_suite_json = r#"{"total_count":2,"check_runs":[{"id":1,"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"id":2,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
-    let mut mixed_steps = hosted_stage2_prefix(&wt);
+    let mut mixed_steps = collapse_preflight_steps(false);
+    mixed_steps.extend(hosted_stage2_prefix(&wt));
     mixed_steps.extend([
         rules_api_step("[]"),
         wd_runs_step(SHA_NEW_1, &wd_json),
@@ -1135,7 +1153,8 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
 #[test]
 fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
-    let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
+    let mut steps = collapse_preflight_steps(true);
+    steps.extend(verify_remote_steps());
     steps.push(verified_fetch_branch_step("origin", "main"));
     steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
     steps.extend(verified_parent_local_only_steps());
@@ -1200,8 +1219,16 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
         rules_api_step(RULES_JSON),
         wd_runs_step(SHA_NEW_2, &wd_success_json(SHA_NEW_2)),
         checks_api_step(SHA_NEW_2, CHECKS_GREEN_JSON),
-        // Collapse: CAS update-ref + dag-chart dependency remove + delete temp ref.
-        ok_step("git", &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_2, SHA_BRANCH], ""),
+    ]);
+    steps.extend(collapse_preflight_steps(true));
+    steps.extend([
+        // Collapse: CAS update-ref + clean recheck + dag-chart dependency remove + delete temp ref.
+        ok_step(
+            "git",
+            &["update-ref", "--no-deref", "refs/heads/dkubb/add/child", SHA_NEW_2, SHA_BRANCH],
+            "",
+        ),
+        ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], ""),
         ok_step(
             "dag-chart",
             &["--file", "plan.yaml", "dependency", "remove", "T-CHILD", "T-PARENT"],
@@ -1251,7 +1278,8 @@ fn rejects_stage2_ci_failure_and_stage3_rti_failure_with_temp_ref_cleanup() -> R
     let (owned, wt) = owned_wt()?;
 
     // 1. Stage 2 what-if CI failed -> deletes temp ref, skips Stage 3 RTI.
-    let mut ci_fail_steps = hosted_stage2_prefix(&wt);
+    let mut ci_fail_steps = collapse_preflight_steps(false);
+    ci_fail_steps.extend(hosted_stage2_prefix(&wt));
     ci_fail_steps.extend([
         rules_api_step(RULES_JSON),
         wd_runs_step(SHA_NEW_1, &wd_failed_json(SHA_NEW_1)),
@@ -1318,8 +1346,13 @@ fn handles_collapse_without_edge_and_cas_or_dag_chart_failures() -> Result<(), S
         rti_ok_step(SHA_NEW_1),
     ]);
     steps.extend(green_ci_steps(SHA_NEW_1));
+    steps.extend(collapse_preflight_steps(false));
     steps.extend([
-        ok_step("git", &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH], ""),
+        ok_step(
+            "git",
+            &["update-ref", "--no-deref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH],
+            "",
+        ),
         delete_probe_step(),
         wt_remove_step(&wt),
     ]);
@@ -1355,10 +1388,11 @@ fn cleans_up_temp_ref_when_cas_or_dag_chart_remove_fails() -> Result<(), String>
         rti_ok_step(SHA_NEW_1),
     ]);
     steps.extend(green_ci_steps(SHA_NEW_1));
+    steps.extend(collapse_preflight_steps(false));
     steps.extend([
         fail_step(
             "git",
-            &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH],
+            &["update-ref", "--no-deref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH],
             "moved",
         ),
         wt_remove_step(&wt),
@@ -1389,15 +1423,21 @@ fn cleans_up_temp_ref_when_cas_or_dag_chart_remove_fails() -> Result<(), String>
 fn cleans_up_temp_ref_when_dag_chart_dependency_remove_fails() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
 
-    let mut steps = green_stage3_prefix(&wt);
+    let mut steps = green_stage3_prefix_for(&wt, true);
     steps.extend([
         ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], SHA_NEW_1),
         ok_step("git", &["checkout", "--detach", SHA_NEW_1], ""),
         rti_ok_step(SHA_NEW_1),
     ]);
     steps.extend(green_ci_steps(SHA_NEW_1));
+    steps.extend(collapse_preflight_steps(true));
     steps.extend([
-        ok_step("git", &["update-ref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH], ""),
+        ok_step(
+            "git",
+            &["update-ref", "--no-deref", "refs/heads/dkubb/add/child", SHA_NEW_1, SHA_BRANCH],
+            "",
+        ),
+        ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], ""),
         fail_step(
             "dag-chart",
             &["--file", "plan.yaml", "dependency", "remove", "T-CHILD", "T-PARENT"],
@@ -1591,7 +1631,8 @@ fn gates_collapse_and_push_what_if_on_empty_or_pending_ci() -> Result<(), String
             true,
         ),
     ] {
-        let mut steps = hosted_stage2_prefix(&wt);
+        let mut steps = if !expect_ok { collapse_preflight_steps(false) } else { Vec::new() };
+        steps.extend(hosted_stage2_prefix(&wt));
         steps.extend([
             rules_api_step(RULES_JSON),
             wd_runs_step(SHA_NEW_1, &wd_body),
