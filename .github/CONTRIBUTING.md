@@ -22,6 +22,6 @@ and
 [atomic-changes skill](https://github.com/dkubb/skills/blob/main/skills/atomic-changes/SKILL.md)
 when writing commit messages.
 
-- Describe why the change exists and what it does. Include how it works only
-    when the implementation is novel or technically important. Do not add
+- Explain why the change exists and what it does in prose. Include how it works
+    only when the implementation is novel or technically important, without
     `What`, `Why`, or `How` labels.
