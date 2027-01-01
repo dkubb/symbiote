@@ -31,7 +31,8 @@ Keep every pull request brief, reviewable, and specific to the branch.
     structures every pull request with `## Intent` and `## Design`, plus
     optional `## Dependencies` and `## Acceptance` sections omitted when
     unused. Replace or remove every HTML comment reminder (`<!-- ... -->`)
-    before publishing.
+    before publishing, and keep paragraphs unwrapped so GitHub does not render
+    ragged line breaks.
 
 ## Commit Messages
 
