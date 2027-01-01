@@ -746,3 +746,7 @@ pub(super) fn parse_curl_stdout(stdout: &str) -> Result<HttpResponse, TransportE
 #[cfg(test)]
 #[path = "../../tests/unit/curl_codec.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/curl_codec.rs"]
+mod proptests;
