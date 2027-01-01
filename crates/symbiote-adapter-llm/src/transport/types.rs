@@ -162,12 +162,41 @@ verin::verus! {
             forall|i: int| 0 <= i < chars.len() ==> ((#[trigger] chars[i]) as u32) < 0x80,
         ensures
             vstd::utf8::encode_utf8(chars).len() == chars.len(),
+            forall|i: int|
+                0 <= i < chars.len()
+                    ==> (#[trigger] vstd::utf8::encode_utf8(chars)[i]) == (chars[i] as u8),
         decreases chars.len(),
     {
         if chars.len() > 0 {
             vstd::utf8::encode_utf8_first_scalar(chars);
+            let cp = chars[0] as u32;
+            assert(vstd::utf8::leading_byte_width_1(cp) == (cp as u8)) by (bit_vector)
+                requires cp < 0x80u32;
             lemma_ascii_encode_utf8_len(chars.skip(1));
         }
+    }
+
+    /// Specification predicate: `true` when `byte` is a valid HTTP header name
+    /// token byte (`[A-Za-z0-9_-]`).
+    pub open spec fn spec_is_http_header_name_byte(byte: u8) -> bool {
+        (b'0' <= byte && byte <= b'9')
+            || (b'A' <= byte && byte <= b'Z')
+            || (b'a' <= byte && byte <= b'z')
+            || byte == b'-'
+            || byte == b'_'
+    }
+
+    /// Specification predicate: `true` when every byte in `bytes` belongs to
+    /// `[A-Za-z0-9_-]`.
+    pub open spec fn spec_http_header_name_bytes(bytes: Seq<u8>) -> bool {
+        forall|i: int| 0 <= i < bytes.len() ==> spec_is_http_header_name_byte(#[trigger] bytes[i])
+    }
+
+    /// Specification predicate: `true` when every byte in `bytes` is printable
+    /// single-line ASCII (`0x20..=0x7e`).
+    pub open spec fn spec_http_bytes_printable_ascii(bytes: Seq<u8>) -> bool {
+        forall|i: int|
+            0 <= i < bytes.len() ==> 0x20u8 <= (#[trigger] bytes[i]) && bytes[i] <= 0x7eu8
     }
 
     #[derive(Debug)]
@@ -206,6 +235,8 @@ verin::verus! {
                 vstd::utf8::encode_utf8(out@) == self@,
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= 128,
+                spec_http_header_name_bytes(vstd::utf8::encode_utf8(out@)),
+                spec_http_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
         {
             match &self.0 {
                 HeaderNameRepr::ContentType => {
@@ -369,6 +400,8 @@ verin::verus! {
                 vstd::utf8::encode_utf8(out@) == self@,
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= 4096,
+                spec_http_bytes_printable_ascii(vstd::utf8::encode_utf8(out@)),
+                spec_http_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
         {
             match &self.0 {
                 HeaderPlainValueRepr::ApplicationJson => {
