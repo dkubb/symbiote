@@ -289,7 +289,9 @@ For every `publishable` change, bug fix, and Stage 2 review finding:
    and raw OS/filesystem/subprocess/network I/O or external untyped AST types
    such as `syn::Item` or `syn::Attribute` stay on `Lints` or `Tests` with
    fail-closed runtime guards in the structural fix while validated return
-   values keep pure `verin`/Verus obligations).
+   values keep pure `verin`/Verus obligations). Record a one-line **Ladder
+   Decision** per finding class (including whether it shifted left and why any
+   retained runtime guard remains necessary).
 1. Implement the leftmost practical structural change that eliminates the bug
    class without regressions elsewhere, plus verification matching the chosen
    rung (regression tests in `tests/unit` and `tests/property`, plus

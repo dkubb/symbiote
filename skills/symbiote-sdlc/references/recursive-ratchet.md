@@ -176,13 +176,22 @@ qualifies):
   `references/proof-migration.md`) and `state-space-minimization` along
   `spec/PREFERENCES.md` §1
   (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), update all twin
-  stores, readers, and callers together, and triage `inherited` findings
-  separately under `spec/PREFERENCES.md` §4 (promote cleanly in-PR, defer with
-  a tracked `plan.yaml` task ID using `T-BUG-*` strictly for contract
-  violations or an authorized hardening/refactoring/docs task otherwise, or
-  route unproposed features to Dan in `Outputs` §5, carrying each deferred
-  disposition (tracked `plan.yaml` task ID or `Outputs` §5 reference, plus
-  out-of-scope rationale) into subsequent sweeps). For `xtask`,
+  stores, readers, and callers together, triage `inherited` findings separately
+  under `spec/PREFERENCES.md` §4 (promote cleanly in-PR, defer with a tracked
+  `plan.yaml` task ID using `T-BUG-*` strictly for contract violations or an
+  authorized hardening/refactoring/docs task otherwise, or route unproposed
+  features to Dan in `Outputs` §5, carrying each deferred disposition (tracked
+  `plan.yaml` task ID or `Outputs` §5 reference, plus out-of-scope rationale)
+  into subsequent sweeps), enforce **burden of proof on rightward rungs** with
+  a one-line **Ladder Decision** per finding class
+  (recording whether it shifted left and why any retained runtime guard remains
+  necessary regardless of chosen rung):
+
+  ```text
+  Finding -> Shifted left? (yes: <from> -> <to> | no: stayed at <rung>) -> Chosen rung (Types/Verin | Proofs/Verus | Lints | Tests | Prose) -> Rightward rationale (if not Types/Proofs: why Types/Proofs cannot eliminate this class without regressions, or boundary/structural exemption) -> Retained runtime guards (none | why each remaining guard is still necessary).
+  ```
+
+  For `xtask`,
   audit the parsing hierarchy (`syn`/`serde_json` → `regex-lite` `LazyLock`
   with `regex-review` → hand scanning). Audit `T-BUG-*` additions against
   `spec/PREFERENCES.md` §4 (confirm each cites an existing feature failing its

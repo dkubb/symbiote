@@ -308,7 +308,11 @@ existing contract violations or an authorized hardening/refactoring/docs task
 otherwise, or route unproposed features to Dan in `Outputs` §5, carrying each
 deferred disposition (tracked `plan.yaml` task ID or `Outputs` §5 reference,
 plus out-of-scope rationale) into the `Deferred inherited dispositions` slot of
-subsequent sweeps).
+subsequent sweeps), and record a one-line
+**Ladder Decision** per finding class (recording whether it shifted left, the
+chosen rung, why `Types/Proofs` cannot eliminate the class without regressions
+or citing the boundary/structural exemption when rightward, and why any
+retained runtime guard remains necessary).
 During intermediate `fixup!` rounds (checked with
 `cargo xtask gate --level provisional`, plus `lint`/`verify`/`docs`/`verus`
 when applicable), follow this clean-pin order: **fix review findings first** →

@@ -240,6 +240,13 @@ stratum rubric plus compact hard constraints:
       ID or `Outputs` §5 reference, plus out-of-scope rationale) into
       subsequent sweeps, suppressing it only while the current diff leaves it
       out of scope.
+    - **Burden of proof on rightward rungs (Ladder Decision):** Every bug fix
+      and Stage 2 remediation handoff records a one-line **Ladder Decision**
+      per finding class stating whether the fix shifted left (or stayed at its
+      original rung), the chosen rung, why `Types/Proofs` cannot eliminate the
+      class without regressions (or citing the pure-vs-boundary or
+      structural-lint exemption) whenever choosing a rightward rung, and why
+      any retained runtime guard remains necessary regardless of chosen rung.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
       `T-SDLC-BUG-SHIFT-LEFT-LADDER`, folding
