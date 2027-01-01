@@ -70,6 +70,10 @@ verin::verus! {
                 vstd::utf8::encode_utf8(out@) == self@,
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= 4096,
+                forall|i: int|
+                    0 <= i < vstd::utf8::encode_utf8(out@).len()
+                        ==> 0x20u8 <= (#[trigger] vstd::utf8::encode_utf8(out@)[i])
+                            && vstd::utf8::encode_utf8(out@)[i] <= 0x7eu8,
         {
             self.0.as_str()
         }
@@ -173,6 +177,10 @@ verin::verus! {
                 vstd::utf8::encode_utf8(out@) == self@,
                 1 <= vstd::utf8::encode_utf8(out@).len()
                     && vstd::utf8::encode_utf8(out@).len() <= 4096,
+                forall|i: int|
+                    0 <= i < vstd::utf8::encode_utf8(out@).len()
+                        ==> 0x20u8 <= (#[trigger] vstd::utf8::encode_utf8(out@)[i])
+                            && vstd::utf8::encode_utf8(out@)[i] <= 0x7eu8,
         {
             self.0.as_str()
         }

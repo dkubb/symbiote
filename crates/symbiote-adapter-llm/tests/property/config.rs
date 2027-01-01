@@ -63,6 +63,46 @@ mod bearer_token {
             prop_assert!(serde_json::from_str::<GeminiApiKey>("\"\"").is_err());
         }
     }
+
+    mod expose_secret {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_trimmed_printable_ascii_secret(
+                secret in "tok-[a-zA-Z0-9_.-]{1,32}",
+                lead in "[ \\t\\r\\n]{0,3}",
+                trail in "[ \\t\\r\\n]{0,3}",
+            ) {
+                let token = BearerToken::try_new(format!("{lead}{secret}{trail}"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(token.expose_secret(), secret.as_str());
+                prop_assert!(token.expose_secret().bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            }
+        }
+    }
+}
+
+mod gemini_api_key {
+    use super::*;
+
+    mod expose_secret {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_trimmed_printable_ascii_secret(
+                secret in "AIza-[a-zA-Z0-9_.-]{1,32}",
+                lead in "[ \\t\\r\\n]{0,3}",
+                trail in "[ \\t\\r\\n]{0,3}",
+            ) {
+                let key = GeminiApiKey::try_new(format!("{lead}{secret}{trail}"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(key.expose_secret(), secret.as_str());
+                prop_assert!(key.expose_secret().bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            }
+        }
+    }
 }
 
 mod gemini_cached_content {

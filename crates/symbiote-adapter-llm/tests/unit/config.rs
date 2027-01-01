@@ -65,6 +65,17 @@ mod bearer_token {
         assert!(serde_json::from_str::<BearerToken>("\"bad\\nline\"").is_err());
         assert!(serde_json::from_str::<BearerToken>("123").is_err());
     }
+
+    mod expose_secret {
+        use super::*;
+
+        #[test]
+        fn returns_exact_trimmed_printable_ascii_token() {
+            let token = BearerToken::try_new("  sk-live-secret-42  ").expect("token");
+            assert_eq!(token.expose_secret(), "sk-live-secret-42");
+            assert!(token.expose_secret().bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        }
+    }
 }
 
 mod system_instructions {
@@ -1068,6 +1079,17 @@ mod open_responses_config {
 
 mod gemini_api_key {
     use super::*;
+
+    mod expose_secret {
+        use super::*;
+
+        #[test]
+        fn returns_exact_trimmed_printable_ascii_key() {
+            let key = GeminiApiKey::try_new("  AIzaSy-live-42  ").expect("key");
+            assert_eq!(key.expose_secret(), "AIzaSy-live-42");
+            assert!(key.expose_secret().bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        }
+    }
 
     #[test]
     fn validates_redacts_debug_and_rejects_control_characters() {
