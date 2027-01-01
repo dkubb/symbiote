@@ -1,12 +1,14 @@
 //! Validated configuration domain types for the `OpenResponses` HTTP adapter.
 
+use core::borrow::Borrow;
 use core::fmt;
 use core::net::Ipv6Addr;
 use core::num::NonZeroU16;
 use core::str::FromStr;
 
+use verin::Predicate as _;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View};
+use vstd::prelude::{Seq, View, int};
 
 use crate::accounting::{TokenPricing, ToolDefinitions};
 
@@ -408,23 +410,517 @@ impl verin::Predicate<str> for HttpScheme {
     }
 }
 
-/// Validated base URL for an `OpenResponses`-compatible HTTP endpoint.
-///
-/// Trims leading and trailing ASCII whitespace on construction, enforces byte
-/// length `8..=2048` and single-line printable characters, and requires an
-/// `http://` or `https://` scheme with a valid host, optional port, and no
-/// `#fragment`.
-#[verin::domain(
-    normalize(trim_ascii),
-    bytes(8..=2048),
-    printable_line,
-    predicate(HttpScheme),
-    error_copy
-)]
+#[verin::domain(normalize(trim_ascii), bytes(8..=2048), printable_line, error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EndpointUrl(String);
+struct ValidEndpointUrlStr(String);
+
+/// Typed error returned when constructing an [`EndpointUrl`] fails validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum EndpointUrlError {
+    /// UTF-8 byte length fell outside `8..=2048` bytes.
+    #[error("endpoint URL byte length {actual} is outside 8..=2048")]
+    ByteLen {
+        /// Observed UTF-8 byte length after ASCII whitespace trimming.
+        actual: usize,
+    },
+    /// Character violated the single-line printable ASCII rule (`0x20..=0x7E`).
+    #[error("endpoint URL contains an invalid character at byte offset {byte_offset}")]
+    InvalidChar {
+        /// UTF-8 byte offset of the first offending character.
+        byte_offset: usize,
+        /// Offending character.
+        ch: char,
+    },
+    /// Value failed HTTP/HTTPS scheme, host, port, whitespace, or fragment checks.
+    #[error(transparent)]
+    HttpScheme(#[from] HttpSchemeError),
+}
+
+verin::verus! {
+    /// Specification predicate: `true` when `bytes` begins with `"http://"` or `"https://"`.
+    pub open spec fn spec_has_http_scheme_prefix(bytes: Seq<u8>) -> bool {
+        let is_http = bytes.len() >= 7
+            && bytes[0] == b'h'
+            && bytes[1] == b't'
+            && bytes[2] == b't'
+            && bytes[3] == b'p'
+            && bytes[4] == b':'
+            && bytes[5] == b'/'
+            && bytes[6] == b'/';
+        let is_https = bytes.len() >= 8
+            && bytes[0] == b'h'
+            && bytes[1] == b't'
+            && bytes[2] == b't'
+            && bytes[3] == b'p'
+            && bytes[4] == b's'
+            && bytes[5] == b':'
+            && bytes[6] == b'/'
+            && bytes[7] == b'/';
+        is_http || is_https
+    }
+
+    /// Specification predicate: `true` when `bytes` begins with `"http://"` or
+    /// `"https://"` followed by at least one non-delimiter authority byte.
+    pub open spec fn spec_http_scheme_bytes(bytes: Seq<u8>) -> bool {
+        let http_ok = bytes.len() >= 8
+            && bytes[0] == b'h'
+            && bytes[1] == b't'
+            && bytes[2] == b't'
+            && bytes[3] == b'p'
+            && bytes[4] == b':'
+            && bytes[5] == b'/'
+            && bytes[6] == b'/'
+            && bytes[7] != b'/'
+            && bytes[7] != b'?'
+            && bytes[7] != b'#';
+        let https_ok = bytes.len() >= 9
+            && bytes[0] == b'h'
+            && bytes[1] == b't'
+            && bytes[2] == b't'
+            && bytes[3] == b'p'
+            && bytes[4] == b's'
+            && bytes[5] == b':'
+            && bytes[6] == b'/'
+            && bytes[7] == b'/'
+            && bytes[8] != b'/'
+            && bytes[8] != b'?'
+            && bytes[8] != b'#';
+        http_ok || https_ok
+    }
+
+    fn bytes_match_prefix(bytes: &[u8], prefix: &[u8]) -> (ok: bool)
+        requires
+            prefix@.len() <= bytes@.len(),
+        ensures
+            ok <==> (forall|i: int| 0 <= i < prefix@.len() ==> (#[trigger] bytes@[i]) == prefix@[i]),
+    {
+        let mut idx: usize = 0;
+        while idx < prefix.len()
+            invariant
+                0 <= idx <= prefix@.len() <= bytes@.len(),
+                forall|k: int| 0 <= k < idx ==> (#[trigger] bytes@[k]) == prefix@[k],
+            decreases prefix@.len() - idx,
+        {
+            if bytes[idx] != prefix[idx] {
+                return false;
+            }
+            idx += 1;
+        }
+        true
+    }
+
+    fn check_authority_start_byte(byte: u8) -> (ok: bool)
+        ensures
+            ok <==> (byte != b'/' && byte != b'?' && byte != b'#'),
+    {
+        !matches!(byte, b'/' | b'?' | b'#')
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HttpSchemePrefixError {
+        UnsupportedScheme,
+        MissingHost,
+    }
+
+    /// Scheme-prefix-verified intermediate holding a `ValidEndpointUrlStr` whose
+    /// bytes satisfy [`spec_http_scheme_bytes`] before full [`HttpScheme::check`]
+    /// constructs [`EndpointUrl`].
+    struct HttpPrefixUrlStr(ValidEndpointUrlStr);
+
+    #[cfg(verus_keep_ghost)]
+    impl View for HttpPrefixUrlStr {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl HttpPrefixUrlStr {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_http_scheme_bytes(self.0@)
+        }
+
+        #[expect(
+            clippy::byte_char_slices,
+            reason = "Verus unfolds explicit byte array literals for scheme prefix proofs"
+        )]
+        fn try_from_valid_str(
+            inner: ValidEndpointUrlStr,
+        ) -> (out: Result<Self, HttpSchemePrefixError>)
+            ensures
+                match out {
+                    Ok(url) => url@ == inner@ && spec_http_scheme_bytes(url@),
+                    Err(HttpSchemePrefixError::UnsupportedScheme) => {
+                        !spec_has_http_scheme_prefix(inner@)
+                    }
+                    Err(HttpSchemePrefixError::MissingHost) => {
+                        spec_has_http_scheme_prefix(inner@) && !spec_http_scheme_bytes(inner@)
+                    }
+                },
+        {
+            let bytes = inner.as_str().as_bytes();
+            let plain_scheme: [u8; 7] = [b'h', b't', b't', b'p', b':', b'/', b'/'];
+            let tls_scheme: [u8; 8] = [b'h', b't', b't', b'p', b's', b':', b'/', b'/'];
+            if bytes_match_prefix(bytes, &tls_scheme) {
+                proof {
+                    assert(bytes@[0] == tls_scheme@[0]);
+                    assert(bytes@[1] == tls_scheme@[1]);
+                    assert(bytes@[2] == tls_scheme@[2]);
+                    assert(bytes@[3] == tls_scheme@[3]);
+                    assert(bytes@[4] == tls_scheme@[4]);
+                    assert(bytes@[5] == tls_scheme@[5]);
+                    assert(bytes@[6] == tls_scheme@[6]);
+                    assert(bytes@[7] == tls_scheme@[7]);
+                }
+                if bytes.len() >= 9 && check_authority_start_byte(bytes[8]) {
+                    Ok(Self(inner))
+                } else {
+                    Err(HttpSchemePrefixError::MissingHost)
+                }
+            } else if bytes_match_prefix(bytes, &plain_scheme) {
+                proof {
+                    assert(bytes@[0] == plain_scheme@[0]);
+                    assert(bytes@[1] == plain_scheme@[1]);
+                    assert(bytes@[2] == plain_scheme@[2]);
+                    assert(bytes@[3] == plain_scheme@[3]);
+                    assert(bytes@[4] == plain_scheme@[4]);
+                    assert(bytes@[5] == plain_scheme@[5]);
+                    assert(bytes@[6] == plain_scheme@[6]);
+                }
+                if check_authority_start_byte(bytes[7]) {
+                    Ok(Self(inner))
+                } else {
+                    Err(HttpSchemePrefixError::MissingHost)
+                }
+            } else {
+                proof {
+                    if spec_has_http_scheme_prefix(bytes@) {
+                        if bytes@[4] == b's' {
+                            assert forall|i: int| 0 <= i < 8 implies
+                                (#[trigger] bytes@[i]) == tls_scheme@[i] by {
+                                if i == 0 {
+                                    assert(bytes@[0] == b'h');
+                                } else if i == 1 {
+                                    assert(bytes@[1] == b't');
+                                } else if i == 2 {
+                                    assert(bytes@[2] == b't');
+                                } else if i == 3 {
+                                    assert(bytes@[3] == b'p');
+                                } else if i == 4 {
+                                    assert(bytes@[4] == b's');
+                                } else if i == 5 {
+                                    assert(bytes@[5] == b':');
+                                } else if i == 6 {
+                                    assert(bytes@[6] == b'/');
+                                } else {
+                                    assert(bytes@[7] == b'/');
+                                }
+                            };
+                        } else {
+                            assert forall|i: int| 0 <= i < 7 implies
+                                (#[trigger] bytes@[i]) == plain_scheme@[i] by {
+                                if i == 0 {
+                                    assert(bytes@[0] == b'h');
+                                } else if i == 1 {
+                                    assert(bytes@[1] == b't');
+                                } else if i == 2 {
+                                    assert(bytes@[2] == b't');
+                                } else if i == 3 {
+                                    assert(bytes@[3] == b'p');
+                                } else if i == 4 {
+                                    assert(bytes@[4] == b':');
+                                } else if i == 5 {
+                                    assert(bytes@[5] == b'/');
+                                } else {
+                                    assert(bytes@[6] == b'/');
+                                }
+                            };
+                        }
+                    }
+                }
+                Err(HttpSchemePrefixError::UnsupportedScheme)
+            }
+        }
+
+        #[inline]
+        fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                spec_http_scheme_bytes(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.0.as_str()
+        }
+
+        #[inline]
+        fn into_endpoint_url(self) -> (out: EndpointUrl)
+            ensures
+                out@ == self@,
+                spec_http_scheme_bytes(out@),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            EndpointUrl(self.0)
+        }
+    }
+
+    /// Validated base URL for an `OpenResponses`-compatible HTTP endpoint.
+    ///
+    /// Trims leading and trailing ASCII whitespace on construction, enforces byte
+    /// length `8..=2048` and single-line printable characters, and requires an
+    /// `http://` or `https://` scheme with a valid host, optional port, and no
+    /// `#fragment`.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct EndpointUrl(ValidEndpointUrlStr);
+
+    #[cfg(verus_keep_ghost)]
+    impl View for EndpointUrl {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl EndpointUrl {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_http_scheme_bytes(self.0@)
+        }
+
+        /// Borrow the validated single-line printable ASCII endpoint URL as `&str`.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                8 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 2048,
+                forall|i: int|
+                    0 <= i < vstd::utf8::encode_utf8(out@).len()
+                        ==> 0x20u8 <= (#[trigger] vstd::utf8::encode_utf8(out@)[i])
+                            && vstd::utf8::encode_utf8(out@)[i] <= 0x7eu8,
+                spec_http_scheme_bytes(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.0.as_str()
+        }
+
+        /// Borrow the underlying validated [`String`].
+        #[inline]
+        #[must_use]
+        pub const fn as_inner(&self) -> (out: &String)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                8 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 2048,
+                forall|i: int|
+                    0 <= i < vstd::utf8::encode_utf8(out@).len()
+                        ==> 0x20u8 <= (#[trigger] vstd::utf8::encode_utf8(out@)[i])
+                            && vstd::utf8::encode_utf8(out@)[i] <= 0x7eu8,
+                spec_http_scheme_bytes(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.0.as_inner()
+        }
+
+        /// Consume this [`EndpointUrl`] and return the underlying validated [`String`].
+        #[inline]
+        #[must_use]
+        pub fn into_inner(self) -> (out: String)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                8 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 2048,
+                forall|i: int|
+                    0 <= i < vstd::utf8::encode_utf8(out@).len()
+                        ==> 0x20u8 <= (#[trigger] vstd::utf8::encode_utf8(out@)[i])
+                            && vstd::utf8::encode_utf8(out@)[i] <= 0x7eu8,
+                spec_http_scheme_bytes(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            self.0.into_inner()
+        }
+    }
+}
+
+impl Clone for EndpointUrl {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl AsRef<str> for EndpointUrl {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for EndpointUrl {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for EndpointUrl {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EndpointUrl {
+    type Err = EndpointUrlError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim_ascii();
+        Self::validate_trimmed_str(trimmed)?;
+        Self::try_new(trimmed.to_owned())
+    }
+}
+
+impl TryFrom<String> for EndpointUrl {
+    type Error = EndpointUrlError;
+
+    #[inline]
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl TryFrom<&str> for EndpointUrl {
+    type Error = EndpointUrlError;
+
+    #[inline]
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::from_str(raw)
+    }
+}
+
+impl serde::Serialize for EndpointUrl {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EndpointUrl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = verin::serde_caps::deserialize_capped_string(
+            deserializer,
+            verin::serde_caps::StrCap::Bytes(2048).with_normalization_slack(),
+        )?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl schemars::JsonSchema for EndpointUrl {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("EndpointUrl")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("symbiote_adapter_llm::EndpointUrl")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ValidEndpointUrlStr::json_schema(generator)
+    }
+}
+
+impl verin::Value for EndpointUrl {}
+impl verin::WireInjective for EndpointUrl {}
+impl verin::NonNullWire for EndpointUrl {}
+
+const _: () = {
+    struct AssertStandardTraits<T>(core::marker::PhantomData<T>)
+    where
+        T: Clone
+            + Eq
+            + Ord
+            + core::hash::Hash
+            + fmt::Debug
+            + fmt::Display
+            + AsRef<str>
+            + Borrow<str>
+            + FromStr<Err = EndpointUrlError>
+            + TryFrom<String, Error = EndpointUrlError>
+            + for<'a> TryFrom<&'a str, Error = EndpointUrlError>
+            + serde::Serialize
+            + for<'de> serde::Deserialize<'de>
+            + schemars::JsonSchema
+            + verin::Value
+            + verin::WireInjective
+            + verin::NonNullWire;
+    if let Some(value) = Option::<&EndpointUrl>::None {
+        let _: &String = value.as_inner();
+    }
+    let _: Option<AssertStandardTraits<EndpointUrl>> = None;
+};
 
 impl EndpointUrl {
+    fn validate_trimmed_str(trimmed: &str) -> Result<(), EndpointUrlError> {
+        if !(8..=2048).contains(&trimmed.len()) {
+            return Err(EndpointUrlError::ByteLen { actual: trimmed.len() });
+        }
+        if let Some((byte_offset, ch)) =
+            trimmed.char_indices().find(|(_, ch)| !('\x20'..='\x7e').contains(ch))
+        {
+            return Err(EndpointUrlError::InvalidChar { byte_offset, ch });
+        }
+        HttpScheme::check(trimmed).map_err(EndpointUrlError::HttpScheme)
+    }
+
+    const fn map_valid_str_error(err: ValidEndpointUrlStrError) -> EndpointUrlError {
+        match err {
+            ValidEndpointUrlStrError::ByteLen { actual } => EndpointUrlError::ByteLen { actual },
+            ValidEndpointUrlStrError::InvalidChar { byte_offset, ch } => {
+                EndpointUrlError::InvalidChar { byte_offset, ch }
+            }
+        }
+    }
+
+    fn finish_validated(inner: ValidEndpointUrlStr) -> Result<Self, HttpSchemeError> {
+        if inner.as_str().bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(HttpSchemeError::ContainsWhitespace);
+        }
+        let prefixed = HttpPrefixUrlStr::try_from_valid_str(inner).map_err(|err| match err {
+            HttpSchemePrefixError::UnsupportedScheme => HttpSchemeError::UnsupportedScheme,
+            HttpSchemePrefixError::MissingHost => HttpSchemeError::MissingHost,
+        })?;
+        HttpScheme::check(prefixed.as_str())?;
+        Ok(prefixed.into_endpoint_url())
+    }
+
+    /// Validate `raw` and construct a bounded single-line HTTP or HTTPS [`EndpointUrl`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointUrlError`] when length, printable-line, scheme, host,
+    /// port, whitespace, or fragment validation fails.
+    pub fn try_new(raw: String) -> Result<Self, EndpointUrlError> {
+        let inner = ValidEndpointUrlStr::try_new(raw).map_err(Self::map_valid_str_error)?;
+        Self::finish_validated(inner).map_err(EndpointUrlError::HttpScheme)
+    }
+
     /// Compute the canonical validated `<base>/responses` endpoint URL.
     ///
     /// Strips any trailing `/` characters from the URL path before appending
