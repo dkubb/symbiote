@@ -1,5 +1,13 @@
 # Contributing
 
+## Writing Style
+
+Apply these rules across pull request titles, pull request descriptions, commit
+messages, and review comments:
+
+- **Prefer direct prose:** Use concise, clear sentences without `What`, `Why`,
+    or `How` boilerplate labels.
+
 ## Pull Requests
 
 Keep every pull request brief, reviewable, and specific to the branch.
@@ -13,9 +21,6 @@ Follow the
 and
 [atomic-changes skill](https://github.com/dkubb/skills/blob/main/skills/atomic-changes/SKILL.md)
 when writing commit messages.
-
-Write commit messages, pull request descriptions, and review comments with
-concise, clear language.
 
 - Describe why the change exists and what it does. Include how it works only
     when the implementation is novel or technically important. Do not add
