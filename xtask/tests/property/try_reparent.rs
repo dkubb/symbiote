@@ -22,9 +22,9 @@ use super::{
     rollback_state_summary, run, run_and_print, run_with_runner, run_with_temp_root,
 };
 use crate::domain::{
-    FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
+    FullGitSha, GateKind, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
 };
-use crate::merge_pr::{CommandOutput, CommandRunner};
+use crate::merge_pr::{CommandOutput, CommandRunner, SystemCommandRunner};
 
 enum ScriptedReply {
     Output(CommandOutput),
@@ -2433,5 +2433,591 @@ proptest! {
         let mut r_ep = ScriptedRunner::new(s_empty_pick);
         let ep_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_ep).err();
         prop_assert!(ep_err.as_deref().is_some_and(|e| e.contains("Stage 1 clean-apply conflict")) && r_ep.is_drained());
+    }
+}
+
+#[derive(Clone)]
+struct PropSuite {
+    suite_id: u64,
+    sha: String,
+    status: &'static str,
+    conclusion: Option<&'static str>,
+}
+
+struct PropHybridGitRunner {
+    git_runner: SystemCommandRunner,
+    ambient_date: String,
+    suites: Vec<PropSuite>,
+    next_suite_id: u64,
+    calls: Vec<RecordedCall>,
+    captured_verified_bare_url: Option<String>,
+    mutate_remote_to_evil_after_verify: Option<String>,
+}
+
+impl PropHybridGitRunner {
+    fn new(ambient_date: String) -> Self {
+        Self {
+            git_runner: SystemCommandRunner::new(GateKind::LocalHelper),
+            ambient_date,
+            suites: Vec::new(),
+            next_suite_id: 9001,
+            calls: Vec::new(),
+            captured_verified_bare_url: None,
+            mutate_remote_to_evil_after_verify: None,
+        }
+    }
+
+    fn set_latest_suite_outcome(&mut self, status: &'static str, conclusion: Option<&'static str>) {
+        if let Some(last) = self.suites.last_mut() {
+            last.status = status;
+            last.conclusion = conclusion;
+        }
+    }
+
+    fn has_call(&self, program: &str, args: &[&str]) -> bool {
+        self.calls.iter().any(|c| {
+            c.program == program
+                && c.args.len() == args.len()
+                && c.args.iter().zip(args).all(|(a, b)| a == b)
+        })
+    }
+
+    fn has_verified_push(&self, lease: &str, refspec: &str) -> bool {
+        self.calls.iter().any(|c| {
+            c.program == "git"
+                && c.args.len() == 4
+                && c.args[0] == "push"
+                && c.args[1] == lease
+                && c.args[2].starts_with("__symbiote_verified_")
+                && c.args[3] == refspec
+                && c.envs
+                    .iter()
+                    .any(|(_, v)| v == "url.https://github.com/dkubb/symbiote.git.insteadOf")
+        })
+    }
+
+    fn calls_with_prefix(&self, program: &str, prefix: &[&str]) -> Vec<&RecordedCall> {
+        self.calls
+            .iter()
+            .filter(|c| {
+                c.program == program
+                    && c.args.len() >= prefix.len()
+                    && c.args.iter().zip(prefix).all(|(a, b)| a == b)
+            })
+            .collect()
+    }
+}
+
+impl PropHybridGitRunner {
+    fn run_git_cmd(
+        &mut self,
+        args: &[&str],
+        cwd: &Path,
+        envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        let hermetic = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_ALLOW_PROTOCOL", "file"),
+        ];
+        if let ["remote", "get-url", "--all", remote] = args {
+            let real = self.git_runner.run_with_env(
+                "git",
+                &["remote", "get-url", remote],
+                cwd,
+                &hermetic,
+            )?;
+            if !real.success() {
+                return Err(format!(
+                    "fixture `git remote get-url {remote}` failed: {}",
+                    real.stderr
+                ));
+            }
+            self.captured_verified_bare_url = Some(real.stdout.trim().to_owned());
+            return Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: "https://github.com/dkubb/symbiote.git\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if let ["remote", "get-url", "--push", "--all", remote] = args {
+            if let Some(evil) = self.mutate_remote_to_evil_after_verify.take() {
+                let set_res = self.git_runner.run_with_env(
+                    "git",
+                    &["remote", "set-url", remote, &evil],
+                    cwd,
+                    &hermetic,
+                )?;
+                if !set_res.success() {
+                    return Err(format!(
+                        "fixture `git remote set-url {remote}` failed: {}",
+                        set_res.stderr
+                    ));
+                }
+                let check = self.git_runner.run_with_env(
+                    "git",
+                    &["remote", "get-url", remote],
+                    cwd,
+                    &hermetic,
+                )?;
+                if !check.success() || check.stdout.trim() != evil {
+                    return Err(format!(
+                        "fixture `origin` URL did not change to `{evil}` (got `{}`)",
+                        check.stdout.trim()
+                    ));
+                }
+            }
+            return Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: "https://github.com/dkubb/symbiote.git\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        let rewritten_envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(k, v)| {
+                if *v == "url.https://github.com/dkubb/symbiote.git.insteadOf"
+                    && let Some(bare) = &self.captured_verified_bare_url
+                {
+                    ((*k).to_owned(), format!("url.{bare}.insteadOf"))
+                } else {
+                    ((*k).to_owned(), (*v).to_owned())
+                }
+            })
+            .collect();
+        let mut combined = vec![
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_ALLOW_PROTOCOL", "file"),
+            ("GIT_COMMITTER_NAME", "Ambient"),
+            ("GIT_COMMITTER_EMAIL", "ambient@example.com"),
+            ("GIT_COMMITTER_DATE", self.ambient_date.as_str()),
+            ("GIT_AUTHOR_NAME", "Ambient"),
+            ("GIT_AUTHOR_EMAIL", "ambient@example.com"),
+            ("GIT_AUTHOR_DATE", self.ambient_date.as_str()),
+        ];
+        for (k, v) in &rewritten_envs {
+            combined.push((k.as_str(), v.as_str()));
+        }
+        self.git_runner.run_with_env("git", args, cwd, &combined)
+    }
+}
+
+impl CommandRunner for PropHybridGitRunner {
+    fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
+        self.run_with_env(program, args, cwd, &[])
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        _timeout: Duration,
+    ) -> Result<CommandOutput, String> {
+        self.run_with_env(program, args, cwd, &[])
+    }
+
+    fn run_with_env(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        envs: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        self.calls.push(RecordedCall {
+            program: program.to_owned(),
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+            cwd: cwd.to_path_buf(),
+            envs: envs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        });
+        match program {
+            "git" => self.run_git_cmd(args, cwd, envs),
+            "cargo" => Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            "gh" => self.run_gh(args, cwd),
+            other => Err(format!("unexpected program `{other}`")),
+        }
+    }
+}
+
+impl PropHybridGitRunner {
+    fn run_gh(&mut self, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
+        let rules_json = json!([{
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": "CI Gate"}]}
+        }])
+        .to_string();
+        let stdout = match args {
+            ["repo", "view", ..] => "dkubb/symbiote\n".to_owned(),
+            [
+                "api",
+                "--paginate",
+                "--hostname",
+                "github.com",
+                "repos/dkubb/symbiote/rules/branches/main?per_page=100",
+            ] => rules_json,
+            ["api", "--paginate", "--hostname", "github.com", ep]
+                if ep.ends_with("/check-runs?per_page=100") =>
+            {
+                let sha = ep
+                    .trim_start_matches("repos/dkubb/symbiote/commits/")
+                    .trim_end_matches("/check-runs?per_page=100");
+                let runs: Vec<_> = self
+                    .suites
+                    .iter()
+                    .filter(|s| s.sha == sha)
+                    .enumerate()
+                    .map(|(i, s)| {
+                        json!({
+                            "id": i + 1,
+                            "name": "CI Gate",
+                            "status": s.status,
+                            "conclusion": s.conclusion,
+                            "check_suite": {"id": s.suite_id},
+                        })
+                    })
+                    .collect();
+                json!({"total_count": runs.len(), "check_runs": runs}).to_string()
+            }
+            ["api", "--paginate", "--slurp", "--hostname", "github.com", ep]
+                if ep.contains("/actions/workflows/ci.yml/runs?") =>
+            {
+                let sha =
+                    ep.split("head_sha=").nth(1).and_then(|s| s.split('&').next()).unwrap_or("");
+                let runs: Vec<_> = self
+                    .suites
+                    .iter()
+                    .filter(|s| s.sha == sha)
+                    .enumerate()
+                    .map(|(i, s)| {
+                        json!({
+                            "id": 100 + i,
+                            "run_number": i + 1,
+                            "run_attempt": 1,
+                            "event": "workflow_dispatch",
+                            "head_sha": s.sha,
+                            "status": s.status,
+                            "conclusion": s.conclusion,
+                            "check_suite_id": s.suite_id,
+                        })
+                    })
+                    .collect();
+                json!([{"total_count": runs.len(), "workflow_runs": runs}]).to_string()
+            }
+            [
+                "workflow",
+                "run",
+                "ci.yml",
+                "--repo",
+                "github.com/dkubb/symbiote",
+                "--ref",
+                temp_ref,
+            ] => {
+                let full_ref = format!("refs/heads/{temp_ref}");
+                let remote_target = self.captured_verified_bare_url.as_deref().unwrap_or("origin");
+                let ls = self.git_runner.run_with_env(
+                    "git",
+                    &["ls-remote", "--heads", remote_target, &full_ref],
+                    cwd,
+                    &PROP_HERMETIC_GIT_ENV,
+                )?;
+                if !ls.success() {
+                    return Err(format!("fixture `git ls-remote` failed: {}", ls.stderr.trim()));
+                }
+                if let Some(sha) = ls.stdout.split_whitespace().next()
+                    && sha.len() == 40
+                {
+                    let suite_id = self.next_suite_id;
+                    self.next_suite_id += 1;
+                    self.suites.push(PropSuite {
+                        suite_id,
+                        sha: sha.to_owned(),
+                        status: "in_progress",
+                        conclusion: None,
+                    });
+                }
+                String::new()
+            }
+            other => return Err(format!("unexpected gh args: {other:?}")),
+        };
+        Ok(CommandOutput { status_code: Some(0), stdout, stderr: String::new() })
+    }
+}
+
+const PROP_HERMETIC_GIT_ENV: [(&str, &str); 3] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_ALLOW_PROTOCOL", "file"),
+];
+
+fn prop_git_ok(
+    runner: &mut SystemCommandRunner,
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut combined = PROP_HERMETIC_GIT_ENV.to_vec();
+    combined.extend_from_slice(&[
+        ("GIT_AUTHOR_NAME", "Author"),
+        ("GIT_AUTHOR_EMAIL", "author@example.com"),
+        ("GIT_COMMITTER_NAME", "Committer"),
+        ("GIT_COMMITTER_EMAIL", "committer@example.com"),
+    ]);
+    combined.extend_from_slice(envs);
+    let out = runner.run_with_env("git", args, cwd, &combined)?;
+    if !out.success() {
+        return Err(format!("`git {}` failed: {}", args.join(" "), out.stderr.trim()));
+    }
+    Ok(out.stdout)
+}
+
+fn prop_commit_file(
+    runner: &mut SystemCommandRunner,
+    repo: &Path,
+    file: &str,
+    msg: &str,
+    ts: u64,
+) -> Result<String, String> {
+    fs::write(repo.join(file), format!("{file}\n")).map_err(|e| e.to_string())?;
+    drop(prop_git_ok(runner, repo, &["add", file], &[])?);
+    let date = format!("@{ts} +0000");
+    let envs = [
+        ("GIT_AUTHOR_NAME", "Author"),
+        ("GIT_AUTHOR_EMAIL", "author@example.com"),
+        ("GIT_AUTHOR_DATE", date.as_str()),
+        ("GIT_COMMITTER_NAME", "Committer"),
+        ("GIT_COMMITTER_EMAIL", "committer@example.com"),
+        ("GIT_COMMITTER_DATE", date.as_str()),
+    ];
+    drop(prop_git_ok(runner, repo, &["-c", "commit.gpgsign=false", "commit", "-m", msg], &envs)?);
+    Ok(prop_git_ok(runner, repo, &["rev-parse", "HEAD"], &[])?.trim().to_owned())
+}
+
+fn setup_prop_real_repo(
+    tmp: &PropTempDir,
+    commit_count: usize,
+    base_ts: u64,
+    src_ts_delta: u64,
+) -> Result<(PathBuf, Vec<String>, Vec<u64>), String> {
+    let (bare, repo) = (tmp.path().join("bare.git"), tmp.path().join("repo"));
+    fs::create_dir_all(&bare).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    drop(prop_git_ok(&mut sys, &bare, &["init", "--bare", "--initial-branch=main"], &[])?);
+    drop(prop_git_ok(&mut sys, &repo, &["init", "--initial-branch=main"], &[])?);
+    drop(prop_git_ok(&mut sys, &repo, &["remote", "add", "origin", &bare.to_string_lossy()], &[])?);
+    drop(prop_commit_file(&mut sys, &repo, "base.txt", "Add base", base_ts)?);
+    drop(prop_git_ok(&mut sys, &repo, &["checkout", "-b", "dkubb/add/parent"], &[])?);
+    drop(prop_commit_file(&mut sys, &repo, "parent.txt", "Add parent", base_ts + 10)?);
+    drop(prop_git_ok(&mut sys, &repo, &["checkout", "-b", "dkubb/add/child"], &[])?);
+    let mut source_shas = Vec::with_capacity(commit_count);
+    let mut source_timestamps = Vec::with_capacity(commit_count);
+    for idx in 0..commit_count {
+        let ts = base_ts + 20 + u64::try_from(idx).unwrap_or(0) * src_ts_delta;
+        let sha = prop_commit_file(
+            &mut sys,
+            &repo,
+            &format!("child_{idx}.txt"),
+            &format!("Add child {idx} café"),
+            ts,
+        )?;
+        source_shas.push(sha);
+        source_timestamps.push(ts);
+    }
+    drop(prop_git_ok(&mut sys, &repo, &["checkout", "main"], &[])?);
+    let main_tip_ts = base_ts + 50;
+    drop(prop_commit_file(&mut sys, &repo, "main2.txt", "Add main 2", main_tip_ts)?);
+    drop(prop_git_ok(&mut sys, &repo, &["push", "origin", "main"], &[])?);
+    let mut expected_ts = Vec::with_capacity(commit_count);
+    let mut prev = main_tip_ts;
+    for src_ts in source_timestamps {
+        let next = if src_ts > prev { src_ts } else { prev.saturating_add(1) };
+        prev = next;
+        expected_ts.push(next);
+    }
+    Ok((repo, source_shas, expected_ts))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(3))]
+
+    #[test]
+    fn real_git_two_invocation_replay_matches_sha_across_clocks(
+        commit_count in 2usize..=3,
+        base_ts in 1_700_000_000u64..1_700_020_000u64,
+        src_ts_delta in 0u64..40,
+        clock_skew in 3_600u64..86_400u64,
+    ) {
+        let tmp = PropTempDir::new("real-two-inv");
+        let (repo, source_shas, expected_ts) =
+            setup_prop_real_repo(&tmp, commit_count, base_ts, src_ts_delta)
+                .map_err(TestCaseError::fail)?;
+        let temp_ref = GitBranchName::try_new("dkubb/add/child".to_owned())
+            .map(|b| WhatIfRef::for_branch(&b).as_str().to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let push_args: Vec<String> = [
+            "dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent", "--push-what-if",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let collapse_args: Vec<String> = [
+            "dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent", "--collapse",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+
+        // Invocation 1 at T1: --push-what-if replays commits deterministically and registers suite 9001 (`in_progress`).
+        let owned1 = OwnedTempDir::create_exclusive_at(tmp.path().join("wt-1"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let mut runner = PropHybridGitRunner::new(format!("@{} +0000", base_ts + 10_000));
+        let out1 = run_with_runner(&repo, &push_args, &owned1, "dag-chart", &mut runner)
+            .map_err(TestCaseError::fail)?;
+        let is_dispatched1 = matches!(
+            out1.stage,
+            OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Dispatched, .. }
+        );
+        prop_assert!(is_dispatched1 && runner.suites.len() == 1);
+        let sha1 = out1.reparented_head.as_str().to_owned();
+        let picks1 = runner.calls_with_prefix(
+            "git",
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "rerere.enabled=false",
+                "-c",
+                "i18n.commitEncoding=UTF-8",
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "cherry-pick",
+            ],
+        );
+        let pick_shas1: Vec<String> =
+            picks1.iter().filter_map(|c| c.args.last().cloned()).collect();
+        prop_assert_eq!(pick_shas1, source_shas);
+
+        // Invocation 1b: while suite 9001 is `in_progress`, --collapse refuses and preserves remote probe!
+        let owned1b = OwnedTempDir::create_exclusive_at(tmp.path().join("wt-1b"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let pend_err = run_with_runner(&repo, &collapse_args, &owned1b, "dag-chart", &mut runner).err();
+        prop_assert!(pend_err.as_deref().is_some_and(|e| e.contains("still pending")));
+
+        // Invocation 2 at T1 + 600 under ISO-8859-1 ambient encoding with Failed suite 9001 and a
+        // DISTINCT pre-existing remote probe OID (`main_sha` != `sha1`): re-pushes with that exact lease + mints suite 9002!
+        let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+        drop(
+            prop_git_ok(&mut sys, &repo, &["config", "i18n.commitEncoding", "ISO-8859-1"], &[])
+                .map_err(TestCaseError::fail)?,
+        );
+        let main_sha = prop_git_ok(&mut sys, &repo, &["rev-parse", "refs/heads/main"], &[])
+            .map_err(TestCaseError::fail)?
+            .trim()
+            .to_owned();
+        prop_assert_ne!(&main_sha, &sha1);
+        drop(
+            prop_git_ok(
+                &mut sys,
+                &repo,
+                &["push", "--force", "origin", &format!("{main_sha}:refs/heads/{temp_ref}")],
+                &[],
+            )
+            .map_err(TestCaseError::fail)?,
+        );
+        runner.set_latest_suite_outcome("completed", Some("failure"));
+        runner.ambient_date = format!("@{} +0000", base_ts + 10_600);
+        runner.calls.clear();
+        let owned2 = OwnedTempDir::create_exclusive_at(tmp.path().join("wt-2"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let out2 = run_with_runner(&repo, &push_args, &owned2, "dag-chart", &mut runner)
+            .map_err(TestCaseError::fail)?;
+        prop_assert_eq!(out2.reparented_head.as_str(), sha1.as_str());
+        let is_dispatched2 = matches!(
+            out2.stage,
+            OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Dispatched, .. }
+        );
+        prop_assert!(is_dispatched2 && runner.suites.len() == 2);
+        let retry_lease = format!("--force-with-lease=refs/heads/{temp_ref}:{main_sha}");
+        let push_refspec = format!("{sha1}:refs/heads/{temp_ref}");
+        prop_assert!(runner.has_verified_push(&retry_lease, &push_refspec));
+        prop_assert!(runner.has_call("gh", &["workflow", "run", "ci.yml", "--repo", "github.com/dkubb/symbiote", "--ref", &temp_ref]));
+
+        // Invocation 3 at T1 + clock_skew: suite 9002 turns green (superseding failed 9001!),
+        // exact SHA match, independent timestamps, distinct Stage 3 SHAs + cwd + CARGO_TARGET_DIR in worktree!
+        runner.set_latest_suite_outcome("completed", Some("success"));
+        runner.ambient_date = format!("@{} +0000", base_ts + 10_000 + clock_skew);
+        runner.calls.clear();
+        // Real-Git TOCTOU: mutate `origin` to an evil bare repo right after verify.
+        // Verified URL binding must still delete the probe on the original remote only!
+        let orig_bare = prop_git_ok(&mut sys, &repo, &["remote", "get-url", "origin"], &[])
+            .map_err(TestCaseError::fail)?
+            .trim()
+            .to_owned();
+        let evil_bare = tmp.path().join("evil-prop-remote.git");
+        prop_assert!(fs::create_dir_all(&evil_bare).is_ok());
+        drop(prop_git_ok(&mut sys, &evil_bare, &["init", "--bare", "-q"], &[]).map_err(TestCaseError::fail)?);
+        runner.mutate_remote_to_evil_after_verify = Some(evil_bare.to_string_lossy().into_owned());
+        let owned3 = OwnedTempDir::create_exclusive_at(tmp.path().join("wt-3"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let wt3_dir = owned3.worktree_dir().to_path_buf();
+        let expected_td3 = wt3_dir.join("target").to_string_lossy().into_owned();
+        let out3 = run_with_runner(&repo, &collapse_args, &owned3, "dag-chart", &mut runner)
+            .map_err(TestCaseError::fail)?;
+        let cur_origin = prop_git_ok(&mut sys, &repo, &["remote", "get-url", "origin"], &[])
+            .map_err(TestCaseError::fail)?;
+        let evil_str = evil_bare.to_string_lossy();
+        prop_assert_eq!(cur_origin.trim(), evil_str.as_ref());
+        let evil_refs = prop_git_ok(&mut sys, &evil_bare, &["for-each-ref"], &[])
+            .map_err(TestCaseError::fail)?;
+        prop_assert!(evil_refs.trim().is_empty());
+        let probe_full_ref = format!("refs/heads/{temp_ref}");
+        let orig_probe_after =
+            prop_git_ok(&mut sys, &repo, &["ls-remote", &orig_bare, &probe_full_ref], &[])
+                .map_err(TestCaseError::fail)?;
+        prop_assert!(orig_probe_after.trim().is_empty());
+        prop_assert_eq!(out3.reparented_head.as_str(), sha1.as_str());
+        let is_collapsed3 = matches!(
+            out3.stage,
+            OutcomeStage::Collapsed { rti_commits_verified, cleanup_warning: None, .. }
+                if rti_commits_verified == commit_count
+        );
+        prop_assert!(is_collapsed3);
+        let s3_co = runner.calls_with_prefix("git", &["checkout", "--detach"]);
+        let s3_rti = runner.calls_with_prefix("cargo", &["xtask", "rti"]);
+        prop_assert_eq!(s3_co.len(), commit_count);
+        prop_assert_eq!(s3_rti.len(), commit_count);
+        let mut seen_s3 = BTreeSet::new();
+        for idx in 0..commit_count {
+            prop_assert_eq!(s3_co[idx].cwd.as_path(), wt3_dir.as_path());
+            prop_assert_ne!(s3_co[idx].cwd.as_path(), repo.as_path());
+            prop_assert_eq!(s3_rti[idx].cwd.as_path(), wt3_dir.as_path());
+            let rti_td = s3_rti[idx]
+                .envs
+                .iter()
+                .find(|(k, _)| k == "CARGO_TARGET_DIR")
+                .map(|(_, v)| v.as_str());
+            prop_assert_eq!(rti_td, Some(expected_td3.as_str()));
+            let co_sha = s3_co[idx].args.last().cloned().unwrap_or_default();
+            let rti_sha = s3_rti[idx].args.last().cloned().unwrap_or_default();
+            prop_assert_eq!(&co_sha, &rti_sha);
+            prop_assert!(seen_s3.insert(co_sha));
+        }
+        prop_assert_eq!(s3_rti.last().and_then(|c| c.args.last()).map(String::as_str), Some(sha1.as_str()));
+        let actual_ts: Vec<u64> = prop_git_ok(
+            &mut sys,
+            &repo,
+            &["log", "--reverse", "--format=%ct", "origin/main..refs/heads/dkubb/add/child"],
+            &[],
+        )
+        .map_err(TestCaseError::fail)?
+        .lines()
+        .filter_map(|l| l.trim().parse::<u64>().ok())
+        .collect();
+        prop_assert_eq!(actual_ts, expected_ts);
     }
 }
