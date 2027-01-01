@@ -225,15 +225,18 @@ stratum rubric plus compact hard constraints:
       return values keep full `verin`/Verus obligations).
     - **Provenance triage (`diff-introduced` vs. `inherited`):** Stage 2
       reviewers tag every finding with provenance (`diff-introduced` or
-      `inherited`). Fixers triage `inherited` findings strictly under §4 (Bug
-      vs. Missing Feature): promote cleanly in-PR, defer with a tracked
-      `plan.yaml` task ID (`T-BUG-*` strictly when an existing contract is
-      violated, or an authorized hardening, refactoring, or docs task ID
-      otherwise), or route unproposed feature ideas to Dan in `Outputs` §5
-      without blocking `VERDICT: CLEAN`. Carry each deferred `inherited`
-      finding's disposition (tracked `plan.yaml` task ID or `Outputs` §5
-      reference, plus out-of-scope rationale) into subsequent sweeps,
-      suppressing it only while the current diff leaves it out of scope.
+      `inherited`) and never propose a defensive runtime `if`-patch when a
+      `verin` type, Rust sum type or typestate token, or `verin::verus!` proof
+      can eliminate the class without regressions. Fixers triage `inherited`
+      findings strictly under §4 (Bug vs. Missing Feature): promote cleanly
+      in-PR, defer with a tracked `plan.yaml` task ID (`T-BUG-*` strictly when
+      an existing contract is violated, or an authorized hardening,
+      refactoring, or docs task ID otherwise), or route unproposed feature
+      ideas to Dan in `Outputs` §5 without blocking `VERDICT: CLEAN`. Carry
+      each deferred `inherited` finding's disposition (tracked `plan.yaml` task
+      ID or `Outputs` §5 reference, plus out-of-scope rationale) into
+      subsequent sweeps, suppressing it only while the current diff leaves it
+      out of scope.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
       `T-SDLC-BUG-SHIFT-LEFT-LADDER` and folding

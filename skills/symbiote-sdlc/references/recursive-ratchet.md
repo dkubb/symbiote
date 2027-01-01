@@ -135,30 +135,48 @@ qualifies):
   metrics, and unconditional default routing through `sym` are
   `planned (T-WORKFLOW-REVIEWS-THROUGH-SYM)`).
 - **Review focus & triage**: run Stage 2 lenses focused on `code-review`,
-  `daas`, `data-modelling`, `.feature`/Verus contracts, `spec/GLOSSARY.md`,
-  `spec/PREFERENCES.md`, and `sdlc`
-  `references/verification-and-testing.md` §6 (reverse spec-completeness),
-  reserving `git-review` and `atomic-changes` for the dedicated Stage 3
-  [`workflow-nets.md`](workflow-nets.md) §3 history pass once code stops
-  changing. Keep Stage 2 LLM review focused on design, contracts, and class
-  elimination while Stage 2 RTI stays coverage-only — once code and proof
-  surfaces stabilize, leave mechanical test-mutant grinding to Stage 4
-  per-commit `cargo xtask rti --jobs 4 --verbose HEAD` (and the
-  `cargo xtask gate --level publishable --base HEAD^1`
+  `daas`, `data-modelling`, `state-space-minimization`, `surface-hardening`
+  (`references/failure-to-rule.md` and `references/proof-migration.md`),
+  `.feature`/Verus contracts, `spec/GLOSSARY.md`, `spec/PREFERENCES.md`, and
+  `sdlc` `references/verification-and-testing.md` §6 (reverse
+  spec-completeness), reserving `git-review` and `atomic-changes` for the
+  dedicated Stage 3 [`workflow-nets.md`](workflow-nets.md) §3 history pass
+  once code stops changing. Keep Stage 2 LLM review focused on design,
+  contracts, and class elimination while Stage 2 RTI stays coverage-only —
+  once code and proof surfaces stabilize, leave mechanical test-mutant
+  grinding to Stage 4 per-commit `cargo xtask rti --jobs 4 --verbose HEAD`
+  (and the `cargo xtask gate --level publishable --base HEAD^1`
   `cargo mutants --in-diff` fallback per `docs/verification.md`) rather than
-  multi-round LLM hand-tracing. Stage 2 reviewers report findings in the
-  provenance-tagged schema
+  multi-round LLM hand-tracing.
+  Stage 2 lenses (`LENS-CODE-DESIGN` and `LENS-SPECS-PROOFS`) audit diffs
+  offensively for raw primitives (including changed function signatures),
+  illegal `bool`/`Option` pairs, raw `usize`/`String` closed sets, correlated
+  field sets, cross-field runtime `if` checks, nontrivial loops, and pure
+  helpers, state machines, or join algebras that can promote left into
+  `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`,
+  proof-carrying typestate tokens, or `verin::verus!`, reporting findings in
+  the provenance-tagged schema
   `(file, line, provenance, consequence, leftmost prevention rung, structural fix)`
   (where `provenance` is `diff-introduced` or `inherited` and the rung follows
-  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), and fixers triage
-  `inherited` findings separately under `spec/PREFERENCES.md` §4 (promote
-  cleanly in-PR, defer with a tracked `plan.yaml` task ID using `T-BUG-*`
-  strictly for contract violations or an authorized hardening/refactoring/docs
-  task otherwise, or route unproposed features to Dan in `Outputs` §5,
-  carrying each deferred disposition (tracked `plan.yaml` task ID or `Outputs`
-  §5 reference, plus out-of-scope rationale) into subsequent sweeps). For every
-  bug fix, audit the bug-fix shift-left gate and twins check
-  (`spec/PREFERENCES.md` §1:
+  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`) and never
+  proposing a defensive runtime `if`-patch when a `verin` type, Rust sum
+  type/typestate token, or `verin::verus!` proof eliminates the class without
+  regressions. Enforce the **mandatory pure-vs-boundary guardrail**
+  (`spec/PREFERENCES.md` §1): propose `Types/Verin` or `Proofs/Verus` only for
+  pure domain invariants, state transitions, parsers, join algebras, and
+  cross-field contracts — never demand Verus proofs over raw
+  OS/filesystem/subprocess/network I/O or external untyped AST types (such as
+  `syn::Item` or `syn::Attribute`), where `Lints` or `Tests` remain the right
+  leftmost prevention rung (with fail-closed runtime guards in the structural
+  fix, while pure invariants on validated return values retain full
+  `verin`/Verus obligations). Fixers triage `inherited` findings separately
+  under `spec/PREFERENCES.md` §4 (promote cleanly in-PR, defer with a tracked
+  `plan.yaml` task ID using `T-BUG-*` strictly for contract violations or an
+  authorized hardening/refactoring/docs task otherwise, or route unproposed
+  features to Dan in `Outputs` §5, carrying each deferred disposition (tracked
+  `plan.yaml` task ID or `Outputs` §5 reference, plus out-of-scope rationale)
+  into subsequent sweeps). For every bug fix, audit the bug-fix shift-left gate
+  and twins check (`spec/PREFERENCES.md` §1:
   `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`):
   *"Which leftmost practical rung makes this bug unrepresentable (Types), proves
   its invariant (Proofs), blocks it statically (Lints), or verifies the
