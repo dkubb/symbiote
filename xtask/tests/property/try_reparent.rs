@@ -11,14 +11,15 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::{
-    CollapsePlan, CompleteCheckRuns, GrandparentTarget, LatestDispatchAttempt, OutcomeStage,
-    OwnedTempDir, OwnedTempDirError, PlanEditOutcome, RtiCandidateRange, TaskEdge, TryReparentArgs,
-    TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, classify_plan_edit_outcome,
-    count_plan_yaml_edge_matches, evaluate_what_if_check_runs, find_active_worktree_for_branch,
-    format_outcome, next_deterministic_committer_timestamp, parse_args, parse_bisect_start,
+    BranchRollbackOutcome, CollapsePlan, CompleteCheckRuns, GrandparentTarget,
+    LatestDispatchAttempt, OutcomeStage, OwnedTempDir, OwnedTempDirError, PlanEditOutcome,
+    RtiCandidateRange, TaskEdge, TryReparentArgs, TryReparentMode, VerifiedProgress,
+    WhatIfCheckVerdict, WhatIfRef, classify_plan_edit_outcome, count_plan_yaml_edge_matches,
+    evaluate_what_if_check_runs, find_active_worktree_for_branch, format_outcome,
+    next_deterministic_committer_timestamp, parse_args, parse_bisect_start,
     parse_observed_probe_oid, parse_rebase_head_name, parse_rebase_update_refs,
-    parse_source_commit_metadata_lines, parse_unix_timestamp, resolve_dag_chart_bin, run,
-    run_and_print, run_with_runner, run_with_temp_root,
+    parse_source_commit_metadata_lines, parse_unix_timestamp, resolve_dag_chart_bin,
+    rollback_state_summary, run, run_and_print, run_with_runner, run_with_temp_root,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
@@ -29,6 +30,8 @@ enum ScriptedReply {
     Output(CommandOutput),
     Error(String),
     Panic(&'static str),
+    WriteAndOk(PathBuf, &'static str),
+    WriteAndFail(PathBuf, &'static str, &'static str),
 }
 
 struct RecordedCall {
@@ -122,6 +125,22 @@ impl CommandRunner for ScriptedRunner {
             Some(ScriptedReply::Output(out)) => Ok(out),
             Some(ScriptedReply::Error(err)) => Err(err),
             Some(ScriptedReply::Panic(msg)) => std::panic::resume_unwind(Box::new(msg)),
+            Some(ScriptedReply::WriteAndOk(path, content)) => {
+                drop(fs::write(&path, content));
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            Some(ScriptedReply::WriteAndFail(path, content, stderr)) => {
+                drop(fs::write(&path, content));
+                Ok(CommandOutput {
+                    status_code: Some(1),
+                    stdout: String::new(),
+                    stderr: stderr.to_owned(),
+                })
+            }
             None => Err(String::new()),
         }
     }
@@ -1992,5 +2011,427 @@ proptest! {
                 && r_re.calls_with_prefix("git", &["push"]).is_empty()
         );
 
+        // Collapse CI query error fails closed and removes temp worktree without deleting probe
+        let mut sc_qerr = col_prefix(false);
+        sc_qerr.extend([fail_out("collapse rules fail"), ok_out("")]);
+        let mut r_cqerr = ScriptedRunner::new(sc_qerr);
+        let cqerr = run_with_runner(repo, &col_args, wt, "dc", &mut r_cqerr).err();
+        prop_assert!(cqerr.as_deref().is_some_and(|e| e.contains("collapse rules fail")) && r_cqerr.is_drained());
+        prop_assert!(r_cqerr.calls_with_prefix("git", &["push"]).is_empty());
+        // Collapse with Failed CI -> Err + deletes remote temp ref (both Ok and cleanup warning paths)
+        for (del_reply, expect_warn) in [(ok_out(""), false), (fail_out("stale lease"), true)] {
+            let mut sc_f = col_prefix(false);
+            sc_f.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_failed), del_reply, ok_out("")]);
+            let mut r_cf = ScriptedRunner::new(sc_f);
+            let err = run_with_runner(repo, &col_args, wt, "dc", &mut r_cf).err();
+            prop_assert!(err.as_deref().is_some_and(|e| e.contains("cleanup warning:") == expect_warn));
+            prop_assert!(r_cf.is_drained());
+            prop_assert_eq!(r_cf.verified_push_count(&lease_arg, &del_refspec), 1);
+        }
+        // Collapse with Empty CI or NoDispatch + unrelated green suite -> Err (no remote delete)
+        for checks_body in [&ci_empty, &ci_passed] {
+            let mut sc_e = col_prefix(false);
+            sc_e.extend([ok_out(&rules_json), ok_out(wd_empty), ok_out(checks_body), ok_out("")]);
+            let mut r_ce = ScriptedRunner::new(sc_e);
+            prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut r_ce).is_err() && r_ce.is_drained());
+            prop_assert!(r_ce.calls_with_prefix("git", &["push"]).is_empty());
+        }
+        // Collapse with Pending CI -> Err (no remote delete)
+        let mut sc_p = col_prefix(false);
+        sc_p.extend([ok_out(&rules_json), ok_out(&wd_in_prog_rep), ok_out(&ci_pending), ok_out("")]);
+        let mut r_cp = ScriptedRunner::new(sc_p);
+        prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut r_cp).is_err() && r_cp.is_drained());
+        prop_assert!(r_cp.calls_with_prefix("git", &["push"]).is_empty());
+        // Collapse with Passed CI, NO task_edge -> Ok!
+        let mut sc_ok = col_prefix(false);
+        sc_ok.extend([
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&rep_sha), ok_out(""), ok_out(""), // stage3 rev-list, checkout, rti
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), // post-RTI CI refresh
+        ]);
+        sc_ok.extend(col_guards(false));
+        sc_ok.extend([ok_out(""), ok_out(""), ok_out("")]); // update-ref CAS, delete remote temp ref, remove worktree
+        let mut r_cok = ScriptedRunner::new(sc_ok);
+        prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut r_cok).is_ok() && r_cok.is_drained());
+
+        // Collapse onto bisected ParentPrefix without `--task`/`--dep` -> Ok and skips `dag-chart`!
+        let mut col_bisect_args = col_args.clone();
+        col_bisect_args.push("--bisect-parent-prefix".to_owned());
+        let mut s_col_pp = col_guards(false);
+        s_col_pp.extend([
+            ok_out("dkubb/symbiote"), ok_out(gh_url), ok_out(gh_url),
+            ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&gp_sha),
+            ok_out(&br_meta), ok_out(target_ts), ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
+            ok_out(&p1_sha),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+        ]);
+        s_col_pp.extend(col_guards(false));
+        s_col_pp.extend([ok_out(""), ok_out(""), ok_out("")]);
+        let mut r_col_pp = ScriptedRunner::new(s_col_pp);
+        let pp_out = run_with_runner(repo, &col_bisect_args, wt, "dc", &mut r_col_pp)
+            .map_err(TestCaseError::fail)?;
+        let is_collapsed_pp = matches!(
+            &pp_out.stage,
+            OutcomeStage::Collapsed {
+                plan: CollapsePlan::PromoteOntoParentPrefix { target_sha },
+                ..
+            } if target_sha.as_str() == p1_sha.as_str()
+        );
+        prop_assert!(is_collapsed_pp);
+        prop_assert!(r_col_pp.is_drained() && r_col_pp.calls_with_prefix("dc", &[]).is_empty());
+
+        // Collapse refused pre-worktree when symbolic ref, worktree list error, or active linked worktree
+        let wt_busy_linked = format!(
+            "{wt_clean}\nworktree /wt/child\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/child\n"
+        );
+        for (pre, expect_substr) in [
+            (vec![ok_out("refs/heads/other\n")], "symbolic ref"),
+            (vec![fail_out("fatal")], "failed to verify symbolic-ref status"),
+            (
+                vec![ScriptedReply::Output(CommandOutput {
+                    status_code: Some(128),
+                    stdout: String::new(),
+                    stderr: "not a git repo".to_owned(),
+                })],
+                "failed to verify symbolic-ref status",
+            ),
+            (
+                vec![ScriptedReply::Output(CommandOutput {
+                    status_code: Some(128),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })],
+                "failed to verify symbolic-ref status",
+            ),
+            (
+                vec![ScriptedReply::Output(CommandOutput {
+                    status_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })],
+                "failed to verify symbolic-ref status",
+            ),
+            (vec![err_out("spawn")], "spawn"),
+            (vec![not_sym_out(), fail_out("wt list err")], "wt list err"),
+            (vec![not_sym_out(), ok_out("")], "zero worktrees"),
+            (vec![not_sym_out(), ok_out(&wt_busy_linked)], "/wt/child"),
+        ] {
+            let mut r = ScriptedRunner::new(pre);
+            let err = run_with_runner(repo, &col_args, wt, "dc", &mut r).err();
+            prop_assert!(err.as_deref().is_some_and(|e| e.contains(expect_substr)));
+            prop_assert!(r.is_drained() && r.calls_with_prefix("git", &["update-ref"]).is_empty() && r.calls_with_prefix("git", &["push"]).is_empty());
+        }
+
+        // Collapse with task_edge -> Ok (only when plan.yaml semantically removes T-P!), pre-worktree guards, and post-promotion rollback!
+        let mut col_edge_args = col_args;
+        col_edge_args.extend(["--task=T-C".to_owned(), "--dep=T-P".to_owned()]);
+        let valid_plan_before =
+            "tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n      - T-OTHER\n";
+        let valid_plan_after = "tasks:\n  - id: T-C\n    depends_on:\n      - T-OTHER\n";
+        let valid_plan_reformat =
+            "tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n      - T-OTHER\n# fmt\n";
+        let valid_plan_wrong_edge = "tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n";
+        let plan_ok_dir = PropTempDir::new("plan-ok");
+        let plan_ok_path = plan_ok_dir.path().join("plan.yaml");
+        drop(fs::write(&plan_ok_path, valid_plan_before));
+        let mut sce_ok = col_prefix(true);
+        sce_ok.extend([
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+        ]);
+        sce_ok.extend(col_guards(true));
+        sce_ok.extend([
+            ok_out(""),
+            ok_out(""),
+            ScriptedReply::WriteAndOk(plan_ok_path.clone(), valid_plan_after),
+            ok_out(""),
+            ok_out(""),
+        ]); // update-ref, post-clean, dag-chart (removes T-P, keeps T-OTHER), delete ref, remove wt
+        let mut r_ceok = ScriptedRunner::new(sce_ok);
+        prop_assert!(run_with_runner(plan_ok_dir.path(), &col_edge_args, wt, "dc", &mut r_ceok).is_ok() && r_ceok.is_drained());
+        prop_assert!(r_ceok.has_call("dc", &["--file", "plan.yaml", "dependency", "remove", "--", "T-C", "T-P"]));
+        let plan_after_ok = fs::read_to_string(&plan_ok_path).unwrap_or_default();
+        prop_assert!(!plan_after_ok.contains("T-P") && plan_after_ok.contains("T-OTHER"));
+
+        for (pre_edge, expect_substr) in [
+            (vec![not_sym_out(), ok_out(wt_clean), fail_out("status err")], "status err"),
+            (vec![not_sym_out(), ok_out(wt_clean), ok_out(" M README.md\n")], "dirty working tree"),
+            (vec![not_sym_out(), ok_out(wt_clean), ok_out(" M plan.yaml\n")], "dirty working tree"),
+            (vec![not_sym_out(), ok_out(wt_clean), ok_out(""), fail_out("no dag-chart")], "no dag-chart"),
+        ] {
+            let mut r = ScriptedRunner::new(pre_edge);
+            let err = run_with_runner(repo, &col_edge_args, wt, "dc", &mut r).err();
+            prop_assert!(err.as_deref().is_some_and(|e| e.contains(expect_substr)));
+            prop_assert!(r.is_drained() && r.calls_with_prefix("git", &["update-ref"]).is_empty() && r.calls_with_prefix("dc", &["--file"]).is_empty() && r.calls_with_prefix("git", &["push"]).is_empty());
+        }
+
+        // Truthful (BranchRollbackOutcome, PlanEditOutcome) summaries
+        for bo in [BranchRollbackOutcome::Restored, BranchRollbackOutcome::NotRestored] {
+            for po in [PlanEditOutcome::Retained, PlanEditOutcome::Applied, PlanEditOutcome::Unverified] {
+                let s = rollback_state_summary(bo, po);
+                prop_assert!(!s.contains(';'));
+                prop_assert!(!s.contains("remains at the reparented commit"));
+                if po != PlanEditOutcome::Retained {
+                    prop_assert!(!s.contains("dependency intact"));
+                }
+                if bo == BranchRollbackOutcome::NotRestored {
+                    prop_assert!(s.contains("current branch tip") && s.contains("unconfirmed") && !s.contains("dependency intact"));
+                }
+            }
+        }
+
+        // Post-promotion dirty tree / pre-dag-chart single-edge refusals / dag-chart fail / exit-0 no-op / reformat-only / wrong-edge / concurrent checkout refusal
+        let plan_retained_dir = PropTempDir::new("plan-retained");
+        drop(fs::write(plan_retained_dir.path().join("plan.yaml"), valid_plan_before));
+        let plan_absent_dir = PropTempDir::new("plan-absent");
+        let plan_zero_dir = PropTempDir::new("plan-zero");
+        drop(fs::write(plan_zero_dir.path().join("plan.yaml"), "tasks:\n  - id: T-C\n"));
+        let plan_dup_dir = PropTempDir::new("plan-dup");
+        drop(fs::write(
+            plan_dup_dir.path().join("plan.yaml"),
+            "tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n      - ' T-P '\n",
+        ));
+        let plan_bad_dir = PropTempDir::new("plan-bad");
+        drop(fs::write(plan_bad_dir.path().join("plan.yaml"), "tasks: [\n"));
+        let plan_dir = PropTempDir::new("plan-outcome");
+        let plan_applied_path = plan_dir.path().join("plan.yaml");
+        drop(fs::write(&plan_applied_path, valid_plan_before));
+        let plan_refmt_dir = PropTempDir::new("plan-refmt");
+        let plan_refmt_path = plan_refmt_dir.path().join("plan.yaml");
+        drop(fs::write(&plan_refmt_path, valid_plan_before));
+        let plan_wrong_dir = PropTempDir::new("plan-wrong");
+        let plan_wrong_path = plan_wrong_dir.path().join("plan.yaml");
+        drop(fs::write(&plan_wrong_path, valid_plan_before));
+        let plan_indet_dir = PropTempDir::new("plan-indet");
+        drop(fs::create_dir(plan_indet_dir.path().join("plan.yaml")));
+        for (target_repo, post_status, dag_res, rb_wt, rb_res, expect_substr, expect_rev_cas) in [
+            (plan_absent_dir.path(), ok_out(" M README.md\n"), None, wt_clean, ok_out(""), "`plan.yaml` state could not be verified", true),
+            (plan_retained_dir.path(), ok_out(" M README.md\n"), None, wt_clean, ok_out(""), "dependency intact", true),
+            (plan_retained_dir.path(), ok_out(""), Some(fail_out("dag fail")), wt_clean, ok_out(""), "dependency intact", true),
+            (plan_retained_dir.path(), ok_out(""), Some(fail_out("dag fail")), wt_clean, fail_out("rb fail (branch moved to 3rd sha)"), "current branch tip is unconfirmed while `plan.yaml` still retains the dependency", true),
+            (plan_retained_dir.path(), ok_out(""), Some(ok_out("")), wt_clean, ok_out(""), "exited 0 without removing", true),
+            (plan_refmt_dir.path(), ok_out(""), Some(ScriptedReply::WriteAndOk(plan_refmt_path, valid_plan_reformat)), wt_clean, ok_out(""), "exited 0 but", true),
+            (plan_wrong_dir.path(), ok_out(""), Some(ScriptedReply::WriteAndOk(plan_wrong_path, valid_plan_wrong_edge)), wt_clean, ok_out(""), "exited 0 but", true),
+            (plan_absent_dir.path(), ok_out(""), None, wt_clean, ok_out(""), "does not exist", true),
+            (plan_indet_dir.path(), ok_out(""), None, wt_clean, ok_out(""), "could not be read", true),
+            (plan_zero_dir.path(), ok_out(""), None, wt_clean, ok_out(""), "does not contain edge `T-C -> T-P`", true),
+            (plan_dup_dir.path(), ok_out(""), None, wt_clean, ok_out(""), "contains 2 ambiguous matching entries", true),
+            (plan_bad_dir.path(), ok_out(""), None, wt_clean, ok_out(""), "could not be validated", true),
+            (
+                plan_dir.path(),
+                ok_out(""),
+                Some(ScriptedReply::WriteAndFail(plan_applied_path, valid_plan_after, "post-install fail")),
+                wt_clean,
+                ok_out(""),
+                "`plan.yaml` changed before failure",
+                true,
+            ),
+            (
+                plan_retained_dir.path(),
+                ok_out(""),
+                Some(fail_out("dag fail")),
+                wt_busy_linked.as_str(),
+                ok_out(""),
+                "Refused to roll back",
+                false,
+            ),
+        ] {
+            let mut s = col_prefix(true);
+            s.extend([
+                ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+                ok_out(&rep_sha), ok_out(""), ok_out(""),
+                ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ]);
+            s.extend(col_guards(true));
+            s.push(ok_out("")); // promote_branch_cas
+            s.push(post_status);
+            if let Some(dr) = dag_res {
+                s.push(dr);
+            }
+            s.extend([not_sym_out(), ok_out(rb_wt)]); // pre-rollback ownership recheck
+            if expect_rev_cas {
+                s.push(rb_res);
+            }
+            s.push(ok_out("")); // worktree remove
+            let mut r_rb = ScriptedRunner::new(s);
+            let err = run_with_runner(target_repo, &col_edge_args, wt, "dc", &mut r_rb).err();
+            prop_assert!(err.as_deref().is_some_and(|e| e.contains(expect_substr)));
+            prop_assert!(r_rb.is_drained());
+            prop_assert_eq!(
+                r_rb.has_call("git", &["update-ref", "--no-deref", "refs/heads/child", &br_sha, &rep_sha]),
+                expect_rev_cas
+            );
+            prop_assert!(r_rb.calls_with_prefix("git", &["push"]).is_empty());
+        }
+
+        // Pre-promotion guard recheck refusal after Stage 3 preserves remote probe ref!
+        let mut s_recheck = col_prefix(true);
+        s_recheck.extend([
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&rep_sha), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            not_sym_out(), ok_out(wt_clean), ok_out(" M README.md\n"),
+            ok_out(""),
+        ]);
+        let mut r_recheck = ScriptedRunner::new(s_recheck);
+        let recheck_err = run_with_runner(repo, &col_edge_args, wt, "dc", &mut r_recheck).err();
+        prop_assert!(recheck_err.as_deref().is_some_and(|e| e.contains("dirty working tree")));
+        prop_assert!(r_recheck.is_drained() && r_recheck.calls_with_prefix("git", &["push"]).is_empty());
+
+        // Stage 3 CandidateRejected (exit 2) deletes probe (both ok and cleanup warning), while
+        // Infrastructure (signal None, tool exit 1, spawn error) & BranchMoved preserve probe!
+        for (fail_kind, expect_delete) in [
+            ("rev_list", false),
+            ("rev_list_empty", false),
+            ("rev_list_mismatch", false),
+            ("checkout", false),
+            ("rti_spawn", false),
+            ("rti_signal", false),
+            ("rti_tool_err", false),
+            ("rti_reject_ok_del", true),
+            ("rti_reject_warn_del", true),
+            ("cas_moved", false),
+            ("cas_spawn", false),
+        ] {
+            let mut s = col_prefix(true);
+            match fail_kind {
+                "rev_list" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), fail_out("rev err"), ok_out("")]),
+                "rev_list_empty" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(""), ok_out("")]),
+                "rev_list_mismatch" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(&format!("{rep_sha}\n{br_sha}\n")), ok_out("")]),
+                "checkout" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(&rep_sha), fail_out("co err"), ok_out("")]),
+                "rti_spawn" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(&rep_sha), ok_out(""), err_out("rti spawn"), ok_out("")]),
+                "rti_signal" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(&rep_sha), ok_out(""), signal_out("sigterm"), ok_out("")]),
+                "rti_tool_err" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(&rep_sha), ok_out(""), fail_out("tool missing"), ok_out("")]),
+                "rti_reject_ok_del" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(&rep_sha), ok_out(""), reject_out("mutant"), ok_out(""), ok_out("")]),
+                "rti_reject_warn_del" => s.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out(&rep_sha), ok_out(""), reject_out("mutant"), fail_out("del fail"), ok_out("")]),
+                "cas_moved" => {
+                    s.extend([
+                        ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+                        ok_out(&rep_sha), ok_out(""), ok_out(""),
+                        ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+                    ]);
+                    s.extend(col_guards(true));
+                    s.extend([fail_out("moved"), ok_out("")]);
+                }
+                _ => {
+                    s.extend([
+                        ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+                        ok_out(&rep_sha), ok_out(""), ok_out(""),
+                        ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+                    ]);
+                    s.extend(col_guards(true));
+                    s.extend([err_out("cas spawn"), ok_out("")]);
+                }
+            }
+            let mut r = ScriptedRunner::new(s);
+            let err = run_with_runner(repo, &col_edge_args, wt, "dc", &mut r).err();
+            prop_assert!(err.is_some() && r.is_drained());
+            prop_assert!(r.has_call("git", &["worktree", "remove", "--force", &wt_str]));
+            let del_count = r.verified_push_count(&lease_arg, &del_refspec);
+            prop_assert_eq!(del_count, usize::from(expect_delete));
+            if fail_kind == "rti_reject_warn_del" {
+                prop_assert!(err.as_deref().is_some_and(|e| e.contains("cleanup warning:")));
+            }
+        }
+        // Invalid SHAs on merge-base, log metadata, reparented HEAD, bisect rev-list, final replay err, repo nwo, branch rules, and stage3 rev-list!
+        let mut r_bad_mb = ScriptedRunner::new(vec![ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out("not-a-sha")]);
+        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_bad_mb).is_err());
+        let mut r_bad_rl = ScriptedRunner::new(vec![ok_out("https://x"), ok_out(""), ok_out(&gp_sha), ok_out(&pa_sha), ls_missing_out(), ok_out(&br_sha), ok_out(""), ok_out(&gp_sha), ok_out("not-a-sha")]);
+        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_bad_rl).is_err());
+        let mut s_bad_rh = local_prefix();
+        s_bad_rh.extend([ok_out(target_ts), ok_out(""), ok_out(""), ok_out("not-a-sha"), ok_out("")]);
+        expect_err_drained(s_bad_rh, &base_args, "reparented HEAD")?;
+        let mut s_bad_brl = local_prefix();
+        s_bad_brl.extend([ok_out(target_ts), ok_out(""), fail_out("conf"), ls_unmerged(), ok_out(""), ok_out("not-a-sha"), ok_out("")]);
+        expect_err_drained(s_bad_brl, &bisect_args, "not-a-sha")?;
+        let mut s_b_final_err = local_prefix();
+        s_b_final_err.extend([
+            ok_out(target_ts), ok_out(""), fail_out("conf"), ls_unmerged(), ok_out(""),
+            ok_out(&p1_sha),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), fail_out("co err on final"),
+            ok_out(""),
+        ]);
+        expect_err_drained(s_b_final_err, &bisect_args, "co err on final")?;
+        let mut r_bad_nwo = ScriptedRunner::new(vec![ok_out("not-nwo")]);
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_bad_nwo).is_err() && r_bad_nwo.is_drained());
+        let mut s_bad_rules = stage2_prefix();
+        s_bad_rules.extend([ok_out("{bad"), ok_out("")]);
+        expect_err_drained(s_bad_rules, &wif_args, "GitHub branch rules")?;
+        let mut s_bad_s3 = col_prefix(true);
+        s_bad_s3.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out("")]);
+        let mut r_bad_s3 = ScriptedRunner::new(s_bad_s3);
+        prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut r_bad_s3).is_err() && r_bad_s3.is_drained());
+        // ReplayExit::Infrastructure (signal None, fatal 128, unconfirmed exit 1) aborts with cleanup and zero bisect midpoints!
+        let fatal_128 = ScriptedReply::Output(CommandOutput {
+            status_code: Some(128),
+            stdout: String::new(),
+            stderr: "fatal: corrupt object".to_owned(),
+        });
+        let exit1_clean = || {
+            ScriptedReply::Output(CommandOutput {
+                status_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        };
+        for (pick_reply, extra) in [
+            (signal_out("SIGKILL"), Vec::new()),
+            (fatal_128, Vec::new()),
+            (fail_out("lock err"), vec![ok_out(""), exit1_clean()]),
+            (fail_out("staged err"), vec![ok_out(""), ok_out(&rep_sha), exit1_clean()]),
+        ] {
+            let mut s_ri = local_prefix();
+            s_ri.extend([ok_out(target_ts), ok_out(""), pick_reply]);
+            s_ri.extend(extra);
+            s_ri.extend([ok_out(""), ok_out("")]);
+            let mut r_ri = ScriptedRunner::new(s_ri);
+            let ri_err = run_with_runner(repo, &bisect_args, wt, "dc", &mut r_ri).err();
+            prop_assert!(ri_err.as_deref().is_some_and(|e| e.contains("infrastructure error")) && r_ri.is_drained());
+        }
+        // `confirm_cherry_pick_conflict_or_empty` errors & failed `cherry-pick --abort` abort immediately
+        for (tail, expect_sub) in [
+            (vec![fail_out("ls-files err")], "ls-files err"),
+            (vec![ok_out(""), err_out("cph spawn")], "cph spawn"),
+            (vec![ok_out(""), fail_out("cph fatal")], "CHERRY_PICK_HEAD"),
+            (vec![ok_out(""), ok_out(&rep_sha), err_out("diff spawn")], "diff spawn"),
+            (vec![ok_out(""), ok_out(&rep_sha), fail_out("diff fatal")], "staged diff"),
+            (
+                vec![
+                    ok_out(""),
+                    ok_out(&rep_sha),
+                    ScriptedReply::Output(CommandOutput {
+                        status_code: Some(128),
+                        stdout: String::new(),
+                        stderr: "corrupt index".to_owned(),
+                    }),
+                ],
+                "staged diff",
+            ),
+            (vec![ls_unmerged(), fail_out("abort wedged")], "cherry-pick --abort"),
+            (vec![ls_unmerged(), err_out("abort spawn")], "abort spawn"),
+        ] {
+            let mut s_ce = local_prefix();
+            s_ce.extend([ok_out(target_ts), ok_out(""), fail_out("conf")]);
+            s_ce.extend(tail);
+            s_ce.push(ok_out(""));
+            let mut r_ce = ScriptedRunner::new(s_ce);
+            let ce_err = run_with_runner(repo, &bisect_args, wt, "dc", &mut r_ce).err();
+            prop_assert!(ce_err.as_deref().is_some_and(|e| e.contains(expect_sub)) && r_ce.is_drained());
+        }
+        // Locale-independent empty cherry-pick (`CHERRY_PICK_HEAD` + clean cached diff, non-English stderr)
+        let mut s_empty_pick = local_prefix();
+        s_empty_pick.extend([
+            ok_out(target_ts), ok_out(""), fail_out("le cherry-pick est vide"),
+            ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""),
+        ]);
+        let mut r_ep = ScriptedRunner::new(s_empty_pick);
+        let ep_err = run_with_runner(repo, &base_args, wt, "dc", &mut r_ep).err();
+        prop_assert!(ep_err.as_deref().is_some_and(|e| e.contains("Stage 1 clean-apply conflict")) && r_ep.is_drained());
     }
 }
