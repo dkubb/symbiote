@@ -253,7 +253,17 @@ fn cargo_xtask_ok_step(subcmd: &str) -> MockStep {
 }
 
 fn cargo_xtask_fail_step(subcmd: &str, stderr: &str) -> MockStep {
-    fail_step("cargo", &["xtask", subcmd], stderr)
+    let status =
+        if subcmd == "check" { i32::from(crate::domain::GATE_REJECTED_EXIT_CODE) } else { 1 };
+    MockStep {
+        program: "cargo",
+        args: vec!["xtask".to_owned(), subcmd.to_owned()],
+        result: Ok(CommandOutput {
+            status_code: Some(status),
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        }),
+    }
 }
 
 fn delete_probe_step() -> MockStep {
@@ -923,7 +933,7 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
         pick_sha_ok_step(SHA_NEW_1),
         pick_sha_ok_step(SHA_NEW_2),
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_2),
-        fail_step("cargo", &["xtask", "check"], "missing parent symbol"),
+        cargo_xtask_fail_step("check", "missing parent symbol"),
         // Bisect unmerged parent commits [SHA_P1, SHA_P2]: mid=1 (SHA_P2) passes, mid=0 (SHA_P1) conflicts -> best = SHA_P2.
         ok_step(
             "git",

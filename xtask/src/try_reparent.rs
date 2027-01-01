@@ -24,10 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 
 use crate::domain::{
-    CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateKind, GitBranchName, GitRemoteName,
-    HeadCheckRunDecision, HeadCheckScope, ReparentTargetKind, ReplayExit, TaskId, WhatIfCiState,
-    classify_check_run_outcome, classify_check_run_role, classify_replay_exit,
-    decide_head_check_run, next_deterministic_committer_timestamp,
+    CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateExit, GateKind, GitBranchName,
+    GitRemoteName, HeadCheckRunDecision, HeadCheckScope, ReparentTargetKind, ReplayExit, TaskId,
+    WhatIfCiState, classify_check_run_outcome, classify_check_run_role, classify_gate_exit,
+    classify_replay_exit, decide_head_check_run, next_deterministic_committer_timestamp,
 };
 use crate::merge_pr::{
     CommandRunner, SystemCommandRunner, encode_branch_path_segment, parse_commit_sha_lines,
@@ -1008,6 +1008,45 @@ fn run_cargo_xtask(
     Ok(())
 }
 
+enum LocalCheckOutcome {
+    Passed,
+    Rejected(String),
+}
+
+fn run_cargo_xtask_check(
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
+) -> Result<LocalCheckOutcome, String> {
+    let target_dir = guard.target_dir().to_string_lossy().into_owned();
+    let wt = guard.worktree_dir();
+    let out = guard.runner().run_with_env(
+        "cargo",
+        &["xtask", "check"],
+        wt,
+        &[("CARGO_TARGET_DIR", target_dir.as_str())],
+    )?;
+    match classify_gate_exit(out.status_code) {
+        GateExit::Passed => Ok(LocalCheckOutcome::Passed),
+        GateExit::Rejected => {
+            let detail = out.stderr.trim();
+            Ok(LocalCheckOutcome::Rejected(format!(
+                "`cargo xtask check` rejected candidate: {detail}"
+            )))
+        }
+        GateExit::Infrastructure => {
+            let note = if out.status_code == Some(101) {
+                " (outer Cargo build or environment failure before xtask completed)"
+            } else {
+                ""
+            };
+            Err(format!(
+                "`cargo xtask check` hit an infrastructure error{note} (status {:?}): {}",
+                out.status_code,
+                out.stderr.trim()
+            ))
+        }
+    }
+}
+
 fn select_and_stage2_local(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     ctx: &ReplayContext<'_>,
@@ -1036,7 +1075,7 @@ fn select_and_stage2_local(
                 );
             }
             Some(reparented_head) => {
-                if let Err(err) = run_cargo_xtask(guard, &["check"]) {
+                if let LocalCheckOutcome::Rejected(err) = run_cargo_xtask_check(guard)? {
                     if !bisect_parent_prefix {
                         return Err(format!("Stage 2 local `cargo xtask check` failed: {err}"));
                     }
@@ -1085,7 +1124,7 @@ fn bisect_unmerged_parent_prefix(
         let mid = lo + (hi - lo) / 2;
         let candidate = &parent_commits[mid];
         if let Some(head) = try_stage1_replay(guard, ctx, candidate)?
-            && run_cargo_xtask(guard, &["check"]).is_ok()
+            && matches!(run_cargo_xtask_check(guard)?, LocalCheckOutcome::Passed)
         {
             best = Some((candidate.clone(), head));
             hi = mid;

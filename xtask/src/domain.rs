@@ -1489,6 +1489,43 @@ mod try_reparent_proofs {
         /// `xtask` runs and signal termination yields `None`).
         pub const GATE_REJECTED_EXIT_CODE: u8 = 3;
 
+        /// Closed outcome class of a subprocess verification gate (`cargo xtask check` / `rti`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum GateExit {
+            Passed,
+            Rejected,
+            Infrastructure,
+        }
+
+        /// Specification classifier for subprocess gate exit codes.
+        pub open spec fn spec_classify_gate_exit(status_code: Option<i32>) -> GateExit {
+            match status_code {
+                Some(0i32) => GateExit::Passed,
+                Some(code) if code == GATE_REJECTED_EXIT_CODE as i32 => GateExit::Rejected,
+                _ => GateExit::Infrastructure,
+            }
+        }
+
+        /// Classify a subprocess gate's exit status into [`GateExit`].
+        ///
+        /// Proves that signal termination (`None`) and generic/tool failures (any code other
+        /// than `0` or `GATE_REJECTED_EXIT_CODE`) never classify as `Rejected`.
+        #[inline]
+        #[must_use]
+        pub const fn classify_gate_exit(status_code: Option<i32>) -> (out: GateExit)
+            ensures
+                out == spec_classify_gate_exit(status_code),
+                status_code is None ==> out == GateExit::Infrastructure,
+                (out == GateExit::Passed) <==> (status_code == Some(0i32)),
+                (out == GateExit::Rejected) <==> (status_code == Some(GATE_REJECTED_EXIT_CODE as i32)),
+        {
+            match status_code {
+                Some(0) => GateExit::Passed,
+                Some(code) if code == GATE_REJECTED_EXIT_CODE as i32 => GateExit::Rejected,
+                _ => GateExit::Infrastructure,
+            }
+        }
+
         /// Closed outcome class of a `git cherry-pick` replay step.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum ReplayExit {

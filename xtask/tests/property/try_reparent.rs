@@ -78,6 +78,14 @@ fn fail_out(stderr: &str) -> ScriptedReply {
     })
 }
 
+fn gate_reject_out(stderr: &str) -> ScriptedReply {
+    ScriptedReply::Output(CommandOutput {
+        status_code: Some(i32::from(crate::domain::GATE_REJECTED_EXIT_CODE)),
+        stdout: String::new(),
+        stderr: stderr.to_owned(),
+    })
+}
+
 fn err_out(msg: &str) -> ScriptedReply {
     ScriptedReply::Error(msg.to_owned())
 }
@@ -499,14 +507,14 @@ proptest! {
         // Empty unmerged parent commits after local check fails
         let mut r_b_empty = ScriptedRunner::new(vec![
             ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
-            ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("chk fail"),
+            ok_out(""), ok_out(""), ok_out(&rep_sha), gate_reject_out("chk fail"),
             ok_out(""), ok_out(""), // rev-list fork..parent empty + remove
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_empty).is_err());
         // rev-list err
         let mut r_b_rl_err = ScriptedRunner::new(vec![
             ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
-            ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("chk fail"),
+            ok_out(""), ok_out(""), ok_out(&rep_sha), gate_reject_out("chk fail"),
             fail_out("rl fail"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_rl_err).is_err());
@@ -514,9 +522,9 @@ proptest! {
         let two_parents = format!("{p1_sha}\n{p2_sha}\n");
         let mut r_b_none = ScriptedRunner::new(vec![
             ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
-            ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("chk fail"),
+            ok_out(""), ok_out(""), ok_out(&rep_sha), gate_reject_out("chk fail"),
             ok_out(&two_parents),
-            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("mid1 fail"), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), gate_reject_out("mid1 fail"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_none).is_err());
         // 2 parent commits: mid=1 passes check (hi=1), mid=0 conflicts (lo=1) -> replay best & test passes!
