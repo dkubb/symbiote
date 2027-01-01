@@ -12,9 +12,9 @@ use crate::merge_pr::{CommandOutput, CommandRunner};
 
 use super::{
     CollapsePlan, CompleteCheckRuns, LatestDispatchAttempt, OutcomeStage, OwnedTempDir,
-    SOURCE_COMMIT_LOG_FORMAT, TaskEdge, TryReparentArgs, TryReparentMode, VerifiedProgress,
-    WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs, format_outcome, parse_args,
-    run_and_print, run_with_runner,
+    RtiCandidateRange, SOURCE_COMMIT_LOG_FORMAT, TaskEdge, TryReparentArgs, TryReparentMode,
+    VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs, format_outcome,
+    parse_args, run_and_print, run_with_runner,
 };
 
 const TS_TARGET: u64 = 1_700_000_000;
@@ -145,11 +145,22 @@ fn wd_failed_json(sha: &str) -> String {
     )
 }
 
+const WD_RUNS_EMPTY_JSON: &str = r#"[{"total_count":0,"workflow_runs":[]}]"#;
+
 struct MockStep {
     program: &'static str,
     args: Vec<String>,
-    result: Result<CommandOutput, String>,
+    expected_cwd: Option<PathBuf>,
+    expected_envs: Option<Vec<(String, String)>>,
     write_file: Option<(PathBuf, String)>,
+    result: Result<CommandOutput, String>,
+}
+
+impl MockStep {
+    fn with_cwd(mut self, cwd: &Path) -> Self {
+        self.expected_cwd = Some(cwd.to_path_buf());
+        self
+    }
 }
 
 struct MockRunner {
@@ -186,13 +197,14 @@ impl CommandRunner for MockRunner {
         &mut self,
         program: &str,
         args: &[&str],
-        _cwd: &Path,
+        cwd: &Path,
         envs: &[(&str, &str)],
     ) -> Result<CommandOutput, String> {
         let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         self.recorded.push((program.to_owned(), owned_args.clone()));
+        assert!(!self.steps.is_empty(), "unexpected command `{program} {}`", owned_args.join(" "));
         let Some(step) = self.steps.pop_front() else {
-            return Err(format!("unexpected command `{program} {}`", owned_args.join(" ")));
+            return Err(String::new());
         };
         assert_eq!(program, step.program, "program mismatch");
         assert_eq!(
@@ -227,6 +239,19 @@ impl CommandRunner for MockRunner {
                 );
             }
         }
+        if let Some(expected_cwd) = step.expected_cwd {
+            assert_eq!(
+                cwd,
+                expected_cwd.as_path(),
+                "cwd mismatch for `{program} {}`",
+                owned_args.join(" ")
+            );
+        }
+        if let Some(expected_envs) = step.expected_envs {
+            let actual_envs: Vec<(String, String)> =
+                envs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            assert_eq!(actual_envs, expected_envs, "env mismatch for `{program}`");
+        }
         if let Some((path, content)) = step.write_file {
             fs::write(&path, content).map_err(|e| format!("mock write {}: {e}", path.display()))?;
         }
@@ -234,30 +259,154 @@ impl CommandRunner for MockRunner {
     }
 }
 
-fn ok_step(program: &'static str, args: &[&str], stdout: &str) -> MockStep {
+fn mock_step(
+    program: &'static str,
+    args: &[&str],
+    envs: Option<&[(&str, &str)]>,
+    status: i32,
+    stdout: &str,
+    stderr: &str,
+) -> MockStep {
     MockStep {
         program,
         args: args.iter().map(|s| (*s).to_owned()).collect(),
-        result: Ok(CommandOutput {
-            status_code: Some(0),
-            stdout: stdout.to_owned(),
-            stderr: String::new(),
-        }),
+        expected_cwd: None,
+        expected_envs: envs
+            .map(|e| e.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()),
         write_file: None,
+        result: Ok(CommandOutput {
+            status_code: Some(status),
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        }),
     }
 }
 
+fn ok_step(program: &'static str, args: &[&str], stdout: &str) -> MockStep {
+    mock_step(program, args, None, 0, stdout, "")
+}
+
 fn fail_step(program: &'static str, args: &[&str], stderr: &str) -> MockStep {
-    MockStep {
-        program,
-        args: args.iter().map(|s| (*s).to_owned()).collect(),
-        result: Ok(CommandOutput {
-            status_code: Some(1),
-            stdout: String::new(),
-            stderr: stderr.to_owned(),
-        }),
-        write_file: None,
+    mock_step(program, args, None, 1, "", stderr)
+}
+
+fn wd_runs_empty_step(sha: &str) -> MockStep {
+    let ep = format!(
+        "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&per_page=100"
+    );
+    ok_step(
+        "gh",
+        &["api", "--paginate", "--slurp", "--hostname", "github.com", &ep],
+        WD_RUNS_EMPTY_JSON,
+    )
+}
+
+fn wd_runs_ok_step(sha: &str) -> MockStep {
+    let ep = format!(
+        "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&per_page=100"
+    );
+    let body = format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":101,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{sha}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+    );
+    ok_step("gh", &["api", "--paginate", "--slurp", "--hostname", "github.com", &ep], &body)
+}
+
+fn wd_runs_in_progress_step(sha: &str) -> MockStep {
+    let ep = format!(
+        "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&per_page=100"
+    );
+    let body = format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":101,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{sha}","status":"in_progress","conclusion":null,"check_suite_id":9001}}]}}]"#
+    );
+    ok_step("gh", &["api", "--paginate", "--slurp", "--hostname", "github.com", &ep], &body)
+}
+
+fn wd_runs_failed_step(sha: &str) -> MockStep {
+    let ep = format!(
+        "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&per_page=100"
+    );
+    let body = format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":102,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{sha}","status":"completed","conclusion":"failure","check_suite_id":9002}}]}}]"#
+    );
+    ok_step("gh", &["api", "--paginate", "--slurp", "--hostname", "github.com", &ep], &body)
+}
+
+fn cargo_xtask_rti_ok_step(wt: &str, commit: &str) -> MockStep {
+    let target_dir = format!("{wt}/target");
+    mock_step(
+        "cargo",
+        &["xtask", "rti", commit],
+        Some(&[("CARGO_TARGET_DIR", &target_dir)]),
+        0,
+        "",
+        "",
+    )
+    .with_cwd(Path::new(wt))
+}
+
+fn worktree_list_clean_str() -> &'static str {
+    static CLEAN_PORCELAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CLEAN_PORCELAIN.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("symbiote-mock-clean-wt-{}", std::process::id()));
+        drop(fs::create_dir_all(dir.join(".git")));
+        format!(
+            "worktree {}\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n",
+            dir.display()
+        )
+    })
+}
+
+fn not_symbolic_ref_step(branch: &str) -> MockStep {
+    let full_ref = format!("refs/heads/{branch}");
+    mock_step("git", &["symbolic-ref", "--quiet", &full_ref], None, 1, "", "")
+}
+
+fn clean_status_step() -> MockStep {
+    ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], "")
+}
+
+fn dag_chart_version_step() -> MockStep {
+    ok_step("dag-chart", &["--version"], "dag-chart 0.1.0\n")
+}
+
+fn worktree_list_clean_step() -> MockStep {
+    ok_step("git", &["worktree", "list", "--porcelain"], worktree_list_clean_str())
+}
+
+fn collapse_args_vec(with_edge: bool) -> Vec<String> {
+    if with_edge {
+        args_vec(&[
+            "dkubb/add/child",
+            "--onto",
+            "main",
+            "--parent",
+            "dkubb/add/parent",
+            "--task",
+            "T-CHILD",
+            "--dep",
+            "T-PARENT",
+            "--collapse",
+        ])
+    } else {
+        args_vec(&[
+            "dkubb/add/child",
+            "--onto",
+            "main",
+            "--parent",
+            "dkubb/add/parent",
+            "--collapse",
+        ])
     }
+}
+
+fn collapse_guards_steps(with_edge: bool) -> Vec<MockStep> {
+    let mut steps = vec![not_symbolic_ref_step("dkubb/add/child"), worktree_list_clean_step()];
+    if with_edge {
+        steps.push(clean_status_step());
+        steps.push(dag_chart_version_step());
+    }
+    steps
 }
 
 fn args_vec(items: &[&str]) -> Vec<String> {
@@ -352,18 +501,8 @@ fn cargo_xtask_ok_step(subcmd: &str) -> MockStep {
 fn cargo_xtask_fail_step(subcmd: &str, stderr: &str) -> MockStep {
     let status =
         if subcmd == "check" { i32::from(crate::domain::GATE_REJECTED_EXIT_CODE) } else { 1 };
-    MockStep {
-        program: "cargo",
-        args: vec!["xtask".to_owned(), subcmd.to_owned()],
-        result: Ok(CommandOutput {
-            status_code: Some(status),
-            stdout: String::new(),
-            stderr: stderr.to_owned(),
-        }),
-        write_file: None,
-    }
+    mock_step("cargo", &["xtask", subcmd], None, status, "", stderr)
 }
-
 fn child_temp_ref() -> WhatIfRef {
     let Ok(branch) = GitBranchName::try_new("dkubb/add/child".to_owned()) else {
         panic!("valid branch literal");
@@ -433,16 +572,7 @@ fn status_step(
     stdout: &str,
     stderr: &str,
 ) -> MockStep {
-    MockStep {
-        program,
-        args: args.iter().map(|s| (*s).to_owned()).collect(),
-        result: Ok(CommandOutput {
-            status_code: Some(code),
-            stdout: stdout.to_owned(),
-            stderr: stderr.to_owned(),
-        }),
-        write_file: None,
-    }
+    mock_step(program, args, None, code, stdout, stderr)
 }
 
 fn ls_remote_missing_step(remote: &str, branch: &str) -> MockStep {
@@ -1330,6 +1460,383 @@ fn binds_stage2_workflow_dispatch_runs_before_check_runs() -> Result<(), String>
 }
 
 #[test]
+fn enforces_paginated_required_checks_from_page_two_and_verifies_remote_repo() -> Result<(), String>
+{
+    let (owned, wt) = owned_wt()?;
+    let collapse_args = collapse_args_vec(false);
+    let push_args = args_vec(&[
+        "dkubb/add/child",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--push-what-if",
+    ]);
+
+    // 1. Page 2 of branch rules introduces `Security Audit` required check -> missing check blocks collapse!
+    let two_page_rules = concat!(
+        r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI Gate"}]}}]"#,
+        "\n",
+        r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Security Audit"}]}}]"#,
+    );
+    let mut page2_steps = collapse_guards_steps(false);
+    page2_steps.extend(local_stage2_prefix(&wt));
+    page2_steps.extend([
+        rules_api_step(two_page_rules),
+        wd_runs_ok_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut r_page2 = MockRunner::new(page2_steps);
+    let page2_err =
+        run_with_runner(Path::new("/repo"), &collapse_args, &owned, "dag-chart", &mut r_page2)
+            .err()
+            .ok_or("missing page-2 required check must keep collapse pending")?;
+    assert!(page2_err.contains("Security Audit"), "page2_err={page2_err}");
+    r_page2.assert_drained();
+
+    // 2. Remote pointing to fork/different GitHub repo fails fast before fetch or push!
+    let mut r_mismatch = MockRunner::new(vec![
+        ok_step(
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            "dkubb/symbiote\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--all", "origin"],
+            "https://github.com/other/fork.git\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--push", "--all", "origin"],
+            "https://github.com/other/fork.git\n",
+        ),
+    ]);
+    let mismatch_err =
+        run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_mismatch)
+            .err()
+            .ok_or("mismatched remote repo must fail")?;
+    assert!(mismatch_err.contains("does not match GitHub repository"), "err={mismatch_err}");
+    r_mismatch.assert_drained();
+
+    // 3. Distinct fetch vs push URLs fail fast before fetch or push!
+    let mut r_pushurl = MockRunner::new(vec![
+        ok_step(
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            "dkubb/symbiote\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--all", "origin"],
+            "https://github.com/dkubb/symbiote.git\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--push", "--all", "origin"],
+            "https://github.com/other/fork.git\n",
+        ),
+    ]);
+    let pushurl_err =
+        run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_pushurl)
+            .err()
+            .ok_or("distinct fetch/push URLs must fail")?;
+    assert!(pushurl_err.contains("differs from push URL"), "err={pushurl_err}");
+    r_pushurl.assert_drained();
+    Ok(())
+}
+
+#[test]
+fn rejects_collapse_when_remote_repo_mismatches_gh() -> Result<(), String> {
+    let (owned, _wt) = owned_wt()?;
+    let collapse_args = collapse_args_vec(false);
+    let mut collapse_mismatch_steps = collapse_guards_steps(false);
+    collapse_mismatch_steps.extend([
+        ok_step(
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            "dkubb/symbiote\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--all", "origin"],
+            "https://github.com/other/fork.git\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--push", "--all", "origin"],
+            "https://github.com/other/fork.git\n",
+        ),
+    ]);
+    let mut r_collapse_mismatch = MockRunner::new(collapse_mismatch_steps);
+    let collapse_mismatch_err = run_with_runner(
+        Path::new("/repo"),
+        &collapse_args,
+        &owned,
+        "dag-chart",
+        &mut r_collapse_mismatch,
+    )
+    .err()
+    .ok_or("mismatched remote repo under --collapse must fail")?;
+    assert!(
+        collapse_mismatch_err.contains("does not match GitHub repository"),
+        "err={collapse_mismatch_err}"
+    );
+    r_collapse_mismatch.assert_drained();
+    Ok(())
+}
+
+#[test]
+fn propagates_verified_remote_fetch_ls_remote_and_collapse_query_errors() -> Result<(), String> {
+    let (owned, wt) = owned_wt()?;
+    let collapse_args = collapse_args_vec(false);
+    let push_args = args_vec(&[
+        "dkubb/add/child",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--push-what-if",
+    ]);
+    let mut fetch_fail_steps = Vec::from(verify_remote_steps());
+    fetch_fail_steps.push(fail_step(
+        "git",
+        &[
+            "fetch",
+            "--no-tags",
+            "--refmap=",
+            crate::merge_pr::VERIFIED_REMOTE_SLOT,
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+        "verified fetch failed",
+    ));
+    let mut r_fetch_fail = MockRunner::new(fetch_fail_steps);
+    let fetch_err =
+        run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_fetch_fail)
+            .err()
+            .ok_or("verified fetch error must fail")?;
+    assert!(fetch_err.contains("verified fetch failed"), "err={fetch_err}");
+    r_fetch_fail.assert_drained();
+
+    let mut ls_spawn_steps = Vec::from(verify_remote_steps());
+    ls_spawn_steps.extend([
+        verified_fetch_branch_step("origin", "main"),
+        ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+        ok_step(
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+            SHA_PARENT,
+        ),
+        err_step(
+            "git",
+            &[
+                "ls-remote",
+                "--exit-code",
+                "--heads",
+                crate::merge_pr::VERIFIED_REMOTE_SLOT,
+                "refs/heads/dkubb/add/parent",
+            ],
+            "verified ls-remote spawn failed",
+        ),
+    ]);
+    let mut r_ls_spawn = MockRunner::new(ls_spawn_steps);
+    let ls_err =
+        run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_ls_spawn)
+            .err()
+            .ok_or("verified ls-remote spawn error must fail")?;
+    assert!(ls_err.contains("verified ls-remote spawn failed"), "err={ls_err}");
+    r_ls_spawn.assert_drained();
+
+    let mut col_query_steps = collapse_guards_steps(false);
+    col_query_steps.extend(local_stage2_prefix(&wt));
+    col_query_steps.extend([
+        fail_step(
+            "gh",
+            &[
+                "api",
+                "--paginate",
+                "--hostname",
+                "github.com",
+                "repos/dkubb/symbiote/rules/branches/main?per_page=100",
+            ],
+            "collapse rules api failed",
+        ),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut r_col_query = MockRunner::new(col_query_steps);
+    let col_q_err =
+        run_with_runner(Path::new("/repo"), &collapse_args, &owned, "dag-chart", &mut r_col_query)
+            .err()
+            .ok_or("collapse CI query error must fail")?;
+    assert!(col_q_err.contains("collapse rules api failed"), "err={col_q_err}");
+    r_col_query.assert_drained();
+    Ok(())
+}
+
+#[test]
+fn enforces_rti_candidate_range_invariants_before_running_rti() -> Result<(), String> {
+    let (owned, wt) = owned_wt()?;
+    let collapse_args = collapse_args_vec(false);
+    let gp_sha = test_sha(SHA_GP)?;
+    let h1 = test_sha(SHA_NEW_1)?;
+    let h2 = test_sha(SHA_NEW_2)?;
+    let range_ok = RtiCandidateRange::try_new(&gp_sha, h1.clone(), vec![h1.clone()], 1)?;
+    assert_eq!(range_ok.head(), &h1);
+    assert_eq!(range_ok.commits(), std::slice::from_ref(&h1));
+    assert_eq!(range_ok.verified_count().get(), 1);
+    assert!(
+        RtiCandidateRange::try_new(&gp_sha, h1.clone(), Vec::new(), 1)
+            .is_err_and(|e| e.contains("zero commits"))
+    );
+    assert!(
+        RtiCandidateRange::try_new(&gp_sha, h1.clone(), vec![h1.clone()], 2)
+            .is_err_and(|e| e.contains("expected 2"))
+    );
+    assert!(
+        RtiCandidateRange::try_new(&gp_sha, h1.clone(), vec![h1.clone(), h1.clone()], 2)
+            .is_err_and(|e| e.contains("duplicate commit SHAs"))
+    );
+    assert!(
+        RtiCandidateRange::try_new(&gp_sha, h1.clone(), vec![gp_sha.clone(), h1.clone()], 2)
+            .is_err_and(|e| e.contains("unexpectedly includes target commit"))
+    );
+    assert!(
+        RtiCandidateRange::try_new(&gp_sha, h1.clone(), vec![h2], 1)
+            .is_err_and(|e| e.contains("terminal commit does not match"))
+    );
+
+    // Mismatched terminal SHA fails fast BEFORE invoking RTI or deleting the green probe!
+    let mut bad_term_steps = collapse_guards_steps(false);
+    bad_term_steps.extend(local_stage2_prefix(&wt));
+    bad_term_steps.extend([
+        rules_api_step(RULES_JSON),
+        wd_runs_ok_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], SHA_NEW_2),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut r_bad_term = MockRunner::new(bad_term_steps);
+    let term_err =
+        run_with_runner(Path::new("/repo"), &collapse_args, &owned, "dag-chart", &mut r_bad_term)
+            .err()
+            .ok_or("mismatched terminal RTI commit must fail closed before running RTI")?;
+    assert!(term_err.contains("terminal commit does not match"), "err={term_err}");
+    r_bad_term.assert_drained();
+    Ok(())
+}
+
+#[test]
+fn post_rti_hosted_ci_refresh_blocks_promotion_for_pending_failed_and_empty() -> Result<(), String>
+{
+    let (owned, wt) = owned_wt()?;
+    let collapse_args = collapse_args_vec(false);
+    let temp_ref = child_temp_ref();
+    let delete_lease = format!("--force-with-lease=refs/heads/{temp_ref}:{SHA_NEW_1}");
+    let delete_refspec = format!(":refs/heads/{temp_ref}");
+
+    // 1) Green -> Pending: blocks promotion and preserves probe ref.
+    let mut steps = collapse_guards_steps(false);
+    steps.extend(local_stage2_prefix(&wt));
+    steps.extend([
+        rules_api_step(RULES_JSON),
+        wd_runs_ok_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], SHA_NEW_1),
+        ok_step("git", &["checkout", "--detach", SHA_NEW_1], "").with_cwd(Path::new(&wt)),
+        cargo_xtask_rti_ok_step(&wt, SHA_NEW_1),
+        rules_api_step(RULES_JSON),
+        wd_runs_in_progress_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_PENDING_JSON),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut r_refresh = MockRunner::new(steps);
+    let err =
+        run_with_runner(Path::new("/repo"), &collapse_args, &owned, "dag-chart", &mut r_refresh)
+            .err()
+            .ok_or("green-to-pending CI refresh after RTI must block promotion")?;
+    assert!(err.contains("still pending") && err.contains("Preserving remote probe"), "err={err}");
+    r_refresh.assert_drained();
+
+    // 2) Green -> Failed (cleanup ok and cleanup err): reports post-RTI abort, never "skipped Stage 3 RTI".
+    for (del_step, expect_substr) in [
+        (
+            ok_step(
+                "git",
+                &["push", &delete_lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &delete_refspec],
+                "",
+            ),
+            "aborted promotion after Stage 3 RTI and cleaned up",
+        ),
+        (
+            fail_step(
+                "git",
+                &["push", &delete_lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &delete_refspec],
+                "lease mismatch",
+            ),
+            "aborted promotion after Stage 3 RTI, cleanup warning:",
+        ),
+    ] {
+        let mut s_fail = collapse_guards_steps(false);
+        s_fail.extend(local_stage2_prefix(&wt));
+        s_fail.extend([
+            rules_api_step(RULES_JSON),
+            wd_runs_ok_step(SHA_NEW_1),
+            checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+            ok_step(
+                "git",
+                &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")],
+                SHA_NEW_1,
+            ),
+            ok_step("git", &["checkout", "--detach", SHA_NEW_1], "").with_cwd(Path::new(&wt)),
+            cargo_xtask_rti_ok_step(&wt, SHA_NEW_1),
+            rules_api_step(RULES_JSON),
+            wd_runs_failed_step(SHA_NEW_1),
+            checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
+            del_step,
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ]);
+        let mut r_fail = MockRunner::new(s_fail);
+        let fail_err =
+            run_with_runner(Path::new("/repo"), &collapse_args, &owned, "dag-chart", &mut r_fail)
+                .err()
+                .ok_or("green-to-failed CI refresh after RTI must fail")?;
+        assert!(
+            fail_err.contains(expect_substr) && !fail_err.contains("skipped Stage 3 RTI"),
+            "err={fail_err}"
+        );
+        r_fail.assert_drained();
+    }
+
+    // 3) Green -> Empty: blocks promotion and preserves remote probe.
+    let mut s_empty = collapse_guards_steps(false);
+    s_empty.extend(local_stage2_prefix(&wt));
+    s_empty.extend([
+        rules_api_step(RULES_JSON),
+        wd_runs_ok_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_NEW_1}")], SHA_NEW_1),
+        ok_step("git", &["checkout", "--detach", SHA_NEW_1], "").with_cwd(Path::new(&wt)),
+        cargo_xtask_rti_ok_step(&wt, SHA_NEW_1),
+        rules_api_step(RULES_JSON),
+        wd_runs_empty_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut r_empty = MockRunner::new(s_empty);
+    let empty_err =
+        run_with_runner(Path::new("/repo"), &collapse_args, &owned, "dag-chart", &mut r_empty)
+            .err()
+            .ok_or("green-to-empty CI refresh after RTI must block promotion")?;
+    assert!(
+        empty_err.contains("has not passed yet") && !empty_err.contains("skipped Stage 3 RTI"),
+        "err={empty_err}"
+    );
+    r_empty.assert_drained();
+    Ok(())
+}
+
+#[test]
 fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
     let push_args = args_vec(&[
@@ -1348,15 +1855,24 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
         "dkubb/add/parent",
         "--collapse",
     ]);
-    let wd_json = wd_success_json(SHA_NEW_1);
+    let wd_ep = format!(
+        "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={SHA_NEW_1}&event=workflow_dispatch&per_page=100"
+    );
+    let wd_json = format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":1,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+    );
 
     let helper_only_json = r#"{"total_count":1,"check_runs":[{"id":1,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
     let mut helper_only_steps = local_stage2_prefix(&wt);
     helper_only_steps.extend([
         rules_api_step("[]"),
-        wd_runs_step(SHA_NEW_1, &wd_json),
+        ok_step(
+            "gh",
+            &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_ep],
+            &wd_json,
+        ),
         checks_api_step(SHA_NEW_1, helper_only_json),
-        wt_remove_step(&wt),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
     ]);
     let mut r_helper_only = MockRunner::new(helper_only_steps);
     let out_helper_only =
@@ -1368,13 +1884,17 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     r_helper_only.assert_drained();
 
     let mixed_suite_json = r#"{"total_count":2,"check_runs":[{"id":1,"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"id":2,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
-    let mut mixed_steps = collapse_preflight_steps(false);
+    let mut mixed_steps = collapse_guards_steps(false);
     mixed_steps.extend(local_stage2_prefix(&wt));
     mixed_steps.extend([
         rules_api_step("[]"),
-        wd_runs_step(SHA_NEW_1, &wd_json),
+        ok_step(
+            "gh",
+            &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_ep],
+            &wd_json,
+        ),
         checks_api_step(SHA_NEW_1, mixed_suite_json),
-        wt_remove_step(&wt),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
     ]);
     let mut r_mixed = MockRunner::new(mixed_steps);
     let mixed_err =
@@ -2193,8 +2713,10 @@ fn err_step(program: &'static str, args: &[&str], msg: &str) -> MockStep {
     MockStep {
         program,
         args: args.iter().map(|s| (*s).to_owned()).collect(),
-        result: Err(msg.to_owned()),
+        expected_cwd: None,
+        expected_envs: None,
         write_file: None,
+        result: Err(msg.to_owned()),
     }
 }
 
