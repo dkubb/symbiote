@@ -19,58 +19,6 @@ use super::{
     rollback_state_summary, run_and_print, run_with_runner,
 };
 
-const TS_TARGET: u64 = 1_700_000_000;
-const TS_COMMIT_1: u64 = 1_700_000_010;
-const TS_COMMIT_2: u64 = 1_700_000_020;
-
-fn source_log_line(sha: &str, ts: u64) -> String {
-    format!("{sha}\x1fDev\x1fdev@example.com\x1f{ts}")
-}
-
-fn log_source_step(stdout: &str) -> MockStep {
-    ok_step(
-        "git",
-        &[
-            "-c",
-            "i18n.commitEncoding=UTF-8",
-            "-c",
-            "i18n.logOutputEncoding=UTF-8",
-            "log",
-            "--reverse",
-            SOURCE_COMMIT_LOG_FORMAT,
-            &format!("{SHA_PARENT}..{SHA_BRANCH}"),
-        ],
-        stdout,
-    )
-}
-
-fn show_ts_step(sha: &str, ts: u64) -> MockStep {
-    ok_step(
-        "git",
-        &[
-            "-c",
-            "i18n.commitEncoding=UTF-8",
-            "-c",
-            "i18n.logOutputEncoding=UTF-8",
-            "show",
-            "-s",
-            "--format=%ct",
-            sha,
-        ],
-        &format!("{ts}\n"),
-    )
-}
-
-fn ls_files_conflict_step() -> MockStep {
-    ok_step("git", &["ls-files", "-u"], "100644 deadbeef 1\tfile.rs\n")
-}
-
-fn owned_wt() -> Result<(OwnedTempDir, String), String> {
-    let dir = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())?;
-    let wt = dir.worktree_dir().to_string_lossy().into_owned();
-    Ok((dir, wt))
-}
-
 const SHA_GP: &str = "1111111111111111111111111111111111111111";
 const SHA_FORK: &str = "2222222222222222222222222222222222222222";
 const SHA_P1: &str = "3333333333333333333333333333333333333333";
@@ -87,7 +35,6 @@ const CHECKS_EMPTY_JSON: &str = r#"{"total_count":0,"check_runs":[]}"#;
 const CHECKS_PENDING_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"in_progress","conclusion":null,"check_suite":{"id":9001}}]}"#;
 const CHECKS_MISSING_ONE_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":9001}}]}"#;
 const CHECKS_FAILED_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"failure","check_suite":{"id":9001}}]}"#;
-
 const WD_RUNS_EMPTY_JSON: &str = r#"[{"total_count":0,"workflow_runs":[]}]"#;
 
 struct MockStep {
@@ -238,6 +185,175 @@ fn fail_step(program: &'static str, args: &[&str], stderr: &str) -> MockStep {
     mock_step(program, args, None, 1, "", stderr)
 }
 
+fn log_source_step(stdout: &str) -> MockStep {
+    ok_step(
+        "git",
+        &[
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "log",
+            "--reverse",
+            SOURCE_COMMIT_LOG_FORMAT,
+            &format!("{SHA_PARENT}..{SHA_BRANCH}"),
+        ],
+        stdout,
+    )
+}
+
+fn source_log_line(sha: &str, ts: u64) -> String {
+    format!("{sha}\x1fDev\x1fdev@example.com\x1f{ts}")
+}
+
+fn remote_url_step(remote: &str) -> MockStep {
+    ok_step("git", &["remote", "get-url", remote], "https://github.com/dkubb/symbiote.git\n")
+}
+
+fn owned_wt() -> Result<(OwnedTempDir, String), String> {
+    let dir = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())?;
+    let wt = dir.worktree_dir().to_string_lossy().into_owned();
+    Ok((dir, wt))
+}
+
+fn fetch_branch_step(remote: &str, branch: &str) -> MockStep {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    ok_step("git", &["fetch", "--no-tags", "--refmap=", remote, &refspec], "")
+}
+
+fn verified_fetch_branch_step(remote: &str, branch: &str) -> MockStep {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    ok_step(
+        "git",
+        &["fetch", "--no-tags", "--refmap=", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
+        "",
+    )
+}
+
+fn ls_remote_missing_step(remote: &str, branch: &str) -> MockStep {
+    let remote_head = format!("refs/heads/{branch}");
+    mock_step(
+        "git",
+        &["ls-remote", "--exit-code", "--heads", remote, &remote_head],
+        None,
+        2,
+        "",
+        "",
+    )
+}
+
+fn verified_ls_remote_missing_step(branch: &str) -> MockStep {
+    ls_remote_missing_step(crate::merge_pr::VERIFIED_REMOTE_SLOT, branch)
+}
+
+fn ls_remote_exists_step(remote: &str, branch: &str, sha: &str) -> MockStep {
+    let remote_head = format!("refs/heads/{branch}");
+    ok_step(
+        "git",
+        &["ls-remote", "--exit-code", "--heads", remote, &remote_head],
+        &format!("{sha}\t{remote_head}\n"),
+    )
+}
+
+fn ref_missing_step(qualified_ref: &str) -> MockStep {
+    mock_step("git", &["rev-parse", "--verify", "--quiet", qualified_ref], None, 1, "", "")
+}
+
+fn parent_local_only_steps() -> [MockStep; 2] {
+    [
+        ok_step(
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+            SHA_PARENT,
+        ),
+        ls_remote_missing_step("origin", "dkubb/add/parent"),
+    ]
+}
+
+fn verified_parent_local_only_steps() -> [MockStep; 2] {
+    [
+        ok_step(
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+            SHA_PARENT,
+        ),
+        verified_ls_remote_missing_step("dkubb/add/parent"),
+    ]
+}
+
+fn is_ancestor_ok_step() -> MockStep {
+    ok_step("git", &["merge-base", "--is-ancestor", SHA_PARENT, SHA_BRANCH], "")
+}
+
+fn child_temp_ref() -> String {
+    let br = GitBranchName::try_new("dkubb/add/child".to_owned()).ok();
+    br.map(|b| WhatIfRef::for_branch(&b)).map_or_default(|r| r.as_str().to_owned())
+}
+
+fn delete_probe_step(temp_ref: &str, expected_sha: &str) -> MockStep {
+    let lease = format!("--force-with-lease=refs/heads/{temp_ref}:{expected_sha}");
+    let refspec = format!(":refs/heads/{temp_ref}");
+    ok_step("git", &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], "")
+}
+
+fn ls_remote_probe_step(temp_ref: &str, observed_sha: Option<&str>) -> MockStep {
+    let full_ref = format!("refs/heads/{temp_ref}");
+    let stdout = observed_sha.map_or_else(String::new, |sha| format!("{sha}\t{full_ref}\n"));
+    ok_step(
+        "git",
+        &["ls-remote", "--heads", crate::merge_pr::VERIFIED_REMOTE_SLOT, &full_ref],
+        &stdout,
+    )
+}
+
+fn push_probe_lease_step(temp_ref: &str, sha: &str, expected_remote_oid: Option<&str>) -> MockStep {
+    let lease = match expected_remote_oid {
+        Some(oid) => format!("--force-with-lease=refs/heads/{temp_ref}:{oid}"),
+        None => format!("--force-with-lease=refs/heads/{temp_ref}:"),
+    };
+    let refspec = format!("{sha}:refs/heads/{temp_ref}");
+    ok_step("git", &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], "")
+}
+
+fn verify_remote_steps() -> [MockStep; 3] {
+    [
+        ok_step(
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            "dkubb/symbiote\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--all", "origin"],
+            "https://github.com/dkubb/symbiote.git\n",
+        ),
+        ok_step(
+            "git",
+            &["remote", "get-url", "--push", "--all", "origin"],
+            "https://github.com/dkubb/symbiote.git\n",
+        ),
+    ]
+}
+
+fn rules_api_step(body: &str) -> MockStep {
+    ok_step(
+        "gh",
+        &[
+            "api",
+            "--paginate",
+            "--hostname",
+            "github.com",
+            "repos/dkubb/symbiote/rules/branches/main?per_page=100",
+        ],
+        body,
+    )
+}
+
+fn checks_api_step(sha: &str, body: &str) -> MockStep {
+    let ep = format!("repos/dkubb/symbiote/commits/{sha}/check-runs?per_page=100");
+    ok_step("gh", &["api", "--paginate", "--hostname", "github.com", &ep], body)
+}
+
 fn wd_runs_empty_step(sha: &str) -> MockStep {
     let ep = format!(
         "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={sha}&event=workflow_dispatch&per_page=100"
@@ -277,6 +393,118 @@ fn wd_runs_failed_step(sha: &str) -> MockStep {
         r#"[{{"total_count":1,"workflow_runs":[{{"id":102,"run_number":2,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{sha}","status":"completed","conclusion":"failure","check_suite_id":9002}}]}}]"#
     );
     ok_step("gh", &["api", "--paginate", "--slurp", "--hostname", "github.com", &ep], &body)
+}
+
+fn ls_files_conflict_step() -> MockStep {
+    ok_step("git", &["ls-files", "-u"], "100644 deadbeef 1\tfile.rs\n")
+}
+
+fn test_sha(raw: &str) -> Result<FullGitSha, String> {
+    FullGitSha::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn attempt_for(suite_ids: &[u64], progress: AttemptProgress) -> LatestDispatchAttempt {
+    let mut nz_ids: BTreeSet<NonZeroU64> =
+        suite_ids.iter().copied().filter_map(NonZeroU64::new).collect();
+    let Some(latest) = nz_ids.pop_last() else {
+        return LatestDispatchAttempt::absent();
+    };
+    let verified_progress = match progress {
+        AttemptProgress::NoDispatch | AttemptProgress::InProgress => VerifiedProgress::InProgress,
+        AttemptProgress::CompletedSuccess => VerifiedProgress::Succeeded,
+        AttemptProgress::CompletedFailed => VerifiedProgress::Failed {
+            detail: "latest workflow_dispatch attempt finished with `cancelled`".to_owned(),
+        },
+    };
+    LatestDispatchAttempt::verified(latest, verified_progress, nz_ids)
+}
+
+fn show_ts_step(sha: &str, ts: u64) -> MockStep {
+    ok_step(
+        "git",
+        &[
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "show",
+            "-s",
+            "--format=%ct",
+            sha,
+        ],
+        &format!("{ts}\n"),
+    )
+}
+
+fn pick_ok_step(sha: &str, expected_ts: u64) -> MockStep {
+    let date = format!("@{expected_ts} +0000");
+    mock_step(
+        "git",
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "rerere.enabled=false",
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "cherry-pick",
+            sha,
+        ],
+        Some(&[
+            ("GIT_COMMITTER_NAME", "Dev"),
+            ("GIT_COMMITTER_EMAIL", "dev@example.com"),
+            ("GIT_COMMITTER_DATE", &date),
+        ]),
+        0,
+        "",
+        "",
+    )
+}
+
+fn pick_fail_step(sha: &str, expected_ts: u64) -> MockStep {
+    let date = format!("@{expected_ts} +0000");
+    mock_step(
+        "git",
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "rerere.enabled=false",
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "cherry-pick",
+            sha,
+        ],
+        Some(&[
+            ("GIT_COMMITTER_NAME", "Dev"),
+            ("GIT_COMMITTER_EMAIL", "dev@example.com"),
+            ("GIT_COMMITTER_DATE", &date),
+        ]),
+        1,
+        "",
+        "CONFLICT",
+    )
+}
+
+const TS_TARGET: u64 = 1_700_000_000;
+const TS_COMMIT_1: u64 = 1_700_000_010;
+const TS_COMMIT_2: u64 = 1_700_000_020;
+
+fn reuse_wt_steps(target: &str) -> [MockStep; 2] {
+    [
+        ok_step("git", &["checkout", "--detach", "--force", target], ""),
+        ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
+    ]
+}
+
+fn cargo_xtask_ok_step(wt: &str, subcmd: &str) -> MockStep {
+    let target_dir = format!("{wt}/target");
+    mock_step("cargo", &["xtask", subcmd], Some(&[("CARGO_TARGET_DIR", &target_dir)]), 0, "", "")
+        .with_cwd(Path::new(wt))
 }
 
 fn cargo_xtask_rti_ok_step(wt: &str, commit: &str) -> MockStep {
@@ -387,122 +615,6 @@ fn collapse_guards_steps(with_edge: bool) -> Vec<MockStep> {
     steps
 }
 
-fn args_vec(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| (*s).to_owned()).collect()
-}
-
-fn repo_nwo_step() -> MockStep {
-    ok_step(
-        "gh",
-        &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-        "dkubb/symbiote",
-    )
-}
-
-fn verify_remote_steps() -> [MockStep; 3] {
-    [
-        repo_nwo_step(),
-        ok_step(
-            "git",
-            &["remote", "get-url", "--all", "origin"],
-            "https://github.com/dkubb/symbiote.git\n",
-        ),
-        ok_step(
-            "git",
-            &["remote", "get-url", "--push", "--all", "origin"],
-            "https://github.com/dkubb/symbiote.git\n",
-        ),
-    ]
-}
-
-fn rules_api_step(body: &str) -> MockStep {
-    ok_step(
-        "gh",
-        &[
-            "api",
-            "--paginate",
-            "--hostname",
-            "github.com",
-            "repos/dkubb/symbiote/rules/branches/main?per_page=100",
-        ],
-        body,
-    )
-}
-
-fn checks_api_step(sha: &str, body: &str) -> MockStep {
-    ok_step(
-        "gh",
-        &[
-            "api",
-            "--paginate",
-            "--hostname",
-            "github.com",
-            &format!("repos/dkubb/symbiote/commits/{sha}/check-runs?per_page=100"),
-        ],
-        body,
-    )
-}
-
-fn pick_ok_step(sha: &str, expected_ts: u64) -> MockStep {
-    let date = format!("@{expected_ts} +0000");
-    mock_step(
-        "git",
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "rerere.enabled=false",
-            "-c",
-            "i18n.commitEncoding=UTF-8",
-            "-c",
-            "i18n.logOutputEncoding=UTF-8",
-            "cherry-pick",
-            sha,
-        ],
-        Some(&[
-            ("GIT_COMMITTER_NAME", "Dev"),
-            ("GIT_COMMITTER_EMAIL", "dev@example.com"),
-            ("GIT_COMMITTER_DATE", &date),
-        ]),
-        0,
-        "",
-        "",
-    )
-}
-
-fn pick_fail_step(sha: &str, expected_ts: u64) -> MockStep {
-    let date = format!("@{expected_ts} +0000");
-    mock_step(
-        "git",
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "rerere.enabled=false",
-            "-c",
-            "i18n.commitEncoding=UTF-8",
-            "-c",
-            "i18n.logOutputEncoding=UTF-8",
-            "cherry-pick",
-            sha,
-        ],
-        Some(&[
-            ("GIT_COMMITTER_NAME", "Dev"),
-            ("GIT_COMMITTER_EMAIL", "dev@example.com"),
-            ("GIT_COMMITTER_DATE", &date),
-        ]),
-        1,
-        "",
-        "CONFLICT",
-    )
-}
-
-fn cargo_xtask_ok_step(wt: &str, subcmd: &str) -> MockStep {
-    let target_dir = format!("{wt}/target");
-    mock_step("cargo", &["xtask", subcmd], Some(&[("CARGO_TARGET_DIR", &target_dir)]), 0, "", "")
-        .with_cwd(Path::new(wt))
-}
-
 fn cargo_xtask_fail_step(wt: &str, subcmd: &str, stderr: &str) -> MockStep {
     let target_dir = format!("{wt}/target");
     let code = if subcmd == "check" { 3 } else { 1 };
@@ -529,137 +641,8 @@ fn cargo_xtask_check_infra_step(wt: &str, status_code: Option<i32>, stderr: &str
     }
 }
 
-fn child_temp_ref() -> String {
-    let br = GitBranchName::try_new("dkubb/add/child".to_owned()).ok();
-    br.map(|b| WhatIfRef::for_branch(&b)).map_or_default(|r| r.as_str().to_owned())
-}
-
-fn delete_probe_step(temp_ref: &str, expected_sha: &str) -> MockStep {
-    let lease = format!("--force-with-lease=refs/heads/{temp_ref}:{expected_sha}");
-    let refspec = format!(":refs/heads/{temp_ref}");
-    ok_step("git", &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], "")
-}
-
-fn ls_remote_probe_step(temp_ref: &str, observed_sha: Option<&str>) -> MockStep {
-    let full_ref = format!("refs/heads/{temp_ref}");
-    let stdout = observed_sha.map_or_else(String::new, |sha| format!("{sha}\t{full_ref}\n"));
-    ok_step(
-        "git",
-        &["ls-remote", "--heads", crate::merge_pr::VERIFIED_REMOTE_SLOT, &full_ref],
-        &stdout,
-    )
-}
-
-fn push_probe_lease_step(temp_ref: &str, sha: &str, expected_remote_oid: Option<&str>) -> MockStep {
-    let lease = match expected_remote_oid {
-        Some(oid) => format!("--force-with-lease=refs/heads/{temp_ref}:{oid}"),
-        None => format!("--force-with-lease=refs/heads/{temp_ref}:"),
-    };
-    let refspec = format!("{sha}:refs/heads/{temp_ref}");
-    ok_step("git", &["push", &lease, crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], "")
-}
-
-fn reuse_wt_steps(target: &str) -> [MockStep; 2] {
-    [
-        ok_step("git", &["checkout", "--detach", "--force", target], ""),
-        ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
-    ]
-}
-
-fn remote_url_step(remote: &str) -> MockStep {
-    ok_step("git", &["remote", "get-url", remote], "https://github.com/dkubb/symbiote.git\n")
-}
-
-fn fetch_branch_step(remote: &str, branch: &str) -> MockStep {
-    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    ok_step("git", &["fetch", "--no-tags", "--refmap=", remote, &refspec], "")
-}
-
-fn verified_fetch_branch_step(remote: &str, branch: &str) -> MockStep {
-    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    ok_step(
-        "git",
-        &["fetch", "--no-tags", "--refmap=", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
-        "",
-    )
-}
-
-fn status_step(
-    program: &'static str,
-    args: &[&str],
-    code: i32,
-    stdout: &str,
-    stderr: &str,
-) -> MockStep {
-    mock_step(program, args, None, code, stdout, stderr)
-}
-
-fn ls_remote_missing_step(remote: &str, branch: &str) -> MockStep {
-    let remote_head = format!("refs/heads/{branch}");
-    status_step("git", &["ls-remote", "--exit-code", "--heads", remote, &remote_head], 2, "", "")
-}
-
-fn verified_ls_remote_missing_step(branch: &str) -> MockStep {
-    ls_remote_missing_step(crate::merge_pr::VERIFIED_REMOTE_SLOT, branch)
-}
-
-fn ls_remote_exists_step(remote: &str, branch: &str, sha: &str) -> MockStep {
-    let remote_head = format!("refs/heads/{branch}");
-    ok_step(
-        "git",
-        &["ls-remote", "--exit-code", "--heads", remote, &remote_head],
-        &format!("{sha}\t{remote_head}\n"),
-    )
-}
-
-fn ref_missing_step(qualified_ref: &str) -> MockStep {
-    status_step("git", &["rev-parse", "--verify", "--quiet", qualified_ref], 1, "", "")
-}
-
-fn parent_local_only_steps() -> [MockStep; 2] {
-    [
-        ok_step(
-            "git",
-            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
-            SHA_PARENT,
-        ),
-        ls_remote_missing_step("origin", "dkubb/add/parent"),
-    ]
-}
-
-fn verified_parent_local_only_steps() -> [MockStep; 2] {
-    [
-        ok_step(
-            "git",
-            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
-            SHA_PARENT,
-        ),
-        verified_ls_remote_missing_step("dkubb/add/parent"),
-    ]
-}
-
-fn is_ancestor_ok_step() -> MockStep {
-    ok_step("git", &["merge-base", "--is-ancestor", SHA_PARENT, SHA_BRANCH], "")
-}
-
-fn test_sha(raw: &str) -> Result<FullGitSha, String> {
-    FullGitSha::try_new(raw.to_owned()).map_err(|err| err.to_string())
-}
-
-fn attempt_for(suite_ids: &[u64], progress: AttemptProgress) -> LatestDispatchAttempt {
-    let mut nz_ids: BTreeSet<NonZeroU64> =
-        suite_ids.iter().copied().filter_map(NonZeroU64::new).collect();
-    let Some(latest) = nz_ids.pop_last() else {
-        return LatestDispatchAttempt::absent();
-    };
-    let verified_progress = match progress {
-        AttemptProgress::NoDispatch | AttemptProgress::InProgress => VerifiedProgress::InProgress,
-        AttemptProgress::CompletedSuccess => VerifiedProgress::Succeeded,
-        AttemptProgress::CompletedFailed => VerifiedProgress::Failed {
-            detail: "latest workflow_dispatch attempt finished with `cancelled`".to_owned(),
-        },
-    };
-    LatestDispatchAttempt::verified(latest, verified_progress, nz_ids)
+fn args_vec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
 }
 
 #[test]
