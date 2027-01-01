@@ -467,30 +467,15 @@ pub(crate) fn parse_args(extra_args: &[String]) -> Result<MergePrArgs, String> {
     let mut raw_remote: Option<&str> = None;
     let mut dry_run = false;
 
-    let mut idx = 0usize;
-    while idx < extra_args.len() {
-        let arg = extra_args[idx].as_str();
-        if arg == "--dry-run" {
+    let mut remaining = extra_args;
+    while let Some(arg) = remaining.first() {
+        let consumed = if arg == "--dry-run" {
             dry_run = true;
-            idx += 1;
-        } else if arg == "--base" {
-            let value = extra_args
-                .get(idx + 1)
-                .ok_or_else(|| format!("`--base` requires a branch name ({USAGE_HINT})"))?;
-            set_expected_base(&mut expected_base, value)?;
-            idx += 2;
-        } else if let Some(value) = arg.strip_prefix("--base=") {
-            set_expected_base(&mut expected_base, value)?;
-            idx += 1;
-        } else if arg == "--remote" {
-            let value = extra_args
-                .get(idx + 1)
-                .ok_or_else(|| format!("`--remote` requires a remote name ({USAGE_HINT})"))?;
-            set_raw_remote(&mut raw_remote, value)?;
-            idx += 2;
-        } else if let Some(value) = arg.strip_prefix("--remote=") {
-            set_raw_remote(&mut raw_remote, value)?;
-            idx += 1;
+            1
+        } else if let Some(consumed) =
+            parse_base_or_remote(arg, remaining, &mut expected_base, &mut raw_remote)?
+        {
+            consumed
         } else if arg.starts_with('-') {
             return Err(format!("unknown `merge-pr` option `{arg}` ({USAGE_HINT})"));
         } else {
@@ -503,27 +488,63 @@ pub(crate) fn parse_args(extra_args: &[String]) -> Result<MergePrArgs, String> {
                 format!("invalid pull request number `{arg}`: {err} ({USAGE_HINT})")
             })?;
             pr_number = Some(parsed);
-            idx += 1;
-        }
+            1
+        };
+        remaining = &remaining[consumed..];
     }
 
     let pr_number =
         pr_number.ok_or_else(|| format!("missing required `<PR>` number ({USAGE_HINT})"))?;
-    let remote_name = raw_remote.unwrap_or(DEFAULT_REMOTE);
-    let remote = GitRemoteName::try_new(remote_name.to_owned())
-        .map_err(|err| format!("invalid `--remote` name `{remote_name}`: {err}"))?;
+    let remote = parse_remote(raw_remote)?;
 
     Ok(MergePrArgs { pr_number, expected_base, remote, dry_run })
+}
+
+fn parse_base_or_remote<'a>(
+    arg: &'a str,
+    args: &'a [String],
+    base: &mut Option<GitBranchName>,
+    remote: &mut Option<&'a str>,
+) -> Result<Option<usize>, String> {
+    if arg == "--base" {
+        let value =
+            args.get(1).ok_or_else(|| format!("`--base` requires a branch name ({USAGE_HINT})"))?;
+        set_expected_base(base, value)?;
+        Ok(Some(2))
+    } else if let Some(value) = arg.strip_prefix("--base=") {
+        set_expected_base(base, value)?;
+        Ok(Some(1))
+    } else if arg == "--remote" {
+        let value = args
+            .get(1)
+            .ok_or_else(|| format!("`--remote` requires a remote name ({USAGE_HINT})"))?;
+        set_raw_remote(remote, value)?;
+        Ok(Some(2))
+    } else if let Some(value) = arg.strip_prefix("--remote=") {
+        set_raw_remote(remote, value)?;
+        Ok(Some(1))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_remote(raw_remote: Option<&str>) -> Result<GitRemoteName, String> {
+    let remote_name = raw_remote.unwrap_or(DEFAULT_REMOTE);
+    GitRemoteName::try_new(remote_name.to_owned())
+        .map_err(|err| format!("invalid `--remote` name `{remote_name}`: {err}"))
 }
 
 fn set_expected_base(slot: &mut Option<GitBranchName>, raw: &str) -> Result<(), String> {
     if slot.is_some() {
         return Err(format!("duplicate `--base` option ({USAGE_HINT})"));
     }
-    let branch = GitBranchName::try_new(raw.to_owned())
-        .map_err(|err| format!("invalid `--base` branch `{raw}`: {err}"))?;
-    *slot = Some(branch);
+    *slot = Some(parse_base_branch(raw)?);
     Ok(())
+}
+
+fn parse_base_branch(raw: &str) -> Result<GitBranchName, String> {
+    GitBranchName::try_new(raw.to_owned())
+        .map_err(|err| format!("invalid `--base` branch `{raw}`: {err}"))
 }
 
 fn set_raw_remote<'a>(slot: &mut Option<&'a str>, raw: &'a str) -> Result<(), String> {
