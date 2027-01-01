@@ -8,6 +8,7 @@ use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
     PrReviewDecision, PrState, PullRequestNumber,
 };
+use crate::merge_pr::test_runner::{run_and_print, run_with_runner};
 
 use super::{
     AncestorCheckOutcome, AncestorVerificationSummary, CommandOutput, CommandRunner, MergePrArgs,
@@ -18,9 +19,8 @@ use super::{
     parse_commit_sha_lines, parse_fetched_sha, parse_github_repo_slug_from_url,
     parse_merge_parents_lines, parse_merge_tree_conflicts, parse_pr_snapshot,
     parse_pre_push_ls_remote, parse_repo_nwo, parse_required_checks_from_branch_rules,
-    prepare_integration_candidate, redact_remote_url, redact_urls_in_text, run, run_and_print,
-    run_checked, run_with_runner, validate_ancestor_commit_checks, verify_pr_url_matches_repo,
-    verify_remote_matches_gh_repo,
+    prepare_integration_candidate, redact_remote_url, redact_urls_in_text, run, run_checked,
+    validate_ancestor_commit_checks, verify_pr_url_matches_repo, verify_remote_matches_gh_repo,
 };
 
 #[derive(Clone)]

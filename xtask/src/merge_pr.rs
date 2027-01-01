@@ -2672,6 +2672,10 @@ pub(crate) fn prepare_integration_candidate(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/merge_pr/test_runner.rs"]
+mod test_runner;
+
+#[cfg(test)]
 #[path = "../tests/unit/merge_pr.rs"]
 mod tests;
 
