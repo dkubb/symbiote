@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+extern crate self as symbiote_adapter_llm;
+
 mod accounting;
 mod config;
 mod exchange_end;
@@ -48,12 +51,12 @@ pub use crate::gemini::{
 pub use crate::sse::{MAX_SSE_EVENTS, SseEvent, SseParseError, parse_sse_events};
 pub use crate::transport::{
     BoxedSpawnedHttpRequest, CurlHttpTransport, CurlSpawnedRequest, FakeHttpTransport, HttpBody,
-    HttpHeader, HttpHeaderName, HttpHeaderNameError, HttpHeaderPlainValue, HttpHeaderValue,
-    HttpHeaderValueError, HttpHeaders, HttpHeadersError, HttpRequest, HttpResponse,
-    HttpResponseBody, HttpResponseBodyError, HttpStatusCode, HttpStopStatus, HttpTransport,
-    HttpTransportSpawner, MAX_HTTP_HEADERS, MAX_HTTP_RESPONSE_BODY_BYTES, SharedHttpTransport,
-    SpawnedHttpRequest, ThreadedHttpHandle, ThreadedHttpTransportSpawner, TransportError,
-    TransportFailure,
+    HttpBodyError, HttpHeader, HttpHeaderName, HttpHeaderNameError, HttpHeaderPlainValue,
+    HttpHeaderValue, HttpHeaderValueError, HttpHeaders, HttpHeadersError, HttpRequest,
+    HttpResponse, HttpResponseBody, HttpResponseBodyError, HttpStatusCode, HttpStopStatus,
+    HttpTransport, HttpTransportSpawner, MAX_HTTP_HEADERS, MAX_HTTP_RESPONSE_BODY_BYTES,
+    SharedHttpTransport, SpawnedHttpRequest, ThreadedHttpHandle, ThreadedHttpTransportSpawner,
+    TransportError, TransportFailure,
 };
 pub use crate::worker::{
     ConcurrentGeminiWorkerPort, ConcurrentOpenResponsesWorkerPort, GeminiWorkerPort,

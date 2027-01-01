@@ -27,7 +27,7 @@ pub use self::ports::{
     SpawnedHttpRequest,
 };
 pub use self::types::{
-    HttpBody, HttpHeader, HttpHeaderName, HttpHeaderNameError, HttpHeaderPlainValue,
+    HttpBody, HttpBodyError, HttpHeader, HttpHeaderName, HttpHeaderNameError, HttpHeaderPlainValue,
     HttpHeaderValue, HttpHeaderValueError, HttpHeaders, HttpHeadersError, HttpRequest,
     HttpResponse, HttpResponseBody, HttpResponseBodyError, HttpStatusCode, MAX_HTTP_HEADERS,
     MAX_HTTP_RESPONSE_BODY_BYTES, TransportError, TransportFailure,

@@ -553,6 +553,23 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
         assert!(!spec.args.iter().any(|arg| arg.contains("sk-scenario-secret")));
         assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
         assert!(spec.stdin.contains("header = \"Authorization: Bearer sk-scenario-secret\""));
+        assert!(!spec.stdin.contains('\0'));
+
+        let nul_body_err = HttpBody::try_new("{\"secret\":\"hidden\0tail\"}".to_owned());
+        assert_eq!(
+            nul_body_err,
+            Err(symbiote_adapter_llm::HttpBodyError::EmbeddedNul { byte_offset: 17 })
+        );
+        if let Err(err) = nul_body_err {
+            assert!(!err.to_string().contains("hidden"));
+            assert!(!err.to_string().contains("tail"));
+        }
+        let nul_json_err = serde_json::from_str::<HttpBody>("\"secret-json\\u0000tail\"");
+        assert!(nul_json_err.is_err());
+        if let Err(err) = nul_json_err {
+            assert!(!err.to_string().contains("secret-json"));
+            assert!(!err.to_string().contains("tail"));
+        }
         Some(())
     });
     assert_eq!(checked, Some(()));

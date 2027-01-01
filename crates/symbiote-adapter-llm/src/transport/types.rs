@@ -1,5 +1,6 @@
 //! Validated HTTP status codes, CRLF-safe headers, bounded bodies, and transport error types.
 
+use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -8,7 +9,7 @@ use core::ops::Deref;
 use core::str::FromStr;
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View, int, reveal_strlit};
+use vstd::prelude::{Seq, View, int, reveal_strlit, use_type_invariant};
 
 use super::BoxedSpawnedHttpRequest;
 #[cfg(doc)]
@@ -767,10 +768,365 @@ impl Deref for HttpHeaders {
     }
 }
 
-/// Bounded non-empty UTF-8 JSON HTTP request body (`1..=1_048_576` bytes).
-#[verin::domain(bytes(1..=1_048_576))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HttpBody(String);
+verin::verus! {
+    /// Spec predicate asserting `bytes` contains no embedded NUL (`0x00`) byte.
+    pub open spec fn spec_http_bytes_nul_free(bytes: Seq<u8>) -> bool {
+        forall|i: int| 0 <= i < bytes.len() ==> (#[trigger] bytes[i]) != 0u8
+    }
+
+    /// Spec predicate asserting `offset` is the first embedded NUL (`0x00`) byte in `bytes`.
+    pub open spec fn spec_first_http_nul_byte(bytes: Seq<u8>, offset: int) -> bool {
+        0 <= offset < bytes.len()
+            && bytes[offset] == 0u8
+            && forall|j: int| 0 <= j < offset ==> (#[trigger] bytes[j]) != 0u8
+    }
+
+    /// Return the UTF-8 byte offset of the first embedded NUL (`0x00`) byte in `bytes`, or `None`.
+    pub(super) fn first_http_nul_byte(bytes: &[u8]) -> (out: Option<usize>)
+        ensures
+            match out {
+                None => spec_http_bytes_nul_free(bytes@),
+                Some(offset) => spec_first_http_nul_byte(bytes@, offset as int),
+            },
+    {
+        let mut i: usize = 0;
+        while i < bytes.len()
+            invariant
+                0 <= i <= bytes.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] bytes@[j]) != 0u8,
+            decreases bytes.len() - i,
+        {
+            if bytes[i] == 0 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Validate borrowed UTF-8 bytes against `1..=MAX_HTTP_BODY_BYTES` and NUL-byte freedom
+    /// without allocating.
+    fn validate_http_body_bytes(bytes: &[u8]) -> (out: Result<(), HttpBodyError>)
+        ensures
+            match out {
+                Ok(()) => {
+                    1 <= bytes@.len() <= MAX_HTTP_BODY_BYTES && spec_http_bytes_nul_free(bytes@)
+                }
+                Err(HttpBodyError::ByteLen { actual, max }) => {
+                    actual == bytes@.len()
+                        && max == MAX_HTTP_BODY_BYTES
+                        && (actual == 0 || actual > MAX_HTTP_BODY_BYTES)
+                }
+                Err(HttpBodyError::EmbeddedNul { byte_offset }) => {
+                    1 <= bytes@.len() <= MAX_HTTP_BODY_BYTES
+                        && spec_first_http_nul_byte(bytes@, byte_offset as int)
+                }
+            },
+    {
+        let actual = bytes.len();
+        if actual == 0 || actual > MAX_HTTP_BODY_BYTES {
+            return Err(HttpBodyError::ByteLen { actual, max: MAX_HTTP_BODY_BYTES });
+        }
+        match first_http_nul_byte(bytes) {
+            Some(byte_offset) => Err(HttpBodyError::EmbeddedNul { byte_offset }),
+            None => Ok(()),
+        }
+    }
+
+    /// Typed error returned when constructing an [`HttpBody`] fails validation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum HttpBodyError {
+        /// UTF-8 byte length fell outside `1..=MAX_HTTP_BODY_BYTES`.
+        ByteLen {
+            /// Observed UTF-8 byte length.
+            actual: usize,
+            /// Maximum permitted UTF-8 byte length.
+            max: usize,
+        },
+        /// Body contained an embedded NUL (`\0`) byte.
+        EmbeddedNul {
+            /// First UTF-8 byte offset containing a NUL (`\0`) byte.
+            byte_offset: usize,
+        },
+    }
+
+    /// Bounded non-empty, NUL-free UTF-8 JSON HTTP request body (`1..=1_048_576` bytes).
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct HttpBody {
+        inner: String,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for HttpBody {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            vstd::utf8::encode_utf8(self.inner@)
+        }
+    }
+
+    impl HttpBody {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            1 <= vstd::utf8::encode_utf8(self.inner@).len() <= MAX_HTTP_BODY_BYTES
+                && spec_http_bytes_nul_free(vstd::utf8::encode_utf8(self.inner@))
+        }
+
+        /// Validate `raw` against `1..=MAX_HTTP_BODY_BYTES` and NUL-byte freedom
+        /// and construct an [`HttpBody`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HttpBodyError::ByteLen`] if `raw` is empty or exceeds
+        /// `1_048_576` bytes, or [`HttpBodyError::EmbeddedNul`] if `raw` contains
+        /// an embedded NUL (`\0`) byte, without echoing request body contents.
+        pub fn try_new(raw: String) -> (out: Result<Self, HttpBodyError>)
+            ensures
+                match out {
+                    Ok(body) => {
+                        body@ == vstd::utf8::encode_utf8(raw@)
+                            && 1 <= body@.len() <= 1_048_576
+                            && spec_http_bytes_nul_free(body@)
+                    }
+                    Err(HttpBodyError::ByteLen { actual, max }) => {
+                        actual == vstd::utf8::encode_utf8(raw@).len()
+                            && max == 1_048_576
+                            && (actual == 0 || actual > 1_048_576)
+                    }
+                    Err(HttpBodyError::EmbeddedNul { byte_offset }) => {
+                        1 <= vstd::utf8::encode_utf8(raw@).len() <= 1_048_576
+                            && spec_first_http_nul_byte(
+                                vstd::utf8::encode_utf8(raw@),
+                                byte_offset as int,
+                            )
+                    }
+                },
+        {
+            #[expect(
+                clippy::redundant_as_str,
+                reason = "Verus specs str::as_bytes on String via as_str"
+            )]
+            match validate_http_body_bytes(raw.as_str().as_bytes()) {
+                Ok(()) => Ok(Self { inner: raw }),
+                Err(err) => Err(err),
+            }
+        }
+
+        /// Validate borrowed `raw` before allocating and construct an [`HttpBody`].
+        fn try_from_borrowed(raw: &str) -> (out: Result<Self, HttpBodyError>)
+            ensures
+                match out {
+                    Ok(body) => {
+                        body@ == vstd::utf8::encode_utf8(raw@)
+                            && 1 <= body@.len() <= MAX_HTTP_BODY_BYTES
+                            && spec_http_bytes_nul_free(body@)
+                    }
+                    Err(HttpBodyError::ByteLen { actual, max }) => {
+                        actual == vstd::utf8::encode_utf8(raw@).len()
+                            && max == MAX_HTTP_BODY_BYTES
+                            && (actual == 0 || actual > MAX_HTTP_BODY_BYTES)
+                    }
+                    Err(HttpBodyError::EmbeddedNul { byte_offset }) => {
+                        1 <= vstd::utf8::encode_utf8(raw@).len() <= MAX_HTTP_BODY_BYTES
+                            && spec_first_http_nul_byte(
+                                vstd::utf8::encode_utf8(raw@),
+                                byte_offset as int,
+                            )
+                    }
+                },
+        {
+            match validate_http_body_bytes(raw.as_bytes()) {
+                Ok(()) => Ok(Self { inner: raw.to_owned() }),
+                Err(err) => Err(err),
+            }
+        }
+
+        /// Borrow the validated NUL-free HTTP request body as `&str`.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len() <= 1_048_576,
+                spec_http_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(self);
+            }
+            self.inner.as_str()
+        }
+
+        /// Borrow the underlying validated [`String`].
+        #[inline]
+        #[must_use]
+        pub const fn as_inner(&self) -> (out: &String)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len() <= 1_048_576,
+                spec_http_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(self);
+            }
+            &self.inner
+        }
+
+        /// Consume this [`HttpBody`] and return the underlying validated [`String`].
+        #[inline]
+        #[must_use]
+        pub fn into_inner(self) -> (out: String)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len() <= 1_048_576,
+                spec_http_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            self.inner
+        }
+    }
+}
+
+impl Clone for HttpBody {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl fmt::Display for HttpBodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ByteLen { actual, max } => {
+                write!(f, "HTTP request body byte length {actual} is outside 1..={max}")
+            }
+            Self::EmbeddedNul { byte_offset } => {
+                write!(f, "HTTP request body contains a NUL byte at byte offset {byte_offset}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for HttpBodyError {}
+
+impl AsRef<str> for HttpBody {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for HttpBody {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for HttpBody {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HttpBody {
+    type Err = HttpBodyError;
+
+    #[inline]
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::try_from_borrowed(raw)
+    }
+}
+
+impl TryFrom<String> for HttpBody {
+    type Error = HttpBodyError;
+
+    #[inline]
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl TryFrom<&str> for HttpBody {
+    type Error = HttpBodyError;
+
+    #[inline]
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::try_from_borrowed(raw)
+    }
+}
+
+impl serde::Serialize for HttpBody {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for HttpBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = verin::serde_caps::deserialize_capped_string(
+            deserializer,
+            verin::serde_caps::StrCap::Bytes(MAX_HTTP_BODY_BYTES),
+        )?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl schemars::JsonSchema for HttpBody {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("HttpBody")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("symbiote_adapter_llm::HttpBody")
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_HTTP_BODY_BYTES,
+            "pattern": "^[^\\u0000]*$"
+        })
+    }
+}
+
+impl verin::Value for HttpBody {}
+impl verin::WireInjective for HttpBody {}
+impl verin::NonNullWire for HttpBody {}
+
+const _: () = {
+    struct AssertStandardTraits<T>(core::marker::PhantomData<T>)
+    where
+        T: Clone
+            + Eq
+            + Ord
+            + core::hash::Hash
+            + fmt::Debug
+            + fmt::Display
+            + AsRef<str>
+            + Borrow<str>
+            + FromStr<Err = HttpBodyError>
+            + TryFrom<String, Error = HttpBodyError>
+            + for<'a> TryFrom<&'a str, Error = HttpBodyError>
+            + serde::Serialize
+            + for<'de> serde::Deserialize<'de>
+            + schemars::JsonSchema
+            + verin::Value
+            + verin::WireInjective
+            + verin::NonNullWire;
+    if let Some(value) = Option::<&HttpBody>::None {
+        let _: &String = value.as_inner();
+    }
+    let _: Option<AssertStandardTraits<HttpBody>> = None;
+};
 
 /// HTTP POST JSON request handed to an [`HttpTransport`] implementation.
 ///
@@ -925,3 +1281,7 @@ impl TransportFailure {
         Self::Unconfirmed { error, stop_handle: Some(handle) }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/transport_types.rs"]
+mod tests;
