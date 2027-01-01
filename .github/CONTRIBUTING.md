@@ -2,8 +2,7 @@
 
 ## Pull Requests
 
-Keep every pull request description brief, reviewable, and specific to the
-branch.
+Keep every pull request brief, reviewable, and specific to the branch.
 
 - **Title:** Use conventional commit syntax (`type(scope): imperative summary`).
 
