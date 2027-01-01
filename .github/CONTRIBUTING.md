@@ -19,11 +19,6 @@ when writing commit messages.
 Write commit messages, pull request descriptions, and review comments with
 concise, clear language.
 
-### Summary
-
-Write point-form changes in the same order as the commits when practical. Match
-the action verbs used by the git commits when possible.
-
 ### Description
 
 Describe why the change exists and what it does. Include how it works only when
