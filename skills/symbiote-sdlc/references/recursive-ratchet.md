@@ -191,7 +191,17 @@ qualifies):
   Finding -> Shifted left? (yes: <from> -> <to> | no: stayed at <rung>) -> Chosen rung (Types/Verin | Proofs/Verus | Lints | Tests | Prose) -> Rightward rationale (if not Types/Proofs: why Types/Proofs cannot eliminate this class without regressions, or boundary/structural exemption) -> Retained runtime guards (none | why each remaining guard is still necessary).
   ```
 
-  For `xtask`,
+  Enforce the canonical **Second-Patch Leftward Jump rule**
+  (`spec/PREFERENCES.md` §1): if a Stage 2 review round reports a second defect
+  in the same state machine, parser, or guard patched in an earlier round,
+  adding another local `if`-branch is forbidden — compare against the prior
+  Ladder Decision and move strictly leftward to a stronger applicable rung
+  permitted by the pure-vs-boundary guardrail (closed sum type,
+  `#[verin::model]`, typestate token, or `verin::verus!` proof for pure
+  surfaces, or extracting pure decisions into a typed core or promoting to
+  `Lints` at boundary surfaces), or escalate to the operator if no strictly
+  stronger applicable rung exists or shifting left risks regressions. For
+  `xtask`,
   audit the parsing hierarchy (`syn`/`serde_json` → `regex-lite` `LazyLock`
   with `regex-review` → hand scanning). Audit `T-BUG-*` additions against
   `spec/PREFERENCES.md` §4 (confirm each cites an existing feature failing its

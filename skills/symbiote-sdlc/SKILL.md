@@ -111,9 +111,9 @@ declarative Petri-net primitive set, simpler by design than model-driven
 imperative loops; exhaust the current featureset first, never add features
 speculatively, and align new features with Dan's intent), universal five-rung
 shift-left ladder `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`
-(covering bug fixes and every Stage 2 review finding, with Ladder Decisions)
-per `spec/PREFERENCES.md` §1, four-stage convergence
-(`cargo xtask gate --level provisional` +
+(covering bug fixes and every Stage 2 review finding, with Ladder Decisions and
+Second-Patch Leftward Jump) per `spec/PREFERENCES.md` §1, four-stage
+convergence (`cargo xtask gate --level provisional` +
 `lint`/`verify`/conditional `docs`/`verus` during Stage 1 → focused
 single-skill review with the other two model families **in parallel** with
 coverage-only `"$RTI_BIN" --coverage` across the unverified Stage 2 range in
@@ -221,11 +221,20 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   Finding -> Shifted left? (yes: <from> -> <to> | no: stayed at <rung>) -> Chosen rung (Types/Verin | Proofs/Verus | Lints | Tests | Prose) -> Rightward rationale (if not Types/Proofs: why Types/Proofs cannot eliminate this class without regressions, or boundary/structural exemption) -> Retained runtime guards (none | why each remaining guard is still necessary).
   ```
 
-  Check twin stores, readers, and callers sharing the same invariant, land the
-  fix with compiler-enforced callers and same-module twins atomically, and for
-  confirmed production bugs register an async `T-SWEEP-*` task in `plan.yaml`
-  via `dag-chart` (`<5 min` fast-disprove `ast-grep` probe at
-  `<fix-commit>~1`).
+  Enforce the **Second-Patch Leftward Jump rule** (`spec/PREFERENCES.md` §1):
+  if a Stage 2 review round reports a second defect in the same state machine,
+  parser, or guard patched in an earlier round, adding another local
+  `if`-branch is forbidden — compare against the prior Ladder Decision and move
+  strictly leftward to a stronger applicable rung permitted by the
+  pure-vs-boundary guardrail (closed sum type, `#[verin::model]`, typestate
+  token, or `verin::verus!` proof for pure surfaces, or extracting pure
+  decisions into a typed core or promoting to `Lints` at I/O or AST
+  boundaries), or escalate to the operator if no strictly stronger applicable
+  rung exists or shifting left risks regressions. Check twin stores, readers,
+  and callers sharing the same invariant, land the fix with compiler-enforced
+  callers and same-module twins atomically, and for confirmed production bugs
+  register an async `T-SWEEP-*` task in `plan.yaml` via `dag-chart` (`<5 min`
+  fast-disprove `ast-grep` probe at `<fix-commit>~1`).
 - **Conventions, `now`-only docs, and immediate capture**: report new refactor
   conventions in `Outputs` §5 for a separate SDLC commit (or enforce them via a
   mechanical gate; never edit `spec/PREFERENCES.md` inside a product PR). Keep
@@ -308,12 +317,13 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), applied
   `surface-hardening` (`references/failure-to-rule.md` and
   `references/proof-migration.md`) and `state-space-minimization`, recorded a
-  one-line **Ladder Decision** per finding class, obeyed the pure-vs-boundary
-  guardrail, triaged inherited flaws separately under `spec/PREFERENCES.md` §4
-  (`promote cleanly`, tracked `plan.yaml` task ID, or `Outputs` §5 for
-  unproposed features), updated twins, queued `T-SWEEP-*` for confirmed
-  production bugs (or closed via `<fix-commit>~1` probe), and escalated `>= 2`
-  clusters to `T-ARCH-*` or `T-RATCHET-*`. Every defect caught
+  one-line **Ladder Decision** per finding class, obeyed the Second-Patch
+  Leftward Jump rule and pure-vs-boundary guardrail, triaged inherited flaws
+  separately under `spec/PREFERENCES.md` §4 (`promote cleanly`, tracked
+  `plan.yaml` task ID, or `Outputs` §5 for unproposed features), updated twins,
+  queued `T-SWEEP-*` for confirmed production bugs (or closed via
+  `<fix-commit>~1` probe), and escalated `>= 2` clusters to `T-ARCH-*` or
+  `T-RATCHET-*`. Every defect caught
   in the session (pre-merge or post-merge) recorded `severity` (`S0`–`S3`),
   `caught_at`, `fixed_at` (or `open (<T-BUG-ID>)`), and `shift_left_candidate`
   in `Outputs` §5 (with `Severity`, `caught_at`, and `shift_left_candidate` on

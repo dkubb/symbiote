@@ -308,11 +308,17 @@ existing contract violations or an authorized hardening/refactoring/docs task
 otherwise, or route unproposed features to Dan in `Outputs` §5, carrying each
 deferred disposition (tracked `plan.yaml` task ID or `Outputs` §5 reference,
 plus out-of-scope rationale) into the `Deferred inherited dispositions` slot of
-subsequent sweeps), and record a one-line
+subsequent sweeps), record a one-line
 **Ladder Decision** per finding class (recording whether it shifted left, the
 chosen rung, why `Types/Proofs` cannot eliminate the class without regressions
 or citing the boundary/structural exemption when rightward, and why any
-retained runtime guard remains necessary).
+retained runtime guard remains necessary), and obey the canonical
+**Second-Patch Leftward Jump rule** in `spec/PREFERENCES.md` §1 (a second
+defect in the same state machine, parser, or guard patched in an earlier round
+forbids adding another local `if`-branch — compare against the prior Ladder
+Decision, move strictly leftward to a stronger applicable rung permitted by the
+pure-vs-boundary guardrail, or escalate to the operator if no strictly stronger
+applicable rung exists or shifting left risks regressions).
 During intermediate `fixup!` rounds (checked with
 `cargo xtask gate --level provisional`, plus `lint`/`verify`/`docs`/`verus`
 when applicable), follow this clean-pin order: **fix review findings first** →

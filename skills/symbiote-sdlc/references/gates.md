@@ -291,7 +291,15 @@ For every `publishable` change, bug fix, and Stage 2 review finding:
    fail-closed runtime guards in the structural fix while validated return
    values keep pure `verin`/Verus obligations). Record a one-line **Ladder
    Decision** per finding class (including whether it shifted left and why any
-   retained runtime guard remains necessary).
+   retained runtime guard remains necessary) and obey `spec/PREFERENCES.md`
+   §1's **Second-Patch Leftward Jump rule** (when a Stage 2 review round
+   reports a second defect in the same state machine, parser, or guard patched
+   in an earlier round, stacking another local `if`-branch is forbidden —
+   compare against the prior Ladder Decision and move strictly leftward to a
+   stronger applicable rung permitted by the pure-vs-boundary guardrail,
+   extracting pure decisions into a typed core or promoting to `Lints` at
+   boundaries where possible, or escalate to the operator if no strictly
+   stronger applicable rung exists or shifting left risks regressions).
 1. Implement the leftmost practical structural change that eliminates the bug
    class without regressions elsewhere, plus verification matching the chosen
    rung (regression tests in `tests/unit` and `tests/property`, plus

@@ -218,6 +218,8 @@ stratum rubric plus compact hard constraints:
        stays on the ladder because it nudges humans and agents in the right
        direction while marking rules that have not yet graduated leftward.
 
+    Apply four operational guardrails across this five-rung ladder:
+
     - **Pure-vs-boundary guardrail:** Propose `Types/Verin` or `Proofs/Verus`
       only for pure domain invariants, state transitions, parsers, join
       algebras, and cross-field contracts — never demand Verus proofs over raw
@@ -247,6 +249,17 @@ stratum rubric plus compact hard constraints:
       class without regressions (or citing the pure-vs-boundary or
       structural-lint exemption) whenever choosing a rightward rung, and why
       any retained runtime guard remains necessary regardless of chosen rung.
+    - **Second-Patch Leftward Jump:** If a Stage 2 review round reports a
+      second defect in the same state machine, parser, or guard patched in an
+      earlier round, adding another local `if`-branch is forbidden. Compare
+      against the prior Ladder Decision and move strictly leftward to a
+      stronger applicable rung permitted by the pure-vs-boundary guardrail (for
+      pure surfaces: closed sum type, `#[verin::model]`, typestate token, or
+      `verin::verus!` proof, and for boundary surfaces: extract pure decisions
+      into a typed core to reach `Types/Verin` or `Proofs/Verus`, or promote to
+      `Lints` when statically checkable). Escalate to the operator if no
+      strictly stronger applicable rung exists (such as a same-rung `Tests`
+      repair) or if shifting left risks regressions.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
       `T-SDLC-BUG-SHIFT-LEFT-LADDER`, folding
