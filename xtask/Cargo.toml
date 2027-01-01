@@ -29,7 +29,7 @@ toml        = { version = "1.2", default-features = false, features = ["std", "p
 verin       = { git = "https://github.com/dkubb/verin.git", rev = "07509e105b04991dce1bd9c4f27a2f6d915c65a5", default-features = false }
 verus_syn   = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["clone-impls", "full", "parsing", "printing"] }
 vstd        = { version = "=0.0.0-2026-12-27-0304", default-features = false, features = ["alloc"], optional = true }
-yaml-rust2  = { version = "0.10", default-features = false }
+yaml-rust2  = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
