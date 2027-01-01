@@ -59,3 +59,15 @@ unshared task branches per [`AGENTS.md`](../AGENTS.md)). Treat
 - Explain why the change exists and what it does in prose. Include how it works
     only when the implementation is novel or technically important, without
     `What`, `Why`, or `How` labels.
+
+## Review Comments and Summaries
+
+Write review feedback for humans first while preserving the exact symbols,
+locations, inputs, and consequences needed to act on each finding.
+
+- **Inline comments:** Use this repository's bold `gh-review` variant of
+    [Conventional Comments](https://conventionalcomments.org/) on inline
+    comments so blocking status stays unambiguous:
+    - `__suggestion:__` marks a judged blocking correction.
+    - `__suggestion: (nitpick)__`, `__comment:__`, and `__question:__` mark
+        nonblocking improvements, observations, and questions.
