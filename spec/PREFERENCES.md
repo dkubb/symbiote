@@ -38,7 +38,11 @@ stratum rubric plus compact hard constraints:
     return value. Omit redundant clauses that only restate a type or its type
     invariant. Always declare a `#[verifier::type_invariant]` whenever a smart
     constructor constrains inner values more tightly than the raw inner types
-    permit.
+    permit. Respect the pure-vs-boundary guardrail below: raw OS, filesystem,
+    subprocess, or network I/O and external untyped AST inputs (such as
+    `syn::Item` or `syn::Attribute`) use fail-closed runtime validation at the
+    boundary, while pure domain invariants on validated values retain full
+    `verin` and Verus type and proof obligations.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-MODEL-STATE-SPACE-MINIMIZE` (ratified in `55324492`,
       `79dda6d2`).
@@ -211,6 +215,14 @@ stratum rubric plus compact hard constraints:
        stays on the ladder because it nudges humans and agents in the right
        direction while marking rules that have not yet graduated leftward.
 
+    - **Pure-vs-boundary guardrail:** Propose `Types/Verin` or `Proofs/Verus`
+      only for pure domain invariants, state transitions, parsers, join
+      algebras, and cross-field contracts — never demand Verus proofs over raw
+      OS, filesystem, subprocess, or network I/O or external untyped AST types
+      (such as `syn::Item` or `syn::Attribute`), where `Lints` or `Tests`
+      remain the right leftmost prevention rung (with fail-closed runtime
+      guards placed in the structural fix, while pure invariants on validated
+      return values keep full `verin`/Verus obligations).
     - **Provenance triage (`diff-introduced` vs. `inherited`):** Stage 2
       reviewers tag every finding with provenance (`diff-introduced` or
       `inherited`). Fixers triage `inherited` findings strictly under §4 (Bug
