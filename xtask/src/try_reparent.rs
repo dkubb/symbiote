@@ -40,6 +40,10 @@ use crate::merge_pr::{
 const DEFAULT_REMOTE: &str = "origin";
 const DEFAULT_DAG_CHART_BIN: &str = "dag-chart";
 const TEMP_REF_PREFIX: &str = "dkubb/try/reparent-";
+const MAX_WHAT_IF_REF_BYTES: usize = 256;
+const WHAT_IF_HASH_SUFFIX_BYTES: usize = 17;
+const MAX_WHAT_IF_SLUG_BYTES: usize =
+    MAX_WHAT_IF_REF_BYTES - TEMP_REF_PREFIX.len() - WHAT_IF_HASH_SUFFIX_BYTES;
 const SOURCE_COMMIT_LOG_FORMAT: &str = "--format=%H%x1f%cn%x1f%ce%x1f%ct";
 
 const USAGE_HINT: &str = "usage: cargo xtask try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]";
@@ -70,7 +74,7 @@ pub(crate) struct TryReparentOutcome {
     pub(crate) target_sha: FullGitSha,
     pub(crate) reparented_head: FullGitSha,
     pub(crate) commit_count: usize,
-    pub(crate) what_if_ref: Option<GitBranchName>,
+    pub(crate) what_if_ref: Option<WhatIfRef>,
     pub(crate) what_if_ci: WhatIfCiState,
     pub(crate) rti_commits_verified: usize,
     pub(crate) collapsed: bool,
@@ -563,29 +567,66 @@ fn validate_distinct_parent(
     Ok(())
 }
 
-/// Derive the temporary what-if ref `dkubb/try/reparent-<slug>` for a branch.
-pub(crate) fn derive_what_if_ref(branch: &GitBranchName) -> Result<GitBranchName, String> {
-    let tail = branch.as_str().rsplit('/').next().unwrap_or(branch.as_str());
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for byte in tail.bytes() {
-        if byte.is_ascii_alphanumeric() {
-            slug.push(char::from(byte.to_ascii_lowercase()));
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
+/// Collision-resistant bounded remote probe ref `dkubb/try/reparent-<slug>-<16-hex-hash>`.
+///
+/// Bounding the sanitized slug to [`MAX_WHAT_IF_SLUG_BYTES`] before appending the hash
+/// guarantees every valid [`GitBranchName`] (up to 256 bytes) produces a valid ref <= 256 bytes,
+/// and typing the ref prevents user branches from being passed to probe push or delete helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WhatIfRef(String);
+
+impl WhatIfRef {
+    #[must_use]
+    pub(crate) fn for_branch(branch: &GitBranchName) -> Self {
+        let mut slug = String::new();
+        for byte in branch.as_str().bytes() {
+            if byte.is_ascii_alphanumeric() {
+                slug.push(char::from(byte.to_ascii_lowercase()));
+            } else if !slug.is_empty() && !slug.ends_with('-') {
+                slug.push('-');
+            }
         }
+        slug.truncate(MAX_WHAT_IF_SLUG_BYTES);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+        if slug.is_empty() {
+            slug.push_str("branch");
+        }
+        let hash = fnv1a_64(branch.as_str().as_bytes());
+        Self(format!("{TEMP_REF_PREFIX}{slug}-{hash:016x}"))
     }
-    while slug.ends_with('-') {
-        slug.pop();
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
-    if slug.is_empty() {
-        slug.push_str("branch");
+
+    pub(crate) fn full_ref(&self) -> String {
+        format!("refs/heads/{}", self.0)
     }
-    let full = format!("{TEMP_REF_PREFIX}{slug}");
-    GitBranchName::try_new(full)
-        .map_err(|err| format!("failed to derive what-if ref for `{branch}`: {err}"))
+
+    pub(crate) fn push_refspec(&self, sha: &FullGitSha) -> String {
+        format!("{sha}:{}", self.full_ref())
+    }
+
+    pub(crate) fn delete_refspec(&self) -> String {
+        format!(":{}", self.full_ref())
+    }
+}
+
+impl std::fmt::Display for WhatIfRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3u64);
+    }
+    hash
 }
 
 fn parse_commit_check_runs(check_runs_json: &str) -> Result<RawCommitCheckRuns, String> {
@@ -1583,7 +1624,7 @@ fn finish_after_local_stage2(
         });
     };
 
-    let temp_ref = derive_what_if_ref(&args.branch)?;
+    let temp_ref = WhatIfRef::for_branch(&args.branch);
     let what_if_ci = run_stage2_what_if_ci(
         guard.runner(),
         repo_root,
@@ -1668,7 +1709,7 @@ fn run_stage2_what_if_ci(
     repo_root: &Path,
     verified: &VerifiedGitHubRemote,
     grandparent: &GitBranchName,
-    temp_ref: &GitBranchName,
+    temp_ref: &WhatIfRef,
     reparented_head: &FullGitSha,
     collapse: bool,
 ) -> Result<WhatIfCiState, String> {
@@ -1730,7 +1771,7 @@ fn run_stage2_what_if_ci(
                     "Stage 2 hosted what-if CI has not passed yet on `{reparented_head}`; run with `--push-what-if` first and wait for green checks before `--collapse`"
                 ));
             }
-            let push_refspec = format!("{reparented_head}:refs/heads/{temp_ref}");
+            let push_refspec = temp_ref.push_refspec(reparented_head);
             drop(verified.run_git_checked(
                 runner,
                 repo_root,
@@ -1826,9 +1867,9 @@ fn delete_remote_temp_ref(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
     verified: &VerifiedGitHubRemote,
-    temp_ref: &GitBranchName,
+    temp_ref: &WhatIfRef,
 ) {
-    let delete_refspec = format!(":refs/heads/{temp_ref}");
+    let delete_refspec = temp_ref.delete_refspec();
     drop(verified.run_git(runner, repo_root, &["push", VERIFIED_REMOTE_SLOT, &delete_refspec]));
 }
 

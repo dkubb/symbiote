@@ -6,9 +6,9 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::{
-    OwnedTempDir, WhatIfCheckVerdict, derive_what_if_ref, evaluate_what_if_check_runs,
-    format_outcome, parse_args, parse_workflow_dispatch_check_suite_ids, resolve_dag_chart_bin,
-    run, run_and_print, run_with_runner,
+    OwnedTempDir, WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs, format_outcome,
+    parse_args, parse_workflow_dispatch_check_suite_ids, resolve_dag_chart_bin, run, run_and_print,
+    run_with_runner,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
@@ -195,21 +195,21 @@ proptest! {
             prop_assert!(parse_args(&owned).is_err());
         }
 
-        // derive_what_if_ref: normal, punctuation/trailing-dash collapse, empty slug fallback ("___"), and overlong ref (>256)
+        // WhatIfRef::for_branch: normal, punctuation/trailing-dash collapse, empty slug fallback ("___"), and bounded overlong ref (<=256)
         if let Ok(b) = GitBranchName::try_new(format!("dkubb/Feature_{slug}---")) {
-            let r = derive_what_if_ref(&b);
-            prop_assert!(r.is_ok());
-            if let Ok(ref_name) = r {
-                prop_assert!(ref_name.as_str().starts_with("dkubb/try/reparent-"));
-                prop_assert!(!ref_name.as_str().ends_with('-'));
-            }
+            let ref_name = WhatIfRef::for_branch(&b);
+            prop_assert!(ref_name.as_str().starts_with("dkubb/try/reparent-"));
+            prop_assert!(!ref_name.as_str().ends_with('-'));
+            prop_assert!(ref_name.as_str().len() <= 256);
         }
-        if let Ok(b_under) = GitBranchName::try_new("a/___".to_owned()) {
-            let r = derive_what_if_ref(&b_under);
-            prop_assert_eq!(r.map(|n| n.as_str().to_owned()), Ok("dkubb/try/reparent-branch".to_owned()));
+        if let Ok(b_under) = GitBranchName::try_new("___".to_owned()) {
+            let ref_name = WhatIfRef::for_branch(&b_under);
+            prop_assert!(ref_name.as_str().starts_with("dkubb/try/reparent-branch-"));
         }
         if let Ok(b_long) = GitBranchName::try_new("a".repeat(250)) {
-            prop_assert!(derive_what_if_ref(&b_long).is_err());
+            let ref_name = WhatIfRef::for_branch(&b_long);
+            prop_assert!(ref_name.as_str().len() <= 256);
+            prop_assert!(GitBranchName::try_new(ref_name.as_str().to_owned()).is_ok());
         }
 
         // evaluate_what_if_check_runs: bad JSON, empty, pending status, failed conclusion, missing required check, passed,
@@ -721,10 +721,10 @@ proptest! {
         s_bad_s3.extend([ok_out(&rules_json), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s_bad_s3)).is_err());
 
-        // Overlong branch name in finish_after_local_stage2 -> derive_what_if_ref fails!
+        // Overlong branch name in finish_after_local_stage2 -> bounded WhatIfRef succeeds!
         let long_br = "a".repeat(250);
         let mut s_long = stage2_prefix();
-        s_long.push(ok_out(""));
+        s_long.extend([ok_out(&rules_json), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out("")]);
         prop_assert!(
             run_with_runner(
                 repo,
@@ -733,7 +733,7 @@ proptest! {
                 "dc",
                 &mut ScriptedRunner::new(s_long),
             )
-            .is_err()
+            .is_ok()
         );
     }
 }

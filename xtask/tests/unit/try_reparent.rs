@@ -6,7 +6,7 @@ use crate::domain::{FullGitSha, GitBranchName, ReparentTargetKind, TaskId, WhatI
 use crate::merge_pr::{CommandOutput, CommandRunner};
 
 use super::{
-    OwnedTempDir, SOURCE_COMMIT_LOG_FORMAT, WhatIfCheckVerdict, derive_what_if_ref,
+    OwnedTempDir, SOURCE_COMMIT_LOG_FORMAT, WhatIfCheckVerdict, WhatIfRef,
     evaluate_what_if_check_runs, format_outcome, parse_args,
     parse_workflow_dispatch_check_suite_ids, run_and_print, run_with_runner,
 };
@@ -325,12 +325,16 @@ fn cargo_xtask_fail_step(subcmd: &str, stderr: &str) -> MockStep {
     }
 }
 
+fn child_temp_ref() -> WhatIfRef {
+    let Ok(branch) = GitBranchName::try_new("dkubb/add/child".to_owned()) else {
+        panic!("valid branch literal");
+    };
+    WhatIfRef::for_branch(&branch)
+}
+
 fn delete_probe_step() -> MockStep {
-    ok_step(
-        "git",
-        &["push", crate::merge_pr::VERIFIED_REMOTE_SLOT, ":refs/heads/dkubb/try/reparent-child"],
-        "",
-    )
+    let refspec = child_temp_ref().delete_refspec();
+    ok_step("git", &["push", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec], "")
 }
 
 fn reuse_wt_steps(target: &str) -> [MockStep; 3] {
@@ -563,31 +567,40 @@ fn derives_what_if_refs_and_evaluates_check_runs() {
     let normal = GitBranchName::try_new("dkubb/add/Feature_One.v2".to_owned());
     assert!(normal.is_ok());
     if let Ok(branch) = normal {
-        let derived = derive_what_if_ref(&branch);
-        assert_eq!(
-            derived.as_ref().map(GitBranchName::as_str),
-            Ok("dkubb/try/reparent-feature-one-v2")
-        );
+        let derived = WhatIfRef::for_branch(&branch);
+        assert!(derived.as_str().starts_with("dkubb/try/reparent-dkubb-add-feature-one-v2-"));
+        assert!(derived.as_str().len() <= 256);
     }
 
-    let punctuation_only = GitBranchName::try_new("dkubb/add/---".to_owned());
+    let punctuation_only = GitBranchName::try_new("___".to_owned());
     assert!(punctuation_only.is_ok());
     if let Ok(branch) = punctuation_only {
-        let derived = derive_what_if_ref(&branch);
-        assert_eq!(derived.as_ref().map(GitBranchName::as_str), Ok("dkubb/try/reparent-branch"));
+        let derived = WhatIfRef::for_branch(&branch);
+        assert!(derived.as_str().starts_with("dkubb/try/reparent-branch-"));
     }
 
     let trailing_sep = GitBranchName::try_new("dkubb/add/slug__".to_owned());
     assert!(trailing_sep.is_ok());
     if let Ok(branch) = trailing_sep {
-        let derived = derive_what_if_ref(&branch);
-        assert_eq!(derived.as_ref().map(GitBranchName::as_str), Ok("dkubb/try/reparent-slug"));
+        let derived = WhatIfRef::for_branch(&branch);
+        assert!(derived.as_str().starts_with("dkubb/try/reparent-dkubb-add-slug-"));
     }
 
+    // Distinct branch paths sharing a basename produce distinct probe refs.
+    if let (Ok(a), Ok(b)) = (
+        GitBranchName::try_new("dkubb/add/child".to_owned()),
+        GitBranchName::try_new("dkubb/fix/child".to_owned()),
+    ) {
+        assert_ne!(WhatIfRef::for_branch(&a), WhatIfRef::for_branch(&b));
+    }
+
+    // Overlong branch names (up to 256 bytes) are bounded to <= 256 bytes with hash suffix.
     let overlong = GitBranchName::try_new("a".repeat(250));
     assert!(overlong.is_ok());
     if let Ok(branch) = overlong {
-        assert!(derive_what_if_ref(&branch).is_err());
+        let derived = WhatIfRef::for_branch(&branch);
+        assert!(derived.as_str().len() <= 256);
+        assert!(GitBranchName::try_new(derived.as_str().to_owned()).is_ok());
     }
 }
 
@@ -1053,7 +1066,7 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
                 "push",
                 "--force",
                 crate::merge_pr::VERIFIED_REMOTE_SLOT,
-                &format!("{SHA_NEW_1}:refs/heads/dkubb/try/reparent-child"),
+                &format!("{SHA_NEW_1}:{}", child_temp_ref().full_ref()),
             ],
             "",
         ),
@@ -1066,7 +1079,7 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
                 "--repo",
                 "github.com/dkubb/symbiote",
                 "--ref",
-                "dkubb/try/reparent-child",
+                child_temp_ref().as_str(),
             ],
             "",
         ),
@@ -1975,6 +1988,9 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
     }
 
     let long_branch = "a".repeat(250);
+    let long_ref = WhatIfRef::for_branch(
+        &GitBranchName::try_new(long_branch.clone()).map_err(|err| err.to_string())?,
+    );
     let mut long_steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
     long_steps.push(verified_fetch_branch_step("origin", "main"));
     long_steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
@@ -1994,26 +2010,49 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
         cargo_xtask_ok_step("check"),
         cargo_xtask_ok_step("test"),
+        rules_api_step(RULES_JSON),
+        checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
+        ok_step(
+            "git",
+            &[
+                "push",
+                "--force",
+                crate::merge_pr::VERIFIED_REMOTE_SLOT,
+                &format!("{SHA_NEW_1}:{}", long_ref.full_ref()),
+            ],
+            "",
+        ),
+        ok_step(
+            "gh",
+            &[
+                "workflow",
+                "run",
+                "ci.yml",
+                "--repo",
+                "github.com/dkubb/symbiote",
+                "--ref",
+                long_ref.as_str(),
+            ],
+            "",
+        ),
         wt_remove_step(&wt),
     ]);
     let mut r_long = MockRunner::new(long_steps);
-    assert!(
-        run_with_runner(
-            Path::new("/repo"),
-            &args_vec(&[
-                &long_branch,
-                "--onto",
-                "main",
-                "--parent",
-                "dkubb/add/parent",
-                "--push-what-if",
-            ]),
-            &owned,
-            "dag-chart",
-            &mut r_long,
-        )
-        .is_err()
-    );
+    let long_out = run_with_runner(
+        Path::new("/repo"),
+        &args_vec(&[
+            &long_branch,
+            "--onto",
+            "main",
+            "--parent",
+            "dkubb/add/parent",
+            "--push-what-if",
+        ]),
+        &owned,
+        "dag-chart",
+        &mut r_long,
+    )?;
+    assert_eq!(long_out.what_if_ref, Some(long_ref));
     r_long.assert_drained();
     Ok(())
 }
@@ -2085,7 +2124,8 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
         "dkubb/add/parent",
         "--push-what-if",
     ]);
-    let refspec = format!("{SHA_NEW_1}:refs/heads/dkubb/try/reparent-child");
+    let temp_ref = child_temp_ref();
+    let refspec = format!("{SHA_NEW_1}:{}", temp_ref.full_ref());
     let tails: Vec<Vec<MockStep>> = vec![
         vec![
             rules_api_step(RULES_JSON),
@@ -2114,7 +2154,7 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
                     "--repo",
                     "github.com/dkubb/symbiote",
                     "--ref",
-                    "dkubb/try/reparent-child",
+                    temp_ref.as_str(),
                 ],
                 "err",
             ),
