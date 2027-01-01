@@ -23,6 +23,9 @@ and
 for commits intended for publication (`[WIP]` checkpoints remain allowed on
 unshared task branches per [`AGENTS.md`](../AGENTS.md)).
 
+- Omit trailing periods on all subjects. Start non-merge subjects with a closed
+    `atomic-changes` verb and avoid case-insensitive `and` or `or` tokens. Use
+    `Merge <source> onto|into <target>` for merge commits.
 - Write every dash or asterisk bullet in a commit body as a single action line
     (`- <Verb> <reason>.`) of at most 72 bytes, starting with a closed
     `atomic-changes` verb and ending with a period. Use prose for anything else.
