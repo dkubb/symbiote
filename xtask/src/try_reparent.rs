@@ -14,10 +14,11 @@
 //!    across `<target>..<reparented_head>`, followed by compare-and-swap branch
 //!    promotion, optional `dag-chart dependency remove`, and temp-ref cleanup.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,9 +33,9 @@ use crate::domain::{
 };
 use crate::merge_pr::{
     CommandOutput, CommandRunner, SystemCommandRunner, VERIFIED_REMOTE_SLOT,
-    encode_branch_path_segment, parse_commit_sha_lines, parse_fetched_sha, parse_repo_nwo,
-    parse_required_checks_from_branch_rules, run_checked, run_checked_with_env,
-    run_checked_with_verified_remote, run_with_verified_remote, verify_remote_matches_gh_repo,
+    parse_commit_sha_lines, parse_fetched_sha, parse_paginated_json_pages, parse_repo_nwo,
+    read_required_checks, run_checked, run_checked_with_env, run_checked_with_verified_remote,
+    run_with_verified_remote, verify_remote_matches_gh_repo,
 };
 
 const DEFAULT_REMOTE: &str = "origin";
@@ -82,24 +83,77 @@ pub(crate) struct TryReparentOutcome {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawCommitCheckRuns {
+struct RawCommitCheckRunsPage {
+    #[serde(default)]
+    total_count: Option<usize>,
     #[serde(default)]
     check_runs: Vec<RawCommitCheckRun>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct RawCheckSuiteRef {
     id: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct RawCommitCheckRun {
+    #[serde(default)]
+    id: Option<u64>,
     name: String,
     status: String,
     #[serde(default)]
     conclusion: Option<String>,
     #[serde(default)]
     check_suite: Option<RawCheckSuiteRef>,
+}
+
+/// Completeness-verified paginated GitHub check runs for one candidate commit.
+///
+/// Requires a nonzero `id` on every record, rejects conflicting duplicate IDs across
+/// pages, rejects missing `total_count` or fewer distinct IDs than `total_count`, and
+/// stores only the deduplicated validated collection.
+#[derive(Debug)]
+pub(crate) struct CompleteCheckRuns {
+    check_runs: Vec<RawCommitCheckRun>,
+}
+
+impl CompleteCheckRuns {
+    pub(crate) fn parse(raw_json: &str, commit: &FullGitSha) -> Result<Self, String> {
+        let pages: Vec<RawCommitCheckRunsPage> = parse_paginated_json_pages(
+            raw_json,
+            &format!("GitHub check-runs JSON for `{commit}`"),
+        )?;
+        if pages.iter().any(|page| page.total_count.is_none()) {
+            return Err(format!(
+                "paginated GitHub check-runs response for `{commit}` omitted `total_count`"
+            ));
+        }
+        let expected_total = pages.iter().filter_map(|page| page.total_count).max().unwrap_or(0);
+        let mut by_id: BTreeMap<NonZeroU64, RawCommitCheckRun> = BTreeMap::new();
+        for run in pages.into_iter().flat_map(|page| page.check_runs) {
+            let Some(id) = run.id.and_then(NonZeroU64::new) else {
+                return Err(format!(
+                    "paginated GitHub check-runs response for `{commit}` contains a check run missing a valid nonzero `id`"
+                ));
+            };
+            if let Some(prev) = by_id.get(&id) {
+                if prev != &run {
+                    return Err(format!(
+                        "paginated GitHub check-runs response for `{commit}` contains conflicting duplicate check run `{id}`"
+                    ));
+                }
+            } else {
+                by_id.insert(id, run);
+            }
+        }
+        if by_id.len() < expected_total {
+            return Err(format!(
+                "paginated GitHub check-runs response for `{commit}` is incomplete: observed {} distinct check-run IDs, expected at least {expected_total}",
+                by_id.len(),
+            ));
+        }
+        Ok(Self { check_runs: by_id.into_values().collect() })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -629,11 +683,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn parse_commit_check_runs(check_runs_json: &str) -> Result<RawCommitCheckRuns, String> {
-    serde_json::from_str(check_runs_json)
-        .map_err(|err| format!("failed to parse GitHub check-runs JSON: {err}"))
-}
-
 /// Parse verified `workflow_dispatch` check-suite IDs for `expected_head` from
 /// slurped `gh api --paginate --slurp repos/{owner}/{repo}/actions/workflows/ci.yml/runs?...` JSON.
 pub(crate) fn parse_workflow_dispatch_check_suite_ids(
@@ -660,21 +709,22 @@ pub(crate) fn parse_workflow_dispatch_check_suite_ids(
     Ok(suite_ids)
 }
 
-/// Evaluate GitHub check runs on a reparented HEAD against required grandparent checks,
+/// Evaluate paginated GitHub check runs on a reparented HEAD against required grandparent checks,
 /// granting [`HeadCheckScope::WorkflowDispatchWhatIf`] only to check runs belonging to
 /// a verified `workflow_dispatch` `ci.yml` check suite in `workflow_dispatch_suite_ids`.
 #[cfg(test)]
 pub(crate) fn evaluate_what_if_check_runs(
     check_runs_json: &str,
+    commit: &FullGitSha,
     required_checks: &BTreeSet<String>,
     workflow_dispatch_suite_ids: &BTreeSet<u64>,
 ) -> Result<WhatIfCheckVerdict, String> {
-    let parsed = parse_commit_check_runs(check_runs_json)?;
+    let parsed = CompleteCheckRuns::parse(check_runs_json, commit)?;
     Ok(evaluate_parsed_what_if_check_runs(&parsed, required_checks, workflow_dispatch_suite_ids))
 }
 
 fn evaluate_parsed_what_if_check_runs(
-    parsed: &RawCommitCheckRuns,
+    parsed: &CompleteCheckRuns,
     required_checks: &BTreeSet<String>,
     workflow_dispatch_suite_ids: &BTreeSet<u64>,
 ) -> WhatIfCheckVerdict {
@@ -1714,23 +1764,17 @@ fn run_stage2_what_if_ci(
     collapse: bool,
 ) -> Result<WhatIfCiState, String> {
     let repo_nwo = verified.repo_nwo();
-    let rules_endpoint =
-        format!("repos/{repo_nwo}/rules/branches/{}", encode_branch_path_segment(grandparent));
-    let required_checks = parse_required_checks_from_branch_rules(&run_checked(
-        runner,
-        "gh",
-        &["api", "--hostname", "github.com", &rules_endpoint],
-        repo_root,
-    )?)?;
+    let required_checks = read_required_checks(runner, repo_root, repo_nwo, grandparent)?;
 
-    let checks_endpoint = format!("repos/{repo_nwo}/commits/{reparented_head}/check-runs");
+    let checks_endpoint =
+        format!("repos/{repo_nwo}/commits/{reparented_head}/check-runs?per_page=100");
     let check_runs_json = run_checked(
         runner,
         "gh",
-        &["api", "--hostname", "github.com", &checks_endpoint],
+        &["api", "--paginate", "--hostname", "github.com", &checks_endpoint],
         repo_root,
     )?;
-    let parsed_runs = parse_commit_check_runs(&check_runs_json)?;
+    let parsed_runs = CompleteCheckRuns::parse(&check_runs_json, reparented_head)?;
     let needs_workflow_dispatch_suite_lookup = parsed_runs.check_runs.iter().any(|run| {
         run.check_suite.is_some()
             && matches!(

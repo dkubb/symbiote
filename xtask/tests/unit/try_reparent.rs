@@ -111,14 +111,11 @@ const SHA_NEW_1: &str = "7777777777777777777777777777777777777777";
 const SHA_NEW_2: &str = "8888888888888888888888888888888888888888";
 
 const RULES_JSON: &str = r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI Gate"},{"context":"Coverage Gate"}]}}]"#;
-const CHECKS_GREEN_JSON: &str = r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"success"},{"name":"Coverage Gate","status":"completed","conclusion":"success"}]}"#;
-const CHECKS_EMPTY_JSON: &str = r#"{"check_runs":[]}"#;
-const CHECKS_PENDING_JSON: &str =
-    r#"{"check_runs":[{"name":"CI Gate","status":"in_progress","conclusion":null}]}"#;
-const CHECKS_MISSING_ONE_JSON: &str =
-    r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"success"}]}"#;
-const CHECKS_FAILED_JSON: &str =
-    r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"failure"}]}"#;
+const CHECKS_GREEN_JSON: &str = r#"{"total_count":2,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"},{"id":2,"name":"Coverage Gate","status":"completed","conclusion":"success"}]}"#;
+const CHECKS_EMPTY_JSON: &str = r#"{"total_count":0,"check_runs":[]}"#;
+const CHECKS_PENDING_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"in_progress","conclusion":null}]}"#;
+const CHECKS_MISSING_ONE_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}"#;
+const CHECKS_FAILED_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"failure"}]}"#;
 
 struct MockStep {
     program: &'static str,
@@ -260,7 +257,13 @@ fn verify_remote_steps() -> [MockStep; 3] {
 fn rules_api_step(body: &str) -> MockStep {
     ok_step(
         "gh",
-        &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
+        &[
+            "api",
+            "--paginate",
+            "--hostname",
+            "github.com",
+            "repos/dkubb/symbiote/rules/branches/main?per_page=100",
+        ],
         body,
     )
 }
@@ -270,9 +273,10 @@ fn checks_api_step(sha: &str, body: &str) -> MockStep {
         "gh",
         &[
             "api",
+            "--paginate",
             "--hostname",
             "github.com",
-            &format!("repos/dkubb/symbiote/commits/{sha}/check-runs"),
+            &format!("repos/dkubb/symbiote/commits/{sha}/check-runs?per_page=100"),
         ],
         body,
     )
@@ -605,28 +609,29 @@ fn derives_what_if_refs_and_evaluates_check_runs() {
 }
 
 #[test]
-fn evaluates_what_if_check_runs_with_verified_workflow_dispatch_suites() {
+fn evaluates_what_if_check_runs_with_verified_workflow_dispatch_suites() -> Result<(), String> {
+    let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
     let required = BTreeSet::from(["CI Gate".to_owned(), "Coverage Gate".to_owned()]);
     let empty_suites = BTreeSet::new();
     let wd_suites = BTreeSet::from([9001u64]);
     assert_eq!(
-        evaluate_what_if_check_runs(CHECKS_EMPTY_JSON, &required, &empty_suites),
+        evaluate_what_if_check_runs(CHECKS_EMPTY_JSON, &head, &required, &empty_suites),
         Ok(WhatIfCheckVerdict::Empty)
     );
     assert_eq!(
-        evaluate_what_if_check_runs(CHECKS_GREEN_JSON, &required, &empty_suites),
+        evaluate_what_if_check_runs(CHECKS_GREEN_JSON, &head, &required, &empty_suites),
         Ok(WhatIfCheckVerdict::Passed)
     );
     assert_eq!(
-        evaluate_what_if_check_runs(CHECKS_PENDING_JSON, &required, &empty_suites),
+        evaluate_what_if_check_runs(CHECKS_PENDING_JSON, &head, &required, &empty_suites),
         Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate (in_progress)".to_owned()]))
     );
     assert_eq!(
-        evaluate_what_if_check_runs(CHECKS_MISSING_ONE_JSON, &required, &empty_suites),
+        evaluate_what_if_check_runs(CHECKS_MISSING_ONE_JSON, &head, &required, &empty_suites),
         Ok(WhatIfCheckVerdict::Pending(vec!["Coverage Gate".to_owned()]))
     );
     assert!(matches!(
-        evaluate_what_if_check_runs(CHECKS_FAILED_JSON, &required, &empty_suites),
+        evaluate_what_if_check_runs(CHECKS_FAILED_JSON, &head, &required, &empty_suites),
         Ok(WhatIfCheckVerdict::Failed(_))
     ));
     // Complete green workflow_dispatch check set bound to verified check_suite.id 9001.
@@ -637,15 +642,16 @@ fn evaluates_what_if_check_runs_with_verified_workflow_dispatch_suites() {
     ]);
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
-                {"name":"CI Gate (fmt, check, clippy, test, docs, doc-build, verify, commit-msg, verus)","status":"completed","conclusion":"success","check_suite":{"id":9001}},
-                {"name":"Supply-Chain Gate (cargo-deny)","status":"completed","conclusion":"success","check_suite":{"id":9001}},
-                {"name":"Coverage Gate (4-axis nightly llvm-cov)","status":"completed","conclusion":"success","check_suite":{"id":9001}},
-                {"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
-                {"name":"Fail-Fast Cancel (Supply-Chain Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
-                {"name":"Fail-Fast Cancel (Coverage Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}
+            r#"{"total_count":7,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
+                {"id":2,"name":"CI Gate (fmt, check, clippy, test, docs, doc-build, verify, commit-msg, verus)","status":"completed","conclusion":"success","check_suite":{"id":9001}},
+                {"id":3,"name":"Supply-Chain Gate (cargo-deny)","status":"completed","conclusion":"success","check_suite":{"id":9001}},
+                {"id":4,"name":"Coverage Gate (4-axis nightly llvm-cov)","status":"completed","conclusion":"success","check_suite":{"id":9001}},
+                {"id":5,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
+                {"id":6,"name":"Fail-Fast Cancel (Supply-Chain Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
+                {"id":7,"name":"Fail-Fast Cancel (Coverage Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}
             ]}"#,
+            &head,
             &full_workflow_dispatch_req,
             &wd_suites,
         ),
@@ -655,29 +661,33 @@ fn evaluates_what_if_check_runs_with_verified_workflow_dispatch_suites() {
     // never Empty (preventing duplicate push + workflow dispatch).
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}
+            r#"{"total_count":1,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}
             ]}"#,
+            &head,
             &required,
             &wd_suites,
         ),
         Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate".to_owned(), "Coverage Gate".to_owned()]))
     );
+    Ok(())
 }
 
 #[test]
-fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() {
+fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() -> Result<(), String> {
+    let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
     let required = BTreeSet::from(["CI Gate".to_owned(), "Coverage Gate".to_owned()]);
     let empty_suites = BTreeSet::new();
     let wd_suites = BTreeSet::from([9001u64]);
     // Unverified check_suite.id (e.g. from pull_request) or missing check_suite fails closed on SKIPPED.
     assert!(matches!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":7777}},
-                {"name":"CI Gate","status":"completed","conclusion":"success"},
-                {"name":"Coverage Gate","status":"completed","conclusion":"success"}
+            r#"{"total_count":3,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":7777}},
+                {"id":2,"name":"CI Gate","status":"completed","conclusion":"success"},
+                {"id":3,"name":"Coverage Gate","status":"completed","conclusion":"success"}
             ]}"#,
+            &head,
             &required,
             &wd_suites,
         ),
@@ -685,11 +695,12 @@ fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() {
     ));
     assert!(matches!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"},
-                {"name":"CI Gate","status":"completed","conclusion":"success"},
-                {"name":"Coverage Gate","status":"completed","conclusion":"success"}
+            r#"{"total_count":3,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"},
+                {"id":2,"name":"CI Gate","status":"completed","conclusion":"success"},
+                {"id":3,"name":"Coverage Gate","status":"completed","conclusion":"success"}
             ]}"#,
+            &head,
             &required,
             &wd_suites,
         ),
@@ -698,12 +709,13 @@ fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() {
     // Unverified SKIPPED alongside a co-occurring Merge Conflict Gate SUCCESS passes cleanly.
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":7777}},
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"success","check_suite":{"id":8888}},
-                {"name":"CI Gate","status":"completed","conclusion":"success"},
-                {"name":"Coverage Gate","status":"completed","conclusion":"success"}
+            r#"{"total_count":4,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":7777}},
+                {"id":2,"name":"Merge Conflict Gate","status":"completed","conclusion":"success","check_suite":{"id":8888}},
+                {"id":3,"name":"CI Gate","status":"completed","conclusion":"success"},
+                {"id":4,"name":"Coverage Gate","status":"completed","conclusion":"success"}
             ]}"#,
+            &head,
             &required,
             &empty_suites,
         ),
@@ -713,11 +725,12 @@ fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() {
     // required checks return Pending (never Empty) so try-reparent never dispatches a duplicate run.
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
-                {"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"success","check_suite":{"id":9001}},
-                {"name":"Fail-Fast Cancel (Supply-Chain Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}
+            r#"{"total_count":3,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
+                {"id":2,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"success","check_suite":{"id":9001}},
+                {"id":3,"name":"Fail-Fast Cancel (Supply-Chain Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}
             ]}"#,
+            &head,
             &BTreeSet::new(),
             &wd_suites,
         ),
@@ -728,9 +741,10 @@ fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() {
     // Unverified ignored fail-fast helpers alone with zero required checks still return Empty.
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped"}
+            r#"{"total_count":1,"check_runs":[
+                {"id":1,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped"}
             ]}"#,
+            &head,
             &BTreeSet::new(),
             &empty_suites,
         ),
@@ -740,7 +754,8 @@ fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() {
     let req_with_merge_conflict = BTreeSet::from(["Merge Conflict Gate".to_owned()]);
     assert!(matches!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#,
+            r#"{"total_count":1,"check_runs":[{"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#,
+            &head,
             &req_with_merge_conflict,
             &wd_suites,
         ),
@@ -748,26 +763,31 @@ fn rejects_unverified_skipped_check_suites_and_accepts_cooccurring_passes() {
     ));
     assert!(matches!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[{"name":"Other Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#,
+            r#"{"total_count":1,"check_runs":[{"id":1,"name":"Other Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#,
+            &head,
             &required,
             &wd_suites,
         ),
         Ok(WhatIfCheckVerdict::Failed(_))
     ));
-    assert!(evaluate_what_if_check_runs("not-json", &required, &empty_suites).is_err());
+    assert!(evaluate_what_if_check_runs("not-json", &head, &required, &empty_suites).is_err());
+    Ok(())
 }
 
 #[test]
-fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() {
+fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() -> Result<(), String>
+{
+    let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
     let wd_suites = BTreeSet::from([9001u64]);
     // Mixed-suite regression: with empty required_checks, a passing check in an unrelated suite
     // must not mark a verified workflow_dispatch suite with only skipped Merge Conflict Gate as Passed.
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
-                {"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}}
+            r#"{"total_count":2,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
+                {"id":2,"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}}
             ]}"#,
+            &head,
             &BTreeSet::new(),
             &wd_suites,
         ),
@@ -779,10 +799,11 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
     // empty required_checks transitions cleanly to Passed.
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
-                {"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":9001}}
+            r#"{"total_count":2,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
+                {"id":2,"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":9001}}
             ]}"#,
+            &head,
             &BTreeSet::new(),
             &wd_suites,
         ),
@@ -794,10 +815,11 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
     let req_ci = BTreeSet::from(["CI Gate".to_owned()]);
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
-                {"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":7777}}
+            r#"{"total_count":2,"check_runs":[
+                {"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}},
+                {"id":2,"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":7777}}
             ]}"#,
+            &head,
             &req_ci,
             &wd_suites,
         ),
@@ -806,9 +828,10 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
     // Verified workflow_dispatch FailFastHelper alone with empty required_checks returns Pending.
     assert_eq!(
         evaluate_what_if_check_runs(
-            r#"{"check_runs":[
-                {"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}
+            r#"{"total_count":1,"check_runs":[
+                {"id":1,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}
             ]}"#,
+            &head,
             &BTreeSet::new(),
             &wd_suites,
         ),
@@ -816,6 +839,7 @@ fn requires_verified_dispatch_pass_on_mixed_suites_with_empty_required_checks() 
             "awaiting verification gates for workflow_dispatch run".to_owned(),
         ]))
     );
+    Ok(())
 }
 
 #[test]
@@ -850,7 +874,7 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
     let wd_ep = format!(
         "repos/dkubb/symbiote/actions/workflows/ci.yml/runs?head_sha={SHA_NEW_1}&event=workflow_dispatch&per_page=100"
     );
-    let skipped_only_json = r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
+    let skipped_only_json = r#"{"total_count":1,"check_runs":[{"id":1,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
     let mut steps = hosted_stage2_prefix(&wt);
     steps.extend([
         rules_api_step(RULES_JSON),
@@ -929,7 +953,7 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
 
     // Production Stage 2 regression: helper-only verified workflow_dispatch response with zero
     // required checks triggers suite lookup and returns Pending without duplicate push/dispatch.
-    let helper_only_json = r#"{"check_runs":[{"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
+    let helper_only_json = r#"{"total_count":1,"check_runs":[{"id":1,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
     let mut helper_only_steps = hosted_stage2_prefix(&wt);
     helper_only_steps.extend([
         rules_api_step("[]"),
@@ -945,7 +969,7 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
 
     // Production Stage 2 mixed-suite regression: unrelated passing check with check_suite ID
     // alongside verified workflow_dispatch skipped Merge Conflict Gate refuses --collapse.
-    let mixed_suite_json = r#"{"check_runs":[{"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
+    let mixed_suite_json = r#"{"total_count":2,"check_runs":[{"id":1,"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"id":2,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
     let mut mixed_steps = hosted_stage2_prefix(&wt);
     mixed_steps.extend([
         rules_api_step("[]"),
@@ -2086,17 +2110,27 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
         );
         r.assert_drained();
     }
-    let checks_ep = format!("repos/dkubb/symbiote/commits/{SHA_NEW_1}/check-runs");
+    let checks_ep = format!("repos/dkubb/symbiote/commits/{SHA_NEW_1}/check-runs?per_page=100");
     let gh_tails: Vec<Vec<MockStep>> = vec![
         vec![fail_step(
             "gh",
-            &["api", "--hostname", "github.com", "repos/dkubb/symbiote/rules/branches/main"],
+            &[
+                "api",
+                "--paginate",
+                "--hostname",
+                "github.com",
+                "repos/dkubb/symbiote/rules/branches/main?per_page=100",
+            ],
             "rules err",
         )],
         vec![rules_api_step("not-json")],
         vec![
             rules_api_step(RULES_JSON),
-            fail_step("gh", &["api", "--hostname", "github.com", &checks_ep], "api err"),
+            fail_step(
+                "gh",
+                &["api", "--paginate", "--hostname", "github.com", &checks_ep],
+                "api err",
+            ),
         ],
         vec![rules_api_step(RULES_JSON), checks_api_step(SHA_NEW_1, "bad-json")],
     ];
