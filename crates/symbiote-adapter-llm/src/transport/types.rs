@@ -1285,3 +1285,7 @@ impl TransportFailure {
 #[cfg(test)]
 #[path = "../../tests/unit/transport_types.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/transport_types.rs"]
+mod proptests;
