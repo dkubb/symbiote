@@ -643,7 +643,7 @@ fn resolve_repo_root_from(manifest_dir: &Path) -> Result<PathBuf, String> {
 
 struct CommandHandlers {
     gate: fn(&Path, &[String]) -> Result<(), String>,
-    check: fn(&Path) -> Result<(), String>,
+    check: fn(&Path) -> Result<ExitCode, String>,
     isolated_check: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
     fmt_check: fn(&Path) -> Result<(), String>,
     lint: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
@@ -659,7 +659,7 @@ struct CommandHandlers {
     dst_cov: fn(&Path, &[String]) -> Result<(), String>,
     dst_mutants: fn(&Path, &[String]) -> Result<(), String>,
     deny: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
-    rti: fn(&Path, bool, &[String]) -> Result<(), String>,
+    rti: fn(&Path, bool, &[String]) -> Result<ExitCode, String>,
     primitive_audit: fn(&Path, &[String]) -> Result<(), String>,
     merge_pr: fn(&Path, &[String]) -> Result<(), String>,
     ci_fail_fast: fn(&Path, &[String]) -> Result<ExitCode, String>,
@@ -742,7 +742,7 @@ fn dispatch_with_telemetry(
     }
     let unit_res = match cmd {
         TaskCommand::Gate => (handlers.gate)(repo_root, extra_args),
-        TaskCommand::Check => (handlers.check)(repo_root),
+        TaskCommand::Check => return (handlers.check)(repo_root),
         TaskCommand::FmtCheck => (handlers.fmt_check)(repo_root),
         TaskCommand::Lint => {
             (handlers.lint)(repo_root, &mut ci_telemetry::CiTelemetryRecorder::disabled())
@@ -773,8 +773,8 @@ fn dispatch_with_telemetry(
             let res = (handlers.deny)(repo_root, &mut recorder);
             recorder.finish(res)
         }
-        TaskCommand::Rti => (handlers.rti)(repo_root, false, extra_args),
-        TaskCommand::RtiAll => (handlers.rti)(repo_root, true, extra_args),
+        TaskCommand::Rti => return (handlers.rti)(repo_root, false, extra_args),
+        TaskCommand::RtiAll => return (handlers.rti)(repo_root, true, extra_args),
         TaskCommand::PrimitiveAudit => (handlers.primitive_audit)(repo_root, extra_args),
         TaskCommand::MergePr => (handlers.merge_pr)(repo_root, extra_args),
         TaskCommand::CiFailFast => return (handlers.ci_fail_fast)(repo_root, extra_args),

@@ -1456,6 +1456,19 @@ pub enum WhatIfCiState {
     Passed,
 }
 
+mod try_reparent_proofs {
+    verin::verus! {
+        /// Exit code returned by `xtask` itself for `cargo xtask check` and
+        /// `cargo xtask rti` when a candidate is confirmed rejected (`0` pass,
+        /// `3` confirmed rejection, and `1` for all other `xtask`, CLI, or raw
+        /// `rti` exit-`2` errors, while outer `cargo` may exit `101` before
+        /// `xtask` runs and signal termination yields `None`).
+        pub const GATE_REJECTED_EXIT_CODE: u8 = 3;
+    }
+}
+
+pub use try_reparent_proofs::*;
+
 /// Closed set of L4–L1 Work Strata used to group preferences and rubrics.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

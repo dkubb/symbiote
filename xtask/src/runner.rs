@@ -8,7 +8,7 @@ use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
@@ -19,10 +19,34 @@ use crate::ci_telemetry::{
     is_junit_enabled_profile, nextest_junit_path,
 };
 use crate::coverage;
-use crate::domain::GateKind;
+use crate::domain::{GATE_REJECTED_EXIT_CODE, GateKind};
+
+/// Outcome of a single gate subprocess whose exit code distinguishes candidate
+/// rejection (`GateStepOutcome::Rejected`) from infrastructure/tool failures (`Err`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateStepOutcome {
+    Passed,
+    Rejected,
+}
+
+impl GateStepOutcome {
+    pub(crate) fn into_exit_code(self) -> ExitCode {
+        match self {
+            Self::Passed => ExitCode::SUCCESS,
+            Self::Rejected => ExitCode::from(GATE_REJECTED_EXIT_CODE),
+        }
+    }
+}
 
 type StatusRunner<'a> =
     &'a mut dyn FnMut(&Path, GateKind, &str, &[&str], &[(&str, String)]) -> Result<(), String>;
+type GateStatusRunner<'a> = &'a mut dyn FnMut(
+    &Path,
+    GateKind,
+    &str,
+    &[&str],
+    &[(&str, String)],
+) -> Result<GateStepOutcome, String>;
 type ProcessSignal<'a> = &'a mut dyn FnMut(&str, &[u32]) -> Result<(), String>;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -601,10 +625,13 @@ pub(crate) fn run_rti(
     repo_root: &Path,
     all_functions: bool,
     extra_args: &[String],
-) -> Result<(), String> {
+) -> Result<ExitCode, String> {
     let rti_bin = rti_bin();
     let envs = rti_env_vars(repo_root);
-    run_rti_with(repo_root, all_functions, extra_args, &rti_bin, &envs, &mut run_status)
+    run_rti_with(repo_root, all_functions, extra_args, &rti_bin, &envs, &mut |r, g, p, a, e| {
+        run_gate_status(r, g, p, a, e, 1)
+    })
+    .map(GateStepOutcome::into_exit_code)
 }
 
 fn run_rti_with(
@@ -613,8 +640,8 @@ fn run_rti_with(
     extra_args: &[String],
     rti_bin: &str,
     envs: &[(&str, String)],
-    runner: StatusRunner<'_>,
-) -> Result<(), String> {
+    runner: GateStatusRunner<'_>,
+) -> Result<GateStepOutcome, String> {
     let extra: Vec<_> = extra_args.iter().map(String::as_str).collect();
     let args = rti_args(all_functions, &extra);
     runner(repo_root, GateKind::Mutation, rti_bin, &args, envs)
@@ -642,6 +669,222 @@ pub(crate) fn run_status(
     run_status_with_timeout(repo_root, program, args, envs, gate.timeout().as_duration())
 }
 
+fn run_status_raw(
+    repo_root: &Path,
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, String)],
+    timeout: Duration,
+) -> Result<ExitStatus, String> {
+    let mut command =
+        NullStdinCommand::new(program, GateKind::LocalHelper).current_dir(repo_root).args(args);
+    for (k, v) in envs {
+        command = command.env(k, v);
+    }
+    command.run_status_with_timeout(&format!("failed to spawn `{program}`"), timeout)
+}
+
+fn classify_child_exit_status(
+    program: &str,
+    args: &[&str],
+    status: ExitStatus,
+    rejected_code: i32,
+) -> Result<GateStepOutcome, String> {
+    if status.success() {
+        return Ok(GateStepOutcome::Passed);
+    }
+    let detail = format!("`{program} {}` exited with {status}", args.join(" "));
+    if status.code() == Some(rejected_code) {
+        eprintln!("xtask error: {detail}");
+        return Ok(GateStepOutcome::Rejected);
+    }
+    Err(detail)
+}
+
+fn run_gate_status(
+    repo_root: &Path,
+    gate: GateKind,
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, String)],
+    rejected_code: i32,
+) -> Result<GateStepOutcome, String> {
+    let status = run_status_raw(repo_root, program, args, envs, gate.timeout().as_duration())?;
+    classify_child_exit_status(program, args, status, rejected_code)
+}
+
+/// Closed classification of a Cargo JSON error diagnostic for `cargo xtask check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CargoDiagnosticClass {
+    /// Sysroot or crate-metadata toolchain failure (`E0463` sysroot crate, `E0514`, `E0786`).
+    ToolchainFatal,
+    /// Source-attributed compiler error with a validated source span.
+    SourceError,
+    /// Unattributed linker/IO/disk-full error or error without a valid source span.
+    Unattributed,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoJsonLine {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    message: Option<CargoCompilerMessage>,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoDiagnosticCode {
+    #[serde(default)]
+    code: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoDiagnosticSpan {
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    line_start: usize,
+}
+
+impl CargoDiagnosticSpan {
+    fn is_valid_source_span(&self) -> bool {
+        !self.file_name.trim().is_empty() && self.line_start > 0
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CargoCompilerMessage {
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    code: Option<CargoDiagnosticCode>,
+    #[serde(default)]
+    spans: Vec<serde_json::Value>,
+    #[serde(default)]
+    rendered: Option<String>,
+}
+
+fn is_toolchain_fatal_error(msg: &CargoCompilerMessage) -> bool {
+    match msg.code.as_ref().map(|code| code.code.as_str()) {
+        Some("E0514" | "E0786") => true,
+        Some("E0463") => ["`std`", "`core`", "`alloc`", "`proc_macro`", "`test`"]
+            .iter()
+            .any(|sysroot| msg.message.contains(sysroot)),
+        _ => false,
+    }
+}
+
+fn has_valid_source_span(msg: &CargoCompilerMessage) -> bool {
+    msg.spans.iter().any(|raw| {
+        serde_json::from_value::<CargoDiagnosticSpan>(raw.clone())
+            .is_ok_and(|span| span.is_valid_source_span())
+    })
+}
+
+fn classify_cargo_error_message(msg: &CargoCompilerMessage) -> CargoDiagnosticClass {
+    if is_toolchain_fatal_error(msg) {
+        CargoDiagnosticClass::ToolchainFatal
+    } else if has_valid_source_span(msg) {
+        CargoDiagnosticClass::SourceError
+    } else {
+        CargoDiagnosticClass::Unattributed
+    }
+}
+
+pub(crate) fn extract_cargo_compiler_diagnostics(
+    stdout: &[u8],
+) -> Vec<(CargoDiagnosticClass, String)> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| {
+            let parsed: CargoJsonLine = serde_json::from_str(line).ok()?;
+            let msg = parsed.message?;
+            if parsed.reason == "compiler-message" && msg.level == "error" {
+                let class = classify_cargo_error_message(&msg);
+                Some((class, msg.rendered.unwrap_or_default()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn extract_cargo_rendered_messages(stdout: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| {
+            let parsed: CargoJsonLine = serde_json::from_str(line).ok()?;
+            if parsed.reason == "compiler-message" {
+                parsed.message.and_then(|msg| msg.rendered)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn classify_cargo_check_output(
+    program: &str,
+    args: &[&str],
+    output: &Output,
+) -> Result<GateStepOutcome, String> {
+    if output.status.success() {
+        for rendered in extract_cargo_rendered_messages(&output.stdout) {
+            eprint!("{rendered}");
+        }
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        return Ok(GateStepOutcome::Passed);
+    }
+    let detail = format!("`{program} {}` exited with {}", args.join(" "), output.status);
+    let diagnostics = extract_cargo_compiler_diagnostics(&output.stdout);
+    for (_, rendered) in &diagnostics {
+        eprint!("{rendered}");
+    }
+    let has_toolchain_fatal =
+        diagnostics.iter().any(|(class, _)| *class == CargoDiagnosticClass::ToolchainFatal);
+    let has_source_error =
+        diagnostics.iter().any(|(class, _)| *class == CargoDiagnosticClass::SourceError);
+    if output.status.code() == Some(101) && !has_toolchain_fatal && has_source_error {
+        eprintln!("xtask error: {detail}");
+        return Ok(GateStepOutcome::Rejected);
+    }
+    let rendered_joined = diagnostics
+        .iter()
+        .map(|(_, rendered)| rendered.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let trimmed = stderr.trim();
+    match (trimmed.is_empty(), rendered_joined.is_empty()) {
+        (true, true) => Err(detail),
+        (false, true) => Err(format!("{detail}: {trimmed}")),
+        (true, false) => Err(format!("{detail}: {rendered_joined}")),
+        (false, false) => Err(format!("{detail}: {trimmed}\n{rendered_joined}")),
+    }
+}
+
+fn run_cargo_check_status(
+    repo_root: &Path,
+    gate: GateKind,
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, String)],
+) -> Result<GateStepOutcome, String> {
+    let mut command =
+        NullStdinCommand::new(program, GateKind::LocalHelper).current_dir(repo_root).args(args);
+    for (k, v) in envs {
+        command = command.env(k, v);
+    }
+    let output = command.run_output_with_timeout(
+        &format!("failed to spawn `{program}`"),
+        gate.timeout().as_duration(),
+    )?;
+    classify_cargo_check_output(program, args, &output)
+}
+
 pub(crate) fn run_status_with_timeout(
     repo_root: &Path,
     program: &str,
@@ -649,13 +892,7 @@ pub(crate) fn run_status_with_timeout(
     envs: &[(&str, String)],
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut command =
-        NullStdinCommand::new(program, GateKind::LocalHelper).current_dir(repo_root).args(args);
-    for (k, v) in envs {
-        command = command.env(k, v);
-    }
-    let status =
-        command.run_status_with_timeout(&format!("failed to spawn `{program}`"), timeout)?;
+    let status = run_status_raw(repo_root, program, args, envs, timeout)?;
     if !status.success() {
         return Err(format!("`{program} {}` exited with {status}", args.join(" ")));
     }
@@ -665,29 +902,71 @@ pub(crate) fn run_status_with_timeout(
 pub(crate) const UNIFIED_CHECK_FEATURES: &[&str] = &["proptest", "serde", "schemars", "routing"];
 pub(crate) const ISOLATED_LIB_CHECK_FEATURES: &[&str] = &["serde", "schemars", "routing"];
 
-pub(crate) fn run_check(repo_root: &Path) -> Result<(), String> {
-    run_check_with(repo_root, &mut run_status)
+pub(crate) fn run_check(repo_root: &Path) -> Result<ExitCode, String> {
+    run_check_with(repo_root, &mut run_cargo_check_status).map(GateStepOutcome::into_exit_code)
 }
 
-fn run_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
-    runner(repo_root, GateKind::Check, "cargo", &["check", "--workspace", "--all-targets"], &[])?;
+fn run_check_with(
+    repo_root: &Path,
+    runner: GateStatusRunner<'_>,
+) -> Result<GateStepOutcome, String> {
+    if runner(
+        repo_root,
+        GateKind::Check,
+        "cargo",
+        &["check", "--workspace", "--all-targets", "--message-format=json"],
+        &[],
+    )? == GateStepOutcome::Rejected
+    {
+        return Ok(GateStepOutcome::Rejected);
+    }
     let unified_features = discover_unified_check_features(repo_root)?;
     if !unified_features.is_empty() {
         let joined = unified_features.join(",");
-        runner(
+        if runner(
             repo_root,
             GateKind::Check,
             "cargo",
-            &["check", "--workspace", "--all-targets", "--features", &joined],
+            &[
+                "check",
+                "--workspace",
+                "--all-targets",
+                "--message-format=json",
+                "--features",
+                &joined,
+            ],
             &[],
-        )?;
+        )? == GateStepOutcome::Rejected
+        {
+            return Ok(GateStepOutcome::Rejected);
+        }
     }
-    run_isolated_check_with(repo_root, runner)?;
+    for (package, feature) in discover_isolated_lib_feature_checks(repo_root)? {
+        if runner(
+            repo_root,
+            GateKind::Check,
+            "cargo",
+            &[
+                "check",
+                "-p",
+                &package,
+                "--lib",
+                "--no-default-features",
+                "--message-format=json",
+                "--features",
+                feature,
+            ],
+            &[],
+        )? == GateStepOutcome::Rejected
+        {
+            return Ok(GateStepOutcome::Rejected);
+        }
+    }
     runner(
         repo_root,
         GateKind::Check,
         "cargo",
-        &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets"],
+        &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets", "--message-format=json"],
         &[],
     )
 }
@@ -709,6 +988,7 @@ pub(crate) fn run_isolated_check_recorded(
     run_isolated_check_with_telemetry(repo_root, &mut run_status, telemetry)
 }
 
+#[cfg(test)]
 fn run_isolated_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
     run_isolated_check_with_telemetry(repo_root, runner, &mut CiTelemetryRecorder::disabled())
 }

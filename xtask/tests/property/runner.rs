@@ -8,19 +8,21 @@ use std::time::Duration;
 use proptest::prelude::*;
 
 use super::{
-    ChildProcess, ISOLATED_LIB_CHECK_FEATURES, NullStdinCommand, UNIFIED_CHECK_FEATURES,
-    collect_isolated_manifest_features, collect_manifest_feature_flags,
-    discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
-    discover_package_dirs, discover_unified_check_features, format_timeout, has_library_crates,
-    has_manifest_feature, parse_manifest_table, parse_package_name, plan_lint_invocations,
-    plan_test_invocations, resolve_rti_mutants_bin, rti_env_vars, rti_env_vars_with, run_check,
+    CargoDiagnosticClass, ChildProcess, GateStepOutcome, ISOLATED_LIB_CHECK_FEATURES,
+    NullStdinCommand, UNIFIED_CHECK_FEATURES, collect_isolated_manifest_features,
+    collect_manifest_feature_flags, discover_isolated_lib_feature_checks,
+    discover_isolated_schemars_test_packages, discover_package_dirs,
+    discover_unified_check_features, extract_cargo_compiler_diagnostics,
+    extract_cargo_rendered_messages, format_timeout, has_library_crates, has_manifest_feature,
+    parse_manifest_table, parse_package_name, plan_lint_invocations, plan_test_invocations,
+    resolve_rti_mutants_bin, rti_env_vars, rti_env_vars_with, run_cargo_check_status, run_check,
     run_check_with, run_deny, run_deny_with, run_doc_build, run_docs, run_fmt_check,
-    run_fmt_check_with, run_isolated_check, run_isolated_check_with, run_lint, run_lint_with,
-    run_rti, run_rti_with, run_status, run_status_with_timeout, run_test, run_test_with,
-    table_has_verus_verify, wait_child_with_timeout_inner,
+    run_fmt_check_with, run_gate_status, run_isolated_check, run_isolated_check_with, run_lint,
+    run_lint_with, run_rti, run_rti_with, run_status, run_status_with_timeout, run_test,
+    run_test_with, table_has_verus_verify, wait_child_with_timeout_inner,
 };
 use crate::coverage::DEFAULT_COVERAGE_TOOLCHAIN;
-use crate::domain::GateKind;
+use crate::domain::{GATE_REJECTED_EXIT_CODE, GateKind};
 
 struct PropFailingChild {
     killed: bool,
@@ -77,7 +79,7 @@ proptest! {
         let mut seen = Vec::new();
         run_rti_with(Path::new("."), false, &args, "rti", &[], &mut |_, _, _, actual, _| {
             seen.extend(actual.iter().map(ToString::to_string));
-            Ok(())
+            Ok(GateStepOutcome::Passed)
         }).map_err(TestCaseError::fail)?;
         prop_assert_eq!(seen, args);
     }
@@ -142,12 +144,181 @@ proptest! {
             &custom_envs,
             &mut |_r, gate, prog, args, _e| {
                 rti_seen.push((gate, prog.to_owned(), args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()));
-                Ok(())
+                Ok(GateStepOutcome::Passed)
             },
         );
-        prop_assert!(rti_res.is_ok());
+        prop_assert_eq!(rti_res, Ok(GateStepOutcome::Passed));
         prop_assert_eq!(rti_seen[0].0, GateKind::Mutation);
         prop_assert_eq!(rti_seen[0].2.iter().any(|a| a == "--all-functions"), all_funcs);
+
+        // run_gate_status: Passed (0), Rejected (matching code), Infrastructure (other code or signal)
+        prop_assert_eq!(
+            run_gate_status(&repo, GateKind::LocalHelper, "/bin/sh", &["-c", "exit 0"], &[], 1),
+            Ok(GateStepOutcome::Passed)
+        );
+        prop_assert_eq!(
+            run_gate_status(&repo, GateKind::LocalHelper, "/bin/sh", &["-c", "exit 1"], &[], 1),
+            Ok(GateStepOutcome::Rejected)
+        );
+        prop_assert!(
+            run_gate_status(&repo, GateKind::LocalHelper, "/bin/sh", &["-c", "exit 127"], &[], 1)
+                .is_err()
+        );
+        prop_assert!(
+            run_gate_status(
+                &repo,
+                GateKind::LocalHelper,
+                "/bin/sh",
+                &["-c", "kill -TERM $$"],
+                &[],
+                1
+            )
+            .is_err()
+        );
+        prop_assert_eq!(GateStepOutcome::Passed.into_exit_code(), std::process::ExitCode::SUCCESS);
+        prop_assert_eq!(
+            GateStepOutcome::Rejected.into_exit_code(),
+            std::process::ExitCode::from(GATE_REJECTED_EXIT_CODE)
+        );
+        // run_cargo_check_status: affirmative validated-span source error JSON required, ToolchainFatal wins
+        let err_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","code":{"code":"E0308"},"spans":[{"file_name":"src/lib.rs","line_start":12}],"rendered":"err\n"}}"#;
+        let warn_json = r#"{"reason":"compiler-message","message":{"level":"warning","message":"unused","spans":[{"file_name":"src/lib.rs","line_start":3}],"rendered":"warn\n"}}"#;
+        let non_compiler_err_json = r#"{"reason":"build-script-executed","message":{"level":"error","spans":[{"file_name":"src/lib.rs","line_start":1}],"rendered":"ignored\n"}}"#;
+        let build_json = r#"{"reason":"build-finished","success":false}"#;
+        let bare_err_json = r#"{"reason":"compiler-message","message":{"level":"error","spans":[{"file_name":"src/lib.rs","line_start":4}]}}"#;
+        let sysroot_err_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"can't find crate for `core`","code":{"code":"E0463"},"spans":[{"file_name":"src/lib.rs","line_start":1}],"rendered":"sysroot\n"}}"#;
+        let e0514_err_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"incompatible metadata","code":{"code":"E0514"},"spans":[{"file_name":"src/lib.rs","line_start":2}],"rendered":"e0514-meta\n"}}"#;
+        let e0786_err_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"invalid metadata","code":{"code":"E0786"},"spans":[{"file_name":"src/lib.rs","line_start":2}],"rendered":"e0786-meta\n"}}"#;
+        let user_e0463_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"can't find crate for `other_crate`","code":{"code":"E0463"},"spans":[{"file_name":"src/lib.rs","line_start":5}],"rendered":"other\n"}}"#;
+        let null_span_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"null span","spans":[null],"rendered":"null-span\n"}}"#;
+        let empty_obj_span_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"empty obj","spans":[{}],"rendered":"empty-obj\n"}}"#;
+        let blank_file_span_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"blank file","spans":[{"file_name":" ","line_start":2}],"rendered":"blank-file\n"}}"#;
+        let zero_line_span_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"zero line","spans":[{"file_name":"src/lib.rs","line_start":0}],"rendered":"zero-line\n"}}"#;
+        let linker_err_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"linking with `cc` failed","spans":[],"rendered":"link\n"}}"#;
+        let disk_full_json = r#"{"reason":"compiler-message","message":{"level":"error","message":"No space left on device","spans":[],"rendered":"disk\n"}}"#;
+        prop_assert_eq!(
+            extract_cargo_compiler_diagnostics(
+                format!("junk\n{build_json}\n{non_compiler_err_json}\n{warn_json}\n{err_json}\n{bare_err_json}\n{sysroot_err_json}\n{e0514_err_json}\n{e0786_err_json}\n{user_e0463_json}\n{null_span_json}\n{empty_obj_span_json}\n{blank_file_span_json}\n{zero_line_span_json}\n{linker_err_json}\n{disk_full_json}\n").as_bytes()
+            ),
+            vec![
+                (CargoDiagnosticClass::SourceError, "err\n".to_owned()),
+                (CargoDiagnosticClass::SourceError, String::new()),
+                (CargoDiagnosticClass::ToolchainFatal, "sysroot\n".to_owned()),
+                (CargoDiagnosticClass::ToolchainFatal, "e0514-meta\n".to_owned()),
+                (CargoDiagnosticClass::ToolchainFatal, "e0786-meta\n".to_owned()),
+                (CargoDiagnosticClass::SourceError, "other\n".to_owned()),
+                (CargoDiagnosticClass::Unattributed, "null-span\n".to_owned()),
+                (CargoDiagnosticClass::Unattributed, "empty-obj\n".to_owned()),
+                (CargoDiagnosticClass::Unattributed, "blank-file\n".to_owned()),
+                (CargoDiagnosticClass::Unattributed, "zero-line\n".to_owned()),
+                (CargoDiagnosticClass::Unattributed, "link\n".to_owned()),
+                (CargoDiagnosticClass::Unattributed, "disk\n".to_owned()),
+            ]
+        );
+        prop_assert_eq!(
+            extract_cargo_rendered_messages(
+                format!("junk\n{build_json}\n{warn_json}\n{bare_err_json}\n").as_bytes()
+            ),
+            vec!["warn\n".to_owned()]
+        );
+        prop_assert_eq!(
+            run_cargo_check_status(
+                &repo,
+                GateKind::LocalHelper,
+                "/bin/sh",
+                &["-c", &format!("printf '%s\\n' '{warn_json}'; echo 'Finished' >&2; exit 0")],
+                &[("CHECK_ENV", "1".to_owned())],
+            ),
+            Ok(GateStepOutcome::Passed)
+        );
+        prop_assert_eq!(
+            run_cargo_check_status(
+                &repo,
+                GateKind::LocalHelper,
+                "/bin/sh",
+                &["-c", "exit 0"],
+                &[],
+            ),
+            Ok(GateStepOutcome::Passed)
+        );
+        prop_assert_eq!(
+            run_cargo_check_status(
+                &repo,
+                GateKind::LocalHelper,
+                "/bin/sh",
+                &["-c", &format!("printf '%s\\n' '{err_json}' '{linker_err_json}'; exit 101")],
+                &[],
+            ),
+            Ok(GateStepOutcome::Rejected)
+        );
+        for (script, payload, needle) in [
+            ("printf '%s\\n' \"$PAYLOAD\"; exit 101", format!("{sysroot_err_json}\n{err_json}"), "sysroot"),
+            (
+                "printf '%s\\n' \"$PAYLOAD\"; echo 'abort stderr' >&2; exit 101",
+                format!("{e0514_err_json}\n{err_json}"),
+                "e0514-meta",
+            ),
+            ("printf '%s\\n' \"$PAYLOAD\"; exit 101", format!("{e0786_err_json}\n{err_json}"), "e0786-meta"),
+            (
+                "printf '%s\\n' \"$PAYLOAD\"; exit 101",
+                format!("{null_span_json}\n{empty_obj_span_json}\n{blank_file_span_json}\n{zero_line_span_json}"),
+                "zero-line",
+            ),
+            ("printf '%s\\n' \"$PAYLOAD\"; exit 101", linker_err_json.to_owned(), "link"),
+            ("printf '%s\\n' \"$PAYLOAD\"; exit 101", disk_full_json.to_owned(), "disk"),
+        ] {
+            let env_res = run_cargo_check_status(
+                &repo,
+                GateKind::LocalHelper,
+                "/bin/sh",
+                &["-c", script],
+                &[("PAYLOAD", payload)],
+            );
+            let has_needle = env_res.as_ref().is_err_and(|e| {
+                e.split_once("exited with").is_some_and(|(_, tail)| tail.contains(needle))
+            });
+            prop_assert!(has_needle);
+        }
+        let no_diag = run_cargo_check_status(
+            &repo,
+            GateKind::LocalHelper,
+            "/bin/sh",
+            &["-c", "echo 'rustc missing' >&2; exit 101"],
+            &[],
+        );
+        let no_diag_has_msg = no_diag.as_ref().is_err_and(|e| {
+            e.split_once("exited with").is_some_and(|(_, tail)| tail.contains("rustc missing"))
+        });
+        prop_assert!(no_diag_has_msg);
+        let warn_only = run_cargo_check_status(
+            &repo,
+            GateKind::LocalHelper,
+            "/bin/sh",
+            &["-c", &format!("printf '%s\\n' '{warn_json}'; exit 101")],
+            &[],
+        );
+        prop_assert!(warn_only.is_err());
+        let wrong_code = run_cargo_check_status(
+            &repo,
+            GateKind::LocalHelper,
+            "/bin/sh",
+            &["-c", &format!("printf '%s\\n' '{err_json}'; exit 1")],
+            &[],
+        );
+        let wrong_code_has_err = wrong_code.as_ref().is_err_and(|e| {
+            e.split_once("exited with").is_some_and(|(_, tail)| tail.contains("err"))
+        });
+        prop_assert!(wrong_code_has_err);
+        prop_assert!(
+            run_cargo_check_status(
+                &repo,
+                GateKind::LocalHelper,
+                "/nonexistent/symbiote-missing-cargo",
+                &[],
+                &[],
+            )
+            .is_err()
+        );
 
         // run_status: Ok, non-zero exit, spawn failure, timeout kill/reap, and NullStdinCommand paths
         prop_assert!(run_status(&repo, GateKind::LocalHelper, "true", &[], &[("K", "V".to_owned())]).is_ok());
@@ -244,8 +415,11 @@ proptest! {
         let t_full = plan_test_invocations(&["c1/serde".to_owned()], &["c1".to_owned()], has_libs);
         prop_assert_eq!(t_full.len(), if has_libs { 4 } else { 3 });
 
-        // Driver *_with functions: Ok + every step failure branch
-        prop_assert!(run_check_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
+        // Driver *_with functions: Ok + every step failure/rejection branch
+        prop_assert_eq!(
+            run_check_with(&repo, &mut |_, _, _, _, _| Ok(GateStepOutcome::Passed)),
+            Ok(GateStepOutcome::Passed)
+        );
         prop_assert!(run_isolated_check_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
         prop_assert!(run_fmt_check_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
         prop_assert!(run_lint_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
@@ -297,8 +471,21 @@ proptest! {
             drop(run_check_with(&repo, &mut |_, _, _, _, _| {
                 let cur = n;
                 n += 1;
-                if cur == stop { Err("fail".to_owned()) } else { Ok(()) }
+                if cur == stop { Err("fail".to_owned()) } else { Ok(GateStepOutcome::Passed) }
             }));
+            let mut nr = 0usize;
+            let rej = run_check_with(&repo, &mut |_, _, _, _, _| {
+                let cur = nr;
+                nr += 1;
+                if cur == stop {
+                    Ok(GateStepOutcome::Rejected)
+                } else {
+                    Ok(GateStepOutcome::Passed)
+                }
+            });
+            if stop < 4 {
+                prop_assert_eq!(rej, Ok(GateStepOutcome::Rejected));
+            }
             let mut n2 = 0usize;
             drop(run_fmt_check_with(&repo, &mut |_, _, _, _, _| {
                 let cur = n2;
@@ -329,7 +516,10 @@ proptest! {
         // run_check_with on empty repo (unified_features.is_empty() branch!)
         let empty_repo = tmp.join("empty_repo");
         prop_assert!(fs::create_dir_all(&empty_repo).is_ok());
-        prop_assert!(run_check_with(&empty_repo, &mut |_, _, _, _, _| Ok(())).is_ok());
+        prop_assert_eq!(
+            run_check_with(&empty_repo, &mut |_, _, _, _, _| Ok(GateStepOutcome::Passed)),
+            Ok(GateStepOutcome::Passed)
+        );
 
         // Discovery error branches: corrupt Cargo.toml in isolated/schemars/unified & unreadable dir
         let bad_repo = tmp.join("bad_repo");
@@ -341,7 +531,30 @@ proptest! {
         prop_assert!(discover_isolated_lib_feature_checks(&bad_repo).is_err());
         prop_assert!(discover_isolated_schemars_test_packages(&bad_repo).is_err());
         prop_assert!(discover_unified_check_features(&bad_repo).is_err());
-        prop_assert!(run_check_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
+        prop_assert!(
+            run_check_with(&bad_repo, &mut |_, _, _, _, _| Ok(GateStepOutcome::Passed)).is_err()
+        );
+        // Mutating Cargo.toml after unified check hits `discover_isolated_lib_feature_checks(...)?` in `run_check_with`
+        let race_repo = tmp.join("race_check_repo");
+        prop_assert!(fs::create_dir_all(race_repo.join("crates/alpha/src")).is_ok());
+        prop_assert!(fs::write(race_repo.join("crates/alpha/src/lib.rs"), "").is_ok());
+        prop_assert!(
+            fs::write(
+                race_repo.join("crates/alpha/Cargo.toml"),
+                "[package]\nname = \"alpha\"\n[features]\nserde = []\n",
+            )
+            .is_ok()
+        );
+        let mut race_steps = 0usize;
+        let race_res = run_check_with(&race_repo, &mut |root, _, _, _, _| {
+            race_steps += 1;
+            if race_steps == 2 {
+                fs::write(root.join("crates/alpha/Cargo.toml"), "[bad")
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(GateStepOutcome::Passed)
+        });
+        prop_assert!(race_res.is_err());
         prop_assert!(run_isolated_check_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
         prop_assert!(run_lint_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
         prop_assert!(run_test_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
