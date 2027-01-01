@@ -1525,94 +1525,98 @@ pub enum TopLevelVerifyCheck {
 }
 
 /// Closed set of mechanical SDLC ratchet checks executed by `xtask/src/verify_checks/mod.rs::run_all`.
-#[verin::closed_set]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RatchetVerifyCheck {
-    /// Reject forbidden glossary synonyms within each architectural scope.
-    #[verin(wire = "check_glossary_forbidden_synonyms")]
-    GlossaryForbiddenSynonyms,
-    /// Reject machine-specific personal filesystem paths.
-    #[verin(wire = "check_no_personal_paths")]
-    NoPersonalPaths,
-    /// Enforce `mod tests` before `mod proptests`.
-    #[verin(wire = "check_tests_before_proptests")]
-    TestsBeforeProptests,
-    /// Enforce out-of-line `./tests/` layout.
-    #[verin(wire = "check_external_test_layout")]
-    ExternalTestLayout,
-    /// Enforce every `proptest!` block resides in `mod proptests`.
-    #[verin(wire = "check_proptest_module_isolation")]
-    ProptestModuleIsolation,
-    /// Enforce public-API-only test imports outside the shrinking allowlist.
-    #[verin(wire = "check_blackbox_unit_prop_imports")]
-    BlackboxUnitPropImports,
-    /// Enforce consistent `verus` feature forwarding across workspace dependencies.
-    #[verin(wire = "check_verus_feature_forwarding")]
-    VerusFeatureForwarding,
-    /// Require crates using `verin` macros to enable Verus verification.
-    #[verin(wire = "check_verin_crates_enable_verus")]
-    VerinCratesEnableVerus,
-    /// Reject `.unwrap_or_default()` on `EventLogStore::load_snapshot()`.
-    #[verin(wire = "check_no_load_snapshot_unwrap_or_default")]
-    NoLoadSnapshotUnwrapOrDefault,
-    /// Reject local `.sort()` normalization on replay-confluence oracles.
-    #[verin(wire = "check_no_oracle_fingerprint_sort")]
-    NoOracleFingerprintSort,
-    /// Verify `skills/` naming, frontmatter, index parity, and relative links.
-    #[verin(wire = "check_skills_artifacts")]
-    SkillsArtifacts,
-    /// Verify 100% `@TAG` and `@DST` scenario parity in `spec/features/*.feature`.
-    #[verin(wire = "check_gherkin_scenario_tag_parity")]
-    GherkinScenarioTagParity,
-    /// Reject Rust implementation leakage in Gherkin `.feature` steps.
-    #[verin(wire = "check_gherkin_no_implementation_leakage")]
-    GherkinNoImplementationLeakage,
-    /// Require generic `JsonSchema` types to override `schema_id`.
-    #[verin(wire = "check_generic_json_schema_id")]
-    GenericJsonSchemaId,
-    /// Verify GitHub Actions workflow pinning and `actions.lock` parity.
-    #[verin(wire = "check_github_workflows_pinned")]
-    GithubWorkflowsPinned,
-    /// Verify identical `verin` git revision across workspace and `xtask` manifests/lockfiles.
-    #[verin(wire = "check_verin_pin_parity")]
-    VerinPinParity,
-    /// Verify closed `PUBLIC_TRAIT_MANIFEST` and simulator port coverage.
-    #[verin(wire = "check_port_parity")]
-    PortParity,
-    /// Verify `docs/architecture.md` crate and trait inventory parity.
-    #[verin(wire = "check_architecture_doc_parity")]
-    ArchitectureDocParity,
-    /// Verify strictly downward workspace crate tier dependencies.
-    #[verin(wire = "check_crate_tier_dependencies")]
-    CrateTierDependencies,
-    /// Confine direct concrete real-world port construction to composition roots.
-    #[verin(wire = "check_composition_root_isolation")]
-    CompositionRootIsolation,
-    /// Verify every documented `cargo xtask <cmd>` matches a valid `TaskCommand`.
-    #[verin(wire = "check_xtask_command_doc_parity")]
-    XtaskCommandDocParity,
-    /// Verify completed `plan.yaml` tasks have reachable commits and non-empty evidence.
-    #[verin(wire = "check_plan_yaml_provenance")]
-    PlanYamlProvenance,
-    /// Enforce `plan.yaml` root/leaf port budget limits.
-    #[verin(wire = "check_plan_yaml_port_budget")]
-    PlanYamlPortBudget,
-    /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
-    #[verin(wire = "check_constraint_provenance")]
-    ConstraintProvenance,
-    /// Enforce 1:1 readable prose metadata across workspace lints, deny, ast-grep, and preferences.
-    #[verin(wire = "check_preferences_union_provenance")]
-    PreferencesUnionProvenance,
-    /// Verify documented repository file paths resolve to existing files.
-    #[verin(wire = "check_doc_repo_path_references")]
-    DocRepoPathReferences,
-    /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
-    #[verin(wire = "check_verin_domain_backing")]
-    VerinDomainBacking,
-    /// Verify the reviewed snapshot of exported Verus postconditions.
-    #[verin(wire = "check_ensures_clauses")]
-    EnsuresSnapshot,
+mod ratchet_verify_check_set {
+    #[verin::closed_set]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum RatchetVerifyCheck {
+        /// Reject forbidden glossary synonyms within each architectural scope.
+        #[verin(wire = "check_glossary_forbidden_synonyms")]
+        GlossaryForbiddenSynonyms,
+        /// Reject machine-specific personal filesystem paths.
+        #[verin(wire = "check_no_personal_paths")]
+        NoPersonalPaths,
+        /// Enforce `mod tests` before `mod proptests`.
+        #[verin(wire = "check_tests_before_proptests")]
+        TestsBeforeProptests,
+        /// Enforce out-of-line `./tests/` layout.
+        #[verin(wire = "check_external_test_layout")]
+        ExternalTestLayout,
+        /// Enforce every `proptest!` block resides in `mod proptests`.
+        #[verin(wire = "check_proptest_module_isolation")]
+        ProptestModuleIsolation,
+        /// Enforce public-API-only test imports outside the shrinking allowlist.
+        #[verin(wire = "check_blackbox_unit_prop_imports")]
+        BlackboxUnitPropImports,
+        /// Enforce consistent `verus` feature forwarding across workspace dependencies.
+        #[verin(wire = "check_verus_feature_forwarding")]
+        VerusFeatureForwarding,
+        /// Require crates using `verin` macros to enable Verus verification.
+        #[verin(wire = "check_verin_crates_enable_verus")]
+        VerinCratesEnableVerus,
+        /// Reject `.unwrap_or_default()` on `EventLogStore::load_snapshot()`.
+        #[verin(wire = "check_no_load_snapshot_unwrap_or_default")]
+        NoLoadSnapshotUnwrapOrDefault,
+        /// Reject local `.sort()` normalization on replay-confluence oracles.
+        #[verin(wire = "check_no_oracle_fingerprint_sort")]
+        NoOracleFingerprintSort,
+        /// Verify `skills/` naming, frontmatter, index parity, and relative links.
+        #[verin(wire = "check_skills_artifacts")]
+        SkillsArtifacts,
+        /// Verify 100% `@TAG` and `@DST` scenario parity in `spec/features/*.feature`.
+        #[verin(wire = "check_gherkin_scenario_tag_parity")]
+        GherkinScenarioTagParity,
+        /// Reject Rust implementation leakage in Gherkin `.feature` steps.
+        #[verin(wire = "check_gherkin_no_implementation_leakage")]
+        GherkinNoImplementationLeakage,
+        /// Require generic `JsonSchema` types to override `schema_id`.
+        #[verin(wire = "check_generic_json_schema_id")]
+        GenericJsonSchemaId,
+        /// Verify GitHub Actions workflow pinning and `actions.lock` parity.
+        #[verin(wire = "check_github_workflows_pinned")]
+        GithubWorkflowsPinned,
+        /// Verify identical `verin` git revision across workspace and `xtask` manifests/lockfiles.
+        #[verin(wire = "check_verin_pin_parity")]
+        VerinPinParity,
+        /// Verify closed `PUBLIC_TRAIT_MANIFEST` and simulator port coverage.
+        #[verin(wire = "check_port_parity")]
+        PortParity,
+        /// Verify `docs/architecture.md` crate and trait inventory parity.
+        #[verin(wire = "check_architecture_doc_parity")]
+        ArchitectureDocParity,
+        /// Verify strictly downward workspace crate tier dependencies.
+        #[verin(wire = "check_crate_tier_dependencies")]
+        CrateTierDependencies,
+        /// Confine direct concrete real-world port construction to composition roots.
+        #[verin(wire = "check_composition_root_isolation")]
+        CompositionRootIsolation,
+        /// Verify every documented `cargo xtask <cmd>` matches a valid `TaskCommand`.
+        #[verin(wire = "check_xtask_command_doc_parity")]
+        XtaskCommandDocParity,
+        /// Verify completed `plan.yaml` tasks have reachable commits and non-empty evidence.
+        #[verin(wire = "check_plan_yaml_provenance")]
+        PlanYamlProvenance,
+        /// Enforce `plan.yaml` root/leaf port budget limits.
+        #[verin(wire = "check_plan_yaml_port_budget")]
+        PlanYamlPortBudget,
+        /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
+        #[verin(wire = "check_constraint_provenance")]
+        ConstraintProvenance,
+        /// Enforce 1:1 readable prose metadata across workspace lints, deny, ast-grep, and preferences.
+        #[verin(wire = "check_preferences_union_provenance")]
+        PreferencesUnionProvenance,
+        /// Verify documented repository file paths resolve to existing files.
+        #[verin(wire = "check_doc_repo_path_references")]
+        DocRepoPathReferences,
+        /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
+        #[verin(wire = "check_verin_domain_backing")]
+        VerinDomainBacking,
+        /// Verify the reviewed snapshot of exported Verus postconditions.
+        #[verin(wire = "check_ensures_clauses")]
+        EnsuresSnapshot,
+    }
 }
+
+pub use ratchet_verify_check_set::RatchetVerifyCheck;
 
 mod verify_check {
     /// Closed set of all mechanical checks runnable via `cargo xtask verify --check <NAME>`.
