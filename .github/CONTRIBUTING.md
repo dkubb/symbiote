@@ -13,6 +13,11 @@ messages, and review comments:
     references to the repository owner, and references to unpushed draft
     prototypes. Write from the perspective of the publishing account and
     attribute evidence accurately.
+- **Keep a single source of truth:** Do not copy raw `plan.yaml` evidence
+    dumps, `cargo xtask` gate checklists, or commit lists already tracked in
+    `plan.yaml`, the GitHub Commits tab, or the GitHub Checks tab. Include
+    concise context, specific numbers, test names, or introducing commit SHAs
+    when they directly help a human understand the change.
 - **Prefer direct prose:** Use concise, clear sentences without `What`, `Why`,
     or `How` boilerplate labels.
 
