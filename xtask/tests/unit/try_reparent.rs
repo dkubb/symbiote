@@ -1928,3 +1928,59 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn bisects_fork_point_index_zero_when_grandparent_head_check_fails() -> Result<(), String> {
+    let (owned, wt) = owned_wt()?;
+    let mut steps = vec![
+        ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
+        ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
+        ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+        ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_FORK),
+        log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
+        show_ts_step(SHA_GP, TS_TARGET),
+        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+        pick_ok_step(),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_fail_step("check", "grandparent head check rejected"),
+        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_FORK}..{SHA_PARENT}")], SHA_P1),
+    ];
+    steps.extend(reuse_wt_steps(SHA_P1));
+    steps.extend([
+        pick_ok_step(),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step("check"),
+    ]);
+    steps.extend(reuse_wt_steps(SHA_FORK));
+    steps.extend([
+        pick_ok_step(),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step("check"),
+    ]);
+    steps.extend(reuse_wt_steps(SHA_FORK));
+    steps.extend([
+        pick_ok_step(),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step("test"),
+        wt_remove_step(&wt),
+    ]);
+    let mut runner = MockRunner::new(steps);
+    let out = run_with_runner(
+        Path::new("/repo"),
+        &args_vec(&[
+            "dkubb/add/child",
+            "--onto",
+            "main",
+            "--parent",
+            "dkubb/add/parent",
+            "--bisect-parent-prefix",
+        ]),
+        &owned,
+        "dag-chart",
+        &mut runner,
+    )?;
+    assert_eq!(out.target_kind, ReparentTargetKind::ForkPoint);
+    assert_eq!(out.target_sha.as_str(), SHA_FORK);
+    runner.assert_drained();
+    Ok(())
+}

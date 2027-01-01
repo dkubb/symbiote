@@ -24,10 +24,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 
 use crate::domain::{
-    CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateExit, GateKind, GitBranchName,
-    GitRemoteName, HeadCheckRunDecision, HeadCheckScope, ReparentTargetKind, ReplayExit, TaskId,
-    WhatIfCiState, classify_check_run_outcome, classify_check_run_role, classify_gate_exit,
-    classify_replay_exit, decide_head_check_run, next_deterministic_committer_timestamp,
+    BisectProbeOutcome, BisectWindow, CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateExit,
+    GateKind, GitBranchName, GitRemoteName, HeadCheckRunDecision, HeadCheckScope,
+    ReparentTargetKind, ReplayExit, TaskId, WhatIfCiState, classify_check_run_outcome,
+    classify_check_run_role, classify_gate_exit, classify_replay_exit, decide_head_check_run,
+    next_deterministic_committer_timestamp,
 };
 use crate::merge_pr::{
     CommandRunner, SystemCommandRunner, encode_branch_path_segment, parse_commit_sha_lines,
@@ -118,6 +119,58 @@ pub(crate) enum WhatIfCheckVerdict {
     Pending(Vec<String>),
     Passed,
     Failed(String),
+}
+
+/// Proof-carrying grandparent base target (`GrandparentHead` or `ForkPoint`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrandparentTarget {
+    GrandparentHead(FullGitSha),
+    ForkPoint(FullGitSha),
+}
+
+impl GrandparentTarget {
+    const fn kind(&self) -> ReparentTargetKind {
+        match self {
+            Self::GrandparentHead(_) => ReparentTargetKind::GrandparentHead,
+            Self::ForkPoint(_) => ReparentTargetKind::ForkPoint,
+        }
+    }
+
+    const fn sha(&self) -> &FullGitSha {
+        match self {
+            Self::GrandparentHead(sha) | Self::ForkPoint(sha) => sha,
+        }
+    }
+
+    fn into_parts(self) -> (ReparentTargetKind, FullGitSha) {
+        match self {
+            Self::GrandparentHead(sha) => (ReparentTargetKind::GrandparentHead, sha),
+            Self::ForkPoint(sha) => (ReparentTargetKind::ForkPoint, sha),
+        }
+    }
+}
+
+/// Proof-carrying Stage 1/2 selected base target distinguishing grandparent vs parent-prefix bases.
+#[derive(Clone)]
+enum SelectedTarget {
+    Grandparent(GrandparentTarget),
+    ParentPrefix(FullGitSha),
+}
+
+impl SelectedTarget {
+    const fn sha(&self) -> &FullGitSha {
+        match self {
+            Self::Grandparent(target) => target.sha(),
+            Self::ParentPrefix(sha) => sha,
+        }
+    }
+
+    fn into_parts(self) -> (ReparentTargetKind, FullGitSha) {
+        match self {
+            Self::Grandparent(target) => target.into_parts(),
+            Self::ParentPrefix(sha) => (ReparentTargetKind::ParentPrefix, sha),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,7 +790,7 @@ pub(crate) fn run_with_runner(
     let grandparent_ts = read_commit_timestamp(runner, repo_root, &grandparent_head)?;
     let mut guard =
         ArmedWorktreeGuard::create_detached(runner, repo_root, owned_dir, &grandparent_head)?;
-    let (target_kind, target_sha, reparented_head) = select_and_stage2_local(
+    let (selected_target, reparented_head) = select_and_stage2_local(
         &mut guard,
         &replay_ctx,
         &grandparent_head,
@@ -745,6 +798,7 @@ pub(crate) fn run_with_runner(
         &fork_point,
         args.bisect_parent_prefix,
     )?;
+    let (target_kind, target_sha) = selected_target.into_parts();
 
     finish_after_local_stage2(
         &mut guard,
@@ -1054,24 +1108,29 @@ fn select_and_stage2_local(
     grandparent_ts: u64,
     fork_point: &FullGitSha,
     bisect_parent_prefix: bool,
-) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
-    let mut candidates = vec![(ReparentTargetKind::GrandparentHead, grandparent_head.clone())];
+) -> Result<(SelectedTarget, FullGitSha), String> {
+    let mut candidates =
+        vec![(GrandparentTarget::GrandparentHead(grandparent_head.clone()), Some(grandparent_ts))];
     if fork_point != grandparent_head {
-        candidates.push((ReparentTargetKind::ForkPoint, fork_point.clone()));
+        candidates.push((GrandparentTarget::ForkPoint(fork_point.clone()), None));
     }
 
     let mut last_failure = String::new();
-    for (idx, (kind, target)) in candidates.into_iter().enumerate() {
-        let replayed = if idx == 0 {
-            replay_into_checked_out_worktree(guard, ctx, grandparent_ts)?
-        } else {
-            try_stage1_replay(guard, ctx, &target)?
+    let mut fork_point_tried = fork_point == grandparent_head;
+    for (candidate, prechecked_ts) in candidates {
+        if candidate.kind() == ReparentTargetKind::ForkPoint {
+            fork_point_tried = true;
+        }
+        let replayed = match prechecked_ts {
+            Some(ts) => replay_into_checked_out_worktree(guard, ctx, ts)?,
+            None => try_stage1_replay(guard, ctx, candidate.sha())?,
         };
         match replayed {
             None => {
                 last_failure = format!(
-                    "Stage 1 clean-apply conflict replaying onto `{}` (`{target}`)",
-                    kind.as_str()
+                    "Stage 1 clean-apply conflict replaying onto `{}` (`{}`)",
+                    candidate.kind().as_str(),
+                    candidate.sha(),
                 );
             }
             Some(reparented_head) => {
@@ -1085,13 +1144,19 @@ fn select_and_stage2_local(
                 if let Err(err) = run_cargo_xtask(guard, &["test"]) {
                     return Err(format!("Stage 2 local `cargo xtask test` failed: {err}"));
                 }
-                return Ok((kind, target, reparented_head));
+                return Ok((SelectedTarget::Grandparent(candidate), reparented_head));
             }
         }
     }
 
     if bisect_parent_prefix {
-        return bisect_unmerged_parent_prefix(guard, ctx, fork_point, &last_failure);
+        return bisect_unmerged_parent_prefix(
+            guard,
+            ctx,
+            fork_point,
+            !fork_point_tried,
+            &last_failure,
+        );
     }
 
     Err(last_failure)
@@ -1101,8 +1166,9 @@ fn bisect_unmerged_parent_prefix(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     ctx: &ReplayContext<'_>,
     fork_point: &FullGitSha,
+    include_fork_point: bool,
     prior_failure: &str,
-) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
+) -> Result<(SelectedTarget, FullGitSha), String> {
     let range = format!("{fork_point}..{}", ctx.parent_head);
     let parent_commits = parse_commit_sha_lines(&run_checked(
         guard.runner(),
@@ -1110,45 +1176,48 @@ fn bisect_unmerged_parent_prefix(
         &["rev-list", "--reverse", &range],
         ctx.repo_root,
     )?)?;
-    if parent_commits.is_empty() {
+    let mut candidates: Vec<SelectedTarget> = Vec::with_capacity(parent_commits.len() + 1);
+    if include_fork_point {
+        candidates
+            .push(SelectedTarget::Grandparent(GrandparentTarget::ForkPoint(fork_point.clone())));
+    }
+    candidates.extend(parent_commits.into_iter().map(SelectedTarget::ParentPrefix));
+    if candidates.is_empty() {
         return Err(format!(
-            "{prior_failure}; no unmerged parent commits available in `{range}` to bisect"
+            "{prior_failure}. No unmerged parent commits available in `{range}` to bisect"
         ));
     }
 
-    let mut lo = 0usize;
-    let mut hi = parent_commits.len();
-    let mut best: Option<(FullGitSha, FullGitSha)> = None;
-
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let candidate = &parent_commits[mid];
-        if let Some(head) = try_stage1_replay(guard, ctx, candidate)?
+    let mut window = BisectWindow::new(candidates.len());
+    while let Some(mid) = window.next_mid() {
+        let outcome = if try_stage1_replay(guard, ctx, candidates[mid].sha())?.is_some()
             && matches!(run_cargo_xtask_check(guard)?, LocalCheckOutcome::Passed)
         {
-            best = Some((candidate.clone(), head));
-            hi = mid;
-            continue;
-        }
-        lo = mid + 1;
+            BisectProbeOutcome::Passed
+        } else {
+            BisectProbeOutcome::Failed
+        };
+        window = window.step(outcome);
     }
 
-    let Some((best_target, _)) = best else {
+    let Some(best_idx) = window.best() else {
         return Err(format!(
-            "{prior_failure}; `--bisect-parent-prefix` found no passing prefix in `{range}`"
+            "{prior_failure}. `--bisect-parent-prefix` found no passing prefix in `{range}` (assumes monotonic pass/fail results)"
         ));
     };
+    let best_target = candidates[best_idx].clone();
 
-    let reparented_head = try_stage1_replay(guard, ctx, &best_target)?.ok_or_else(|| {
-        format!("selected parent prefix `{best_target}` failed to replay cleanly")
+    let reparented_head = try_stage1_replay(guard, ctx, best_target.sha())?.ok_or_else(|| {
+        format!("selected bisect target `{}` failed to replay cleanly", best_target.sha())
     })?;
     if let Err(err) = run_cargo_xtask(guard, &["test"]) {
         return Err(format!(
-            "Stage 2 local `cargo xtask test` failed on bisected parent prefix `{best_target}`: {err}"
+            "Stage 2 local `cargo xtask test` failed on bisected target `{}`: {err}",
+            best_target.sha()
         ));
     }
 
-    Ok((ReparentTargetKind::ParentPrefix, best_target, reparented_head))
+    Ok((best_target, reparented_head))
 }
 
 #[expect(

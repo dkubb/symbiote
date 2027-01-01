@@ -787,4 +787,38 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn try_reparent_verus_models_and_bisect_window_hold_invariants(
+        len in 0usize..=16,
+        threshold_offset in 0usize..=16,
+    ) {
+        prop_assert_eq!(super::GATE_REJECTED_EXIT_CODE, 3);
+        prop_assert_eq!(super::classify_gate_exit(Some(0)), super::GateExit::Passed);
+        prop_assert_eq!(super::classify_gate_exit(Some(3)), super::GateExit::Rejected);
+        for infra in [None, Some(1), Some(2), Some(101), Some(127), Some(-1)] {
+            prop_assert_eq!(super::classify_gate_exit(infra), super::GateExit::Infrastructure);
+        }
+        for confirmed in [false, true] {
+            prop_assert_eq!(super::classify_replay_exit(Some(0), confirmed), super::ReplayExit::Applied);
+            prop_assert_eq!(super::classify_replay_exit(None, confirmed), super::ReplayExit::Infrastructure);
+            prop_assert_eq!(super::classify_replay_exit(Some(128), confirmed), super::ReplayExit::Infrastructure);
+            prop_assert_eq!(super::classify_replay_exit(Some(2), confirmed), super::ReplayExit::Infrastructure);
+        }
+        prop_assert_eq!(super::classify_replay_exit(Some(1), true), super::ReplayExit::Conflict);
+        prop_assert_eq!(super::classify_replay_exit(Some(1), false), super::ReplayExit::Infrastructure);
+
+        let threshold = threshold_offset.min(len);
+        let mut w = super::BisectWindow::new(len);
+        while let Some(mid) = w.next_mid() {
+            let outcome = if mid >= threshold {
+                super::BisectProbeOutcome::Passed
+            } else {
+                super::BisectProbeOutcome::Failed
+            };
+            w = w.step(outcome);
+        }
+        let expected = if threshold < len { Some(threshold) } else { None };
+        prop_assert_eq!(w.best(), expected);
+    }
 }

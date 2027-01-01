@@ -1,13 +1,14 @@
 use std::num::{NonZeroU16, NonZeroU32};
 
 use super::{
-    AuditRuleId, AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSuite,
-    CoverageSuiteSelection, CoverageToolchain, CoverageTotals, CrateEdge, CrateTier,
-    DEFAULT_MUTANT_TIMEOUT_SECS, DepSection, DstMutantsMode, FullGitSha, GherkinStepKeyword,
-    GitBaseRef, GitOid, GlossaryScope, LeadingDashError, MAX_MUTANT_TIMEOUT_SECS,
-    MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, MutantsPathFilter, NonEmptyProvenanceField,
-    PackageName, ProvenanceKey, PublicTraitKind, ScenarioTag, SourceColumnNumber, SourceLineNumber,
-    StaticCrateEdge, TaskId, TierDependencyKind, VerusLinkageTier,
+    AuditRuleId, AxisCounts, BisectProbeOutcome, BisectWindow, CoverageAxis, CoverageFloor,
+    CoverageMode, CoverageSuite, CoverageSuiteSelection, CoverageToolchain, CoverageTotals,
+    CrateEdge, CrateTier, DEFAULT_MUTANT_TIMEOUT_SECS, DepSection, DstMutantsMode, FullGitSha,
+    GATE_REJECTED_EXIT_CODE, GateExit, GherkinStepKeyword, GitBaseRef, GitOid, GlossaryScope,
+    LeadingDashError, MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs,
+    MutantsPathFilter, NonEmptyProvenanceField, PackageName, ProvenanceKey, PublicTraitKind,
+    ReplayExit, ScenarioTag, SourceColumnNumber, SourceLineNumber, StaticCrateEdge, TaskId,
+    TierDependencyKind, VerusLinkageTier, classify_gate_exit, classify_replay_exit,
 };
 
 #[test]
@@ -1026,6 +1027,40 @@ fn check_run_head_and_ancestor_truth_tables_fail_closed() {
                     && role != CheckRunRole::VerificationGate);
             let decision = decide_ancestor_check_run(outcome, role);
             assert_eq!(decision == AncestorCheckRunDecision::Accept, accepted);
+        }
+    }
+}
+
+#[test]
+fn bisect_window_and_gate_exit_verus_models_hold_invariants() {
+    assert_eq!(GATE_REJECTED_EXIT_CODE, 3);
+    assert_eq!(classify_gate_exit(Some(0)), GateExit::Passed);
+    assert_eq!(classify_gate_exit(Some(i32::from(GATE_REJECTED_EXIT_CODE))), GateExit::Rejected);
+    for infra in [None, Some(1), Some(2), Some(101), Some(127), Some(-1)] {
+        assert_eq!(classify_gate_exit(infra), GateExit::Infrastructure);
+    }
+    for confirmed in [false, true] {
+        assert_eq!(classify_replay_exit(Some(0), confirmed), ReplayExit::Applied);
+        assert_eq!(classify_replay_exit(None, confirmed), ReplayExit::Infrastructure);
+        assert_eq!(classify_replay_exit(Some(128), confirmed), ReplayExit::Infrastructure);
+        assert_eq!(classify_replay_exit(Some(2), confirmed), ReplayExit::Infrastructure);
+    }
+    assert_eq!(classify_replay_exit(Some(1), true), ReplayExit::Conflict);
+    assert_eq!(classify_replay_exit(Some(1), false), ReplayExit::Infrastructure);
+
+    for len in 0usize..=6 {
+        for threshold in 0usize..=len {
+            let mut w = BisectWindow::new(len);
+            while let Some(mid) = w.next_mid() {
+                let outcome = if mid >= threshold {
+                    BisectProbeOutcome::Passed
+                } else {
+                    BisectProbeOutcome::Failed
+                };
+                w = w.step(outcome);
+            }
+            let expected = if threshold < len { Some(threshold) } else { None };
+            assert_eq!(w.best(), expected);
         }
     }
 }

@@ -1482,6 +1482,19 @@ mod try_reparent_proofs {
             if source_ts >= min_next { source_ts } else { min_next }
         }
 
+        /// Compute overflow-free binary-search midpoint in `[lo, hi)`.
+        #[inline]
+        #[must_use]
+        pub const fn bisect_midpoint(lo: usize, hi: usize) -> (mid: usize)
+            requires
+                lo < hi,
+            ensures
+                lo <= mid && mid < hi,
+                mid == lo + (hi - lo) / 2,
+        {
+            lo + (hi - lo) / 2
+        }
+
         /// Exit code returned by `xtask` itself for `cargo xtask check` and
         /// `cargo xtask rti` when a candidate is confirmed rejected (`0` pass,
         /// `3` confirmed rejection, and `1` for all other `xtask`, CLI, or raw
@@ -1574,6 +1587,203 @@ mod try_reparent_proofs {
                 Some(1) if confirmed_conflict => ReplayExit::Conflict,
                 _ => ReplayExit::Infrastructure,
             }
+        }
+
+        /// Closed probe outcome fed to [`BisectWindow::step`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum BisectProbeOutcome {
+            Passed,
+            Failed,
+        }
+
+        /// Verified half-open binary-search window `[lo, hi)` over `0..len` candidate indices.
+        ///
+        /// `hi == len` denotes that no passing candidate has been found yet, while
+        /// `hi < len` uniquely represents the shortest passing candidate index discovered so far.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct BisectWindow {
+            len: usize,
+            lo: usize,
+            hi: usize,
+        }
+
+        impl BisectWindow {
+            /// Representation invariant enforced on every [`BisectWindow`] value.
+            #[verifier::type_invariant]
+            spec fn wf(self) -> bool {
+                self.lo <= self.hi && self.hi <= self.len
+            }
+
+            /// Ghost length of the search domain.
+            pub closed spec fn spec_len(&self) -> usize {
+                self.len
+            }
+
+            /// Ghost inclusive lower bound of the active search window.
+            pub closed spec fn spec_lo(&self) -> usize {
+                self.lo
+            }
+
+            /// Ghost exclusive upper bound of the active search window.
+            pub closed spec fn spec_hi(&self) -> usize {
+                self.hi
+            }
+
+            /// Ghost derived best passing index (`Some(hi)` iff `hi < len`).
+            pub open spec fn spec_best(&self) -> Option<usize> {
+                if self.spec_hi() < self.spec_len() {
+                    Some(self.spec_hi())
+                } else {
+                    None
+                }
+            }
+
+            /// Specification constructor for an initial window over `0..len`.
+            pub closed spec fn spec_new(len: usize) -> Self {
+                Self { len, lo: 0, hi: len }
+            }
+
+            /// Specification transition advancing `self` at its internal midpoint for `outcome`.
+            pub closed spec fn spec_step(self, outcome: BisectProbeOutcome) -> Self {
+                let mid = (self.lo + (self.hi - self.lo) / 2) as usize;
+                match outcome {
+                    BisectProbeOutcome::Passed => Self { len: self.len, lo: self.lo, hi: mid },
+                    BisectProbeOutcome::Failed => Self { len: self.len, lo: (mid + 1) as usize, hi: self.hi },
+                }
+            }
+
+            /// Construct an initial binary-search window spanning `0..len`.
+            #[inline]
+            #[must_use]
+            pub const fn new(len: usize) -> (out: Self)
+                ensures
+                    out == Self::spec_new(len),
+                    out.spec_len() == len,
+                    out.spec_lo() == 0,
+                    out.spec_hi() == len,
+                    out.spec_best() is None,
+            {
+                Self { len, lo: 0, hi: len }
+            }
+
+            /// Return the next in-bounds midpoint `mid` in `[lo, hi)`, or `None` when converged.
+            #[inline]
+            #[must_use]
+            pub const fn next_mid(&self) -> (out: Option<usize>)
+                ensures
+                    (out is Some) <==> (self.spec_lo() < self.spec_hi()),
+                    out matches Some(m) ==> (
+                        self.spec_lo() <= m
+                            && m < self.spec_hi()
+                            && m < self.spec_len()
+                            && m == self.spec_lo() + (self.spec_hi() - self.spec_lo()) / 2
+                    ),
+            {
+                proof { use_type_invariant(self); }
+                if self.lo < self.hi { Some(bisect_midpoint(self.lo, self.hi)) } else { None }
+            }
+
+            /// Advance the search window using its internally computed midpoint and probe `outcome`.
+            #[inline]
+            #[must_use]
+            pub const fn step(self, outcome: BisectProbeOutcome) -> (out: Self)
+                requires
+                    self.spec_lo() < self.spec_hi(),
+                ensures
+                    out == self.spec_step(outcome),
+                    out.spec_len() == self.spec_len(),
+                    (out.spec_hi() - out.spec_lo()) < (self.spec_hi() - self.spec_lo()),
+            {
+                proof { use_type_invariant(&self); }
+                let mid = bisect_midpoint(self.lo, self.hi);
+                match outcome {
+                    BisectProbeOutcome::Passed => Self { len: self.len, lo: self.lo, hi: mid },
+                    BisectProbeOutcome::Failed => Self { len: self.len, lo: mid + 1, hi: self.hi },
+                }
+            }
+
+            /// Return the shortest passing candidate index found so far, if any.
+            #[inline]
+            #[must_use]
+            pub const fn best(&self) -> (out: Option<usize>)
+                ensures
+                    out == self.spec_best(),
+                    out matches Some(b) ==> b < self.spec_len(),
+            {
+                proof { use_type_invariant(self); }
+                if self.hi < self.len { Some(self.hi) } else { None }
+            }
+        }
+
+        /// Upward-closed monotonicity predicate over candidate domain `0..len`.
+        pub open spec fn spec_bisect_monotone(len: usize, pred: spec_fn(usize) -> bool) -> bool {
+            forall|i: usize, j: usize|
+                i <= j && j < len && #[trigger] pred(i) ==> #[trigger] pred(j)
+        }
+
+        /// Inductive loop invariant linking a [`BisectWindow`] to a predicate `pred`:
+        /// every index strictly below `lo` fails `pred`, and whenever `hi < len`, `hi` passes `pred`.
+        pub open spec fn spec_bisect_consistent(
+            w: BisectWindow,
+            pred: spec_fn(usize) -> bool,
+        ) -> bool {
+            w.spec_lo() <= w.spec_hi()
+                && w.spec_hi() <= w.spec_len()
+                && (forall|i: usize| i < w.spec_lo() ==> !#[trigger] pred(i))
+                && (w.spec_hi() < w.spec_len() ==> #[trigger] pred(w.spec_hi()))
+        }
+
+        /// Base case: an initial [`BisectWindow::spec_new`] satisfies [`spec_bisect_consistent`].
+        pub proof fn lemma_bisect_window_new_consistent(len: usize, pred: spec_fn(usize) -> bool)
+            ensures
+                spec_bisect_consistent(BisectWindow::spec_new(len), pred),
+        {
+        }
+
+        /// Inductive step: advancing a consistent window with the true `pred(mid)` outcome
+        /// preserves [`spec_bisect_consistent`] and strictly decreases `hi - lo`.
+        pub proof fn lemma_bisect_window_step_consistent(
+            w: BisectWindow,
+            pred: spec_fn(usize) -> bool,
+            outcome: BisectProbeOutcome,
+        )
+            requires
+                spec_bisect_monotone(w.spec_len(), pred),
+                spec_bisect_consistent(w, pred),
+                w.spec_lo() < w.spec_hi(),
+                (outcome == BisectProbeOutcome::Passed)
+                    <==> pred((w.spec_lo() + (w.spec_hi() - w.spec_lo()) / 2) as usize),
+            ensures
+                spec_bisect_consistent(w.spec_step(outcome), pred),
+                (w.spec_step(outcome).spec_hi() - w.spec_step(outcome).spec_lo())
+                    < (w.spec_hi() - w.spec_lo()),
+        {
+            let mid = (w.spec_lo() + (w.spec_hi() - w.spec_lo()) / 2) as usize;
+            match outcome {
+                BisectProbeOutcome::Passed => {}
+                BisectProbeOutcome::Failed => {
+                    assert forall|i: usize| i < mid + 1 implies !#[trigger] pred(i) by {
+                        if pred(i) {
+                            assert(i <= mid && mid < w.spec_len());
+                            assert(pred(mid));
+                        }
+                    };
+                }
+            }
+        }
+
+        /// Convergence corollary: a converged consistent window yields the unique minimum
+        /// passing index (or `None` iff no index in `0..len` passes `pred`).
+        pub proof fn lemma_bisect_window_minimality(w: BisectWindow, pred: spec_fn(usize) -> bool)
+            requires
+                spec_bisect_consistent(w, pred),
+                w.spec_lo() == w.spec_hi(),
+            ensures
+                match w.spec_best() {
+                    Some(b) => b < w.spec_len() && pred(b) && forall|k: usize| k < b ==> !#[trigger] pred(k),
+                    None => forall|k: usize| k < w.spec_len() ==> !#[trigger] pred(k),
+                },
+        {
         }
     }
 }
