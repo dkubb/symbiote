@@ -1741,6 +1741,13 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-FIX-TRY-REPARENT-COLLAPSE-AND-DOCS
+- id: T-HARDEN-TRY-REPARENT-FOLLOWUP
+  title: Harden try-reparent Stage 3 tree, bisect linearity, and -z parsing
+  description: 'Maturity: publishable. Follow-up hardening for deferred inherited and edge-case findings from Round 6 of T-FIX-TRY-REPARENT-COLLAPSE-AND-DOCS: (1) parse RTI --json output in Stage 3 and verify working_tree matches each commit tree SHA before certifying a commit (preventing stale working-tree edits surviving detached checkout from passing RTI), (2) validate a linear first-parent prefix chain rooted at fork_point before running --bisect-parent-prefix (rejecting non-linear merged side histories that omit fork_point), (3) switch git worktree list ownership parsing to NUL-delimited --porcelain -z matching xtask/src/worktree.rs so paths with trailing whitespace are preserved verbatim, and (4) harden or document the remaining post-RTI hosted check snapshot window. Acceptance: cargo xtask ci, cargo xtask verus, cargo xtask coverage (100.00% 4-axis --fixed and PROPTEST_RNG_SEED=0 --property), cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SWEEP-TRY-REPARENT-REMOTE-REF-TOCTOU
 - id: T-TEST-REVIEW-AND-BABL-F-TOGETHER
   title: Test sym review and sym babl-f as one chain
   description: 'Maturity: publishable. Approved by Dan on 2026-12-28 (updated 2026-12-29 to align with @BABL-02 terminal Rejected after deferring T-BUG-REJECTED-PROPOSAL-BLOCKS-LATER-ONES). Closing task for the open flaws of sym review and sym babl-f. It starts when all of them are fixed, and it adds no feature. Goal: show once that the parts work together, since each fix was tested alone. Steps: (1) With the real sym and a stand-in provider, run the whole chain on a small Git repository: a review of a range with findings in two files, with code after slashes and with unwrap named by its path; a proposal from these findings; a backtest of it, once with a detector that works and once with one that did not run; and a rejection (verifying Rejected stays terminal per @BABL-02). Checks of sym watch that passed must not become proposals. (2) Compare each step with what a person would expect, not with what the code does today. (3) Extend the simulation track of the review loop by the cases that it lacks, instead of a new track. (4) If a part is wrong against an existing contract, file it as a flaw; otherwise end the task and do not add speculative scope. New flaws of sym review and sym babl-f become prerequisites of this task as long as it is open. Pass cargo xtask ci, cargo xtask coverage, and cargo xtask commit-msg.'
