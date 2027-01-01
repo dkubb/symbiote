@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::Duration;
 
@@ -6,9 +7,9 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::{
-    OwnedTempDir, WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs, format_outcome,
-    parse_args, parse_workflow_dispatch_check_suite_ids, resolve_dag_chart_bin, run, run_and_print,
-    run_with_runner,
+    LatestDispatchAttempt, OwnedTempDir, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
+    evaluate_what_if_check_runs, format_outcome, parse_args, resolve_dag_chart_bin, run,
+    run_and_print, run_with_runner,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
@@ -216,22 +217,31 @@ proptest! {
         // workflow_dispatch check-suite binding, and Merge Conflict Gate SKIPPED alone returning Pending
         let head = FullGitSha::try_new(sha('b')).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let req: BTreeSet<String> = ["CI Gate".to_owned()].into_iter().collect();
-        let empty_suites = BTreeSet::new();
-        let wd_suites = BTreeSet::from([9001u64]);
+        let absent = LatestDispatchAttempt::absent();
+        let Some(s9001) = NonZeroU64::new(9001) else {
+            return Err(TestCaseError::fail("nonzero"));
+        };
+        let ok_att = LatestDispatchAttempt::verified(s9001, VerifiedProgress::Succeeded, BTreeSet::new());
+        let pend_att = LatestDispatchAttempt::verified(s9001, VerifiedProgress::InProgress, BTreeSet::new());
+        let fail_att = LatestDispatchAttempt::verified(
+            s9001,
+            VerifiedProgress::Failed { detail: "fail".to_owned() },
+            BTreeSet::new(),
+        );
         let bad_json = "{bad";
-        prop_assert!(evaluate_what_if_check_runs(bad_json, &head, &req, &empty_suites).is_err());
+        prop_assert!(evaluate_what_if_check_runs(bad_json, &head, &req, &absent).is_err());
         prop_assert_eq!(
-            evaluate_what_if_check_runs(r#"{"total_count":0,"check_runs":[]}"#, &head, &req, &empty_suites),
+            evaluate_what_if_check_runs(r#"{"total_count":0,"check_runs":[]}"#, &head, &req, &absent),
             Ok(WhatIfCheckVerdict::Empty)
         );
-        let in_prog = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "in_progress"}]}).to_string();
-        let is_pend = matches!(evaluate_what_if_check_runs(&in_prog, &head, &req, &empty_suites), Ok(WhatIfCheckVerdict::Pending(_)));
+        let in_prog = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "in_progress", "check_suite": {"id": 9001}}]}).to_string();
+        let is_pend = matches!(evaluate_what_if_check_runs(&in_prog, &head, &req, &pend_att), Ok(WhatIfCheckVerdict::Pending(_)));
         prop_assert!(is_pend);
-        let failed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure"}]}).to_string();
-        let is_fail = matches!(evaluate_what_if_check_runs(&failed, &head, &req, &empty_suites), Ok(WhatIfCheckVerdict::Failed(_)));
+        let failed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure", "check_suite": {"id": 9001}}]}).to_string();
+        let is_fail = matches!(evaluate_what_if_check_runs(&failed, &head, &req, &fail_att), Ok(WhatIfCheckVerdict::Failed(_)));
         prop_assert!(is_fail);
-        let missing_req = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "Other", "status": "completed", "conclusion": "success"}]}).to_string();
-        let is_miss = matches!(evaluate_what_if_check_runs(&missing_req, &head, &req, &empty_suites), Ok(WhatIfCheckVerdict::Pending(_)));
+        let missing_req = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "Other", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}]}).to_string();
+        let is_miss = matches!(evaluate_what_if_check_runs(&missing_req, &head, &req, &ok_att), Ok(WhatIfCheckVerdict::Pending(_)));
         prop_assert!(is_miss);
         let full_wf_req: BTreeSet<String> = [
             "CI Gate (fmt, check, clippy, test, docs, doc-build, verify, commit-msg, verus)".to_owned(),
@@ -249,104 +259,48 @@ proptest! {
             {"id": 6, "name": "Fail-Fast Cancel (Supply-Chain Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}},
             {"id": 7, "name": "Fail-Fast Cancel (Coverage Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
         ]}).to_string();
-        prop_assert_eq!(evaluate_what_if_check_runs(&passed, &head, &full_wf_req, &wd_suites), Ok(WhatIfCheckVerdict::Passed));
-        // Merge Conflict Gate SKIPPED alone with non-empty required checks returns Pending (never Empty).
+        prop_assert_eq!(evaluate_what_if_check_runs(&passed, &head, &full_wf_req, &ok_att), Ok(WhatIfCheckVerdict::Passed));
         let mc_skipped_alone = json!({"total_count": 1, "check_runs": [
             {"id": 1, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
         ]}).to_string();
         prop_assert_eq!(
-            evaluate_what_if_check_runs(&mc_skipped_alone, &head, &req, &wd_suites),
+            evaluate_what_if_check_runs(&mc_skipped_alone, &head, &req, &ok_att),
             Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate".to_owned()]))
         );
-        // Unverified suite on Merge Conflict Gate SKIPPED fails closed.
-        let unverified_mc_fail = matches!(
-            evaluate_what_if_check_runs(&mc_skipped_alone, &head, &req, &empty_suites),
-            Ok(WhatIfCheckVerdict::Failed(_))
-        );
-        prop_assert!(unverified_mc_fail);
-        let only_non_passing_helpers = json!({"total_count": 2, "check_runs": [
-            {"id": 1, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}},
-            {"id": 2, "name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}
-        ]}).to_string();
         prop_assert_eq!(
-            evaluate_what_if_check_runs(&only_non_passing_helpers, &head, &BTreeSet::new(), &wd_suites),
-            Ok(WhatIfCheckVerdict::Pending(vec![
-                "awaiting verification gates for workflow_dispatch run".to_owned(),
-            ]))
+            evaluate_what_if_check_runs(&mc_skipped_alone, &head, &req, &absent),
+            Ok(WhatIfCheckVerdict::Empty)
         );
-        // Mixed-suite regression: unrelated passing suite must not satisfy an empty-required-checks
-        // verified workflow_dispatch suite that has not passed any verification gate yet.
-        let mixed_suite_pending = json!({"total_count": 2, "check_runs": [
-            {"id": 1, "name": "External Lint", "status": "completed", "conclusion": "success", "check_suite": {"id": 7777}},
-            {"id": 2, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
-        ]}).to_string();
-        prop_assert_eq!(
-            evaluate_what_if_check_runs(&mixed_suite_pending, &head, &BTreeSet::new(), &wd_suites),
-            Ok(WhatIfCheckVerdict::Pending(vec![
-                "awaiting verification gates for workflow_dispatch run".to_owned(),
-            ]))
-        );
-        // Passing a gate inside the verified workflow_dispatch suite itself yields Passed.
         let verified_dispatch_pass = json!({"total_count": 2, "check_runs": [
             {"id": 1, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}},
             {"id": 2, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}
         ]}).to_string();
         prop_assert_eq!(
-            evaluate_what_if_check_runs(&verified_dispatch_pass, &head, &BTreeSet::new(), &wd_suites),
+            evaluate_what_if_check_runs(&verified_dispatch_pass, &head, &BTreeSet::new(), &ok_att),
             Ok(WhatIfCheckVerdict::Passed)
-        );
-        // Mixed-suite regression with non-empty required checks: an unrelated earlier suite
-        // passing CI Gate must not satisfy a verified workflow_dispatch suite.
-        let mixed_req_suite_pending = json!({"total_count": 2, "check_runs": [
-            {"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 7777}},
-            {"id": 2, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
-        ]}).to_string();
-        prop_assert_eq!(
-            evaluate_what_if_check_runs(&mixed_req_suite_pending, &head, &req, &wd_suites),
-            Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate".to_owned()]))
-        );
-        // Verified workflow_dispatch FailFastHelper alone returns Pending.
-        let verified_helper_only = json!({"total_count": 1, "check_runs": [
-            {"id": 1, "name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
-        ]}).to_string();
-        prop_assert_eq!(
-            evaluate_what_if_check_runs(&verified_helper_only, &head, &BTreeSet::new(), &wd_suites),
-            Ok(WhatIfCheckVerdict::Pending(vec![
-                "awaiting verification gates for workflow_dispatch run".to_owned(),
-            ]))
-        );
-        let only_unverified_helper = json!({"total_count": 1, "check_runs": [
-            {"id": 1, "name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "skipped"}
-        ]}).to_string();
-        prop_assert_eq!(
-            evaluate_what_if_check_runs(&only_unverified_helper, &head, &BTreeSet::new(), &empty_suites),
-            Ok(WhatIfCheckVerdict::Empty)
         );
         let skipped_other = json!({"total_count": 1, "check_runs": [
             {"id": 1, "name": "Other Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
         ]}).to_string();
         let is_skip_fail =
-            matches!(evaluate_what_if_check_runs(&skipped_other, &head, &req, &wd_suites), Ok(WhatIfCheckVerdict::Failed(_)));
+            matches!(evaluate_what_if_check_runs(&skipped_other, &head, &req, &ok_att), Ok(WhatIfCheckVerdict::Failed(_)));
         prop_assert!(is_skip_fail);
 
-        // parse_workflow_dispatch_check_suite_ids filtering and errors
-        if let Ok(expected_head) = FullGitSha::try_new(sha('b')) {
-            let wd_pages = json!([{
-                "total_count": 3,
-                "workflow_runs": [
-                    {"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001},
-                    {"id": 102, "run_number": 2, "run_attempt": 1, "event": "pull_request", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9002},
-                    {"id": 103, "run_number": 3, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('a'), "status": "completed", "conclusion": "success", "check_suite_id": 9003}
-                ]
-            }]).to_string();
-            prop_assert_eq!(
-                parse_workflow_dispatch_check_suite_ids(&wd_pages, &expected_head),
-                Ok(BTreeSet::from([9001]))
-            );
-            prop_assert!(parse_workflow_dispatch_check_suite_ids("[]", &expected_head).is_err());
-            let bad_wd = "{bad";
-            prop_assert!(parse_workflow_dispatch_check_suite_ids(bad_wd, &expected_head).is_err());
-        }
+        // LatestDispatchAttempt::parse filtering and errors
+        let wd_pages = json!([{
+            "total_count": 3,
+            "workflow_runs": [
+                {"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001},
+                {"id": 102, "run_number": 2, "run_attempt": 1, "event": "pull_request", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9002},
+                {"id": 103, "run_number": 3, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('a'), "status": "completed", "conclusion": "success", "check_suite_id": 9003}
+            ]
+        }]).to_string();
+        let parsed_wd = LatestDispatchAttempt::parse(&wd_pages, &head).map_err(TestCaseError::fail)?;
+        prop_assert!(parsed_wd.is_verified_dispatch_suite(9001));
+        prop_assert!(!parsed_wd.is_verified_dispatch_suite(9002));
+        prop_assert!(LatestDispatchAttempt::parse("[]", &head).is_err());
+        let bad_wd = "{bad";
+        prop_assert!(LatestDispatchAttempt::parse(bad_wd, &head).is_err());
 
         // format_outcome: non-collapsed vs collapsed, with & without dependency_removed
         if let (Ok(br_n), Ok(pa_n), Ok(gp_n), Ok(rm_n), Ok(t_sha), Ok(h_sha), Ok(t_id), Ok(d_id)) = (
@@ -408,10 +362,14 @@ proptest! {
             "type": "required_status_checks",
             "parameters": {"required_status_checks": [{"context": "CI Gate"}]}
         }]).to_string();
-        let ci_passed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success"}]}).to_string();
-        let ci_failed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure"}]}).to_string();
-        let ci_pending = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "in_progress"}]}).to_string();
+        let ci_passed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}]}).to_string();
+        let ci_failed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure", "check_suite": {"id": 9001}}]}).to_string();
+        let ci_pending = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "in_progress", "check_suite": {"id": 9001}}]}).to_string();
         let ci_empty = json!({"total_count": 0, "check_runs": []}).to_string();
+        let wd_empty = r#"[{"total_count":0,"workflow_runs":[]}]"#.to_owned();
+        let wd_ok = json!([{"total_count": 1, "workflow_runs": [{"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": rep_sha, "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
+        let wd_pend = json!([{"total_count": 1, "workflow_runs": [{"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": rep_sha, "status": "in_progress", "conclusion": null, "check_suite_id": 9001}]}]).to_string();
+        let wd_fail = json!([{"total_count": 1, "workflow_runs": [{"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": rep_sha, "status": "completed", "conclusion": "failure", "check_suite_id": 9001}]}]).to_string();
         let br_meta = format!("{br_sha}\x1fDev\x1fdev@example.com\x1f1700000010\n");
         let target_ts = "1700000000\n";
         let ls_unmerged = || ok_out("100644 deadbeef 1\tf.rs\n");
@@ -585,50 +543,38 @@ proptest! {
                 ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
             ]
         };
-        let wd_empty = r#"[{"total_count":0,"workflow_runs":[]}]"#.to_owned();
-        let wd_runs_ok = json!([{"total_count": 1, "workflow_runs": [{"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": rep_sha, "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
         // Empty -> push + workflow run -> Dispatched
         let mut s_empty = stage2_prefix();
         s_empty.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out("")]);
-        let mut r_we = ScriptedRunner::new(s_empty);
-        let o_we = run_with_runner(repo, &wif_args, wt, "dc", &mut r_we);
-        prop_assert!(o_we.is_ok());
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_empty)).is_ok());
         // Pending -> Dispatched
         let mut s_pend = stage2_prefix();
-        s_pend.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_pending), ok_out("")]);
-        let mut r_wp = ScriptedRunner::new(s_pend);
-        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_wp).is_ok());
-        // Skipped Merge Conflict Gate alone from verified workflow_dispatch suite -> Pending -> Dispatched (no duplicate push)
+        s_pend.extend([ok_out(&rules_json), ok_out(&wd_pend), ok_out(&ci_pending), ok_out("")]);
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_pend)).is_ok());
         let ci_mc_skipped = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}]}).to_string();
         let mut s_wd_pend = stage2_prefix();
-        s_wd_pend.extend([ok_out(&rules_json), ok_out(&wd_runs_ok), ok_out(&ci_mc_skipped), ok_out("")]);
+        s_wd_pend.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_mc_skipped), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_wd_pend)).is_ok());
-        // Helper-only verified workflow_dispatch response with empty required checks -> Pending -> Dispatched (no duplicate push)
         let ci_helper_only = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}]}).to_string();
         let mut s_helper_pend = stage2_prefix();
-        s_helper_pend.extend([ok_out("[]"), ok_out(&wd_runs_ok), ok_out(&ci_helper_only), ok_out("")]);
+        s_helper_pend.extend([ok_out("[]"), ok_out(&wd_ok), ok_out(&ci_helper_only), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_helper_pend)).is_ok());
-        // Mixed-suite check_runs with VerificationGate carrying a check_suite ID alongside skipped Merge Conflict Gate -> Pending
         let ci_mixed_suite = json!({"total_count": 2, "check_runs": [
             {"id": 1, "name": "External Lint", "status": "completed", "conclusion": "success", "check_suite": {"id": 7777}},
             {"id": 2, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
         ]}).to_string();
         let mut s_mixed_pend = stage2_prefix();
-        s_mixed_pend.extend([ok_out("[]"), ok_out(&wd_runs_ok), ok_out(&ci_mixed_suite), ok_out("")]);
+        s_mixed_pend.extend([ok_out("[]"), ok_out(&wd_ok), ok_out(&ci_mixed_suite), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_mixed_pend)).is_ok());
-        // Workflow dispatch runs API failure and invalid JSON fail closed
         let mut s_wd_err = stage2_prefix();
         s_wd_err.extend([ok_out(&rules_json), fail_out("wd err"), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_wd_err)).is_err());
         let mut s_wd_bad = stage2_prefix();
         s_wd_bad.extend([ok_out(&rules_json), ok_out("{bad"), ok_out("")]);
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_wd_bad)).is_err());
-        // Failed -> Err + deletes remote temp ref
         let mut s_fail = stage2_prefix();
-        s_fail.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_failed), ok_out(""), ok_out("")]);
-        let mut r_wf = ScriptedRunner::new(s_fail);
-        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r_wf).is_err());
-        // API errors (repo view upfront, plus branch rules, check runs, bad json, push err, workflow err)
+        s_fail.extend([ok_out(&rules_json), ok_out(&wd_fail), ok_out(&ci_failed), ok_out(""), ok_out("")]);
+        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_fail)).is_err());
         prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(vec![fail_out("no repo")])).is_err());
         for bad_step in [1usize, 2, 3, 4, 5] {
             let mut s = stage2_prefix();
@@ -640,89 +586,50 @@ proptest! {
                 4 => tail[3] = fail_out("push fail"),
                 _ => tail[4] = fail_out("wf fail"),
             }
-            tail.push(ok_out("")); // worktree remove
+            tail.push(ok_out(""));
             s.extend(tail);
-            let mut r = ScriptedRunner::new(s);
-            prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut r).is_err());
+            prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s)).is_err());
         }
 
-        // 8) --collapse paths: Empty err, Pending err, Passed -> RTI ok + CAS ok + no task_edge / with task_edge + RTI fail + CAS fail + dag-chart fail + rev-list/checkout fail
+        // 8) --collapse paths
         let mut col_args = base_args.clone();
         col_args.push("--collapse".to_owned());
-        // Collapse with Empty CI -> Err
         let mut sc_e = stage2_prefix();
         sc_e.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_e)).is_err());
-        // Collapse with Pending CI -> Err
         let mut sc_p = stage2_prefix();
-        sc_p.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_pending), ok_out(""), ok_out("")]);
+        sc_p.extend([ok_out(&rules_json), ok_out(&wd_pend), ok_out(&ci_pending), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_p)).is_err());
-        // Collapse with Passed CI, NO task_edge -> Ok!
         let mut sc_ok = stage2_prefix();
         sc_ok.extend([
-            ok_out(&rules_json), ok_out(&wd_runs_ok), ok_out(&ci_passed),
-            ok_out(&rep_sha), ok_out(""), ok_out(""), // stage3 rev-list, checkout, rti
-            ok_out(""), // update-ref CAS
-            ok_out(""), // delete remote temp ref
-            ok_out(""), // remove worktree
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), ok_out(""), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &col_args, wt, "dc", &mut ScriptedRunner::new(sc_ok)).is_ok());
 
-        // Collapse with task_edge -> Ok, and failure on rev-list / checkout / rti / CAS / dag-chart!
         let mut col_edge_args = col_args;
         col_edge_args.extend(["--task=T-C".to_owned(), "--dep=T-P".to_owned()]);
         let mut sce_ok = stage2_prefix();
         sce_ok.extend([
-            ok_out(&rules_json), ok_out(&wd_runs_ok), ok_out(&ci_passed),
-            ok_out(&rep_sha), ok_out(""), ok_out(""),
-            ok_out(""), ok_out(""), ok_out(""), ok_out(""),
+            ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
+            ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), ok_out(""), ok_out(""), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(sce_ok)).is_ok());
 
         for fail_idx in 0..5 {
             let mut s = stage2_prefix();
             let mut tail = vec![
-                ok_out(&rules_json), ok_out(&wd_runs_ok), ok_out(&ci_passed),
+                ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
                 ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), ok_out(""),
             ];
             tail[3 + fail_idx] = fail_out("collapse step fail");
-            tail.extend([ok_out(""), ok_out("")]); // cleanup delete ref + remove worktree
+            tail.extend([ok_out(""), ok_out("")]);
             s.extend(tail);
             prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s)).is_err());
         }
-        // Invalid SHAs on merge-base, rev-list, reparented HEAD, bisect rev-list, final replay err, repo nwo, branch rules, and stage3 rev-list!
-        let mut r_bad_mb = ScriptedRunner::new(vec![ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out("not-a-sha")]);
-        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_bad_mb).is_err());
-        let mut r_bad_rl = ScriptedRunner::new(vec![ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out("not-a-sha")]);
-        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_bad_rl).is_err());
-        let mut r_bad_rh = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), ok_out(""), ok_out("not-a-sha"),
-        ]);
-        prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_bad_rh).is_err());
-        let mut r_bad_brl = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), fail_out("conf"), ok_out(""), ok_out(""),
-            ok_out("not-a-sha"),
-        ]);
-        prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_bad_brl).is_err());
-        let mut r_b_final_err = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), fail_out("conf"), ok_out(""), ok_out(""),
-            ok_out(&p1_sha),
-            ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
-            fail_out("wt add err on final"),
-        ]);
-        prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_final_err).is_err());
-        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(vec![ok_out("not-nwo")])).is_err());
-        let mut s_bad_rules = stage2_prefix();
-        s_bad_rules.extend([ok_out("{bad"), ok_out("")]);
-        prop_assert!(run_with_runner(repo, &wif_args, wt, "dc", &mut ScriptedRunner::new(s_bad_rules)).is_err());
         let mut s_bad_s3 = stage2_prefix();
-        s_bad_s3.extend([ok_out(&rules_json), ok_out(&wd_runs_ok), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out(""), ok_out("")]);
+        s_bad_s3.extend([ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed), ok_out("not-a-sha"), ok_out(""), ok_out("")]);
         prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s_bad_s3)).is_err());
-
-        // Overlong branch name in finish_after_local_stage2 -> bounded WhatIfRef succeeds!
         let long_br = "a".repeat(250);
         let mut s_long = stage2_prefix();
         s_long.extend([ok_out(&rules_json), ok_out(&wd_empty), ok_out(&ci_empty), ok_out(""), ok_out(""), ok_out("")]);

@@ -25,11 +25,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 
 use crate::domain::{
-    BisectProbeOutcome, BisectWindow, CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateExit,
-    GateKind, GitBranchName, GitRemoteName, HeadCheckRunDecision, HeadCheckScope, ParentTipChoice,
-    ParentTipRelation, ReparentTargetKind, ReplayExit, TaskId, WhatIfCiState,
+    AttemptInclusion, AttemptProgress, BisectProbeOutcome, BisectWindow, CheckRunOutcomeClass,
+    CheckRunRole, FullGitSha, GateExit, GateKind, GitBranchName, GitRemoteName,
+    HeadCheckRunDecision, HeadCheckScope, ParentTipChoice, ParentTipRelation, ReparentTargetKind,
+    ReplayExit, TaskId, WhatIfCiState, WhatIfVerdictKind, classify_check_evidence,
     classify_check_run_outcome, classify_check_run_role, classify_gate_exit, classify_replay_exit,
-    decide_head_check_run, next_deterministic_committer_timestamp, resolve_parent_tip,
+    classify_suite_attempt, decide_head_check_run, next_deterministic_committer_timestamp,
+    resolve_parent_tip, summarize_attempt_verdict,
 };
 use crate::merge_pr::{
     CommandOutput, CommandRunner, SystemCommandRunner, VERIFIED_REMOTE_SLOT,
@@ -184,6 +186,42 @@ struct RawWhatIfWorkflowRun {
     check_suite_id: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VerifiedProgress {
+    InProgress,
+    Succeeded,
+    Failed { detail: String },
+}
+
+impl VerifiedProgress {
+    const fn as_attempt_progress(&self) -> AttemptProgress {
+        match self {
+            Self::InProgress => AttemptProgress::InProgress,
+            Self::Succeeded => AttemptProgress::CompletedSuccess,
+            Self::Failed { .. } => AttemptProgress::CompletedFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DispatchAttemptState {
+    Absent,
+    Verified {
+        latest_suite_id: NonZeroU64,
+        progress: VerifiedProgress,
+        superseded_suite_ids: BTreeSet<NonZeroU64>,
+    },
+}
+
+/// Attempt-scoped summary of verified `workflow_dispatch` `ci.yml` runs for one candidate SHA.
+///
+/// Private closed state ensures every verified attempt carries a nonzero `check_suite_id`,
+/// typed [`VerifiedProgress`] (excluding `NoDispatch`), and its superseded dispatch suite IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LatestDispatchAttempt {
+    state: DispatchAttemptState,
+}
+
 struct ParsedDispatchRun {
     order_key: (NonZeroU64, NonZeroU64),
     suite_id: NonZeroU64,
@@ -276,6 +314,119 @@ fn collect_matching_dispatch_runs(
         }
     }
     Ok((dispatch_suite_ids, matching_runs))
+}
+
+impl LatestDispatchAttempt {
+    #[cfg(test)]
+    pub(crate) const fn absent() -> Self {
+        Self { state: DispatchAttemptState::Absent }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verified(
+        latest_suite_id: NonZeroU64,
+        progress: VerifiedProgress,
+        superseded_suite_ids: BTreeSet<NonZeroU64>,
+    ) -> Self {
+        Self {
+            state: DispatchAttemptState::Verified {
+                latest_suite_id,
+                progress,
+                superseded_suite_ids,
+            },
+        }
+    }
+
+    const fn progress(&self) -> AttemptProgress {
+        match &self.state {
+            DispatchAttemptState::Absent => AttemptProgress::NoDispatch,
+            DispatchAttemptState::Verified { progress, .. } => progress.as_attempt_progress(),
+        }
+    }
+
+    fn failed_detail(&self) -> Option<&str> {
+        match &self.state {
+            DispatchAttemptState::Verified {
+                progress: VerifiedProgress::Failed { detail },
+                ..
+            } => Some(detail.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_verified_dispatch_suite(&self, suite_id: u64) -> bool {
+        let Some(nz) = NonZeroU64::new(suite_id) else {
+            return false;
+        };
+        match &self.state {
+            DispatchAttemptState::Absent => false,
+            DispatchAttemptState::Verified { latest_suite_id, superseded_suite_ids, .. } => {
+                nz == *latest_suite_id || superseded_suite_ids.contains(&nz)
+            }
+        }
+    }
+
+    /// Parse completeness-verified `workflow_dispatch` runs for `expected_head` from slurped
+    /// `gh api --paginate --slurp repos/{owner}/{repo}/actions/workflows/ci.yml/runs?...` JSON.
+    pub(crate) fn parse(raw_json: &str, expected_head: &FullGitSha) -> Result<Self, String> {
+        let by_id = parse_workflow_run_pages(raw_json, expected_head)?;
+        let (dispatch_suite_ids, matching_runs) =
+            collect_matching_dispatch_runs(by_id, expected_head)?;
+        let mut iter = matching_runs.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok(Self { state: DispatchAttemptState::Absent });
+        };
+        let mut latest_key = first.order_key;
+        let mut latest_suite_id = first.suite_id;
+        let mut has_in_progress = first.outcome.is_none();
+        let mut first_failed_conclusion = match first.outcome {
+            Some(Err(conc)) => Some(conc),
+            _ => None,
+        };
+        for run in iter {
+            if run.order_key > latest_key {
+                latest_key = run.order_key;
+                latest_suite_id = run.suite_id;
+                has_in_progress = run.outcome.is_none();
+                first_failed_conclusion = match run.outcome {
+                    Some(Err(conc)) => Some(conc),
+                    _ => None,
+                };
+            } else if run.order_key == latest_key {
+                if run.suite_id != latest_suite_id {
+                    return Err(format!(
+                        "GitHub workflow_dispatch runs for `{expected_head}` have conflicting `check_suite_id` values (`{latest_suite_id}` vs `{}`) at latest attempt ({}, {})",
+                        run.suite_id, latest_key.0, latest_key.1
+                    ));
+                }
+                match run.outcome {
+                    None => has_in_progress = true,
+                    Some(Ok(())) => {}
+                    Some(Err(conc)) => {
+                        first_failed_conclusion.get_or_insert(conc);
+                    }
+                }
+            }
+        }
+        let superseded_suite_ids: BTreeSet<NonZeroU64> =
+            dispatch_suite_ids.into_iter().filter(|&sid| sid != latest_suite_id).collect();
+        let progress = if has_in_progress {
+            VerifiedProgress::InProgress
+        } else if let Some(conc) = first_failed_conclusion {
+            VerifiedProgress::Failed {
+                detail: format!("latest workflow_dispatch attempt finished with `{conc}`"),
+            }
+        } else {
+            VerifiedProgress::Succeeded
+        };
+        Ok(Self {
+            state: DispatchAttemptState::Verified {
+                latest_suite_id,
+                progress,
+                superseded_suite_ids,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -789,45 +940,53 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Parse verified `workflow_dispatch` check-suite IDs for `expected_head` from
-/// slurped `gh api --paginate --slurp repos/{owner}/{repo}/actions/workflows/ci.yml/runs?...` JSON.
-pub(crate) fn parse_workflow_dispatch_check_suite_ids(
-    raw_json: &str,
-    expected_head: &FullGitSha,
-) -> Result<BTreeSet<u64>, String> {
-    let by_id = parse_workflow_run_pages(raw_json, expected_head)?;
-    let (dispatch_suite_ids, matching_runs) = collect_matching_dispatch_runs(by_id, expected_head)?;
-    for run in &matching_runs {
-        let _ = (run.order_key, run.suite_id, &run.outcome);
-    }
-    Ok(dispatch_suite_ids.into_iter().map(NonZeroU64::get).collect())
-}
-
-/// Evaluate paginated GitHub check runs on a reparented HEAD against required grandparent checks,
-/// granting [`HeadCheckScope::WorkflowDispatchWhatIf`] only to check runs belonging to
-/// a verified `workflow_dispatch` `ci.yml` check suite in `workflow_dispatch_suite_ids`.
+/// Evaluate paginated GitHub check runs on a reparented HEAD against required grandparent
+/// checks, scoped to the latest verified `workflow_dispatch` attempt.
 #[cfg(test)]
 pub(crate) fn evaluate_what_if_check_runs(
     check_runs_json: &str,
     commit: &FullGitSha,
     required_checks: &BTreeSet<String>,
-    workflow_dispatch_suite_ids: &BTreeSet<u64>,
+    attempt: &LatestDispatchAttempt,
 ) -> Result<WhatIfCheckVerdict, String> {
-    let parsed = CompleteCheckRuns::parse(check_runs_json, commit)?;
-    Ok(evaluate_parsed_what_if_check_runs(&parsed, required_checks, workflow_dispatch_suite_ids))
+    let complete = CompleteCheckRuns::parse(check_runs_json, commit)?;
+    Ok(evaluate_complete_what_if_check_runs(&complete, required_checks, attempt))
 }
 
-fn evaluate_parsed_what_if_check_runs(
-    parsed: &CompleteCheckRuns,
+fn collect_active_attempt_runs<'a>(
+    complete: &'a CompleteCheckRuns,
+    latest_suite_id: NonZeroU64,
+    attempt: &LatestDispatchAttempt,
+) -> Vec<&'a RawCommitCheckRun> {
+    complete
+        .check_runs
+        .iter()
+        .filter(|run| {
+            let run_suite_id = run.check_suite.as_ref().map(|s| s.id);
+            let run_is_dispatch =
+                run_suite_id.is_some_and(|sid| attempt.is_verified_dispatch_suite(sid));
+            matches!(
+                classify_suite_attempt(Some(latest_suite_id.get()), run_suite_id, run_is_dispatch),
+                AttemptInclusion::LatestAttempt
+            )
+        })
+        .collect()
+}
+
+fn evaluate_complete_what_if_check_runs(
+    complete: &CompleteCheckRuns,
     required_checks: &BTreeSet<String>,
-    workflow_dispatch_suite_ids: &BTreeSet<u64>,
+    attempt: &LatestDispatchAttempt,
 ) -> WhatIfCheckVerdict {
-    if parsed.check_runs.is_empty() {
-        return WhatIfCheckVerdict::Empty;
-    }
+    let active_runs = match &attempt.state {
+        DispatchAttemptState::Absent => Vec::new(),
+        DispatchAttemptState::Verified { latest_suite_id, .. } => {
+            collect_active_attempt_runs(complete, *latest_suite_id, attempt)
+        }
+    };
 
     let mut passing_check_run_names = BTreeSet::new();
-    for run in &parsed.check_runs {
+    for &run in &active_runs {
         let name = run.name.trim();
         let status = run.status.trim();
         let conclusion = run.conclusion.as_deref().map_or("", str::trim);
@@ -839,10 +998,10 @@ fn evaluate_parsed_what_if_check_runs(
     }
 
     let mut passed_names = BTreeSet::new();
-    let mut verified_dispatch_passed_names = BTreeSet::new();
     let mut pending_names = Vec::new();
+    let mut first_failure: Option<String> = None;
     let mut ignored_verified_dispatch_check = false;
-    for run in &parsed.check_runs {
+    for &run in &active_runs {
         let name = run.name.trim();
         let status = run.status.trim();
         let conclusion = run.conclusion.as_deref().map_or("", str::trim);
@@ -851,37 +1010,23 @@ fn evaluate_parsed_what_if_check_runs(
             let role = classify_check_run_role(name);
             let is_required = required_checks.contains(name);
             let has_same_name_passing_run = passing_check_run_names.contains(name);
-            let scope = if run
-                .check_suite
-                .as_ref()
-                .is_some_and(|suite| workflow_dispatch_suite_ids.contains(&suite.id))
-            {
-                HeadCheckScope::WorkflowDispatchWhatIf
-            } else {
-                HeadCheckScope::PullRequestHead
-            };
             match decide_head_check_run(
                 outcome,
                 role,
-                scope,
+                HeadCheckScope::WorkflowDispatchWhatIf,
                 is_required,
                 has_same_name_passing_run,
             ) {
                 HeadCheckRunDecision::Pass => {
                     passed_names.insert(name.to_owned());
-                    if scope == HeadCheckScope::WorkflowDispatchWhatIf {
-                        verified_dispatch_passed_names.insert(name.to_owned());
-                    }
                 }
                 HeadCheckRunDecision::Ignore => {
-                    if scope == HeadCheckScope::WorkflowDispatchWhatIf {
-                        ignored_verified_dispatch_check = true;
-                    }
+                    ignored_verified_dispatch_check = true;
                 }
                 HeadCheckRunDecision::Reject => {
-                    return WhatIfCheckVerdict::Failed(format!(
-                        "what-if CI check `{name}` finished with `{conclusion}`"
-                    ));
+                    first_failure.get_or_insert_with(|| {
+                        format!("what-if CI check `{name}` finished with `{conclusion}`")
+                    });
                 }
             }
         } else {
@@ -889,37 +1034,44 @@ fn evaluate_parsed_what_if_check_runs(
         }
     }
 
-    if !pending_names.is_empty() {
-        return WhatIfCheckVerdict::Pending(pending_names);
+    let mut missing: Vec<String> = if active_runs.is_empty() {
+        Vec::new()
+    } else {
+        required_checks.iter().filter(|req| !passed_names.contains(*req)).cloned().collect()
+    };
+    if ignored_verified_dispatch_check && missing.is_empty() && passed_names.is_empty() {
+        missing.push("awaiting verification gates for workflow_dispatch run".to_owned());
     }
 
-    let missing: Vec<String> =
-        required_checks.iter().filter(|req| !passed_names.contains(*req)).cloned().collect();
-    if !missing.is_empty() {
-        return WhatIfCheckVerdict::Pending(missing);
-    }
-
-    if ignored_verified_dispatch_check {
-        let missing_dispatch: Vec<String> = required_checks
-            .iter()
-            .filter(|req| !verified_dispatch_passed_names.contains(*req))
-            .cloned()
-            .collect();
-        if !missing_dispatch.is_empty() {
-            return WhatIfCheckVerdict::Pending(missing_dispatch);
+    let evidence = classify_check_evidence(
+        pending_names.len(),
+        usize::from(first_failure.is_some()),
+        missing.len(),
+        passed_names.len(),
+    );
+    let progress = attempt.progress();
+    let attempt_failed_detail = attempt.failed_detail();
+    match summarize_attempt_verdict(progress, evidence) {
+        WhatIfVerdictKind::Empty => WhatIfCheckVerdict::Empty,
+        WhatIfVerdictKind::Passed => WhatIfCheckVerdict::Passed,
+        WhatIfVerdictKind::Pending => {
+            let items = if !pending_names.is_empty() {
+                pending_names
+            } else if progress == AttemptProgress::CompletedSuccess && !missing.is_empty() {
+                missing
+            } else {
+                vec!["awaiting latest workflow_dispatch attempt completion".to_owned()]
+            };
+            WhatIfCheckVerdict::Pending(items)
         }
-        if verified_dispatch_passed_names.is_empty() {
-            return WhatIfCheckVerdict::Pending(vec![
-                "awaiting verification gates for workflow_dispatch run".to_owned(),
-            ]);
+        WhatIfVerdictKind::Failed => {
+            let reason = match first_failure {
+                Some(reason) => reason,
+                None => attempt_failed_detail.unwrap_or("what-if CI failed").to_owned(),
+            };
+            WhatIfCheckVerdict::Failed(reason)
         }
     }
-
-    if passed_names.is_empty() {
-        return WhatIfCheckVerdict::Empty;
-    }
-
-    WhatIfCheckVerdict::Passed
 }
 
 /// Proof token witnessing that `remote`'s effective fetch and push URLs are
@@ -1869,8 +2021,7 @@ fn run_stage2_what_if_ci(
         &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_endpoint],
         repo_root,
     )?;
-    let workflow_dispatch_suite_ids =
-        parse_workflow_dispatch_check_suite_ids(&wd_json, reparented_head)?;
+    let latest_attempt = LatestDispatchAttempt::parse(&wd_json, reparented_head)?;
     let checks_endpoint =
         format!("repos/{repo_nwo}/commits/{reparented_head}/check-runs?per_page=100");
     let check_runs_json = run_checked(
@@ -1879,12 +2030,8 @@ fn run_stage2_what_if_ci(
         &["api", "--paginate", "--hostname", "github.com", &checks_endpoint],
         repo_root,
     )?;
-    let parsed_runs = CompleteCheckRuns::parse(&check_runs_json, reparented_head)?;
-    match evaluate_parsed_what_if_check_runs(
-        &parsed_runs,
-        &required_checks,
-        &workflow_dispatch_suite_ids,
-    ) {
+    let complete_runs = CompleteCheckRuns::parse(&check_runs_json, reparented_head)?;
+    match evaluate_complete_what_if_check_runs(&complete_runs, &required_checks, &latest_attempt) {
         WhatIfCheckVerdict::Passed => Ok(WhatIfCiState::Passed),
         WhatIfCheckVerdict::Failed(reason) => {
             delete_remote_temp_ref(runner, repo_root, verified, temp_ref);

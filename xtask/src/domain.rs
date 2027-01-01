@@ -1853,6 +1853,236 @@ mod try_reparent_proofs {
                 ParentTipRelation::Diverged => ParentTipChoice::RejectDiverged,
             }
         }
+
+        /// Closed verdict class of hosted what-if CI check runs for `try-reparent`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum WhatIfVerdictKind {
+            /// No verification check runs observed on the candidate SHA yet.
+            Empty,
+            /// One or more required checks are still queued, running, or missing.
+            Pending,
+            /// All required checks passed on the candidate SHA.
+            Passed,
+            /// At least one check failed or was rejected fail-closed.
+            Failed,
+        }
+
+        /// Closed decision for how a check run relates to the active latest dispatch attempt.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum AttemptInclusion {
+            /// Belongs to the active latest verified `workflow_dispatch` suite.
+            LatestAttempt,
+            /// Belongs to a superseded earlier verified `workflow_dispatch` suite.
+            SupersededAttempt,
+            /// Does not belong to the active verified `workflow_dispatch` suite.
+            UnrelatedSuite,
+        }
+
+        /// Specification classifier deciding whether a check run belongs to the latest dispatch attempt.
+        pub open spec fn spec_classify_suite_attempt(
+            latest_dispatch_suite_id: Option<u64>,
+            run_suite_id: Option<u64>,
+            run_is_workflow_dispatch: bool,
+        ) -> AttemptInclusion {
+            match (latest_dispatch_suite_id, run_suite_id) {
+                (Some(latest), Some(sid)) => {
+                    if sid == latest {
+                        AttemptInclusion::LatestAttempt
+                    } else if run_is_workflow_dispatch && sid < latest {
+                        AttemptInclusion::SupersededAttempt
+                    } else {
+                        AttemptInclusion::UnrelatedSuite
+                    }
+                }
+                _ => AttemptInclusion::UnrelatedSuite,
+            }
+        }
+
+        /// Classify a check run against the latest verified `workflow_dispatch` check-suite ID.
+        ///
+        /// Proves that only runs with `run_suite_id == Some(latest)` enter `LatestAttempt`,
+        /// earlier `workflow_dispatch` suites (`sid < latest`) enter `SupersededAttempt`, and all
+        /// other runs enter `UnrelatedSuite`.
+        #[inline]
+        #[must_use]
+        pub const fn classify_suite_attempt(
+            latest_dispatch_suite_id: Option<u64>,
+            run_suite_id: Option<u64>,
+            run_is_workflow_dispatch: bool,
+        ) -> (out: AttemptInclusion)
+            ensures
+                out == spec_classify_suite_attempt(
+                    latest_dispatch_suite_id,
+                    run_suite_id,
+                    run_is_workflow_dispatch,
+                ),
+                (latest_dispatch_suite_id matches Some(latest)
+                    && run_suite_id matches Some(sid)
+                    && sid == latest)
+                    <==> (out == AttemptInclusion::LatestAttempt),
+                (latest_dispatch_suite_id matches Some(latest)
+                    && run_suite_id matches Some(sid)
+                    && run_is_workflow_dispatch
+                    && sid < latest)
+                    <==> (out == AttemptInclusion::SupersededAttempt),
+                (latest_dispatch_suite_id is None) ==> (out == AttemptInclusion::UnrelatedSuite),
+        {
+            match (latest_dispatch_suite_id, run_suite_id) {
+                (Some(latest), Some(sid)) if sid == latest => AttemptInclusion::LatestAttempt,
+                (Some(latest), Some(sid)) if run_is_workflow_dispatch && sid < latest => {
+                    AttemptInclusion::SupersededAttempt
+                }
+                _ => AttemptInclusion::UnrelatedSuite,
+            }
+        }
+
+        /// Closed progress state of the latest verified `workflow_dispatch` attempt.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum AttemptProgress {
+            /// No verified `workflow_dispatch` attempt exists for the candidate SHA yet.
+            NoDispatch,
+            /// The latest verified `workflow_dispatch` attempt is queued or in progress.
+            InProgress,
+            /// The latest verified `workflow_dispatch` attempt completed with `success`.
+            CompletedSuccess,
+            /// The latest verified `workflow_dispatch` attempt completed without `success`.
+            CompletedFailed,
+        }
+
+        /// Closed aggregate evidence state from relevant check runs for the active attempt.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CheckEvidence {
+            /// No relevant check runs were observed.
+            NoneObserved,
+            /// At least one relevant check run is still queued or in progress.
+            AnyPending,
+            /// No check run is pending and at least one relevant check run failed.
+            AnyFailed,
+            /// No check run is pending or failed, but required or gate evidence is missing.
+            MissingRequired,
+            /// All required checks and verification gate checks passed cleanly.
+            CompletePassing,
+        }
+
+        /// Specification classifier turning active-attempt check tallies into [`CheckEvidence`].
+        pub open spec fn spec_classify_check_evidence(
+            pending_count: usize,
+            failed_count: usize,
+            missing_count: usize,
+            passed_count: usize,
+        ) -> CheckEvidence {
+            if pending_count > 0 {
+                CheckEvidence::AnyPending
+            } else if failed_count > 0 {
+                CheckEvidence::AnyFailed
+            } else if missing_count > 0 {
+                CheckEvidence::MissingRequired
+            } else if passed_count > 0 {
+                CheckEvidence::CompletePassing
+            } else {
+                CheckEvidence::NoneObserved
+            }
+        }
+
+        /// Classify active-attempt check-run counts into [`CheckEvidence`].
+        ///
+        /// Proves `CompletePassing` holds if and only if zero checks are pending, failed,
+        /// or missing and at least one check passed.
+        #[inline]
+        #[must_use]
+        pub const fn classify_check_evidence(
+            pending_count: usize,
+            failed_count: usize,
+            missing_count: usize,
+            passed_count: usize,
+        ) -> (out: CheckEvidence)
+            ensures
+                out == spec_classify_check_evidence(
+                    pending_count,
+                    failed_count,
+                    missing_count,
+                    passed_count,
+                ),
+                (out == CheckEvidence::CompletePassing)
+                    <==> (pending_count == 0
+                        && failed_count == 0
+                        && missing_count == 0
+                        && passed_count > 0),
+                (pending_count > 0) ==> (out == CheckEvidence::AnyPending),
+                (pending_count == 0 && failed_count > 0) ==> (out == CheckEvidence::AnyFailed),
+                (pending_count == 0 && failed_count == 0 && missing_count > 0)
+                    ==> (out == CheckEvidence::MissingRequired),
+                (pending_count == 0 && failed_count == 0 && missing_count == 0 && passed_count == 0)
+                    ==> (out == CheckEvidence::NoneObserved),
+        {
+            if pending_count > 0 {
+                CheckEvidence::AnyPending
+            } else if failed_count > 0 {
+                CheckEvidence::AnyFailed
+            } else if missing_count > 0 {
+                CheckEvidence::MissingRequired
+            } else if passed_count > 0 {
+                CheckEvidence::CompletePassing
+            } else {
+                CheckEvidence::NoneObserved
+            }
+        }
+
+        /// Specification verdict summary for attempt-scoped what-if CI evaluation.
+        pub open spec fn spec_summarize_attempt_verdict(
+            progress: AttemptProgress,
+            evidence: CheckEvidence,
+        ) -> WhatIfVerdictKind {
+            match progress {
+                AttemptProgress::NoDispatch => WhatIfVerdictKind::Empty,
+                AttemptProgress::InProgress => WhatIfVerdictKind::Pending,
+                AttemptProgress::CompletedFailed => WhatIfVerdictKind::Failed,
+                AttemptProgress::CompletedSuccess => match evidence {
+                    CheckEvidence::AnyPending
+                    | CheckEvidence::MissingRequired
+                    | CheckEvidence::NoneObserved => WhatIfVerdictKind::Pending,
+                    CheckEvidence::AnyFailed => WhatIfVerdictKind::Failed,
+                    CheckEvidence::CompletePassing => WhatIfVerdictKind::Passed,
+                },
+            }
+        }
+
+        /// Summarize latest-attempt workflow progress and check evidence into [`WhatIfVerdictKind`].
+        ///
+        /// Proves that `NoDispatch` always yields `Empty` (unrelated suites can never authorize
+        /// `Passed` or stall dispatch), `Passed` requires both workflow completion with
+        /// `CompletedSuccess` and `CompletePassing` check evidence from that latest attempt, an
+        /// in-progress attempt is always `Pending`, and a failed/cancelled attempt is always
+        /// `Failed`.
+        #[inline]
+        #[must_use]
+        pub const fn summarize_attempt_verdict(
+            progress: AttemptProgress,
+            evidence: CheckEvidence,
+        ) -> (out: WhatIfVerdictKind)
+            ensures
+                out == spec_summarize_attempt_verdict(progress, evidence),
+                (progress == AttemptProgress::NoDispatch) ==> (out == WhatIfVerdictKind::Empty),
+                (progress == AttemptProgress::InProgress) ==> (out == WhatIfVerdictKind::Pending),
+                (progress == AttemptProgress::CompletedFailed)
+                    ==> (out == WhatIfVerdictKind::Failed),
+                (out == WhatIfVerdictKind::Passed)
+                    ==> (progress == AttemptProgress::CompletedSuccess
+                        && evidence == CheckEvidence::CompletePassing),
+        {
+            match progress {
+                AttemptProgress::NoDispatch => WhatIfVerdictKind::Empty,
+                AttemptProgress::InProgress => WhatIfVerdictKind::Pending,
+                AttemptProgress::CompletedFailed => WhatIfVerdictKind::Failed,
+                AttemptProgress::CompletedSuccess => match evidence {
+                    CheckEvidence::AnyPending
+                    | CheckEvidence::MissingRequired
+                    | CheckEvidence::NoneObserved => WhatIfVerdictKind::Pending,
+                    CheckEvidence::AnyFailed => WhatIfVerdictKind::Failed,
+                    CheckEvidence::CompletePassing => WhatIfVerdictKind::Passed,
+                },
+            }
+        }
     }
 }
 
