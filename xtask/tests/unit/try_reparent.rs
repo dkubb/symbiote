@@ -6,10 +6,94 @@ use crate::domain::{FullGitSha, GitBranchName, ReparentTargetKind, TaskId, WhatI
 use crate::merge_pr::{CommandOutput, CommandRunner};
 
 use super::{
-    OwnedTempDir, WhatIfCheckVerdict, derive_what_if_ref, evaluate_what_if_check_runs,
-    format_outcome, parse_args, parse_workflow_dispatch_check_suite_ids, run_and_print,
-    run_with_runner,
+    OwnedTempDir, SOURCE_COMMIT_LOG_FORMAT, WhatIfCheckVerdict, derive_what_if_ref,
+    evaluate_what_if_check_runs, format_outcome, parse_args,
+    parse_workflow_dispatch_check_suite_ids, run_and_print, run_with_runner,
 };
+
+const TS_TARGET: u64 = 1_700_000_000;
+const TS_COMMIT_1: u64 = 1_700_000_010;
+const TS_COMMIT_2: u64 = 1_700_000_020;
+
+fn source_log_line(sha: &str, ts: u64) -> String {
+    format!("{sha}\x1fDev\x1fdev@example.com\x1f{ts}")
+}
+
+fn log_source_step(stdout: &str) -> MockStep {
+    ok_step(
+        "git",
+        &[
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "log",
+            "--reverse",
+            SOURCE_COMMIT_LOG_FORMAT,
+            &format!("{SHA_PARENT}..{SHA_BRANCH}"),
+        ],
+        stdout,
+    )
+}
+
+fn show_ts_step(sha: &str, ts: u64) -> MockStep {
+    ok_step(
+        "git",
+        &[
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "show",
+            "-s",
+            "--format=%ct",
+            sha,
+        ],
+        &format!("{ts}\n"),
+    )
+}
+
+fn ls_files_conflict_step() -> MockStep {
+    ok_step("git", &["ls-files", "-u"], "100644 deadbeef 1\tfile.rs\n")
+}
+
+fn pick_sha_ok_step(sha: &str) -> MockStep {
+    ok_step(
+        "git",
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "rerere.enabled=false",
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "cherry-pick",
+            sha,
+        ],
+        "",
+    )
+}
+
+fn pick_sha_fail_step(sha: &str) -> MockStep {
+    fail_step(
+        "git",
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "rerere.enabled=false",
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "cherry-pick",
+            sha,
+        ],
+        "CONFLICT",
+    )
+}
 
 fn owned_wt() -> Result<(OwnedTempDir, String), String> {
     let dir = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())?;
@@ -153,11 +237,15 @@ fn wd_runs_step(sha: &str, body: &str) -> MockStep {
 }
 
 fn pick_ok_step() -> MockStep {
-    ok_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], "")
+    pick_sha_ok_step(SHA_NEW_1)
 }
 
-fn pick_fail_step() -> MockStep {
-    fail_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], "CONFLICT")
+fn pick_conflict_steps() -> [MockStep; 3] {
+    [
+        pick_sha_fail_step(SHA_NEW_1),
+        ls_files_conflict_step(),
+        ok_step("git", &["cherry-pick", "--abort"], ""),
+    ]
 }
 
 fn cargo_xtask_ok_step(subcmd: &str) -> MockStep {
@@ -172,8 +260,9 @@ fn delete_probe_step() -> MockStep {
     ok_step("git", &["push", "origin", ":refs/heads/dkubb/try/reparent-child"], "")
 }
 
-fn reuse_wt_steps(target: &str) -> [MockStep; 2] {
+fn reuse_wt_steps(target: &str) -> [MockStep; 3] {
     [
+        show_ts_step(target, TS_TARGET),
         ok_step("git", &["checkout", "--detach", "--force", target], ""),
         ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
     ]
@@ -704,13 +793,15 @@ fn tries_grandparent_head_first_and_runs_local_stage2() -> Result<(), String> {
         ok_step("git", &["rev-parse", "--verify", "origin/dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_FORK),
-        ok_step(
-            "git",
-            &["rev-list", "--reverse", &format!("{SHA_PARENT}..{SHA_BRANCH}")],
-            &format!("{SHA_NEW_1}\n{SHA_NEW_2}\n"),
-        ),
+        log_source_step(&format!(
+            "{}\n{}\n",
+            source_log_line(SHA_NEW_1, TS_COMMIT_1),
+            source_log_line(SHA_NEW_2, TS_COMMIT_2),
+        )),
+        show_ts_step(SHA_GP, TS_TARGET),
         ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        ok_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], ""),
+        pick_sha_ok_step(SHA_NEW_1),
+        pick_sha_ok_step(SHA_NEW_2),
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_2),
         ok_step("cargo", &["xtask", "check"], ""),
         ok_step("cargo", &["xtask", "test"], ""),
@@ -754,19 +845,18 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_FORK),
-        ok_step(
-            "git",
-            &["rev-list", "--reverse", &format!("{SHA_PARENT}..{SHA_BRANCH}")],
-            SHA_NEW_1,
-        ),
+        log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
+        show_ts_step(SHA_GP, TS_TARGET),
         // Grandparent HEAD conflicts -> abort and reuse single worktree for fork point.
         ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        fail_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], "CONFLICT"),
+        pick_sha_fail_step(SHA_NEW_1),
+        ls_files_conflict_step(),
         ok_step("git", &["cherry-pick", "--abort"], ""),
         // Fallback to fork point succeeds in reused worktree.
+        show_ts_step(SHA_FORK, TS_TARGET),
         ok_step("git", &["checkout", "--detach", "--force", SHA_FORK], ""),
         ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
-        ok_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], ""),
+        pick_sha_ok_step(SHA_NEW_1),
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
         ok_step("cargo", &["xtask", "check"], ""),
         ok_step("cargo", &["xtask", "test"], ""),
@@ -822,14 +912,16 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
-        ok_step(
-            "git",
-            &["rev-list", "--reverse", &format!("{SHA_PARENT}..{SHA_BRANCH}")],
-            &format!("{SHA_NEW_1}\n{SHA_NEW_2}\n"),
-        ),
+        log_source_step(&format!(
+            "{}\n{}\n",
+            source_log_line(SHA_NEW_1, TS_COMMIT_1),
+            source_log_line(SHA_NEW_2, TS_COMMIT_2),
+        )),
+        show_ts_step(SHA_GP, TS_TARGET),
         // Grandparent HEAD applies but local check fails -> triggers bisect in reused worktree.
         ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        ok_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], ""),
+        pick_sha_ok_step(SHA_NEW_1),
+        pick_sha_ok_step(SHA_NEW_2),
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_2),
         fail_step("cargo", &["xtask", "check"], "missing parent symbol"),
         // Bisect unmerged parent commits [SHA_P1, SHA_P2]: mid=1 (SHA_P2) passes, mid=0 (SHA_P1) conflicts -> best = SHA_P2.
@@ -838,19 +930,25 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
             &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")],
             &format!("{SHA_P1}\n{SHA_P2}\n"),
         ),
+        show_ts_step(SHA_P2, TS_TARGET),
         ok_step("git", &["checkout", "--detach", "--force", SHA_P2], ""),
         ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
-        ok_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], ""),
+        pick_sha_ok_step(SHA_NEW_1),
+        pick_sha_ok_step(SHA_NEW_2),
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_2),
         ok_step("cargo", &["xtask", "check"], ""),
+        show_ts_step(SHA_P1, TS_TARGET),
         ok_step("git", &["checkout", "--detach", "--force", SHA_P1], ""),
         ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
-        fail_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], "CONFLICT"),
+        pick_sha_fail_step(SHA_NEW_1),
+        ls_files_conflict_step(),
         ok_step("git", &["cherry-pick", "--abort"], ""),
         // Final replay on SHA_P2 + Stage 2 test.
+        show_ts_step(SHA_P2, TS_TARGET),
         ok_step("git", &["checkout", "--detach", "--force", SHA_P2], ""),
         ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
-        ok_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], ""),
+        pick_sha_ok_step(SHA_NEW_1),
+        pick_sha_ok_step(SHA_NEW_2),
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_2),
         ok_step("cargo", &["xtask", "test"], ""),
         // Stage 2 hosted what-if CI already green.
@@ -1133,7 +1231,7 @@ fn rejects_parent_inference_empty_range_conflict_and_local_stage2_failures() -> 
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
-        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_PARENT}..{SHA_BRANCH}")], ""),
+        log_source_step(""),
     ]);
     assert!(
         run_with_runner(
@@ -1148,12 +1246,9 @@ fn rejects_parent_inference_empty_range_conflict_and_local_stage2_failures() -> 
 
     // Stage 1 conflict with no bisect.
     let mut conflict_steps = git_resolve_prefix();
-    conflict_steps.extend([
-        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        pick_fail_step(),
-        ok_step("git", &["cherry-pick", "--abort"], ""),
-        wt_remove_step(&wt),
-    ]);
+    conflict_steps.push(ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""));
+    conflict_steps.extend(pick_conflict_steps());
+    conflict_steps.push(wt_remove_step(&wt));
     let mut r_conflict = MockRunner::new(conflict_steps);
     assert!(
         run_with_runner(
@@ -1267,10 +1362,9 @@ fn rejects_bisect_empty_range_and_no_passing_prefix() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
 
     let mut bisect_empty_steps = git_resolve_prefix();
+    bisect_empty_steps.push(ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""));
+    bisect_empty_steps.extend(pick_conflict_steps());
     bisect_empty_steps.extend([
-        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        pick_fail_step(),
-        ok_step("git", &["cherry-pick", "--abort"], ""),
         ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], ""),
         wt_remove_step(&wt),
     ]);
@@ -1294,12 +1388,13 @@ fn rejects_bisect_empty_range_and_no_passing_prefix() -> Result<(), String> {
     );
 
     let mut bisect_none_steps = git_resolve_prefix();
-    bisect_none_steps.extend([
-        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        pick_fail_step(),
-        ok_step("git", &["cherry-pick", "--abort"], ""),
-        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
-    ]);
+    bisect_none_steps.push(ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""));
+    bisect_none_steps.extend(pick_conflict_steps());
+    bisect_none_steps.push(ok_step(
+        "git",
+        &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")],
+        SHA_P1,
+    ));
     bisect_none_steps.extend(reuse_wt_steps(SHA_P1));
     bisect_none_steps.extend([
         pick_ok_step(),
@@ -1333,12 +1428,13 @@ fn rejects_bisect_selected_prefix_test_or_replay_failures() -> Result<(), String
     let (owned, wt) = owned_wt()?;
 
     let mut bisect_test_fail_steps = git_resolve_prefix();
-    bisect_test_fail_steps.extend([
-        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        pick_fail_step(),
-        ok_step("git", &["cherry-pick", "--abort"], ""),
-        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
-    ]);
+    bisect_test_fail_steps.push(ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""));
+    bisect_test_fail_steps.extend(pick_conflict_steps());
+    bisect_test_fail_steps.push(ok_step(
+        "git",
+        &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")],
+        SHA_P1,
+    ));
     bisect_test_fail_steps.extend(reuse_wt_steps(SHA_P1));
     bisect_test_fail_steps.extend([
         pick_ok_step(),
@@ -1373,12 +1469,13 @@ fn rejects_bisect_selected_prefix_test_or_replay_failures() -> Result<(), String
 
     // Bisect second replay conflict guard.
     let mut bisect_replay_steps = git_resolve_prefix();
-    bisect_replay_steps.extend([
-        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-        pick_fail_step(),
-        ok_step("git", &["cherry-pick", "--abort"], ""),
-        ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
-    ]);
+    bisect_replay_steps.push(ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""));
+    bisect_replay_steps.extend(pick_conflict_steps());
+    bisect_replay_steps.push(ok_step(
+        "git",
+        &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")],
+        SHA_P1,
+    ));
     bisect_replay_steps.extend(reuse_wt_steps(SHA_P1));
     bisect_replay_steps.extend([
         pick_ok_step(),
@@ -1386,11 +1483,8 @@ fn rejects_bisect_selected_prefix_test_or_replay_failures() -> Result<(), String
         cargo_xtask_ok_step("check"),
     ]);
     bisect_replay_steps.extend(reuse_wt_steps(SHA_P1));
-    bisect_replay_steps.extend([
-        pick_fail_step(),
-        ok_step("git", &["cherry-pick", "--abort"], ""),
-        wt_remove_step(&wt),
-    ]);
+    bisect_replay_steps.extend(pick_conflict_steps());
+    bisect_replay_steps.push(wt_remove_step(&wt));
     let mut r_bisect_replay_conflict = MockRunner::new(bisect_replay_steps);
     assert!(
         run_with_runner(
@@ -1429,11 +1523,8 @@ fn git_resolve_prefix() -> Vec<MockStep> {
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
-        ok_step(
-            "git",
-            &["rev-list", "--reverse", &format!("{SHA_PARENT}..{SHA_BRANCH}")],
-            SHA_NEW_1,
-        ),
+        log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
+        show_ts_step(SHA_GP, TS_TARGET),
     ]
 }
 
@@ -1502,7 +1593,16 @@ fn propagates_git_ref_resolution_errors_fail_closed() -> Result<(), String> {
             ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
             fail_step(
                 "git",
-                &["rev-list", "--reverse", &format!("{SHA_PARENT}..{SHA_BRANCH}")],
+                &[
+                    "-c",
+                    "i18n.commitEncoding=UTF-8",
+                    "-c",
+                    "i18n.logOutputEncoding=UTF-8",
+                    "log",
+                    "--reverse",
+                    SOURCE_COMMIT_LOG_FORMAT,
+                    &format!("{SHA_PARENT}..{SHA_BRANCH}"),
+                ],
                 "x",
             ),
         ],
@@ -1511,7 +1611,7 @@ fn propagates_git_ref_resolution_errors_fail_closed() -> Result<(), String> {
             ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
             ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
             ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
-            ok_step("git", &["rev-list", "--reverse", &format!("{SHA_PARENT}..{SHA_BRANCH}")], "x"),
+            log_source_step("x"),
         ],
     ];
     for steps in err_cases {
@@ -1537,7 +1637,22 @@ fn propagates_stage1_replay_command_errors_fail_closed() -> Result<(), String> {
         ],
         vec![
             ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-            err_step("git", &["cherry-pick", &format!("{SHA_PARENT}..{SHA_BRANCH}")], "spawn err"),
+            err_step(
+                "git",
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "rerere.enabled=false",
+                    "-c",
+                    "i18n.commitEncoding=UTF-8",
+                    "-c",
+                    "i18n.logOutputEncoding=UTF-8",
+                    "cherry-pick",
+                    SHA_NEW_1,
+                ],
+                "spawn err",
+            ),
             wt_remove_step(&wt),
         ],
         vec![
@@ -1578,11 +1693,8 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
     ]);
     let conflict_prefix = || {
         let mut steps = git_resolve_prefix();
-        steps.extend([
-            ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
-            pick_fail_step(),
-            ok_step("git", &["cherry-pick", "--abort"], ""),
-        ]);
+        steps.push(ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""));
+        steps.extend(pick_conflict_steps());
         steps
     };
     let bisect_tails: Vec<Vec<MockStep>> = vec![
@@ -1596,16 +1708,19 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
         ],
         vec![
             ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
+            show_ts_step(SHA_P1, TS_TARGET),
             fail_step("git", &["checkout", "--detach", "--force", SHA_P1], "wt"),
             wt_remove_step(&wt),
         ],
         vec![
             ok_step("git", &["rev-list", "--reverse", &format!("{SHA_GP}..{SHA_PARENT}")], SHA_P1),
+            show_ts_step(SHA_P1, TS_TARGET),
             ok_step("git", &["checkout", "--detach", "--force", SHA_P1], ""),
             ok_step("git", &["clean", "-fdx", "-e", "/target"], ""),
             pick_ok_step(),
             ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
             cargo_xtask_ok_step("check"),
+            show_ts_step(SHA_P1, TS_TARGET),
             fail_step("git", &["checkout", "--detach", "--force", SHA_P1], "wt2"),
             wt_remove_step(&wt),
         ],
@@ -1626,11 +1741,8 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
         ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
         ok_step("git", &["rev-parse", "--verify", &long_branch], SHA_BRANCH),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
-        ok_step(
-            "git",
-            &["rev-list", "--reverse", &format!("{SHA_PARENT}..{SHA_BRANCH}")],
-            SHA_NEW_1,
-        ),
+        log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
+        show_ts_step(SHA_GP, TS_TARGET),
         ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
         pick_ok_step(),
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),

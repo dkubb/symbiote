@@ -1458,12 +1458,86 @@ pub enum WhatIfCiState {
 
 mod try_reparent_proofs {
     verin::verus! {
+        /// Specification for strictly monotonic saturating deterministic committer timestamp.
+        pub open spec fn spec_next_deterministic_committer_timestamp(
+            prev_ts: u64,
+            source_ts: u64,
+        ) -> u64 {
+            let min_next: u64 = if prev_ts == u64::MAX { u64::MAX } else { (prev_ts + 1) as u64 };
+            if source_ts >= min_next { source_ts } else { min_next }
+        }
+
+        /// Compute the deterministic replay committer timestamp strictly after `prev_ts`
+        /// (saturating at `u64::MAX`) while preserving `source_ts` when already strictly newer.
+        #[inline]
+        #[must_use]
+        pub const fn next_deterministic_committer_timestamp(prev_ts: u64, source_ts: u64) -> (out: u64)
+            ensures
+                out == spec_next_deterministic_committer_timestamp(prev_ts, source_ts),
+                out >= source_ts,
+                prev_ts < u64::MAX ==> out > prev_ts,
+                prev_ts == u64::MAX ==> out == u64::MAX,
+        {
+            let min_next = if prev_ts == u64::MAX { u64::MAX } else { prev_ts + 1 };
+            if source_ts >= min_next { source_ts } else { min_next }
+        }
+
         /// Exit code returned by `xtask` itself for `cargo xtask check` and
         /// `cargo xtask rti` when a candidate is confirmed rejected (`0` pass,
         /// `3` confirmed rejection, and `1` for all other `xtask`, CLI, or raw
         /// `rti` exit-`2` errors, while outer `cargo` may exit `101` before
         /// `xtask` runs and signal termination yields `None`).
         pub const GATE_REJECTED_EXIT_CODE: u8 = 3;
+
+        /// Closed outcome class of a `git cherry-pick` replay step.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ReplayExit {
+            /// Commit applied cleanly (`status == Some(0)`).
+            Applied,
+            /// Commit hit a confirmed merge conflict or empty cherry-pick (`status == Some(1)` with conflict evidence).
+            Conflict,
+            /// Non-conflict Git/signal/fatal failure (`None`, `128`, or unconfirmed non-zero exit).
+            Infrastructure,
+        }
+
+        /// Specification classifier for `git cherry-pick` exit status and conflict evidence.
+        pub open spec fn spec_classify_replay_exit(
+            status_code: Option<i32>,
+            confirmed_conflict: bool,
+        ) -> ReplayExit {
+            match status_code {
+                Some(0i32) => ReplayExit::Applied,
+                Some(1i32) if confirmed_conflict => ReplayExit::Conflict,
+                _ => ReplayExit::Infrastructure,
+            }
+        }
+
+        /// Classify a `git cherry-pick` invocation into [`ReplayExit`].
+        ///
+        /// Proves that signal termination (`None`), fatal Git errors (`Some(128)`), and any
+        /// non-zero exit lacking affirmative conflict evidence classify as `Infrastructure`
+        /// rather than a replay conflict.
+        #[inline]
+        #[must_use]
+        pub const fn classify_replay_exit(
+            status_code: Option<i32>,
+            confirmed_conflict: bool,
+        ) -> (out: ReplayExit)
+            ensures
+                out == spec_classify_replay_exit(status_code, confirmed_conflict),
+                status_code is None ==> out == ReplayExit::Infrastructure,
+                status_code == Some(128i32) ==> out == ReplayExit::Infrastructure,
+                (!confirmed_conflict && status_code != Some(0i32))
+                    ==> out == ReplayExit::Infrastructure,
+                (out == ReplayExit::Applied) <==> (status_code == Some(0i32)),
+                (out == ReplayExit::Conflict) <==> (status_code == Some(1i32) && confirmed_conflict),
+        {
+            match status_code {
+                Some(0) => ReplayExit::Applied,
+                Some(1) if confirmed_conflict => ReplayExit::Conflict,
+                _ => ReplayExit::Infrastructure,
+            }
+        }
     }
 }
 

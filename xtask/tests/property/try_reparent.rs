@@ -396,6 +396,9 @@ proptest! {
         let ci_failed = json!({"check_runs": [{"name": "CI Gate", "status": "completed", "conclusion": "failure"}]}).to_string();
         let ci_pending = json!({"check_runs": [{"name": "CI Gate", "status": "in_progress"}]}).to_string();
         let ci_empty = json!({"check_runs": []}).to_string();
+        let br_meta = format!("{br_sha}\x1fDev\x1fdev@example.com\x1f1700000010\n");
+        let target_ts = "1700000000\n";
+        let ls_unmerged = || ok_out("100644 deadbeef 1\tf.rs\n");
 
         // 1) Happy local-only run via PR-inferred parent + remote parent fallback + run_and_print!
         let mut r1 = ScriptedRunner::new(vec![
@@ -405,7 +408,8 @@ proptest! {
             ok_out(&pa_sha),        // rev-parse origin/parent
             ok_out(&br_sha),        // rev-parse child
             ok_out(&gp_sha),        // merge-base == gp_sha
-            ok_out(&br_sha),        // rev-list parent..child
+            ok_out(&br_meta),       // log source commit metadata
+            ok_out(target_ts),      // show target timestamp
             ok_out(""),             // worktree add
             ok_out(""),             // cherry-pick
             ok_out(&rep_sha),       // rev-parse HEAD
@@ -427,14 +431,14 @@ proptest! {
         let mut r_eq_p = ScriptedRunner::new(vec![ok_out("child")]);
         prop_assert!(run_with_runner(repo, &["child".to_owned(), "--onto=main".to_owned()], wt, "dc", &mut r_eq_p).is_err());
 
-        // 3) Empty branch commits beyond parent + early rev-parse/merge-base/rev-list failures
+        // 3) Empty branch commits beyond parent + early rev-parse/merge-base/log failures
         let base_args = vec!["child".to_owned(), "--onto=main".to_owned(), "--parent=parent".to_owned()];
         let mut r_empty_br = ScriptedRunner::new(vec![
             ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_empty_br).is_err());
         for fail_idx in 0..5 {
-            let mut seq = vec![ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha)];
+            let mut seq = vec![ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta)];
             seq[fail_idx] = fail_out("boom");
             if fail_idx == 1 {
                 seq.insert(2, fail_out("boom remote"));
@@ -445,9 +449,9 @@ proptest! {
 
         // 4) Conflict on gp_head -> fallback to fork_point reuses worktree -> succeeds! Also conflict on both -> Err!
         let mut r_fp = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&fp_sha), ok_out(&br_sha),
-            ok_out(""), fail_out("conflict"), ok_out(""), // gp_head fails & aborts
-            ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), // reset_to(fp) + replay + check + test + remove
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&fp_sha), ok_out(&br_meta), ok_out(target_ts),
+            ok_out(""), fail_out("conflict"), ls_unmerged(), ok_out(""), // gp_head fails & aborts
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""), ok_out(""), // show ts + reset_to(fp) + replay + check + test + remove
         ]);
         let out_fp = run_with_runner(repo, &base_args, wt, "dc", &mut r_fp);
         prop_assert!(out_fp.is_ok());
@@ -456,35 +460,35 @@ proptest! {
         }
 
         let mut r_both_conf = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&fp_sha), ok_out(&br_sha),
-            ok_out(""), fail_out("c1"), ok_out(""),
-            ok_out(""), ok_out(""), fail_out("c2"), ok_out(""), ok_out(""),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&fp_sha), ok_out(&br_meta), ok_out(target_ts),
+            ok_out(""), fail_out("c1"), ls_unmerged(), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), fail_out("c2"), ls_unmerged(), ok_out(""), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_both_conf).is_err());
 
         // 5) Stage 1 worktree add err / cherry-pick spawn err / rev-parse HEAD err / local check err / local test err
         let mut r_wt_err = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            fail_out("wt add fail"),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
+            fail_out("wt add fail"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_wt_err).is_err());
         let mut r_cp_spawn = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), err_out("spawn err"),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
+            ok_out(""), err_out("spawn err"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_cp_spawn).is_err());
         let mut r_head_err = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), ok_out(""), fail_out("bad head"),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
+            ok_out(""), ok_out(""), fail_out("bad head"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_head_err).is_err());
         let mut r_chk_fail = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
             ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("check fail"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_chk_fail).is_err());
         let mut r_tst_fail = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
             ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), fail_out("test fail"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &base_args, wt, "dc", &mut r_tst_fail).is_err());
@@ -494,14 +498,14 @@ proptest! {
         bisect_args.push("--bisect-parent-prefix".to_owned());
         // Empty unmerged parent commits after local check fails
         let mut r_b_empty = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
             ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("chk fail"),
             ok_out(""), ok_out(""), // rev-list fork..parent empty + remove
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_empty).is_err());
         // rev-list err
         let mut r_b_rl_err = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
             ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("chk fail"),
             fail_out("rl fail"), ok_out(""),
         ]);
@@ -509,23 +513,23 @@ proptest! {
         // 2 parent commits: mid=1 fails check, lo=2 ends -> no passing prefix
         let two_parents = format!("{p1_sha}\n{p2_sha}\n");
         let mut r_b_none = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
             ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("chk fail"),
             ok_out(&two_parents),
-            ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("mid1 fail"), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("mid1 fail"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_none).is_err());
         // 2 parent commits: mid=1 passes check (hi=1), mid=0 conflicts (lo=1) -> replay best & test passes!
         let mut r_b_ok = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), fail_out("gp conf"), ok_out(""),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
+            ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
             ok_out(&two_parents),
-            // mid=1 (p2_sha): reset_to + replay ok + check ok
-            ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
-            // mid=0 (p1_sha): reset_to + conflict + abort
-            ok_out(""), ok_out(""), fail_out("p1 conf"), ok_out(""),
-            // final reset_to + replay on best_target (p2_sha) + local test ok + worktree remove
-            ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
+            // mid=1 (p2_sha): show ts + reset_to + replay ok + check ok
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            // mid=0 (p1_sha): show ts + reset_to + conflict + ls-files -u + abort
+            ok_out(target_ts), ok_out(""), ok_out(""), fail_out("p1 conf"), ls_unmerged(), ok_out(""),
+            // final show ts + reset_to + replay on best_target (p2_sha) + local test ok + worktree remove
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
         ]);
         let b_res = run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_ok);
         prop_assert!(b_res.is_ok());
@@ -534,26 +538,26 @@ proptest! {
         }
         // Bisect final replay conflict + bisect final test failure + bisect stage1 spawn err
         let mut r_b_final_conf = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), fail_out("gp conf"), ok_out(""),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
+            ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
             ok_out(&p1_sha),
-            ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
-            ok_out(""), ok_out(""), fail_out("final conf"), ok_out(""), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), fail_out("final conf"), ls_unmerged(), ok_out(""), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_final_conf).is_err());
         let mut r_b_final_tst = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), fail_out("gp conf"), ok_out(""),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
+            ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
             ok_out(&p1_sha),
-            ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
-            ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("final test fail"), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""),
+            ok_out(target_ts), ok_out(""), ok_out(""), ok_out(""), ok_out(&rep_sha), fail_out("final test fail"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_final_tst).is_err());
         let mut r_b_spawn_err = ScriptedRunner::new(vec![
-            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
-            ok_out(""), fail_out("gp conf"), ok_out(""),
+            ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
+            ok_out(""), fail_out("gp conf"), ls_unmerged(), ok_out(""),
             ok_out(&p1_sha),
-            fail_out("wt err"), ok_out(""),
+            ok_out(target_ts), fail_out("wt err"), ok_out(""),
         ]);
         prop_assert!(run_with_runner(repo, &bisect_args, wt, "dc", &mut r_b_spawn_err).is_err());
 
@@ -562,7 +566,7 @@ proptest! {
         wif_args.push("--push-what-if".to_owned());
         let stage2_prefix = || {
             vec![
-                ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_sha),
+                ok_out(&gp_sha), ok_out(&pa_sha), ok_out(&br_sha), ok_out(&gp_sha), ok_out(&br_meta), ok_out(target_ts),
                 ok_out(""), ok_out(""), ok_out(&rep_sha), ok_out(""), ok_out(""),
             ]
         };

@@ -25,8 +25,9 @@ use serde::Deserialize;
 
 use crate::domain::{
     CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateKind, GitBranchName, GitRemoteName,
-    HeadCheckRunDecision, HeadCheckScope, ReparentTargetKind, TaskId, WhatIfCiState,
-    classify_check_run_outcome, classify_check_run_role, decide_head_check_run,
+    HeadCheckRunDecision, HeadCheckScope, ReparentTargetKind, ReplayExit, TaskId, WhatIfCiState,
+    classify_check_run_outcome, classify_check_run_role, classify_replay_exit,
+    decide_head_check_run, next_deterministic_committer_timestamp,
 };
 use crate::merge_pr::{
     CommandRunner, SystemCommandRunner, encode_branch_path_segment, parse_commit_sha_lines,
@@ -37,6 +38,7 @@ use crate::merge_pr::{
 const DEFAULT_REMOTE: &str = "origin";
 const DEFAULT_DAG_CHART_BIN: &str = "dag-chart";
 const TEMP_REF_PREFIX: &str = "dkubb/try/reparent-";
+const SOURCE_COMMIT_LOG_FORMAT: &str = "--format=%H%x1f%cn%x1f%ce%x1f%ct";
 
 const USAGE_HINT: &str = "usage: cargo xtask try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]";
 
@@ -118,10 +120,18 @@ pub(crate) enum WhatIfCheckVerdict {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceCommitMetadata {
+    sha: FullGitSha,
+    committer_name: String,
+    committer_email: String,
+    committer_timestamp: u64,
+}
+
 struct ReplayContext<'a> {
     repo_root: &'a Path,
     parent_head: &'a FullGitSha,
-    branch_head: &'a FullGitSha,
+    branch_commits: &'a [SourceCommitMetadata],
 }
 
 /// Error returned when atomically allocating an exclusive temporary directory.
@@ -699,10 +709,19 @@ pub(crate) fn run_with_runner(
     )?;
 
     let branch_range = format!("{parent_head}..{branch_head}");
-    let branch_commits = parse_commit_sha_lines(&run_checked(
+    let branch_commits = parse_source_commit_metadata_lines(&run_checked(
         runner,
         "git",
-        &["rev-list", "--reverse", &branch_range],
+        &[
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "log",
+            "--reverse",
+            SOURCE_COMMIT_LOG_FORMAT,
+            &branch_range,
+        ],
         repo_root,
     )?)?;
     if branch_commits.is_empty() {
@@ -713,14 +732,16 @@ pub(crate) fn run_with_runner(
     }
 
     let replay_ctx =
-        ReplayContext { repo_root, parent_head: &parent_head, branch_head: &branch_head };
+        ReplayContext { repo_root, parent_head: &parent_head, branch_commits: &branch_commits };
 
+    let grandparent_ts = read_commit_timestamp(runner, repo_root, &grandparent_head)?;
     let mut guard =
         ArmedWorktreeGuard::create_detached(runner, repo_root, owned_dir, &grandparent_head)?;
     let (target_kind, target_sha, reparented_head) = select_and_stage2_local(
         &mut guard,
         &replay_ctx,
         &grandparent_head,
+        grandparent_ts,
         &fork_point,
         args.bisect_parent_prefix,
     )?;
@@ -787,16 +808,168 @@ fn resolve_parent_sha(
     resolve_ref_sha(runner, repo_root, &remote_ref)
 }
 
+fn has_non_hint_stderr(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with("hint:")
+    })
+}
+
+fn parse_unix_timestamp(raw: &str, label: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|err| format!("invalid commit timestamp for `{label}`: {err}"))
+}
+
+fn parse_source_commit_metadata_lines(raw: &str) -> Result<Vec<SourceCommitMetadata>, String> {
+    let mut commits = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('\x1f');
+        let (Some(raw_sha), Some(raw_name), Some(raw_email), Some(raw_ts), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!("malformed source commit metadata record `{trimmed}`"));
+        };
+        let sha = FullGitSha::try_new(raw_sha.trim().to_ascii_lowercase())
+            .map_err(|err| format!("invalid source commit SHA `{}`: {err}", raw_sha.trim()))?;
+        let committer_name = raw_name.trim().to_owned();
+        let committer_email = raw_email.trim().to_owned();
+        if committer_name.is_empty() || committer_email.is_empty() {
+            return Err(format!(
+                "missing committer identity in source commit metadata for `{sha}`"
+            ));
+        }
+        let committer_timestamp = parse_unix_timestamp(raw_ts, sha.as_str())?;
+        commits.push(SourceCommitMetadata {
+            sha,
+            committer_name,
+            committer_email,
+            committer_timestamp,
+        });
+    }
+    Ok(commits)
+}
+
+fn read_commit_timestamp(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    commit_sha: &FullGitSha,
+) -> Result<u64, String> {
+    let raw = run_checked(
+        runner,
+        "git",
+        &[
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "show",
+            "-s",
+            "--format=%ct",
+            commit_sha.as_str(),
+        ],
+        repo_root,
+    )?;
+    parse_unix_timestamp(&raw, commit_sha.as_str())
+}
+
+fn confirm_cherry_pick_conflict_or_empty(
+    runner: &mut impl CommandRunner,
+    wt: &Path,
+) -> Result<bool, String> {
+    let unmerged = run_checked(runner, "git", &["ls-files", "-u"], wt)?;
+    if !unmerged.trim().is_empty() {
+        return Ok(true);
+    }
+    let cph = runner.run("git", &["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"], wt)?;
+    if cph.status_code == Some(1) && !has_non_hint_stderr(&cph.stderr) {
+        return Ok(false);
+    }
+    if !cph.success() {
+        return Err(format!(
+            "failed to inspect `CHERRY_PICK_HEAD` after `git cherry-pick` exit 1: {}",
+            cph.stderr.trim()
+        ));
+    }
+    let cached = runner.run("git", &["diff", "--cached", "--quiet", "HEAD"], wt)?;
+    if cached.success() {
+        return Ok(true);
+    }
+    if cached.status_code == Some(1) && !has_non_hint_stderr(&cached.stderr) {
+        return Ok(false);
+    }
+    Err(format!(
+        "failed to inspect staged diff after `git cherry-pick` exit 1: {}",
+        cached.stderr.trim()
+    ))
+}
+
 fn replay_into_checked_out_worktree(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     ctx: &ReplayContext<'_>,
+    initial_prev_ts: u64,
 ) -> Result<Option<FullGitSha>, String> {
     let wt = guard.worktree_dir();
-    let range = format!("{}..{}", ctx.parent_head, ctx.branch_head);
-    let pick = guard.runner().run("git", &["cherry-pick", &range], wt)?;
-    if !pick.success() {
-        drop(guard.runner().run("git", &["cherry-pick", "--abort"], wt));
-        return Ok(None);
+    let mut prev_ts = initial_prev_ts;
+    for commit in ctx.branch_commits {
+        let replay_ts = next_deterministic_committer_timestamp(prev_ts, commit.committer_timestamp);
+        prev_ts = replay_ts;
+        let committer_date = format!("@{replay_ts} +0000");
+        let envs = [
+            ("GIT_COMMITTER_NAME", commit.committer_name.as_str()),
+            ("GIT_COMMITTER_EMAIL", commit.committer_email.as_str()),
+            ("GIT_COMMITTER_DATE", committer_date.as_str()),
+        ];
+        let pick = guard.runner().run_with_env(
+            "git",
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "rerere.enabled=false",
+                "-c",
+                "i18n.commitEncoding=UTF-8",
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "cherry-pick",
+                commit.sha.as_str(),
+            ],
+            wt,
+            &envs,
+        )?;
+        let confirmed_conflict = if pick.status_code == Some(1) {
+            confirm_cherry_pick_conflict_or_empty(guard.runner(), wt)?
+        } else {
+            false
+        };
+        match classify_replay_exit(pick.status_code, confirmed_conflict) {
+            ReplayExit::Applied => {}
+            ReplayExit::Conflict => {
+                let abort = guard.runner().run("git", &["cherry-pick", "--abort"], wt)?;
+                if !abort.success() {
+                    return Err(format!(
+                        "`git cherry-pick --abort` failed after conflict on `{}` (status {:?}): {}",
+                        commit.sha,
+                        abort.status_code,
+                        abort.stderr.trim()
+                    ));
+                }
+                return Ok(None);
+            }
+            ReplayExit::Infrastructure => {
+                drop(guard.runner().run("git", &["cherry-pick", "--abort"], wt));
+                return Err(format!(
+                    "`git cherry-pick` hit an infrastructure error on `{}` (status {:?}): {}",
+                    commit.sha,
+                    pick.status_code,
+                    pick.stderr.trim()
+                ));
+            }
+        }
     }
 
     let head = parse_fetched_sha(
@@ -811,8 +984,9 @@ fn try_stage1_replay(
     ctx: &ReplayContext<'_>,
     target_sha: &FullGitSha,
 ) -> Result<Option<FullGitSha>, String> {
+    let prev_ts = read_commit_timestamp(guard.runner(), ctx.repo_root, target_sha)?;
     guard.reset_to(target_sha)?;
-    replay_into_checked_out_worktree(guard, ctx)
+    replay_into_checked_out_worktree(guard, ctx, prev_ts)
 }
 
 fn run_cargo_xtask(
@@ -838,6 +1012,7 @@ fn select_and_stage2_local(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     ctx: &ReplayContext<'_>,
     grandparent_head: &FullGitSha,
+    grandparent_ts: u64,
     fork_point: &FullGitSha,
     bisect_parent_prefix: bool,
 ) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
@@ -849,7 +1024,7 @@ fn select_and_stage2_local(
     let mut last_failure = String::new();
     for (idx, (kind, target)) in candidates.into_iter().enumerate() {
         let replayed = if idx == 0 {
-            replay_into_checked_out_worktree(guard, ctx)?
+            replay_into_checked_out_worktree(guard, ctx, grandparent_ts)?
         } else {
             try_stage1_replay(guard, ctx, &target)?
         };
