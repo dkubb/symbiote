@@ -1252,8 +1252,12 @@ tasks:
 
     What makes a PR ready is one function with its own test. T-ADD-MERGE-QUEUE gives it the exact rule.
     Pass cargo xtask ci, cargo xtask coverage, cargo xtask verus, cargo xtask verify and cargo xtask commit-msg.
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  evidence: 'The module merge_line holds the rules, and merge-pr --show-line prints the line and the next steps without pushing. cargo xtask gate --level publishable passed on each of the six code commits (macOS arm64; rti incomplete for xtask, so judged by its fallback): fixed and property suite cover 100% alone, and 10, 4, 14, 0, 11 and 85 mutations passed. cargo xtask verus: xtask 1115 verified, 0 errors; it proves that only a green merge commit with a green feature head lands, and only after every earlier one in the chain. That the order of places is kept is tested, not proved, and stays open in T-ADD-MERGE-QUEUE. Before the last reviews 28 faults were planted in the rules, one at a time, and each suite found all of them alone. The command was run on this repository with PRs 309 and 310 open and named the right steps. Reviews by Claude Opus and Gemini Neon ended clean; after them only two test assertions were added.'
+  git_branch: dkubb/add/merge-queue-core
+  git_base_revision: b7027fc93f6a125a36cdb4351336209738963f5a
+  git_head_revision: 100cf8c248b2afb7e503e911ceaefc9f2d04e7c2
 - id: T-ADD-MERGE-QUEUE
   title: Let merge-pr merge stacked pull requests like a merge queue
   description: |-
