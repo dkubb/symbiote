@@ -172,11 +172,12 @@ stratum rubric plus compact hard constraints:
     portable `sdlc` `2026-12-v6`):
     1. **Types (`Types/Verin`):** Make impossible states unrepresentable via
        tighter `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`,
-       sealed visibility, and typestates. Prefer fixing a bug by tightening the
-       type, closed enum, or typestate so the buggy state fails to compile
-       rather than layering a runtime guard onto a loose representation. When a
-       tighter representation causes an existing bug to fail compilation, land
-       the representation change and the fix together in one atomic commit.
+       sealed visibility, Rust sum types, and proof-carrying typestate tokens.
+       Prefer fixing a bug by tightening the type, closed enum, or typestate so
+       the buggy state fails to compile rather than layering a defensive
+       runtime `if`-guard onto a loose representation. When a tighter
+       representation causes an existing bug to fail compilation, land the
+       representation change and the fix together in one atomic commit.
     1. **Proofs (`Proofs/Verus`):** Encode universal semantic invariants over values,
        arithmetic, and state transitions in Verus `requires`, `ensures`,
        `#[verifier::type_invariant]`, and lemmas (plus sparing Lean at
