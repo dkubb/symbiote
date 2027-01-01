@@ -327,10 +327,10 @@ jobs:
               unzip -q "${tmp}/verus.zip" -d .tools
           fi
           printf '%s\n' "${PWD}/.tools/verus-x86-linux" >> "${GITHUB_PATH:?}"
-      - name: Install cargo-nextest 0.9.152
+      - name: Install cargo-nextest 0.9.155
         uses: taiki-e/install-action@v2.91.16
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.155
       - name: Run cargo xtask ci
         env:
           SYMBIOTE_CI_TELEMETRY_DIR: ${{ runner.temp }}/ci-telemetry-ci
@@ -444,10 +444,10 @@ jobs:
         uses: taiki-e/install-action@v2.91.16
         with:
           tool: cargo-llvm-cov@0.8.7
-      - name: Install cargo-nextest 0.9.152
+      - name: Install cargo-nextest 0.9.155
         uses: taiki-e/install-action@v2.91.16
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.155
       - name: Cache mado 0.5.1
         uses: actions/cache@v6.1.0
         with:

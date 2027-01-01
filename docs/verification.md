@@ -292,7 +292,7 @@ or nested checkout refuses fail-closed for both unset and matching
     directory, and temporary branch unconditionally on exit. It remains
     strictly opt-in and is excluded from `cargo xtask ci`.
 - **CI pinning, fail-fast, and timing telemetry:** GitHub Actions installs
-    pinned `cargo-nextest@0.9.152` and runs with `NEXTEST_PROFILE=ci`
+    pinned `cargo-nextest@0.9.155` and runs with `NEXTEST_PROFILE=ci`
     (`fail-fast = true` and `[profile.ci.junit]` in `.config/nextest.toml` and
     `xtask/.config/nextest.toml`). When `SYMBIOTE_CI_TELEMETRY_DIR` is set,
     `cargo xtask ci`, `coverage`, and `deny` export a versioned
