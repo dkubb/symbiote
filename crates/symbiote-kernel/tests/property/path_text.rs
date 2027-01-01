@@ -92,12 +92,33 @@ proptest! {
     fn schema_describes_non_empty_string(text in "[a-zäß日]{1,24}") {
         use schemars::JsonSchema;
 
+        const EXPECTED_PATTERN: &str = concat!(
+            "^[\\u0009\\u000a\\u000c\\u000d ]*",
+            "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
+            "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
+            "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
+            "[\\u0009\\u000a\\u000c\\u000d ]*$",
+        );
+
         prop_assert_eq!(Path::schema_name(), "PathText");
         prop_assert_eq!(Path::schema_id(), "symbiote_kernel::PathText<96>");
         prop_assert_ne!(Path::schema_id(), PathText::<Role, 97>::schema_id());
         prop_assert!(Path::inline_schema());
         let schema = schemars::SchemaGenerator::default().subschema_for::<Path>();
-        prop_assert_eq!(schema, schemars::json_schema!({ "type": "string", "minLength": 1, "maxLength": 96 }));
-        prop_assert_eq!(Path::try_new(text.clone())?.as_str().to_owned(), text);
+        prop_assert_eq!(
+            schema,
+            schemars::json_schema!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96,
+                "pattern": EXPECTED_PATTERN
+            })
+        );
+        let parsed = Path::try_new(format!("\t{text}\n"))?;
+        prop_assert_eq!(parsed.as_str(), text.as_str());
+        for bad_ch in ['\0', '\u{0085}', '\u{009f}', '\u{061c}', '\u{200e}', '\u{2028}', '\u{202e}', '\u{2066}', '\u{fffd}'] {
+            let bad = format!("{text}{bad_ch}");
+            prop_assert!(Path::try_new(bad).is_err());
+        }
     }
 }

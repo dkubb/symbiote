@@ -264,6 +264,15 @@ impl<'de, Role, const MAX_BYTES: usize> serde::Deserialize<'de> for PathText<Rol
 }
 
 #[cfg(feature = "schemars")]
+const PATH_TEXT_JSON_SCHEMA_PATTERN: &str = concat!(
+    "^[\\u0009\\u000a\\u000c\\u000d ]*",
+    "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
+    "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
+    "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
+    "[\\u0009\\u000a\\u000c\\u000d ]*$",
+);
+
+#[cfg(feature = "schemars")]
 impl<Role, const MAX_BYTES: usize> schemars::JsonSchema for PathText<Role, MAX_BYTES> {
     fn inline_schema() -> bool {
         true
@@ -278,6 +287,11 @@ impl<Role, const MAX_BYTES: usize> schemars::JsonSchema for PathText<Role, MAX_B
     }
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({ "type": "string", "minLength": 1, "maxLength": MAX_BYTES })
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_BYTES,
+            "pattern": PATH_TEXT_JSON_SCHEMA_PATTERN
+        })
     }
 }
