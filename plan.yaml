@@ -1263,7 +1263,8 @@ tasks:
     - A PR joins when its feature head is green. It gets one merge commit [HEAD of the PR ahead, feature head]; for an empty line the first parent is main. All PRs in line build at the same time.
     - If all pass, main is fast-forwarded from one merge commit to the next, without a new build.
     - A PR whose own build fails, or that conflicts with main or a PR ahead, leaves the line and goes back to its session with the reason. The PRs behind it get new merge commits. Feature heads are not built again.
-    - The order never flips. A PR gets a number when it joins, as a trailer of its merge commit, and keeps it in each new merge commit. Only a PR that had to be repaired gets a new number, at the end.
+    - The order never flips. A PR gets a number when it joins, and keeps it in each new merge commit. The merge commit has the subject Merge BRANCH onto BASE and the trailers Queue-Place with the number, and Task. Only a PR that had to be repaired gets a new number, at the end.
+    - First in, first out: if several PRs are ready at once, the lowest PR number joins first, whichever session makes the call. An older PR that gets ready later joins at the end.
     - A failure counts against a PR only when everything ahead of it has passed, because B can fail just since A is broken. Until then the others go around B. If A fails, B is back in its old place.
 
     Each call starts with a sync, before it touches its own PR:
@@ -1274,19 +1275,21 @@ tasks:
     5. Then join, wait or report for its own PR. The answer is merged, wait for this run, or needs repair with the check or the files.
 
     Rules:
-    - The end of the line is a ref on GitHub that moves in the same atomic push as the branches, with a lease. If two sessions join at once, one push is refused and that session reads again. Try first that GitHub accepts such a ref.
+    - The end of the line is a ref on GitHub that moves in the same atomic push as the branches, with a lease. If two sessions join at once, one push is refused and that session reads again. Tried on 2026-12-31 with refs/queue/NAME: GitHub accepts such refs, refuses a push with a stale lease, and moves several refs together or not at all.
     - A feature head that contains main is merged directly only if the line is empty.
+    - Nothing stands at the front that merge-pr refuses, or the line stops. So a PR cannot join if one of its older commits has a failed or cancelled build, and a PR that already contains main gets no merge commit directly on main, which merge-pr refuses as redundant. Report the commit to the owner.
     - A PR that contains commits of another open PR joins only behind that PR.
-    - A failed build in line is not repeated in place, also not for a flaky test; the PR joins again. Only the newest run of each check counts.
+    - A failed build in line is not repeated in place, also not for a flaky test; the PR joins again. Builds are judged by the same decisions as in merge-pr: every recorded run counts, not only the newest.
     - Only open PRs of this repository that target main and are no drafts can join.
     - An error of the network or of a login is no failed check: try again within a limit and show its text.
 
-    Build a pure core that gets what was observed and returns the next step, with types that cannot hold a merge without green builds. Prove that main moves only to a green merge commit whose feature head is green, and that the order is kept. Add an option to wait for a run within a time limit, so that nobody writes a loop of their own. Test the core with the simulation: main moves at each point, events come late, twice or never, a middle PR fails, a head is replaced, two calls run at once, and a call is killed between two steps.
+    T-ADD-MERGE-QUEUE-CORE builds the pure core that returns the next steps, and proves that main moves only along green merge commits that stand on each other. This task carries the steps out. Before it pushes anything, it adds to the core the rules for older commits, for a PR that already contains main and for a PR that contains another one, and proves that the order of the line is kept and that nothing lands past a PR that needs a new merge commit. Until then only tests check both. Add an option to wait for a run within a time limit, so that nobody writes a loop of their own. Test the core with the simulation: main moves at each point, events come late, twice or never, a middle PR fails, a head is replaced, two calls run at once, and a call is killed between two steps.
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
   - T-HARDEN-GIT-GATES-AND-WORKTREE-GC
   - T-BUG-MERGE-PR-ACCEPTS-UNTESTED-FEATURE
+  - T-ADD-MERGE-QUEUE-CORE
 - id: T-ADD-CI-MERGE-ORDER-CHECK
   title: Let CI check first that a merge commit is stacked properly
   description: |-
