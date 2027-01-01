@@ -21,7 +21,8 @@ Follow the
 and
 [atomic-changes skill](https://github.com/dkubb/skills/blob/main/skills/atomic-changes/SKILL.md)
 for commits intended for publication (`[WIP]` checkpoints remain allowed on
-unshared task branches per [`AGENTS.md`](../AGENTS.md)).
+unshared task branches per [`AGENTS.md`](../AGENTS.md)). Treat
+`cargo xtask commit-msg --candidate <base>..HEAD` as the authoritative check:
 
 - Wrap subject and body lines to 72 bytes, separate the subject from the body
     with one blank line, and omit trailing whitespace. Trailers in the final
