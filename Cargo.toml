@@ -4,7 +4,7 @@ members  = ["crates/*", "apps/*"]
 exclude  = ["xtask", ".tools"]
 
 [workspace.dependencies]
-thiserror = { version = "2.0.24", default-features = false }
+thiserror = { version = "2.0.31", default-features = false }
 verin     = { git = "https://github.com/dkubb/verin.git", rev = "07509e105b04991dce1bd9c4f27a2f6d915c65a5", default-features = false }
 
 [workspace.package]
