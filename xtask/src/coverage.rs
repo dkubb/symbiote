@@ -20,7 +20,7 @@ pub use crate::domain::{
 use crate::runner::NullStdinCommand;
 
 /// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
-pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
+pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2027-01-01";
 
 /// Environment variable overriding the coverage toolchain for `cargo xtask coverage`.
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";

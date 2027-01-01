@@ -213,7 +213,7 @@ or nested checkout refuses fail-closed for both unset and matching
     run in `cargo xtask ci`).
 - **Coverage suites:** `cargo xtask coverage` runs
     `cargo llvm-cov nextest --workspace --all-targets --branch --no-report`
-    under the pinned nightly toolchain (`nightly-2026-12-09`) with default
+    under the pinned nightly toolchain (`nightly-2027-01-01`) with default
     workspace features and gates all four axes (regions, functions, lines,
     branches); `.github/workflows/ci.yml` runs
     `cargo xtask coverage --suite both` to enforce both
