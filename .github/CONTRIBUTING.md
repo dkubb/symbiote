@@ -8,6 +8,11 @@ messages, and review comments:
 - **Tell one linear story:** Write top to bottom for human reading
     comprehension first and agents second. Move in order from the situation
     before, to what changes, to the key trade-offs and limits.
+- **Stay self-contained:** Never leak ephemeral session context. Avoid
+    shorthand such as `Choice 1`, `Option B`, or "as discussed", third-person
+    references to the repository owner, and references to unpushed draft
+    prototypes. Write from the perspective of the publishing account and
+    attribute evidence accurately.
 - **Prefer direct prose:** Use concise, clear sentences without `What`, `Why`,
     or `How` boilerplate labels.
 
