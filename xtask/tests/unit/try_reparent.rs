@@ -117,6 +117,16 @@ const CHECKS_PENDING_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"nam
 const CHECKS_MISSING_ONE_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}"#;
 const CHECKS_FAILED_JSON: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"failure"}]}"#;
 
+fn wd_empty_json() -> &'static str {
+    r#"[{"total_count":0,"workflow_runs":[]}]"#
+}
+
+fn wd_success_json(sha: &str) -> String {
+    format!(
+        r#"[{{"total_count":1,"workflow_runs":[{{"id":101,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{sha}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+    )
+}
+
 struct MockStep {
     program: &'static str,
     args: Vec<String>,
@@ -459,7 +469,11 @@ fn hosted_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
 
 fn green_stage3_prefix(wt_str: &str) -> Vec<MockStep> {
     let mut steps = hosted_stage2_prefix(wt_str);
-    steps.extend([rules_api_step(RULES_JSON), checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON)]);
+    steps.extend([
+        rules_api_step(RULES_JSON),
+        wd_runs_step(SHA_NEW_1, &wd_success_json(SHA_NEW_1)),
+        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+    ]);
     steps
 }
 
@@ -847,12 +861,10 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
     let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
     let wd_json = format!(
         r#"[
-            {{"workflow_runs":[
-                {{"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","check_suite_id":9001}},
-                {{"event":"pull_request","head_sha":"{SHA_NEW_1}","check_suite_id":9002}},
-                {{"event":"workflow_dispatch","head_sha":"{SHA_NEW_2}","check_suite_id":9003}},
-                {{"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","check_suite_id":0}},
-                {{"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}"}}
+            {{"total_count":3,"workflow_runs":[
+                {{"id":101,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}},
+                {{"id":102,"run_number":2,"run_attempt":1,"event":"pull_request","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9002}},
+                {{"id":103,"run_number":3,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_2}","status":"completed","conclusion":"success","check_suite_id":9003}}
             ]}}
         ]"#
     );
@@ -878,8 +890,8 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
     let mut steps = hosted_stage2_prefix(&wt);
     steps.extend([
         rules_api_step(RULES_JSON),
-        checks_api_step(SHA_NEW_1, skipped_only_json),
         wd_runs_step(SHA_NEW_1, &wd_json),
+        checks_api_step(SHA_NEW_1, skipped_only_json),
         wt_remove_step(&wt),
     ]);
     let mut r_pending = MockRunner::new(steps);
@@ -892,8 +904,8 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
     let mut empty_rules_steps = hosted_stage2_prefix(&wt);
     empty_rules_steps.extend([
         rules_api_step("[]"),
-        checks_api_step(SHA_NEW_1, skipped_only_json),
         wd_runs_step(SHA_NEW_1, &wd_json),
+        checks_api_step(SHA_NEW_1, skipped_only_json),
         wt_remove_step(&wt),
     ]);
     let mut r_empty_rules = MockRunner::new(empty_rules_steps);
@@ -912,12 +924,7 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
         wd_runs_step(SHA_NEW_1, "{bad"),
     ] {
         let mut err_steps = hosted_stage2_prefix(&wt);
-        err_steps.extend([
-            rules_api_step(RULES_JSON),
-            checks_api_step(SHA_NEW_1, skipped_only_json),
-            wd_reply,
-            wt_remove_step(&wt),
-        ]);
+        err_steps.extend([rules_api_step(RULES_JSON), wd_reply, wt_remove_step(&wt)]);
         let mut r_err = MockRunner::new(err_steps);
         assert!(
             run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_err)
@@ -947,9 +954,7 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
         "dkubb/add/parent",
         "--collapse",
     ]);
-    let wd_json = format!(
-        r#"[{{"workflow_runs":[{{"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","check_suite_id":9001}}]}}]"#
-    );
+    let wd_json = wd_success_json(SHA_NEW_1);
 
     // Production Stage 2 regression: helper-only verified workflow_dispatch response with zero
     // required checks triggers suite lookup and returns Pending without duplicate push/dispatch.
@@ -957,8 +962,8 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     let mut helper_only_steps = hosted_stage2_prefix(&wt);
     helper_only_steps.extend([
         rules_api_step("[]"),
-        checks_api_step(SHA_NEW_1, helper_only_json),
         wd_runs_step(SHA_NEW_1, &wd_json),
+        checks_api_step(SHA_NEW_1, helper_only_json),
         wt_remove_step(&wt),
     ]);
     let mut r_helper_only = MockRunner::new(helper_only_steps);
@@ -973,8 +978,8 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     let mut mixed_steps = hosted_stage2_prefix(&wt);
     mixed_steps.extend([
         rules_api_step("[]"),
-        checks_api_step(SHA_NEW_1, mixed_suite_json),
         wd_runs_step(SHA_NEW_1, &wd_json),
+        checks_api_step(SHA_NEW_1, mixed_suite_json),
         delete_probe_step(),
         wt_remove_step(&wt),
     ]);
@@ -1083,6 +1088,7 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
         ok_step("cargo", &["xtask", "test"], ""),
         // Push what-if CI.
         rules_api_step(RULES_JSON),
+        wd_runs_step(SHA_NEW_1, wd_empty_json()),
         checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
         ok_step(
             "git",
@@ -1189,6 +1195,7 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
         ok_step("cargo", &["xtask", "test"], ""),
         // Stage 2 hosted what-if CI already green.
         rules_api_step(RULES_JSON),
+        wd_runs_step(SHA_NEW_2, &wd_success_json(SHA_NEW_2)),
         checks_api_step(SHA_NEW_2, CHECKS_GREEN_JSON),
         // Stage 3 per-commit RTI on SHA_NEW_1 and SHA_NEW_2.
         ok_step(
@@ -1254,6 +1261,7 @@ fn rejects_stage2_ci_failure_and_stage3_rti_failure_with_temp_ref_cleanup() -> R
     let mut ci_fail_steps = hosted_stage2_prefix(&wt);
     ci_fail_steps.extend([
         rules_api_step(RULES_JSON),
+        wd_runs_step(SHA_NEW_1, wd_empty_json()),
         checks_api_step(SHA_NEW_1, CHECKS_FAILED_JSON),
         delete_probe_step(),
         wt_remove_step(&wt),
@@ -1580,7 +1588,11 @@ fn gates_collapse_and_push_what_if_on_empty_or_pending_ci() -> Result<(), String
         ),
     ] {
         let mut steps = hosted_stage2_prefix(&wt);
-        steps.extend([rules_api_step(RULES_JSON), checks_api_step(SHA_NEW_1, checks_json)]);
+        steps.extend([
+            rules_api_step(RULES_JSON),
+            wd_runs_step(SHA_NEW_1, wd_empty_json()),
+            checks_api_step(SHA_NEW_1, checks_json),
+        ]);
         if !expect_ok {
             steps.push(delete_probe_step());
         }
@@ -2035,6 +2047,7 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
         cargo_xtask_ok_step("check"),
         cargo_xtask_ok_step("test"),
         rules_api_step(RULES_JSON),
+        wd_runs_step(SHA_NEW_1, wd_empty_json()),
         checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
         ok_step(
             "git",
@@ -2126,13 +2139,18 @@ fn propagates_stage2_github_api_errors() -> Result<(), String> {
         vec![rules_api_step("not-json")],
         vec![
             rules_api_step(RULES_JSON),
+            wd_runs_step(SHA_NEW_1, wd_empty_json()),
             fail_step(
                 "gh",
                 &["api", "--paginate", "--hostname", "github.com", &checks_ep],
                 "api err",
             ),
         ],
-        vec![rules_api_step(RULES_JSON), checks_api_step(SHA_NEW_1, "bad-json")],
+        vec![
+            rules_api_step(RULES_JSON),
+            wd_runs_step(SHA_NEW_1, wd_empty_json()),
+            checks_api_step(SHA_NEW_1, "bad-json"),
+        ],
     ];
     for mut tail in gh_tails {
         tail.push(wt_remove_step(&wt));
@@ -2163,6 +2181,7 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
     let tails: Vec<Vec<MockStep>> = vec![
         vec![
             rules_api_step(RULES_JSON),
+            wd_runs_step(SHA_NEW_1, wd_empty_json()),
             checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
             fail_step(
                 "git",
@@ -2173,6 +2192,7 @@ fn propagates_stage2_push_and_workflow_dispatch_errors() -> Result<(), String> {
         ],
         vec![
             rules_api_step(RULES_JSON),
+            wd_runs_step(SHA_NEW_1, wd_empty_json()),
             checks_api_step(SHA_NEW_1, CHECKS_EMPTY_JSON),
             ok_step(
                 "git",

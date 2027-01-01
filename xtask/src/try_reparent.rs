@@ -159,17 +159,123 @@ impl CompleteCheckRuns {
 #[derive(Debug, Deserialize)]
 struct RawWhatIfWorkflowRunsPage {
     #[serde(default)]
+    total_count: Option<usize>,
+    #[serde(default)]
     workflow_runs: Vec<RawWhatIfWorkflowRun>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct RawWhatIfWorkflowRun {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    run_number: Option<u64>,
+    #[serde(default)]
+    run_attempt: Option<u64>,
     #[serde(default)]
     event: String,
     #[serde(default)]
     head_sha: String,
     #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
     check_suite_id: Option<u64>,
+}
+
+struct ParsedDispatchRun {
+    order_key: (NonZeroU64, NonZeroU64),
+    suite_id: NonZeroU64,
+    outcome: Option<Result<(), String>>,
+}
+
+fn parse_workflow_run_pages(
+    raw_json: &str,
+    expected_head: &FullGitSha,
+) -> Result<BTreeMap<NonZeroU64, RawWhatIfWorkflowRun>, String> {
+    let pages: Vec<RawWhatIfWorkflowRunsPage> = serde_json::from_str(raw_json)
+        .map_err(|err| format!("failed to parse GitHub workflow_dispatch runs JSON: {err}"))?;
+    if pages.is_empty() {
+        return Err("GitHub workflow_dispatch runs JSON returned zero pages".to_owned());
+    }
+    if pages.iter().any(|page| page.total_count.is_none()) {
+        return Err(format!(
+            "paginated GitHub workflow_dispatch runs response for `{expected_head}` omitted `total_count`"
+        ));
+    }
+    let expected_total = pages.iter().filter_map(|page| page.total_count).max().unwrap_or(0);
+    let mut by_id: BTreeMap<NonZeroU64, RawWhatIfWorkflowRun> = BTreeMap::new();
+    for run in pages.into_iter().flat_map(|page| page.workflow_runs) {
+        let Some(id) = run.id.and_then(NonZeroU64::new) else {
+            return Err(format!(
+                "paginated GitHub workflow_dispatch runs response for `{expected_head}` contains a workflow run missing a valid nonzero `id`"
+            ));
+        };
+        if let Some(prev) = by_id.get(&id) {
+            if prev != &run {
+                return Err(format!(
+                    "paginated GitHub workflow_dispatch runs response for `{expected_head}` contains conflicting duplicate workflow run `{id}`"
+                ));
+            }
+        } else {
+            by_id.insert(id, run);
+        }
+    }
+    if by_id.len() < expected_total {
+        return Err(format!(
+            "paginated GitHub workflow_dispatch runs response for `{expected_head}` is incomplete: observed {} distinct workflow-run IDs, expected at least {expected_total}",
+            by_id.len(),
+        ));
+    }
+    Ok(by_id)
+}
+
+fn collect_matching_dispatch_runs(
+    by_id: BTreeMap<NonZeroU64, RawWhatIfWorkflowRun>,
+    expected_head: &FullGitSha,
+) -> Result<(BTreeSet<NonZeroU64>, Vec<ParsedDispatchRun>), String> {
+    let mut dispatch_suite_ids = BTreeSet::new();
+    let mut matching_runs = Vec::new();
+    for run in by_id.into_values() {
+        if run.event.trim().eq_ignore_ascii_case("workflow_dispatch")
+            && run.head_sha.trim().eq_ignore_ascii_case(expected_head.as_str())
+        {
+            let Some(suite_id) = run.check_suite_id.and_then(NonZeroU64::new) else {
+                return Err(format!(
+                    "GitHub workflow_dispatch run for `{expected_head}` is missing a valid nonzero `check_suite_id`"
+                ));
+            };
+            let Some(run_number) = run.run_number.and_then(NonZeroU64::new) else {
+                return Err(format!(
+                    "GitHub workflow_dispatch run for `{expected_head}` is missing a valid nonzero `run_number`"
+                ));
+            };
+            let Some(run_attempt) = run.run_attempt.and_then(NonZeroU64::new) else {
+                return Err(format!(
+                    "GitHub workflow_dispatch run for `{expected_head}` is missing a valid nonzero `run_attempt`"
+                ));
+            };
+            let outcome = if run.status.trim().eq_ignore_ascii_case("completed") {
+                let conc = run.conclusion.as_deref().map_or("", str::trim);
+                if conc.eq_ignore_ascii_case("success") {
+                    Some(Ok(()))
+                } else {
+                    let label = if conc.is_empty() { "missing conclusion" } else { conc };
+                    Some(Err(label.to_owned()))
+                }
+            } else {
+                None
+            };
+            dispatch_suite_ids.insert(suite_id);
+            matching_runs.push(ParsedDispatchRun {
+                order_key: (run_number, run_attempt),
+                suite_id,
+                outcome,
+            });
+        }
+    }
+    Ok((dispatch_suite_ids, matching_runs))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -689,24 +795,12 @@ pub(crate) fn parse_workflow_dispatch_check_suite_ids(
     raw_json: &str,
     expected_head: &FullGitSha,
 ) -> Result<BTreeSet<u64>, String> {
-    let pages: Vec<RawWhatIfWorkflowRunsPage> = serde_json::from_str(raw_json)
-        .map_err(|err| format!("failed to parse GitHub workflow_dispatch runs JSON: {err}"))?;
-    if pages.is_empty() {
-        return Err("GitHub workflow_dispatch runs JSON returned zero pages".to_owned());
+    let by_id = parse_workflow_run_pages(raw_json, expected_head)?;
+    let (dispatch_suite_ids, matching_runs) = collect_matching_dispatch_runs(by_id, expected_head)?;
+    for run in &matching_runs {
+        let _ = (run.order_key, run.suite_id, &run.outcome);
     }
-    let mut suite_ids = BTreeSet::new();
-    for page in pages {
-        for run in page.workflow_runs {
-            if run.event.trim().eq_ignore_ascii_case("workflow_dispatch")
-                && run.head_sha.trim().eq_ignore_ascii_case(expected_head.as_str())
-                && let Some(suite_id) = run.check_suite_id
-                && suite_id > 0
-            {
-                suite_ids.insert(suite_id);
-            }
-        }
-    }
-    Ok(suite_ids)
+    Ok(dispatch_suite_ids.into_iter().map(NonZeroU64::get).collect())
 }
 
 /// Evaluate paginated GitHub check runs on a reparented HEAD against required grandparent checks,
@@ -1766,6 +1860,17 @@ fn run_stage2_what_if_ci(
     let repo_nwo = verified.repo_nwo();
     let required_checks = read_required_checks(runner, repo_root, repo_nwo, grandparent)?;
 
+    let wd_endpoint = format!(
+        "repos/{repo_nwo}/actions/workflows/ci.yml/runs?head_sha={reparented_head}&event=workflow_dispatch&per_page=100"
+    );
+    let wd_json = run_checked(
+        runner,
+        "gh",
+        &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_endpoint],
+        repo_root,
+    )?;
+    let workflow_dispatch_suite_ids =
+        parse_workflow_dispatch_check_suite_ids(&wd_json, reparented_head)?;
     let checks_endpoint =
         format!("repos/{repo_nwo}/commits/{reparented_head}/check-runs?per_page=100");
     let check_runs_json = run_checked(
@@ -1775,27 +1880,6 @@ fn run_stage2_what_if_ci(
         repo_root,
     )?;
     let parsed_runs = CompleteCheckRuns::parse(&check_runs_json, reparented_head)?;
-    let needs_workflow_dispatch_suite_lookup = parsed_runs.check_runs.iter().any(|run| {
-        run.check_suite.is_some()
-            && matches!(
-                classify_check_run_role(run.name.trim()),
-                CheckRunRole::PullRequestOnlyGate | CheckRunRole::FailFastHelper
-            )
-    });
-    let workflow_dispatch_suite_ids = if needs_workflow_dispatch_suite_lookup {
-        let wd_endpoint = format!(
-            "repos/{repo_nwo}/actions/workflows/ci.yml/runs?head_sha={reparented_head}&event=workflow_dispatch&per_page=100"
-        );
-        let wd_json = run_checked(
-            runner,
-            "gh",
-            &["api", "--paginate", "--slurp", "--hostname", "github.com", &wd_endpoint],
-            repo_root,
-        )?;
-        parse_workflow_dispatch_check_suite_ids(&wd_json, reparented_head)?
-    } else {
-        BTreeSet::new()
-    };
     match evaluate_parsed_what_if_check_runs(
         &parsed_runs,
         &required_checks,
