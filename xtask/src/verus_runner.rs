@@ -76,74 +76,74 @@ pub(crate) struct VerusObligationFloor {
 /// Enforced as `verified >= floor` so parallel additions pass cleanly while
 /// proof deletions or regressions fail `cargo xtask verus` closed.
 pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
-    VerusObligationFloor { package: "symbiote", min_verified: 593, routing_min_verified: None },
+    VerusObligationFloor { package: "symbiote", min_verified: 660, routing_min_verified: None },
     VerusObligationFloor {
         package: "symbiote-adapter-cli",
-        min_verified: 768,
+        min_verified: 851,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-adapter-llm",
-        min_verified: 351,
+        min_verified: 385,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-atlas",
-        min_verified: 59,
-        routing_min_verified: Some(233),
+        min_verified: 76,
+        routing_min_verified: Some(267),
     },
     VerusObligationFloor {
         package: "symbiote-babl",
-        min_verified: 589,
+        min_verified: 664,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-babl-runner",
-        min_verified: 818,
+        min_verified: 902,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-context",
-        min_verified: 108,
+        min_verified: 112,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-event-log",
-        min_verified: 130,
+        min_verified: 140,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-kernel",
-        min_verified: 711,
+        min_verified: 764,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-petri",
-        min_verified: 201,
+        min_verified: 215,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-plan",
-        min_verified: 341,
+        min_verified: 369,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-provider-contract",
-        min_verified: 51,
+        min_verified: 55,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-runtime",
-        min_verified: 670,
+        min_verified: 739,
         routing_min_verified: None,
     },
     VerusObligationFloor {
         package: "symbiote-scheduler",
-        min_verified: 187,
+        min_verified: 207,
         routing_min_verified: None,
     },
-    VerusObligationFloor { package: "symbiote-sim", min_verified: 154, routing_min_verified: None },
-    VerusObligationFloor { package: "xtask", min_verified: 1115, routing_min_verified: None },
+    VerusObligationFloor { package: "symbiote-sim", min_verified: 172, routing_min_verified: None },
+    VerusObligationFloor { package: "xtask", min_verified: 1231, routing_min_verified: None },
 ];
 
 pub(crate) fn required_verus_obligation_floor(pkg: &str, features: &str) -> Result<usize, String> {

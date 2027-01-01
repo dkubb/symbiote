@@ -372,74 +372,74 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus",
-            "verification results:: 201 verified, 0 errors\n"
+            "verification results:: 215 verified, 0 errors\n"
         ),
-        Ok((201, 201))
+        Ok((215, 215))
     );
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus,serde",
-            "verification results:: 208 verified, 0 errors\n"
+            "verification results:: 222 verified, 0 errors\n"
         ),
-        Ok((208, 201))
+        Ok((222, 215))
     );
     // Multi-target package (`apps/symbiote`: lib + thin bins) sums verified counts.
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote",
             "verus",
-            "verification results:: 593 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
+            "verification results:: 660 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
         ),
-        Ok((593, 593))
+        Ok((660, 660))
     );
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-babl-runner",
             "verus",
-            "verification results:: 818 verified, 0 errors\n"
+            "verification results:: 902 verified, 0 errors\n"
         ),
-        Ok((818, 818))
+        Ok((902, 902))
     );
-    // Feature-sensitive floor (`symbiote-atlas` with `routing` requires >= 233).
+    // Feature-sensitive floor (`symbiote-atlas` with `routing` requires >= 267).
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-atlas",
             "verus",
-            "verification results:: 59 verified, 0 errors\n"
+            "verification results:: 76 verified, 0 errors\n"
         ),
-        Ok((59, 59))
+        Ok((76, 76))
     );
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-atlas",
             "verus,serde,routing",
-            "verification results:: 233 verified, 0 errors\n"
+            "verification results:: 267 verified, 0 errors\n"
         ),
-        Ok((233, 233))
+        Ok((267, 267))
     );
-    assert_eq!(super::required_verus_obligation_floor("symbiote-petri", "verus,routing"), Ok(201));
+    assert_eq!(super::required_verus_obligation_floor("symbiote-petri", "verus,routing"), Ok(215));
 
     // Dropping below the floor fails closed.
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus",
-            "verification results:: 200 verified, 0 errors\n",
+            "verification results:: 214 verified, 0 errors\n",
         )
         .as_ref()
         .is_err_and(
-            |m| m.contains("verified-obligation regression") && m.contains("200 < floor 201")
+            |m| m.contains("verified-obligation regression") && m.contains("214 < floor 215")
         )
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-atlas",
             "verus,routing",
-            "verification results:: 59 verified, 0 errors\n",
+            "verification results:: 76 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("59 < floor 233"))
+        .is_err_and(|m| m.contains("76 < floor 267"))
     );
 
     // Missing Verus summary output fails closed.
@@ -477,107 +477,107 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
 }
 
 #[test]
-fn enforces_symbiote_kernel_verus_obligation_floor_at_711() {
+fn enforces_symbiote_kernel_verus_obligation_floor_at_764() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-kernel",
             "verus",
-            "verification results:: 711 verified, 0 errors\n",
+            "verification results:: 764 verified, 0 errors\n",
         ),
-        Ok((711, 711))
+        Ok((764, 764))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-kernel",
             "verus",
-            "verification results:: 710 verified, 0 errors\n",
+            "verification results:: 763 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("710 < floor 711"))
+        .is_err_and(|m| m.contains("763 < floor 764"))
     );
 }
 
 #[test]
-fn enforces_symbiote_plan_verus_obligation_floor_at_341() {
+fn enforces_symbiote_plan_verus_obligation_floor_at_369() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-plan",
             "verus,serde",
-            "verification results:: 341 verified, 0 errors\n",
+            "verification results:: 369 verified, 0 errors\n",
         ),
-        Ok((341, 341))
+        Ok((369, 369))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-plan",
             "verus,serde",
-            "verification results:: 340 verified, 0 errors\n",
+            "verification results:: 368 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("340 < floor 341"))
+        .is_err_and(|m| m.contains("368 < floor 369"))
     );
 }
 
 #[test]
-fn enforces_symbiote_provider_contract_verus_obligation_floor_at_51() {
+fn enforces_symbiote_provider_contract_verus_obligation_floor_at_55() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-provider-contract",
             "verus",
-            "verification results:: 51 verified, 0 errors\n",
+            "verification results:: 55 verified, 0 errors\n",
         ),
-        Ok((51, 51))
+        Ok((55, 55))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-provider-contract",
             "verus",
-            "verification results:: 50 verified, 0 errors\n",
+            "verification results:: 54 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("50 < floor 51"))
+        .is_err_and(|m| m.contains("54 < floor 55"))
     );
 }
 
 #[test]
-fn enforces_symbiote_adapter_cli_verus_obligation_floor_at_768() {
+fn enforces_symbiote_adapter_cli_verus_obligation_floor_at_851() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-adapter-cli",
             "verus",
-            "verification results:: 768 verified, 0 errors\n",
+            "verification results:: 851 verified, 0 errors\n",
         ),
-        Ok((768, 768))
+        Ok((851, 851))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-adapter-cli",
             "verus",
-            "verification results:: 767 verified, 0 errors\n",
+            "verification results:: 850 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("767 < floor 768"))
+        .is_err_and(|m| m.contains("850 < floor 851"))
     );
 }
 
 #[test]
-fn enforces_symbiote_adapter_llm_verus_obligation_floor_at_351() {
+fn enforces_symbiote_adapter_llm_verus_obligation_floor_at_385() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-adapter-llm",
             "verus",
-            "verification results:: 351 verified, 0 errors\n",
+            "verification results:: 385 verified, 0 errors\n",
         ),
-        Ok((351, 351))
+        Ok((385, 385))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-adapter-llm",
             "verus",
-            "verification results:: 350 verified, 0 errors\n",
+            "verification results:: 384 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("350 < floor 351"))
+        .is_err_and(|m| m.contains("384 < floor 385"))
     );
 }
 
@@ -587,18 +587,18 @@ fn enforces_xtask_verus_obligation_floor() {
         super::check_verus_obligation_floor(
             "xtask",
             "verus",
-            "verification results:: 1115 verified, 0 errors\n",
+            "verification results:: 1231 verified, 0 errors\n",
         ),
-        Ok((1115, 1115))
+        Ok((1231, 1231))
     );
     assert!(
         super::check_verus_obligation_floor(
             "xtask",
             "verus",
-            "verification results:: 1114 verified, 0 errors\n",
+            "verification results:: 1230 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("1114 < floor 1115"))
+        .is_err_and(|m| m.contains("1230 < floor 1231"))
     );
 }
 
