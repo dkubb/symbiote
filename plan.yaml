@@ -1916,7 +1916,7 @@ tasks:
   depends_on:
   - T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER
   git_branch: dkubb/move/plan-archive-w4-ci-fail-fast
-  git_base_revision: 9f29b31bb7521d1a385f9982c01f0772a30a4526
+  git_base_revision: 9f29b31bb0449914d822046cfccd4afd310bb05d
   git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Host: macOS arm64. Losslessly moved 7 completed tasks (T-ADD-CI-CONFLICT-CHECK, T-BUG-MERGE-PR-PUSHES-REPLACED-HEAD, T-BUG-README-PLAN-EXAMPLE-IS-REFUSED, T-SDLC-ARCHIVE-COMPLETED-PLAN-TASKS-W3, T-SDLC-CONVERGENCE-AND-THINNING, T-SDLC-V14-CONVERGENCE-AND-TELEMETRY, T-SDLC-DOGFOOD-REVIEWS-VIA-SYM) with verified HEAD-ancestor git_head_revision, non-empty evidence, and zero pending or active transitive dependents from plan.yaml to docs/plan-archive.yaml in 0951d0093fb9011f9294f1eb666bdb93c8fb20cc (+71/-71 verbatim), freeing 3 PlanFork root slots and 6 PlanJoin leaf slots while preserving T-RUN-PLAN-CLI, T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER, and all transitive dependency closures. Verified dag-chart validate, cargo xtask verify, cargo xtask commit-msg, plan_08 live repository plan compile test, and skill git-review check-messages and check-dates.'
 - id: T-SDLC-PRUNE-SPECULATIVE-PLAN-FRONTIER
