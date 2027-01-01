@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
+use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,12 +10,18 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::{
-    CompleteCheckRuns, LatestDispatchAttempt, OutcomeStage, OwnedTempDir, OwnedTempDirError,
-    TaskEdge, TryReparentArgs, TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
-    evaluate_what_if_check_runs, parse_args, resolve_dag_chart_bin, run, run_and_print,
-    run_with_runner, run_with_temp_root,
+    CollapsePlan, CompleteCheckRuns, GrandparentTarget, LatestDispatchAttempt, OutcomeStage,
+    OwnedTempDir, OwnedTempDirError, PlanEditOutcome, TaskEdge, TryReparentArgs, TryReparentMode,
+    VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, classify_plan_edit_outcome,
+    count_plan_yaml_edge_matches, evaluate_what_if_check_runs, find_active_worktree_for_branch,
+    format_outcome, next_deterministic_committer_timestamp, parse_args, parse_bisect_start,
+    parse_observed_probe_oid, parse_rebase_head_name, parse_rebase_update_refs,
+    parse_source_commit_metadata_lines, parse_unix_timestamp, resolve_dag_chart_bin, run,
+    run_and_print, run_with_runner, run_with_temp_root,
 };
-use crate::domain::{FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId};
+use crate::domain::{
+    FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
+};
 use crate::merge_pr::{CommandOutput, CommandRunner};
 
 enum ScriptedReply {
@@ -524,6 +531,427 @@ proptest! {
             matches!(evaluate_what_if_check_runs(&skipped_other, &eval_head, &req, &wd_attempt), Ok(WhatIfCheckVerdict::Failed(_)));
         prop_assert!(is_skip_fail);
 
+        // LatestDispatchAttempt::parse filtering, (run_number, run_attempt) ordering, and fail-closed validation
+        let wd_pages = json!([{
+            "total_count": 5,
+            "workflow_runs": [
+                {"id": 10, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "failure", "check_suite_id": 9500},
+                {"id": 11, "run_number": 2, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001},
+                {"id": 14, "run_number": 1, "run_attempt": 2, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "in_progress", "conclusion": null, "check_suite_id": 9000},
+                {"id": 12, "run_number": 3, "run_attempt": 1, "event": "pull_request", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9002},
+                {"id": 13, "run_number": 4, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('a'), "status": "completed", "conclusion": "success", "check_suite_id": 9003}
+            ]
+        }]).to_string();
+        let expected_multi = LatestDispatchAttempt::verified(
+            nz(9001)?,
+            VerifiedProgress::Succeeded,
+            BTreeSet::from([nz(9000)?, nz(9500)?]),
+        );
+        prop_assert_eq!(LatestDispatchAttempt::parse(&wd_pages, &eval_head), Ok(expected_multi.clone()));
+        prop_assert!(expected_multi.is_verified_dispatch_suite(9001));
+        prop_assert!(expected_multi.is_verified_dispatch_suite(9000));
+        prop_assert!(expected_multi.is_verified_dispatch_suite(9500));
+        prop_assert!(!expected_multi.is_verified_dispatch_suite(9002));
+        prop_assert!(!expected_multi.is_verified_dispatch_suite(0));
+        prop_assert!(!LatestDispatchAttempt::absent().is_verified_dispatch_suite(9001));
+        // Same-key multi-run preserves in_progress/failure; rerun (1,2) supersedes failed (1,1)
+        let wd_rerun = json!([{
+            "total_count": 2,
+            "workflow_runs": [
+                {"id": 18, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "failure", "check_suite_id": 9001},
+                {"id": 19, "run_number": 1, "run_attempt": 2, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001}
+            ]
+        }]).to_string();
+        prop_assert_eq!(LatestDispatchAttempt::parse(&wd_rerun, &eval_head), Ok(wd_attempt.clone()));
+        let wd_newer_fail = json!([{
+            "total_count": 2,
+            "workflow_runs": [
+                {"id": 30, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001},
+                {"id": 31, "run_number": 2, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "cancelled", "check_suite_id": 9002}
+            ]
+        }]).to_string();
+        prop_assert_eq!(
+            LatestDispatchAttempt::parse(&wd_newer_fail, &eval_head),
+            Ok(LatestDispatchAttempt::verified(
+                nz(9002)?,
+                VerifiedProgress::Failed {
+                    detail: "latest workflow_dispatch attempt finished with `cancelled`".to_owned(),
+                },
+                BTreeSet::from([nz(9001)?]),
+            ))
+        );
+        let wd_same_key_in_prog = json!([{
+            "total_count": 3,
+            "workflow_runs": [
+                {"id": 25, "run_number": 2, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9002},
+                {"id": 26, "run_number": 2, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "cancelled", "check_suite_id": 9002},
+                {"id": 27, "run_number": 2, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "in_progress", "conclusion": null, "check_suite_id": 9002}
+            ]
+        }]).to_string();
+        let expected_in_prog = LatestDispatchAttempt::verified(
+            nz(9002)?,
+            VerifiedProgress::InProgress,
+            BTreeSet::new(),
+        );
+        prop_assert_eq!(LatestDispatchAttempt::parse(&wd_same_key_in_prog, &eval_head), Ok(expected_in_prog.clone()));
+        let wd_same_key_fail = json!([{
+            "total_count": 2,
+            "workflow_runs": [
+                {"id": 28, "run_number": 2, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "cancelled", "check_suite_id": 9002},
+                {"id": 29, "run_number": 2, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9002}
+            ]
+        }]).to_string();
+        prop_assert_eq!(LatestDispatchAttempt::parse(&wd_same_key_fail, &eval_head), Ok(retry_cancelled.clone()));
+        let wd_in_prog = json!([{
+            "total_count": 1,
+            "workflow_runs": [
+                {"id": 20, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "in_progress", "conclusion": null, "check_suite_id": 9002}
+            ]
+        }]).to_string();
+        prop_assert_eq!(LatestDispatchAttempt::parse(&wd_in_prog, &eval_head), Ok(expected_in_prog));
+        let wd_cancelled = json!([{
+            "total_count": 1,
+            "workflow_runs": [
+                {"id": 21, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "cancelled", "check_suite_id": 9002}
+            ]
+        }]).to_string();
+        prop_assert_eq!(LatestDispatchAttempt::parse(&wd_cancelled, &eval_head), Ok(retry_cancelled));
+        let wd_missing_conc = json!([{
+            "total_count": 1,
+            "workflow_runs": [
+                {"id": 22, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": null, "check_suite_id": 9002}
+            ]
+        }]).to_string();
+        let expected_missing_conc = LatestDispatchAttempt::verified(
+            nz(9002)?,
+            VerifiedProgress::Failed {
+                detail: "latest workflow_dispatch attempt finished with `missing conclusion`"
+                    .to_owned(),
+            },
+            BTreeSet::new(),
+        );
+        prop_assert_eq!(LatestDispatchAttempt::parse(&wd_missing_conc, &eval_head), Ok(expected_missing_conc));
+        let bad_wd_no_total = r#"[{"workflow_runs":[]}]"#.to_owned();
+        let bad_wd_trunc = json!([{"total_count": 2, "workflow_runs": [{"id": 1, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
+        let bad_wd_zero_sid = json!([{"total_count": 1, "workflow_runs": [{"id": 1, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 0}]}]).to_string();
+        let bad_wd_no_sid = json!([{"total_count": 1, "workflow_runs": [{"id": 1, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success"}]}]).to_string();
+        let bad_wd_zero_num = json!([{"total_count": 1, "workflow_runs": [{"id": 1, "run_number": 0, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
+        let bad_wd_no_num = json!([{"total_count": 1, "workflow_runs": [{"id": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
+        let bad_wd_zero_att = json!([{"total_count": 1, "workflow_runs": [{"id": 1, "run_number": 1, "run_attempt": 0, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
+        let bad_wd_no_att = json!([{"total_count": 1, "workflow_runs": [{"id": 1, "run_number": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string();
+        let bad_wd_conflict_suite = json!([{"total_count": 2, "workflow_runs": [
+            {"id": 1, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001},
+            {"id": 2, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9002}
+        ]}]).to_string();
+        for bad_wd in ["[]".to_owned(), "{bad".to_owned(), bad_wd_no_total, bad_wd_trunc, bad_wd_zero_sid, bad_wd_no_sid, bad_wd_zero_num, bad_wd_no_num, bad_wd_zero_att, bad_wd_no_att, bad_wd_conflict_suite] {
+            prop_assert!(LatestDispatchAttempt::parse(&bad_wd, &eval_head).is_err());
+        }
+
+        // Deterministic commit metadata parser and monotonic timestamp calculation
+        prop_assert_eq!(parse_unix_timestamp(" 1700000000\n", "t"), Ok(1_700_000_000));
+        prop_assert!(parse_unix_timestamp("bad", "t").is_err());
+        prop_assert_eq!(next_deterministic_committer_timestamp(100, 150), 150);
+        prop_assert_eq!(next_deterministic_committer_timestamp(100, 100), 101);
+        prop_assert_eq!(next_deterministic_committer_timestamp(u64::MAX, 5), u64::MAX);
+        let good_meta = format!("\n{}\x1fDev\x1fdev@example.com\x1f1700000010\n", sha('b'));
+        prop_assert!(parse_source_commit_metadata_lines(&good_meta).is_ok());
+        for bad_meta in [
+            "bad-fields",
+            &format!("{}\x1fDev\x1fdev@example.com\x1f10\x1fextra", sha('b')),
+            "not-a-sha\x1fDev\x1fdev@example.com\x1f10",
+            &format!("{}\x1f \x1fdev@example.com\x1f10", sha('b')),
+            &format!("{}\x1fDev\x1f \x1f10", sha('b')),
+            &format!("{}\x1fDev\x1fdev@example.com\x1fbad", sha('b')),
+        ] {
+            prop_assert!(parse_source_commit_metadata_lines(bad_meta).is_err());
+        }
+
+        // find_active_worktree_for_branch parsing, active rebase/bisect operation detection, and error branches
+        if let Ok(br_check) = GitBranchName::try_new("child".to_owned()) {
+            let tmp = PropTempDir::new("wt-rebase");
+            let clean_dir = tmp.path().join("clean-main");
+            drop(fs::create_dir_all(clean_dir.join(".git")));
+            let clean_wt = format!(
+                "worktree {}\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n",
+                clean_dir.display()
+            );
+            prop_assert_eq!(find_active_worktree_for_branch(&clean_wt, &br_check), Ok(None));
+            let busy_wt = format!("{clean_wt}\nworktree /wt/child\nHEAD 3333333333333333333333333333333333333333\nbranch refs/heads/child\n");
+            prop_assert_eq!(find_active_worktree_for_branch(&busy_wt, &br_check), Ok(Some("/wt/child".to_owned())));
+            // Branch worktree with BISECT_START (short branch name, HEAD, unreadable) & pre-detach update-refs
+            drop(fs::write(clean_dir.join(".git/BISECT_START"), "child\n"));
+            prop_assert_eq!(find_active_worktree_for_branch(&clean_wt, &br_check), Ok(Some(clean_dir.to_string_lossy().into_owned())));
+            drop(fs::write(clean_dir.join(".git/BISECT_START"), "HEAD\n"));
+            prop_assert_eq!(find_active_worktree_for_branch(&clean_wt, &br_check), Ok(None));
+            drop(fs::write(clean_dir.join(".git/BISECT_START"), "bad branch\n"));
+            prop_assert!(find_active_worktree_for_branch(&clean_wt, &br_check).is_err());
+            drop(fs::remove_file(clean_dir.join(".git/BISECT_START")));
+            drop(fs::create_dir_all(clean_dir.join(".git/BISECT_START")));
+            prop_assert!(find_active_worktree_for_branch(&clean_wt, &br_check).is_err());
+            drop(fs::remove_dir(clean_dir.join(".git/BISECT_START")));
+            prop_assert_eq!(
+                parse_bisect_start("child\n", "bs"),
+                Ok(BTreeSet::from(["refs/heads/child".to_owned()]))
+            );
+            prop_assert_eq!(
+                parse_bisect_start("refs/topic\n", "bs"),
+                Ok(BTreeSet::from(["refs/topic".to_owned(), "refs/heads/refs/topic".to_owned()]))
+            );
+            prop_assert_eq!(
+                parse_bisect_start("refs/heads/child\n", "bs"),
+                Ok(BTreeSet::from([
+                    "refs/heads/child".to_owned(),
+                    "refs/heads/refs/heads/child".to_owned(),
+                ]))
+            );
+            prop_assert_eq!(parse_bisect_start("HEAD\n", "bs"), Ok(BTreeSet::new()));
+            let hex_br = sha('c');
+            prop_assert_eq!(
+                parse_bisect_start(&format!("{hex_br}\n"), "bs"),
+                Ok(BTreeSet::from([format!("refs/heads/{hex_br}")]))
+            );
+            for bad_bs in ["", "  \n", "a\nb\n", "refs/\n", "bad branch\n"] {
+                prop_assert!(parse_bisect_start(bad_bs, "bs").is_err());
+            }
+            // Semantic plan.yaml edge parser and outcome classification
+            let p_edge = TaskEdge::try_new(
+                TaskId::try_new("T-C".to_owned()).map_err(|e| TestCaseError::fail(e.to_string()))?,
+                TaskId::try_new("T-P".to_owned()).map_err(|e| TestCaseError::fail(e.to_string()))?,
+            )
+            .map_err(TestCaseError::fail)?;
+            let y_before = b"tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n      - T-OTHER\n";
+            let y_after = b"tasks:\n  - id: T-C\n    depends_on:\n      - T-OTHER\n";
+            let y_reformat = b"tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n      - T-OTHER\n# fmt\n";
+            let y_wrong = b"tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n";
+            prop_assert_eq!(count_plan_yaml_edge_matches(y_before, &p_edge), Ok(1));
+            prop_assert_eq!(
+                count_plan_yaml_edge_matches(
+                    b"tasks:\n  - id: ' T-C '\n    depends_on:\n      - ' T-P '\n",
+                    &p_edge,
+                ),
+                Ok(1)
+            );
+            prop_assert_eq!(
+                count_plan_yaml_edge_matches(
+                    b"tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n      - ' T-P '\n",
+                    &p_edge,
+                ),
+                Ok(2)
+            );
+            prop_assert_eq!(count_plan_yaml_edge_matches(y_after, &p_edge), Ok(0));
+            prop_assert_eq!(count_plan_yaml_edge_matches(b"tasks:\n  - id: T-C\n", &p_edge), Ok(0));
+            for bad_y in [
+                &[0xffu8][..],
+                b"[\n",
+                b"- 1\n",
+                b"other: 1\n",
+                b"tasks:\n  - 7\n",
+                b"tasks:\n  - depends_on: []\n",
+                b"tasks:\n  - id: '   '\n",
+                b"tasks:\n  - id: T-OTHER\n",
+                b"tasks:\n  - id: T-C\n  - id: ' T-C '\n",
+                b"tasks:\n  - id: T-C\n    depends_on: null\n",
+                b"tasks:\n  - id: T-C\n    depends_on: bad\n",
+                b"tasks:\n  - id: T-C\n    depends_on:\n      - null\n",
+                b"tasks:\n  - id: T-C\n    depends_on:\n      - '   '\n",
+                b"tasks:\n  - id: T-C\n    depends_on:\n      - 9\n",
+            ] {
+                prop_assert!(count_plan_yaml_edge_matches(bad_y, &p_edge).is_err());
+            }
+            prop_assert_eq!(
+                classify_plan_edit_outcome(&Ok(Some(y_before.to_vec())), &Ok(Some(y_before.to_vec())), &p_edge),
+                PlanEditOutcome::Retained
+            );
+            prop_assert_eq!(
+                classify_plan_edit_outcome(&Ok(Some(y_before.to_vec())), &Ok(Some(y_after.to_vec())), &p_edge),
+                PlanEditOutcome::Applied
+            );
+            for (b, a) in [
+                (Ok(None), Ok(None)),
+                (Ok(Some(b"bad: [".to_vec())), Ok(Some(b"bad: [".to_vec()))),
+                (Ok(Some(y_after.to_vec())), Ok(Some(y_after.to_vec()))),
+                (Ok(Some(y_after.to_vec())), Ok(Some(y_before.to_vec()))),
+                (Ok(Some(y_before.to_vec())), Ok(Some(y_reformat.to_vec()))),
+                (Ok(Some(y_before.to_vec())), Ok(Some(y_wrong.to_vec()))),
+                (Ok(Some(y_before.to_vec())), Ok(None)),
+                (Err(io::ErrorKind::PermissionDenied), Ok(None)),
+            ] {
+                prop_assert_eq!(classify_plan_edit_outcome(&b, &a, &p_edge), PlanEditOutcome::Unverified);
+            }
+            let main_det = tmp.path().join("main-det");
+            drop(fs::create_dir_all(main_det.join(".git/rebase-merge")));
+            drop(fs::write(main_det.join(".git/rebase-merge/head-name"), "refs/heads/other\n"));
+            let main_porc = format!("worktree {}\nHEAD {}\ndetached\n\n", main_det.display(), sha('a'));
+            prop_assert_eq!(find_active_worktree_for_branch(&main_porc, &br_check), Ok(None));
+            drop(fs::write(main_det.join(".git/rebase-merge/head-name"), "refs/heads/child\n"));
+            prop_assert_eq!(find_active_worktree_for_branch(&main_porc, &br_check), Ok(Some(main_det.to_string_lossy().into_owned())));
+            let linked_det = tmp.path().join("linked-det");
+            let linked_gd = tmp.path().join("linked-gd");
+            drop(fs::create_dir_all(&linked_det));
+            drop(fs::create_dir_all(linked_gd.join("rebase-apply")));
+            drop(fs::write(linked_det.join(".git"), "gitdir: ../linked-gd\n"));
+            drop(fs::write(linked_gd.join("rebase-apply/head-name"), "refs/heads/child\n"));
+            let linked_porc = format!("worktree {}\nHEAD {}\ndetached\n", linked_det.display(), sha('a'));
+            prop_assert_eq!(find_active_worktree_for_branch(&linked_porc, &br_check), Ok(Some(linked_det.to_string_lossy().into_owned())));
+            let prunable_porc = format!("worktree {}\nHEAD {}\ndetached\nprunable gone\n", tmp.path().join("gone").display(), sha('a'));
+            prop_assert_eq!(find_active_worktree_for_branch(&prunable_porc, &br_check), Ok(None));
+            drop(fs::create_dir_all(linked_gd.join("rebase-merge/head-name")));
+            drop(fs::write(linked_det.join(".git"), format!("gitdir: {}\n", linked_gd.display())));
+            prop_assert!(find_active_worktree_for_branch(&linked_porc, &br_check).is_err());
+            let no_git_porc = format!(
+                "worktree {}\nHEAD {}\ndetached\n\n",
+                tmp.path().join("no-git").display(),
+                sha('a')
+            );
+            prop_assert!(find_active_worktree_for_branch(&no_git_porc, &br_check).is_err());
+            drop(fs::write(linked_det.join(".git"), "malformed\n"));
+            prop_assert!(find_active_worktree_for_branch(&linked_porc, &br_check).is_err());
+            prop_assert_eq!(find_active_worktree_for_branch("worktree /bare.git\nbare\n", &br_check), Ok(None));
+            drop(fs::write(main_det.join(".git/rebase-merge/head-name"), "detached HEAD\n"));
+            drop(fs::write(
+                main_det.join(".git/rebase-merge/update-refs"),
+                format!("refs/heads/child\n{}\n{}\n", sha('b'), "0".repeat(40)),
+            ));
+            prop_assert_eq!(find_active_worktree_for_branch(&main_porc, &br_check), Ok(Some(main_det.to_string_lossy().into_owned())));
+            drop(fs::write(main_det.join(".git/rebase-merge/update-refs"), "bad-update-ref\n"));
+            prop_assert!(find_active_worktree_for_branch(&main_porc, &br_check).is_err());
+            drop(fs::remove_file(main_det.join(".git/rebase-merge/update-refs")));
+            drop(fs::create_dir_all(main_det.join(".git/rebase-merge/update-refs")));
+            prop_assert!(find_active_worktree_for_branch(&main_porc, &br_check).is_err());
+            drop(fs::remove_dir(main_det.join(".git/rebase-merge/update-refs")));
+            drop(fs::write(main_det.join(".git/rebase-merge/head-name"), "malformed-head-name\n"));
+            prop_assert!(find_active_worktree_for_branch(&main_porc, &br_check).is_err());
+            prop_assert_eq!(parse_rebase_head_name("detached HEAD\n", "hn"), Ok(None));
+            prop_assert_eq!(parse_rebase_head_name("refs/heads/x\n", "hn"), Ok(Some("refs/heads/x".to_owned())));
+            for bad_hn in ["", "refs/heads/a\nrefs/heads/b\n", "invalid\n"] {
+                prop_assert!(parse_rebase_head_name(bad_hn, "hn").is_err());
+            }
+            prop_assert!(parse_rebase_update_refs("", "ur").is_ok_and(|s| s.is_empty()));
+            for bad_ur in [
+                "refs/heads/a\nshort\n",
+                &format!("bad\n{}\n{}\n", sha('a'), sha('b')),
+                &format!("refs/heads/a\nbad\n{}\n", sha('b')),
+                &format!("refs/heads/a\n{}\nbad\n", sha('a')),
+            ] {
+                prop_assert!(parse_rebase_update_refs(bad_ur, "ur").is_err());
+            }
+            for bad_wt in [
+                "",
+                "  \n",
+                "worktree  \n",
+                "worktree /a\nHEAD 1111111111111111111111111111111111111111\n",
+                "worktree /a\nHEAD 1111111111111111111111111111111111111111\n\n",
+                "worktree /a\nbranch refs/heads/main\nworktree /b\nbare\n",
+                "worktree /a\nbranch main\n",
+                "worktree /a\nbranch refs/heads/main\ndetached\n",
+                "worktree /a\ndetached\nbranch refs/heads/main\n",
+                "worktree /a\ndetached\nbare\n",
+                "worktree /a\nbare\ndetached\n",
+                "branch refs/heads/child\n",
+                "detached\n",
+                "bare\n",
+                "prunable\n",
+            ] {
+                prop_assert!(find_active_worktree_for_branch(bad_wt, &br_check).is_err());
+            }
+        }
+        // TaskEdge leading-dash refusal and PlanEditOutcome classification
+        prop_assert!(parse_args(&[
+            "child".to_owned(), "--onto=main".to_owned(), "--task=-x".to_owned(), "--dep=T-P".to_owned(), "--collapse".to_owned(),
+        ]).is_err());
+        prop_assert!(parse_args(&[
+            "child".to_owned(), "--onto=main".to_owned(), "--task=T-C".to_owned(), "--dep=--help".to_owned(), "--collapse".to_owned(),
+        ]).is_err());
+        prop_assert!(
+            classify_plan_edit_outcome(
+                &Err(io::ErrorKind::PermissionDenied),
+                &Ok(None),
+                &TaskEdge::try_new(
+                    TaskId::try_new("T-C".to_owned())
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                    TaskId::try_new("T-P".to_owned())
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(TestCaseError::fail)?,
+            ) == PlanEditOutcome::Unverified
+        );
+        // parse_observed_probe_oid empty, valid, and malformed records
+        let probe_ref = "refs/heads/dkubb/try/reparent-child-0123456789abcdef";
+        let valid_ls = format!("{}\t{probe_ref}\n", sha('b'));
+        prop_assert_eq!(parse_observed_probe_oid("", probe_ref), Ok(None));
+        prop_assert!(parse_observed_probe_oid(&valid_ls, probe_ref).is_ok_and(|o| o.is_some()));
+        for bad_ls in [
+            format!("{}\t{probe_ref}\n{}\t{probe_ref}\n", sha('a'), sha('b')),
+            "no-tab".to_owned(),
+            format!("{}\trefs/heads/other\n", sha('a')),
+            format!("not-sha\t{probe_ref}\n"),
+        ] {
+            prop_assert!(parse_observed_probe_oid(&bad_ls, probe_ref).is_err());
+        }
+
+        // format_outcome: Local, WhatIf, and Collapsed (Grandparent with/without TaskEdge & ParentPrefix)
+        if let (Ok(br_n), Ok(pa_n), Ok(gp_n), Ok(rm_n), Ok(t_sha), Ok(h_sha), Ok(t_id), Ok(d_id)) = (
+            GitBranchName::try_new(br),
+            GitBranchName::try_new("parent".to_owned()),
+            GitBranchName::try_new("main".to_owned()),
+            GitRemoteName::try_new("origin".to_owned()),
+            FullGitSha::try_new(sha('a')),
+            FullGitSha::try_new(sha('b')),
+            TaskId::try_new("T-A".to_owned()),
+            TaskId::try_new("T-B".to_owned()),
+        ) {
+            let wf_ref = WhatIfRef::for_branch(&br_n);
+            let o1 = super::TryReparentOutcome {
+                branch: br_n.clone(),
+                parent: pa_n.clone(),
+                grandparent: gp_n.clone(),
+                remote: rm_n.clone(),
+                reparented_head: h_sha.clone(),
+                commit_count: 1,
+                stage: OutcomeStage::Local {
+                    target_kind: ReparentTargetKind::GrandparentHead,
+                    target_sha: t_sha.clone(),
+                },
+            };
+            prop_assert!(format_outcome(&o1).contains("verified `"));
+            let o_wif = super::TryReparentOutcome {
+                stage: OutcomeStage::WhatIf {
+                    target_kind: ReparentTargetKind::ForkPoint,
+                    target_sha: t_sha.clone(),
+                    what_if_ref: wf_ref.clone(),
+                    what_if_ci: WhatIfCiState::Pending,
+                },
+                ..o1.clone()
+            };
+            prop_assert!(format_outcome(&o_wif).contains("what-if CI: pending"));
+            let edge = TaskEdge::try_new(t_id, d_id).ok();
+            let o2 = super::TryReparentOutcome {
+                stage: OutcomeStage::Collapsed {
+                    plan: CollapsePlan::PromoteOntoGrandparent {
+                        target: GrandparentTarget::GrandparentHead(t_sha.clone()),
+                        task_edge: edge,
+                    },
+                    what_if_ref: wf_ref.clone(),
+                    rti_commits_verified: 1,
+                    cleanup_warning: Some("stale lease".to_owned()),
+                },
+                ..o1.clone()
+            };
+            let s2 = format_outcome(&o2);
+            prop_assert!(s2.contains("collapsed `"));
+            prop_assert!(s2.contains("removed plan.yaml edge"));
+            prop_assert!(s2.contains("cleanup warning: stale lease"));
+            let o3 = super::TryReparentOutcome {
+                stage: OutcomeStage::Collapsed {
+                    plan: CollapsePlan::PromoteOntoParentPrefix { target_sha: t_sha },
+                    what_if_ref: wf_ref,
+                    rti_commits_verified: 1,
+                    cleanup_warning: None,
+                },
+                ..o1
+            };
+            prop_assert!(format_outcome(&o3).contains("onto `parent` (parent-prefix)"));
+        }
     }
 
     #[test]
