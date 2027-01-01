@@ -519,23 +519,65 @@ fn enforces_symbiote_plan_verus_obligation_floor_at_341() {
 }
 
 #[test]
-fn enforces_symbiote_provider_contract_verus_obligation_floor_at_45() {
+fn enforces_symbiote_provider_contract_verus_obligation_floor_at_51() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-provider-contract",
             "verus",
-            "verification results:: 45 verified, 0 errors\n",
+            "verification results:: 51 verified, 0 errors\n",
         ),
-        Ok((45, 45))
+        Ok((51, 51))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-provider-contract",
             "verus",
-            "verification results:: 44 verified, 0 errors\n",
+            "verification results:: 50 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("44 < floor 45"))
+        .is_err_and(|m| m.contains("50 < floor 51"))
+    );
+}
+
+#[test]
+fn enforces_symbiote_adapter_cli_verus_obligation_floor_at_768() {
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-adapter-cli",
+            "verus",
+            "verification results:: 768 verified, 0 errors\n",
+        ),
+        Ok((768, 768))
+    );
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-adapter-cli",
+            "verus",
+            "verification results:: 767 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("767 < floor 768"))
+    );
+}
+
+#[test]
+fn enforces_symbiote_adapter_llm_verus_obligation_floor_at_351() {
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-adapter-llm",
+            "verus",
+            "verification results:: 351 verified, 0 errors\n",
+        ),
+        Ok((351, 351))
+    );
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-adapter-llm",
+            "verus",
+            "verification results:: 350 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("350 < floor 351"))
     );
 }
 
