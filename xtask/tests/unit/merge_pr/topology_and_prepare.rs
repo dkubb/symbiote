@@ -214,7 +214,10 @@ fn real_git_topology_permits_dag_chart_joins_and_rejects_foxtrot_stacked_and_unl
     else {
         return Err("expected MergeCommitCreated for [X1, F1]".to_owned());
     };
-    verify_minimal_dag_merge_topology(&mut runner, &fx.clone, "origin/main", &fx.x1, &c1)?;
+    assert_eq!(
+        verify_minimal_dag_merge_topology(&mut runner, &fx.clone, "origin/main", &fx.x1, &c1)?,
+        Some(fx.f1.clone())
+    );
     let msg = git(&fx.clone, &["show", "-s", "--format=%B", c1.as_str()])?;
     assert!(msg.starts_with("Merge dkubb/add/feature onto main"));
     assert!(msg.contains("Task: T-HARDEN-GIT-GATES-AND-WORKTREE-GC"));
@@ -611,7 +614,11 @@ fn assert_interior_three_parent_join_permitted(
         1_798_675_327,
     )?)
     .map_err(|e| e.to_string())?;
-    verify_minimal_dag_merge_topology(runner, &fx.clone, "origin/main", x2, &head_over_join3)
+    assert_eq!(
+        verify_minimal_dag_merge_topology(runner, &fx.clone, "origin/main", x2, &head_over_join3)?,
+        Some(join3)
+    );
+    Ok(())
 }
 
 #[test]

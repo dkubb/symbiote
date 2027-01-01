@@ -1014,31 +1014,11 @@ fn check_run_head_and_ancestor_truth_tables_fail_closed() {
                     }
                 }
             }
-            for has_same_name_passing in [false, true] {
-                for superseded in [false, true] {
-                    let anc =
-                        decide_ancestor_check_run(outcome, role, has_same_name_passing, superseded);
-                    let expected = match outcome {
-                        CheckRunOutcomeClass::CompletedSuccess => AncestorCheckRunDecision::Accept,
-                        CheckRunOutcomeClass::CompletedSkipped => match role {
-                            CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
-                            CheckRunRole::PullRequestOnlyGate
-                                if has_same_name_passing || superseded =>
-                            {
-                                AncestorCheckRunDecision::Accept
-                            }
-                            _ => AncestorCheckRunDecision::Reject,
-                        },
-                        CheckRunOutcomeClass::CompletedCancelled => match role {
-                            CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
-                            _ if superseded => AncestorCheckRunDecision::Accept,
-                            _ => AncestorCheckRunDecision::Reject,
-                        },
-                        CheckRunOutcomeClass::OtherNonPassing => AncestorCheckRunDecision::Reject,
-                    };
-                    assert_eq!(anc, expected);
-                }
-            }
+            let accepted = outcome == CheckRunOutcomeClass::CompletedSuccess
+                || (outcome == CheckRunOutcomeClass::CompletedSkipped
+                    && role != CheckRunRole::VerificationGate);
+            let decision = decide_ancestor_check_run(outcome, role);
+            assert_eq!(decision == AncestorCheckRunDecision::Accept, accepted);
         }
     }
 }

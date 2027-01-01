@@ -198,8 +198,8 @@ pub(crate) struct PullRequestSnapshot {
 pub(crate) enum AncestorCheckOutcome {
     /// At least one non-helper check run or status context succeeded on this commit.
     Green,
-    /// Recorded checks existed, but every check was accepted only as a superseded cancellation or fail-fast helper.
-    SupersededOrSkippedOnly,
+    /// Checks were recorded, but only skipped ones and fail-fast helpers.
+    NoPassingGate,
     /// Zero check runs and zero status contexts were recorded on this commit.
     ZeroChecks,
 }
@@ -211,8 +211,8 @@ pub(crate) struct AncestorVerificationSummary {
     pub(crate) checked: usize,
     /// Ancestor commits with at least one actual successful non-helper check run or status context.
     pub(crate) green: usize,
-    /// Ancestor commits with only superseded cancelled or skipped/helper checks (zero direct successes).
-    pub(crate) superseded_or_skipped: usize,
+    /// Ancestor commits with recorded checks, but without a passing verification gate.
+    pub(crate) no_passing_gate: usize,
     /// Ancestor commits that had zero recorded check runs and zero status contexts.
     pub(crate) zero_check: usize,
 }
@@ -694,11 +694,15 @@ fn collect_passing_check_run_names(status_checks: &[StatusCheck]) -> BTreeSet<&s
     passing
 }
 
+const CI_RECOVERY: &str = "If a run failed or was cancelled, wait until no other run of this pull request is active, since a rerun cancels it, and then repeat it with `gh run rerun`. A commit that is not on the base yet can also be left out by a rebase.";
+
 fn evaluate_pr_status_checks(
-    pr: PullRequestNumber,
-    status_checks: &[StatusCheck],
+    snapshot: &PullRequestSnapshot,
     required_checks: &BTreeSet<String>,
 ) -> Result<(usize, BTreeSet<String>, BTreeSet<String>), String> {
+    let pr = snapshot.number;
+    let commit = &snapshot.head_ref_oid;
+    let status_checks = &snapshot.status_checks;
     let passing_check_run_names = collect_passing_check_run_names(status_checks);
     let mut passed_count = 0usize;
     let mut passing_check_runs = BTreeSet::new();
@@ -725,11 +729,11 @@ fn evaluate_pr_status_checks(
                     HeadCheckRunDecision::Reject => {
                         if status != "COMPLETED" {
                             return Err(format!(
-                                "PR #{pr} check `{name}` is `{status}` (expected `COMPLETED`/`SUCCESS`)"
+                                "PR #{pr} commit `{commit}` check `{name}` is `{status}` (expected `COMPLETED`/`SUCCESS`)"
                             ));
                         }
                         return Err(format!(
-                            "PR #{pr} check `{name}` concluded with `{conclusion}` (expected `SUCCESS`)"
+                            "PR #{pr} commit `{commit}` check `{name}` concluded with `{conclusion}` (expected `SUCCESS`). {CI_RECOVERY}"
                         ));
                     }
                 }
@@ -737,7 +741,7 @@ fn evaluate_pr_status_checks(
             StatusCheck::StatusContext { context, state } => {
                 if state != "SUCCESS" {
                     return Err(format!(
-                        "PR #{pr} status context `{context}` is `{state}` (expected `SUCCESS`)"
+                        "PR #{pr} commit `{commit}` status context `{context}` is `{state}` (expected `SUCCESS`). {CI_RECOVERY}"
                     ));
                 }
                 passed_count += 1;
@@ -799,7 +803,7 @@ fn evaluate_pr_readiness_with_passing(
     }
 
     let (passed_count, passing_check_runs, passing_status_contexts) =
-        evaluate_pr_status_checks(pr, &snapshot.status_checks, required_checks)?;
+        evaluate_pr_status_checks(snapshot, required_checks)?;
     if passed_count == 0 {
         return Err(format!(
             "PR #{pr} has no passing status checks recorded on `{}`; refusing to fast-forward unverified commits",
@@ -875,7 +879,7 @@ pub(crate) fn run_with_runner(
         &required_checks,
     )?;
 
-    let (old_base_sha, fetched_head_sha) =
+    let (old_base_sha, fetched_head_sha, feature_head) =
         fetch_and_verify_fast_forward_shas(runner, repo_root, &args, &snapshot, &verified_url)?;
 
     let ancestor_summary = verify_ancestor_builds_passing(
@@ -884,7 +888,7 @@ pub(crate) fn run_with_runner(
         &repo_nwo,
         &old_base_sha,
         &fetched_head_sha,
-        &head_passing_checks,
+        feature_head.as_ref().map(|sha| (sha, &required_checks)),
     )?;
 
     let (local_branch_fast_forwarded, cleanup_report) = if args.dry_run {
@@ -1043,7 +1047,7 @@ fn fetch_and_verify_fast_forward_shas(
     args: &MergePrArgs,
     snapshot: &PullRequestSnapshot,
     verified_url: &str,
-) -> Result<(FullGitSha, FullGitSha), String> {
+) -> Result<(FullGitSha, FullGitSha, Option<FullGitSha>), String> {
     let base_refspec = format!("refs/heads/{}", snapshot.base_ref_name);
     drop(run_checked_with_verified_remote(
         runner,
@@ -1092,7 +1096,7 @@ fn fetch_and_verify_fast_forward_shas(
     )?;
 
     let base_label = format!("{}/{}", args.remote, snapshot.base_ref_name);
-    verify_minimal_dag_merge_topology(
+    let feature_head = verify_minimal_dag_merge_topology(
         runner,
         repo_root,
         &base_label,
@@ -1100,7 +1104,7 @@ fn fetch_and_verify_fast_forward_shas(
         &fetched_head_sha,
     )?;
 
-    Ok((old_base_sha, fetched_head_sha))
+    Ok((old_base_sha, fetched_head_sha, feature_head))
 }
 
 /// Build the exact `git push` argument vector binding the push to the verified
@@ -1182,7 +1186,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
     let push_cmd = format!("git {}", push_args.join(" "));
     if outcome.dry_run {
         format!(
-            "merge-pr (dry-run): PR #{} ({}) verified for strict fast-forward\n  base: {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  ancestors: {} checked ({} green, {} superseded/skipped-only, {} with zero recorded checks)\n  push: {push_cmd}\n",
+            "merge-pr (dry-run): PR #{} ({}) verified for strict fast-forward\n  base: {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  ancestors: {} checked ({} green, {} without a passing gate, {} with zero recorded checks)\n  push: {push_cmd}\n",
             outcome.pr_number,
             outcome.pr_url,
             outcome.remote,
@@ -1193,7 +1197,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
             outcome.required_checks,
             anc.checked,
             anc.green,
-            anc.superseded_or_skipped,
+            anc.no_passing_gate,
             anc.zero_check,
         )
     } else {
@@ -1203,7 +1207,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
             "left local checkout unchanged (not on a clean target base branch)".to_owned()
         };
         let mut rendered = format!(
-            "merge-pr: fast-forwarded PR #{} ({}) onto {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  ancestors: {} checked ({} green, {} superseded/skipped-only, {} with zero recorded checks)\n  local: {local_note}\n",
+            "merge-pr: fast-forwarded PR #{} ({}) onto {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  ancestors: {} checked ({} green, {} without a passing gate, {} with zero recorded checks)\n  local: {local_note}\n",
             outcome.pr_number,
             outcome.pr_url,
             outcome.remote,
@@ -1214,7 +1218,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
             outcome.required_checks,
             anc.checked,
             anc.green,
-            anc.superseded_or_skipped,
+            anc.no_passing_gate,
             anc.zero_check,
         );
         if let Some(branch) = &outcome.cleanup_report.removable_branch {
@@ -1698,21 +1702,13 @@ pub(crate) fn parse_pre_push_ls_remote(
     Ok(ObservedPrePushRefs { base, pr_head, pr_branch })
 }
 
-/// Validate recorded paginated GitHub check runs and status contexts on an
-/// ancestor commit (commits with no recorded checks are permitted).
-///
-/// When `superseded_by_passing_checks` is `Some(descendant_passing)`, a
-/// `completed`/`cancelled` check run is accepted only if a strictly later
-/// descendant commit containing `commit` passed all required checks including
-/// that check name. Real failures (`failure`, `timed_out`, etc.), still-running
-/// checks (`in_progress`, `queued`, etc.), and non-superseded cancelled checks
-/// (such as on `origin/<base>`) always fail closed, reporting the exact
-/// blocking ancestor commit SHA and exact blocking check run or status context.
+/// Validate all recorded checks on an ancestor commit. The feature head of an
+/// integration merge must also satisfy the target branch's required checks.
 pub(crate) fn validate_ancestor_commit_checks(
     commit: &FullGitSha,
     check_runs_json: &str,
     status_json: &str,
-    superseded_by_passing_checks: Option<&BTreeSet<String>>,
+    feature_required_checks: Option<&BTreeSet<String>>,
 ) -> Result<AncestorCheckOutcome, String> {
     let run_pages: Vec<RawCommitCheckRuns> = parse_paginated_json_pages(
         check_runs_json,
@@ -1742,16 +1738,6 @@ pub(crate) fn validate_ancestor_commit_checks(
         status_pages.into_iter().flat_map(|page| page.statuses).collect();
     let has_recorded_statuses =
         !statuses.is_empty() || expected_total_statuses.is_some_and(|total| total > 0);
-    for state in &aggregate_states {
-        let trimmed = state.trim();
-        let is_empty_pending = !has_recorded_statuses && trimmed.eq_ignore_ascii_case("pending");
-        if !trimmed.eq_ignore_ascii_case("success") && !is_empty_pending {
-            return Err(format!(
-                "blocking ancestor commit `{commit}`: combined GitHub commit status is `{trimmed}` (expected `success`)"
-            ));
-        }
-    }
-
     let mut passing_on_ancestor = BTreeSet::new();
     for run in &check_runs {
         let name = run.name.trim();
@@ -1762,46 +1748,80 @@ pub(crate) fn validate_ancestor_commit_checks(
             passing_on_ancestor.insert(name);
         }
     }
-
-    let mut actual_successes = 0usize;
     for run in &check_runs {
         let name = run.name.trim();
         let status = run.status.trim();
         let conclusion = run.conclusion.as_deref().map_or("", str::trim);
         let outcome = classify_check_run_outcome(status, conclusion);
         let role = classify_check_run_role(name);
-        let has_same_name_passing_run = passing_on_ancestor.contains(name);
-        let superseded = superseded_by_passing_checks.is_some_and(|passing| passing.contains(name));
-        if decide_ancestor_check_run(outcome, role, has_same_name_passing_run, superseded)
-            == AncestorCheckRunDecision::Reject
-        {
+        if decide_ancestor_check_run(outcome, role) == AncestorCheckRunDecision::Reject {
             return Err(format!(
-                "blocking ancestor commit `{commit}`: check run `{name}` is `{status}`/`{conclusion}` (all ancestor builds must pass before merging; cancelled runs are accepted only when superseded by a later passing commit containing the ancestor)"
+                "blocking ancestor commit `{commit}`: check run `{name}` is `{status}`/`{conclusion}` (all recorded ancestor builds must pass before merging). {CI_RECOVERY}"
             ));
-        }
-        if outcome == CheckRunOutcomeClass::CompletedSuccess && role != CheckRunRole::FailFastHelper
-        {
-            actual_successes += 1;
         }
     }
 
+    passing_on_ancestor
+        .retain(|name| classify_check_run_role(name) != CheckRunRole::FailFastHelper);
     for status in &statuses {
         let context = status.context.trim();
         let state = status.state.trim();
         if !state.eq_ignore_ascii_case("success") {
             return Err(format!(
-                "blocking ancestor commit `{commit}`: status `{context}` is `{state}` (all ancestor builds must pass before merging)"
+                "blocking ancestor commit `{commit}`: status `{context}` is `{state}` (all recorded ancestor builds must pass before merging). {CI_RECOVERY}"
             ));
         }
-        actual_successes += 1;
+        if classify_check_run_role(context) != CheckRunRole::FailFastHelper {
+            passing_on_ancestor.insert(context);
+        }
+    }
+    for state in &aggregate_states {
+        let trimmed = state.trim();
+        let is_empty_pending = !has_recorded_statuses && trimmed.eq_ignore_ascii_case("pending");
+        if !trimmed.eq_ignore_ascii_case("success") && !is_empty_pending {
+            return Err(format!(
+                "blocking ancestor commit `{commit}`: combined GitHub commit status is `{trimmed}` (expected `success`). {CI_RECOVERY}"
+            ));
+        }
+    }
+
+    if let Some(required_checks) = feature_required_checks {
+        verify_feature_head_checks(commit, required_checks, &passing_on_ancestor)?;
     }
 
     if check_runs.is_empty() && statuses.is_empty() {
         Ok(AncestorCheckOutcome::ZeroChecks)
-    } else if actual_successes > 0 {
+    } else if !passing_on_ancestor.is_empty() {
         Ok(AncestorCheckOutcome::Green)
     } else {
-        Ok(AncestorCheckOutcome::SupersededOrSkippedOnly)
+        Ok(AncestorCheckOutcome::NoPassingGate)
+    }
+}
+
+const FEATURE_HEAD_RECOVERY: &str = "Push this commit alone as the head of the pull request, wait until it passes, and only then push the merge commit.";
+
+fn verify_feature_head_checks(
+    commit: &FullGitSha,
+    required_checks: &BTreeSet<String>,
+    passing_checks: &BTreeSet<&str>,
+) -> Result<(), String> {
+    if required_checks.is_empty() && passing_checks.is_empty() {
+        return Err(format!(
+            "feature head `{commit}` has no passing checks. {FEATURE_HEAD_RECOVERY}"
+        ));
+    }
+    let missing: Vec<&str> = required_checks
+        .iter()
+        .map(String::as_str)
+        .filter(|required| !passing_checks.contains(required))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "feature head `{commit}` is missing passing required check(s): `{}`. {FEATURE_HEAD_RECOVERY}",
+            missing.join("`, `")
+        ))
     }
 }
 
@@ -1828,7 +1848,7 @@ pub(crate) fn verify_minimal_dag_merge_topology(
     base_label: &str,
     old_base_sha: &FullGitSha,
     fetched_head_sha: &FullGitSha,
-) -> Result<(), String> {
+) -> Result<Option<FullGitSha>, String> {
     reject_shallow_repository(runner, repo_root)?;
     let range = format!("{old_base_sha}..{fetched_head_sha}");
     let out = run_checked(
@@ -1839,7 +1859,7 @@ pub(crate) fn verify_minimal_dag_merge_topology(
     )?;
     let merges = parse_merge_parents_lines(&out)?;
     if merges.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let first_parent_out = run_checked(
@@ -1879,6 +1899,7 @@ pub(crate) fn verify_minimal_dag_merge_topology(
         ));
     }
 
+    let mut feature_head = None;
     for (commit, parents) in &merges {
         if *commit == *fetched_head_sha && parents.len() != 2 {
             return Err(format!(
@@ -1909,6 +1930,7 @@ pub(crate) fn verify_minimal_dag_merge_topology(
                     parents[0],
                 ));
             }
+            feature_head = Some(parents[1].clone());
         } else if base_first_parents.contains(&parents[0]) {
             return Err(format!(
                 "stacked, chained-queue, or buried target-base merge commit `{commit}` merges target-base ancestor `{}` as first parent below HEAD `{fetched_head_sha}`; discard stale or unlanded queue merges and create a single `[{base_label}, feature_head]` merge at HEAD instead",
@@ -1916,7 +1938,7 @@ pub(crate) fn verify_minimal_dag_merge_topology(
             ));
         }
     }
-    Ok(())
+    Ok(feature_head)
 }
 
 fn verify_ancestor_builds_passing(
@@ -1925,24 +1947,25 @@ fn verify_ancestor_builds_passing(
     repo_nwo: &str,
     old_base_sha: &FullGitSha,
     fetched_head_sha: &FullGitSha,
-    head_passing_checks: &BTreeSet<String>,
+    feature_head_checks: Option<(&FullGitSha, &BTreeSet<String>)>,
 ) -> Result<AncestorVerificationSummary, String> {
     let range = format!("{old_base_sha}..{fetched_head_sha}");
     let rev_list_out =
         run_checked(runner, "git", &["--no-replace-objects", "rev-list", &range], repo_root)?;
     let range_commits = parse_commit_sha_lines(&rev_list_out)?;
 
-    let mut ancestors: Vec<(FullGitSha, Option<&BTreeSet<String>>)> =
-        Vec::with_capacity(range_commits.len() + 1);
-    ancestors.push((old_base_sha.clone(), None));
-    for sha in range_commits {
-        if sha != *fetched_head_sha {
-            ancestors.push((sha, Some(head_passing_checks)));
-        }
+    if let Some((feature_head, _)) = feature_head_checks
+        && !range_commits.contains(feature_head)
+    {
+        return Err(format!(
+            "`git rev-list {range}` did not include feature head `{feature_head}`"
+        ));
     }
+    let ancestors = std::iter::once(old_base_sha)
+        .chain(range_commits.iter().filter(|sha| *sha != fetched_head_sha));
 
     let mut summary = AncestorVerificationSummary::default();
-    for (ancestor, superseded) in &ancestors {
+    for ancestor in ancestors {
         let check_runs_endpoint =
             format!("repos/{repo_nwo}/commits/{ancestor}/check-runs?per_page=100");
         let check_runs_json = run_checked(
@@ -1958,12 +1981,19 @@ fn verify_ancestor_builds_passing(
             &["api", "--paginate", "--hostname", "github.com", &status_endpoint],
             repo_root,
         )?;
-        let outcome =
-            validate_ancestor_commit_checks(ancestor, &check_runs_json, &status_json, *superseded)?;
+        let required_checks = feature_head_checks
+            .filter(|(feature_head, _)| *feature_head == ancestor)
+            .map(|(_, required_checks)| required_checks);
+        let outcome = validate_ancestor_commit_checks(
+            ancestor,
+            &check_runs_json,
+            &status_json,
+            required_checks,
+        )?;
         summary.checked += 1;
         match outcome {
             AncestorCheckOutcome::Green => summary.green += 1,
-            AncestorCheckOutcome::SupersededOrSkippedOnly => summary.superseded_or_skipped += 1,
+            AncestorCheckOutcome::NoPassingGate => summary.no_passing_gate += 1,
             AncestorCheckOutcome::ZeroChecks => summary.zero_check += 1,
         }
     }

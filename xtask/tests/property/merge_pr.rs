@@ -670,9 +670,8 @@ proptest! {
         });
         prop_assert!(evaluate_pr_readiness(&skipped_non_helper, None, &req).is_err());
 
-        // Ancestor commit check validation: passing, skipped helper, co-occurring or superseded
-        // Merge Conflict Gate skipped, lone Merge Conflict Gate skipped, non-helper skipped,
-        // superseded cancelled, non-superseded cancelled, failed run, failed status, invalid JSONs.
+        // Ancestor validation also covers skipped helpers, same-commit passes,
+        // cancelled or failed runs, failed statuses, and invalid responses.
         let ok_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"name\":\"Fail-Fast Cancel (CI Gate)\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
         let ok_status = "{\"statuses\":[{\"context\":\"lint\",\"state\":\"success\"}]}";
         let empty_status = "{\"statuses\":[]}";
@@ -691,40 +690,37 @@ proptest! {
             Ok(AncestorCheckOutcome::Green)
         );
         let lone_mc = "{\"check_runs\":[{\"name\":\"Merge Conflict Gate\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
-        let legacy_mc_status = "{\"statuses\":[{\"context\":\"Merge Conflict Gate\",\"state\":\"success\"}]}";
-        prop_assert!(validate_ancestor_commit_checks(&old_sha, lone_mc, legacy_mc_status, None).is_err());
         prop_assert_eq!(
-            validate_ancestor_commit_checks(&old_sha, lone_mc, empty_status, Some(&req_mc)),
-            Ok(AncestorCheckOutcome::SupersededOrSkippedOnly)
+            validate_ancestor_commit_checks(&old_sha, lone_mc, empty_status, None),
+            Ok(AncestorCheckOutcome::NoPassingGate)
         );
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, lone_mc, empty_status, Some(&req_mc)).is_err());
         let passing_helper_only = "{\"check_runs\":[{\"name\":\"Fail-Fast Cancel (CI Gate)\",\"status\":\"completed\",\"conclusion\":\"success\"}]}";
         prop_assert_eq!(
             validate_ancestor_commit_checks(&old_sha, passing_helper_only, empty_status, None),
-            Ok(AncestorCheckOutcome::SupersededOrSkippedOnly)
+            Ok(AncestorCheckOutcome::NoPassingGate)
         );
         let skipped_other = "{\"check_runs\":[{\"name\":\"other\",\"status\":\"completed\",\"conclusion\":\"skipped\"}]}";
         prop_assert!(
-            validate_ancestor_commit_checks(&old_sha, skipped_other, ok_status, Some(&req)).is_err()
+            validate_ancestor_commit_checks(&old_sha, skipped_other, ok_status, None).is_err()
         );
 
-        let cancelled_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"cancelled\"}]}";
-        prop_assert_eq!(
-            validate_ancestor_commit_checks(&old_sha, cancelled_runs, empty_status, Some(&req)),
-            Ok(AncestorCheckOutcome::SupersededOrSkippedOnly)
-        );
-        prop_assert_eq!(
-            validate_ancestor_commit_checks(&old_sha, cancelled_runs, ok_status, Some(&req)),
-            Ok(AncestorCheckOutcome::Green)
-        );
-        prop_assert!(validate_ancestor_commit_checks(&old_sha, cancelled_runs, ok_status, None).is_err());
-        prop_assert!(
-            validate_ancestor_commit_checks(&old_sha, cancelled_runs, ok_status, Some(&extra_req))
-                .is_err()
-        );
+        let cancelled_runs = r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"cancelled"}]}"#;
+        for statuses in [empty_status, ok_status] {
+            let err = validate_ancestor_commit_checks(&old_sha, cancelled_runs, statuses, None)
+                .err().ok_or_else(|| TestCaseError::fail("cancelled ancestor must fail"))?;
+            for detail in [old_sha.as_str(), "ci", "cancelled", "gh run rerun", "rebase"] {
+                prop_assert!(err.contains(detail), "{}", err);
+            }
+        }
+        let cancelled_helper = cancelled_runs.replace("\"ci\"", "\"Fail-Fast Cancel (CI Gate)\"");
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, &cancelled_helper, ok_status, None).is_err());
+        let cancelled_with_pass = r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"cancelled"},{"name":"ci","status":"completed","conclusion":"success"}]}"#;
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, cancelled_with_pass, ok_status, None).is_err());
         let fail_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}";
-        prop_assert!(validate_ancestor_commit_checks(&old_sha, fail_runs, ok_status, Some(&req)).is_err());
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, fail_runs, ok_status, None).is_err());
         let running_runs = "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"in_progress\",\"conclusion\":null}]}";
-        prop_assert!(validate_ancestor_commit_checks(&old_sha, running_runs, ok_status, Some(&req)).is_err());
+        prop_assert!(validate_ancestor_commit_checks(&old_sha, running_runs, ok_status, None).is_err());
         let fail_status = "{\"statuses\":[{\"context\":\"lint\",\"state\":\"failure\"}]}";
         prop_assert!(validate_ancestor_commit_checks(&old_sha, ok_runs, fail_status, None).is_err());
         prop_assert!(validate_ancestor_commit_checks(&old_sha, "bad", ok_status, None).is_err());
@@ -784,7 +780,7 @@ proptest! {
             ancestor_summary: AncestorVerificationSummary {
                 checked: 3,
                 green: 1,
-                superseded_or_skipped: 1,
+                no_passing_gate: 1,
                 zero_check: 1,
             },
             is_cross_repository: false,
@@ -793,7 +789,7 @@ proptest! {
             cleanup_report: PostMergeCleanupReport::default(),
         };
         prop_assert!(format_outcome(&outcome).contains("dry-run"));
-        prop_assert!(format_outcome(&outcome).contains("3 checked (1 green, 1 superseded/skipped-only, 1 with zero recorded checks)"));
+        prop_assert!(format_outcome(&outcome).contains("3 checked (1 green, 1 without a passing gate, 1 with zero recorded checks)"));
         outcome.is_cross_repository = true;
         prop_assert!(!format_outcome(&outcome).contains("--atomic"));
         outcome.is_cross_repository = false;
@@ -1037,14 +1033,9 @@ proptest! {
         steps.push(exit_out(1, "", "")); // sib not anc of other
         steps.push(exit_out(1, "", "")); // old not anc of mid
         steps.push(exit_out(1, "", "")); // mid not anc of old
-        steps.push(ok_out(format!("{head_sha}\n{mid_sha}\n"))); // rev-list range
-        steps.push(ok_out("{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}]}"));   // old_sha check-runs (green)
-        steps.push(ok_out(empty_status)); // old_sha status
-        steps.push(ok_out("{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"cancelled\"}]}")); // mid_sha check-runs (superseded-only)
-        steps.push(ok_out(empty_status)); // mid_sha status
-        let mut r = ScriptedRunner::from_results(steps);
-        let dry_res = run_and_print(cwd, &[pr_arg.clone(), "--dry-run".to_owned()], &mut r);
-        prop_assert!(dry_res.is_ok());
+        verify_feature_and_earlier_checks(
+            steps, &pr_arg, rules_resp, [&head_sha, &mid_sha, &other_sha, &sib_sha],
+        )?;
 
         let mut steps_buried = base_steps(pr_resp.clone(), &head_sha, 0);
         steps_buried.push(ok_out(format!("{mid_sha} {old_sha} {other_sha}\n")));
@@ -1201,24 +1192,33 @@ proptest! {
             ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 13: rev-list --first-parent --parents range
             exit_out(1, "", ""),                              // 14: is-ancestor p0..p1
             exit_out(1, "", ""),                              // 15: is-ancestor p1..p0
-            ok_out(format!("{head_sha}\n")),                  // 16: rev-list range
+            ok_out(format!("{head_sha}\n{mid_sha}\n")),     // 16: rev-list range
             ok_out(empty_runs),                               // 17: ancestor check-runs
             ok_out(empty_status),                             // 18: ancestor status
-            ok_out(pr_resp.clone()),                          // 19: gh pr view refresh before push
+            ok_out(r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}"#),                              // 19: feature head check-runs
+            ok_out(empty_status),                            // 20: feature head status
+            ok_out(pr_resp.clone()),                          // 21: gh pr view refresh before push
             ok_out(format!(
                 "{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
-            )),                                               // 20: ls-remote
-            ok_out(&porcelain_ff),                            // 21: git push
-            ok_out(""),                                       // 22: git fetch --prune
-            ok_out("main\n"),                                 // 23: symbolic-ref
-            ok_out(""),                                       // 24: git status --porcelain --untracked-files=normal
-            ok_out(""),                                       // 25: git merge --ff-only
-            exit_out(1, "", ""),                              // 26: rev-parse head branch (fail-soft)
-            ok_out(""),                                       // 27: worktree list (fail-soft)
+            )),                                               // 22: ls-remote
+            ok_out(&porcelain_ff),                            // 23: git push
+            ok_out(""),                                       // 24: git fetch --prune
+            ok_out("main\n"),                                 // 25: symbolic-ref
+            ok_out(""),                                       // 26: git status --porcelain --untracked-files=normal
+            ok_out(""),                                       // 27: git merge --ff-only
+            exit_out(1, "", ""),                              // 28: rev-parse head branch (fail-soft)
+            ok_out(""),                                       // 29: worktree list (fail-soft)
         ];
 
-        // Runner error at every fail-closed step index (0..=25) fails closed.
-        for fail_idx in 0..=25 {
+        // The unchanged script merges. The base has no recorded checks and needs none.
+        let mut complete = ScriptedRunner::from_results(full_live_steps.clone());
+        let outcome = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut complete)
+            .map_err(TestCaseError::fail)?;
+        prop_assert_eq!(outcome.ancestor_summary.zero_check, 1);
+        prop_assert_eq!(outcome.ancestor_summary.green, 1);
+
+        // Runner error at every fail-closed step index (0..=27) fails closed.
+        for fail_idx in 0..=27 {
             let mut mutated = full_live_steps.clone();
             mutated[fail_idx] = ScriptStep::Error("injected failure".to_owned());
             let mut r = ScriptedRunner::from_results(mutated);
@@ -1249,13 +1249,13 @@ proptest! {
             (13, "not-a-sha".to_owned()),
             (16, "not-a-sha".to_owned()),
             (17, "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}".to_owned()),
-            (19, "not-json".to_owned()),
-            (19, mirror_pr_resp),
-            (19, moved_pr_resp),
-            (19, failed_rerun_pr_resp),
-            (19, status_only_pr_resp),
-            (20, "bad\trefs/heads/main\n".to_owned()),
-            (21, format!("To origin\n=\t{head_sha}^{{commit}}:refs/heads/main\t[up to date]\nDone\n")),
+            (21, "not-json".to_owned()),
+            (21, mirror_pr_resp),
+            (21, moved_pr_resp),
+            (21, failed_rerun_pr_resp),
+            (21, status_only_pr_resp),
+            (22, "bad\trefs/heads/main\n".to_owned()),
+            (23, format!("To origin\n=\t{head_sha}^{{commit}}:refs/heads/main\t[up to date]\nDone\n")),
         ] {
             let mut mutated = full_live_steps.clone();
             mutated[idx] = ok_out(bad_payload);
@@ -1270,7 +1270,7 @@ proptest! {
             exit_out(1, "!\tref\t[rejected] (stale info)", "atomic push failed"),
         ] {
             let mut mutated = full_live_steps.clone();
-            mutated[21] = push_err_step;
+            mutated[23] = push_err_step;
             let mut r = ScriptedRunner::from_results(mutated);
             let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
             prop_assert!(res.is_err());
@@ -1285,6 +1285,112 @@ proptest! {
         );
         prop_assert!(base_mismatch.is_err());
     }
+}
+
+fn verify_feature_and_earlier_checks(
+    mut steps: Vec<ScriptStep>,
+    pr_arg: &str,
+    rules_resp: &str,
+    commits: [&str; 4],
+) -> Result<(), TestCaseError> {
+    let cwd = Path::new(".");
+    let dry_args = [pr_arg.to_owned(), "--dry-run".to_owned()];
+    let empty_runs = r#"{"check_runs":[]}"#;
+    let empty_status = r#"{"statuses":[]}"#;
+    let passing_ci =
+        r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}"#;
+    let [head_sha, mid_sha, other_sha, sib_sha] = commits;
+
+    let mut missing_feature = steps.clone();
+    missing_feature.push(ok_out(head_sha));
+    let mut runner = ScriptedRunner::from_results(missing_feature);
+    let err = run_with_runner(cwd, &dry_args, &mut runner)
+        .err()
+        .ok_or_else(|| TestCaseError::fail("rev-list omitted the feature head"))?;
+    prop_assert!(err.contains("did not include feature head") && err.contains(mid_sha), "{}", err);
+
+    steps.push(ok_out(format!("{head_sha}\n{mid_sha}\n{other_sha}\n{sib_sha}\n")));
+    let passing_status = r#"{"statuses":[{"context":"ci","state":"success"}]}"#;
+    let skipped_helper = r#"{"check_runs":[{"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped"}]}"#;
+    steps.push(ok_out(passing_ci)); // base check runs
+    steps.push(ok_out(empty_status)); // base status
+
+    for (rules, runs, statuses) in [
+        (rules_resp, passing_ci, empty_status),
+        (rules_resp, empty_runs, passing_status),
+        ("[]", passing_ci, empty_status),
+    ] {
+        let mut responses = steps.clone();
+        responses[4] = ok_out(rules);
+        responses.extend([
+            ok_out(runs),
+            ok_out(statuses), // feature head
+            ok_out(empty_runs),
+            ok_out(empty_status), // first intermediate commit
+            ok_out(skipped_helper),
+            ok_out(empty_status), // second intermediate commit
+        ]);
+        let mut runner = ScriptedRunner::from_results(responses.clone());
+        let outcome = run_with_runner(cwd, &dry_args, &mut runner).map_err(TestCaseError::fail)?;
+        prop_assert_eq!(outcome.ancestor_summary.checked, 4);
+        prop_assert_eq!(outcome.ancestor_summary.green, 2);
+        prop_assert_eq!(outcome.ancestor_summary.no_passing_gate, 1);
+        prop_assert_eq!(outcome.ancestor_summary.zero_check, 1);
+        prop_assert!(runner.responses.is_empty());
+        let mut printing = ScriptedRunner::from_results(responses);
+        prop_assert!(run_and_print(cwd, &dry_args, &mut printing).is_ok());
+    }
+
+    let unrelated = passing_ci.replace("\"ci\"", "\"other-check\"");
+    let lint_only = passing_ci.replace("\"ci\"", "\"ci/lint\"");
+    let two_rules =
+        rules_resp.replace(r#"{"context":"ci"}"#, r#"{"context":"ci"},{"context":"ci/lint"}"#);
+    let skipped = passing_ci.replace("success", "skipped");
+    let running = passing_ci.replace("completed", "in_progress");
+    let cancelled = passing_ci.replace("success", "cancelled");
+    let failed = passing_ci.replace("success", "failure");
+    let helper = passing_ci.replace("\"ci\"", "\"Fail-Fast Cancel (CI Gate)\"");
+    let helper_status = passing_status.replace("\"ci\"", "\"Fail-Fast Cancel (CI Gate)\"");
+    for (rules, runs, statuses, detail) in [
+        (rules_resp, empty_runs, empty_status, "required check(s): `ci`."),
+        (rules_resp, unrelated.as_str(), empty_status, "required check(s): `ci`."),
+        (two_rules.as_str(), passing_ci, empty_status, "required check(s): `ci/lint`."),
+        (two_rules.as_str(), lint_only.as_str(), empty_status, "required check(s): `ci`."),
+        (rules_resp, skipped.as_str(), empty_status, "skipped"),
+        (rules_resp, running.as_str(), empty_status, "in_progress"),
+        (rules_resp, cancelled.as_str(), empty_status, "cancelled"),
+        (rules_resp, failed.as_str(), empty_status, "failure"),
+        ("[]", empty_runs, empty_status, "no passing checks"),
+        ("[]", helper.as_str(), empty_status, "no passing checks"),
+        ("[]", empty_runs, helper_status.as_str(), "no passing checks"),
+    ] {
+        let mut responses = steps.clone();
+        responses[4] = ok_out(rules);
+        responses.extend([ok_out(runs), ok_out(statuses)]);
+        let mut runner = ScriptedRunner::from_results(responses);
+        let err = run_with_runner(cwd, &dry_args, &mut runner)
+            .err()
+            .ok_or_else(|| TestCaseError::fail("feature head lacked a passing check"))?;
+        prop_assert!(err.contains(mid_sha) && err.contains(detail), "{}", err);
+        prop_assert!(runner.responses.is_empty());
+    }
+
+    steps.extend([
+        ok_out(passing_ci),
+        ok_out(empty_status), // feature head
+        ok_out(cancelled),
+        ok_out(empty_status), // earlier commit
+    ]);
+    let mut runner = ScriptedRunner::from_results(steps);
+    let err = run_with_runner(cwd, &dry_args, &mut runner)
+        .err()
+        .ok_or_else(|| TestCaseError::fail("cancelled intermediate check must fail"))?;
+    for detail in [other_sha, "ci", "cancelled", "gh run rerun", "rebase"] {
+        prop_assert!(err.contains(detail), "{}", err);
+    }
+    prop_assert!(runner.responses.is_empty());
+
+    Ok(())
 }
 
 proptest! {

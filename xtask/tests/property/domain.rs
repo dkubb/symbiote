@@ -774,43 +774,11 @@ proptest! {
                         }
                     }
                 }
-                for has_same_name_passing in [false, true] {
-                    for superseded in [false, true] {
-                        let anc = super::decide_ancestor_check_run(
-                            outcome,
-                            role,
-                            has_same_name_passing,
-                            superseded,
-                        );
-                        let expected = match outcome {
-                            super::CheckRunOutcomeClass::CompletedSuccess => {
-                                super::AncestorCheckRunDecision::Accept
-                            }
-                            super::CheckRunOutcomeClass::CompletedSkipped => match role {
-                                super::CheckRunRole::FailFastHelper => {
-                                    super::AncestorCheckRunDecision::Accept
-                                }
-                                super::CheckRunRole::PullRequestOnlyGate
-                                    if has_same_name_passing || superseded =>
-                                {
-                                    super::AncestorCheckRunDecision::Accept
-                                }
-                                _ => super::AncestorCheckRunDecision::Reject,
-                            },
-                            super::CheckRunOutcomeClass::CompletedCancelled => match role {
-                                super::CheckRunRole::FailFastHelper => {
-                                    super::AncestorCheckRunDecision::Accept
-                                }
-                                _ if superseded => super::AncestorCheckRunDecision::Accept,
-                                _ => super::AncestorCheckRunDecision::Reject,
-                            },
-                            super::CheckRunOutcomeClass::OtherNonPassing => {
-                                super::AncestorCheckRunDecision::Reject
-                            }
-                        };
-                        prop_assert_eq!(anc, expected);
-                    }
-                }
+                let accepted = outcome == super::CheckRunOutcomeClass::CompletedSuccess
+                    || (outcome == super::CheckRunOutcomeClass::CompletedSkipped
+                        && role != super::CheckRunRole::VerificationGate);
+                let decision = super::decide_ancestor_check_run(outcome, role);
+                prop_assert_eq!(decision == super::AncestorCheckRunDecision::Accept, accepted);
             }
         }
     }

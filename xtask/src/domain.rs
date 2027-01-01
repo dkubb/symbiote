@@ -1093,36 +1093,26 @@ mod check_runs {
         /// Decision for evaluating one `CheckRun` on an ancestor commit.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum AncestorCheckRunDecision {
-            /// Check passed, was superseded by a passing descendant, or is an allowed skipped check.
+            /// Check passed or is an allowed skipped check.
             Accept,
             /// Reject the ancestor commit fail-closed.
             Reject,
         }
 
-        /// Specification decision for one `CheckRun` on an ancestor commit.
+        /// Specification decision for one `CheckRun` on an ancestor commit. A skipped
+        /// PR-only gate says nothing there: it judges the head of a pull request, and
+        /// a `workflow_dispatch` run always skips it.
         pub open spec fn spec_decide_ancestor_check_run(
             outcome: CheckRunOutcomeClass,
             role: CheckRunRole,
-            has_same_name_passing_run: bool,
-            superseded_by_passing_descendant: bool,
         ) -> AncestorCheckRunDecision {
-            match outcome {
-                CheckRunOutcomeClass::CompletedSuccess => AncestorCheckRunDecision::Accept,
-                CheckRunOutcomeClass::CompletedSkipped => match role {
-                    CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
-                    CheckRunRole::PullRequestOnlyGate
-                        if has_same_name_passing_run || superseded_by_passing_descendant =>
-                    {
-                        AncestorCheckRunDecision::Accept
-                    }
-                    _ => AncestorCheckRunDecision::Reject,
-                },
-                CheckRunOutcomeClass::CompletedCancelled => match role {
-                    CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
-                    _ if superseded_by_passing_descendant => AncestorCheckRunDecision::Accept,
-                    _ => AncestorCheckRunDecision::Reject,
-                },
-                CheckRunOutcomeClass::OtherNonPassing => AncestorCheckRunDecision::Reject,
+            match (outcome, role) {
+                (CheckRunOutcomeClass::CompletedSuccess, _)
+                | (
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    CheckRunRole::FailFastHelper | CheckRunRole::PullRequestOnlyGate,
+                ) => AncestorCheckRunDecision::Accept,
+                _ => AncestorCheckRunDecision::Reject,
             }
         }
 
@@ -1132,48 +1122,24 @@ mod check_runs {
         pub const fn decide_ancestor_check_run(
             outcome: CheckRunOutcomeClass,
             role: CheckRunRole,
-            has_same_name_passing_run: bool,
-            superseded_by_passing_descendant: bool,
         ) -> (out: AncestorCheckRunDecision)
             ensures
-                out == spec_decide_ancestor_check_run(
+                out == spec_decide_ancestor_check_run(outcome, role),
+                matches!(
                     outcome,
-                    role,
-                    has_same_name_passing_run,
-                    superseded_by_passing_descendant,
-                ),
-                (outcome == CheckRunOutcomeClass::OtherNonPassing)
-                    ==> (out == AncestorCheckRunDecision::Reject),
-                (role == CheckRunRole::VerificationGate
-                    && outcome == CheckRunOutcomeClass::CompletedSkipped)
-                    ==> (out == AncestorCheckRunDecision::Reject),
-                (role == CheckRunRole::PullRequestOnlyGate
-                    && !has_same_name_passing_run
-                    && !superseded_by_passing_descendant
-                    && outcome == CheckRunOutcomeClass::CompletedSkipped)
-                    ==> (out == AncestorCheckRunDecision::Reject),
-                (role != CheckRunRole::FailFastHelper
-                    && !superseded_by_passing_descendant
-                    && outcome == CheckRunOutcomeClass::CompletedCancelled)
-                    ==> (out == AncestorCheckRunDecision::Reject),
+                    CheckRunOutcomeClass::CompletedCancelled | CheckRunOutcomeClass::OtherNonPassing
+                ) ==> (out == AncestorCheckRunDecision::Reject),
+                (outcome == CheckRunOutcomeClass::CompletedSkipped)
+                    ==> ((out == AncestorCheckRunDecision::Accept)
+                        <==> (role != CheckRunRole::VerificationGate)),
         {
-            match outcome {
-                CheckRunOutcomeClass::CompletedSuccess => AncestorCheckRunDecision::Accept,
-                CheckRunOutcomeClass::CompletedSkipped => match role {
-                    CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
-                    CheckRunRole::PullRequestOnlyGate
-                        if has_same_name_passing_run || superseded_by_passing_descendant =>
-                    {
-                        AncestorCheckRunDecision::Accept
-                    }
-                    _ => AncestorCheckRunDecision::Reject,
-                },
-                CheckRunOutcomeClass::CompletedCancelled => match role {
-                    CheckRunRole::FailFastHelper => AncestorCheckRunDecision::Accept,
-                    _ if superseded_by_passing_descendant => AncestorCheckRunDecision::Accept,
-                    _ => AncestorCheckRunDecision::Reject,
-                },
-                CheckRunOutcomeClass::OtherNonPassing => AncestorCheckRunDecision::Reject,
+            match (outcome, role) {
+                (CheckRunOutcomeClass::CompletedSuccess, _)
+                | (
+                    CheckRunOutcomeClass::CompletedSkipped,
+                    CheckRunRole::FailFastHelper | CheckRunRole::PullRequestOnlyGate,
+                ) => AncestorCheckRunDecision::Accept,
+                _ => AncestorCheckRunDecision::Reject,
             }
         }
 
@@ -1210,8 +1176,7 @@ mod check_runs {
 
         /// Prove that on a PR head without a co-occurring same-name pass, any
         /// non-helper `SKIPPED` check run (including `Merge Conflict Gate`) is
-        /// always rejected, and on an ancestor any unsuperseded non-helper
-        /// `SKIPPED` check run without a co-occurring same-name pass is rejected.
+        /// always rejected.
         pub proof fn lemma_pr_head_rejects_unmatched_non_helper_skipped_checks(
             role: CheckRunRole,
             is_required: bool,
@@ -1226,22 +1191,11 @@ mod check_runs {
                     is_required,
                     false,
                 ) == HeadCheckRunDecision::Reject,
-                spec_decide_ancestor_check_run(
-                    CheckRunOutcomeClass::CompletedSkipped,
-                    role,
-                    false,
-                    false,
-                ) == AncestorCheckRunDecision::Reject,
         {
         }
 
-        /// Prove that a collapsed commit carrying both an earlier `workflow_dispatch`
-        /// `SKIPPED` `Merge Conflict Gate` and a passing `Merge Conflict Gate`
-        /// (or a passing descendant on ancestors) is accepted cleanly.
-        pub proof fn lemma_cooccurring_pr_only_skipped_check_accepted(
-            is_required: bool,
-            superseded_by_passing_descendant: bool,
-        )
+        /// A PR-only skipped check is ignored when the same commit also has a passing run.
+        pub proof fn lemma_cooccurring_pr_only_skipped_check_accepted(is_required: bool)
             ensures
                 spec_decide_head_check_run(
                     CheckRunOutcomeClass::CompletedSkipped,
@@ -1250,18 +1204,44 @@ mod check_runs {
                     is_required,
                     true,
                 ) == HeadCheckRunDecision::Ignore,
-                spec_decide_ancestor_check_run(
-                    CheckRunOutcomeClass::CompletedSkipped,
-                    CheckRunRole::PullRequestOnlyGate,
-                    true,
-                    superseded_by_passing_descendant,
-                ) == AncestorCheckRunDecision::Accept,
-                spec_decide_ancestor_check_run(
-                    CheckRunOutcomeClass::CompletedSkipped,
-                    CheckRunRole::PullRequestOnlyGate,
-                    false,
-                    true,
-                ) == AncestorCheckRunDecision::Accept,
+        {
+        }
+
+        /// Failed, incomplete, and cancelled runs block every check evaluation scope.
+        pub proof fn lemma_non_passing_always_rejected_everywhere(
+            outcome: CheckRunOutcomeClass,
+            role: CheckRunRole,
+            scope: HeadCheckScope,
+            is_required: bool,
+            has_same_name_passing_run: bool,
+        )
+            requires
+                matches!(
+                    outcome,
+                    CheckRunOutcomeClass::CompletedCancelled | CheckRunOutcomeClass::OtherNonPassing
+                ),
+            ensures
+                spec_decide_head_check_run(
+                    outcome, role, scope, is_required, has_same_name_passing_run,
+                ) == HeadCheckRunDecision::Reject,
+                spec_decide_ancestor_check_run(outcome, role) == AncestorCheckRunDecision::Reject,
+        {
+        }
+
+        /// A run accepted on the PR head also satisfies the rule for ancestor runs.
+        pub proof fn lemma_pr_head_acceptance_implies_ancestor_acceptance(
+            outcome: CheckRunOutcomeClass,
+            role: CheckRunRole,
+            is_required: bool,
+            has_same_name_passing_run: bool,
+        )
+            ensures
+                (spec_decide_head_check_run(
+                    outcome, role, HeadCheckScope::PullRequestHead,
+                    is_required, has_same_name_passing_run,
+                ) != HeadCheckRunDecision::Reject)
+                    ==> (spec_decide_ancestor_check_run(outcome, role)
+                        == AncestorCheckRunDecision::Accept),
         {
         }
 
@@ -1272,7 +1252,6 @@ mod check_runs {
             scope: HeadCheckScope,
             is_required: bool,
             has_same_name_passing_run: bool,
-            superseded_by_passing_descendant: bool,
         )
             ensures
                 spec_decide_head_check_run(
@@ -1285,50 +1264,6 @@ mod check_runs {
                 spec_decide_ancestor_check_run(
                     CheckRunOutcomeClass::CompletedSkipped,
                     CheckRunRole::VerificationGate,
-                    has_same_name_passing_run,
-                    superseded_by_passing_descendant,
-                ) == AncestorCheckRunDecision::Reject,
-        {
-        }
-
-        /// Prove that any failed or incomplete check run is always rejected on both head and ancestor commits.
-        pub proof fn lemma_non_passing_always_rejected_everywhere(
-            role: CheckRunRole,
-            scope: HeadCheckScope,
-            is_required: bool,
-            has_same_name_passing_run: bool,
-            superseded_by_passing_descendant: bool,
-        )
-            ensures
-                spec_decide_head_check_run(
-                    CheckRunOutcomeClass::OtherNonPassing,
-                    role,
-                    scope,
-                    is_required,
-                    has_same_name_passing_run,
-                ) == HeadCheckRunDecision::Reject,
-                spec_decide_ancestor_check_run(
-                    CheckRunOutcomeClass::OtherNonPassing,
-                    role,
-                    has_same_name_passing_run,
-                    superseded_by_passing_descendant,
-                ) == AncestorCheckRunDecision::Reject,
-        {
-        }
-
-        /// Prove that an unsuperseded `CANCELLED` non-helper check run is always rejected on ancestor commits.
-        pub proof fn lemma_unsuperseded_cancelled_rejected_on_ancestor(
-            role: CheckRunRole,
-            has_same_name_passing_run: bool,
-        )
-            requires
-                role != CheckRunRole::FailFastHelper,
-            ensures
-                spec_decide_ancestor_check_run(
-                    CheckRunOutcomeClass::CompletedCancelled,
-                    role,
-                    has_same_name_passing_run,
-                    false,
                 ) == AncestorCheckRunDecision::Reject,
         {
         }

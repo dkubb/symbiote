@@ -63,6 +63,7 @@ const EMPTY_CHECK_RUNS_JSON: &str = r#"{"check_runs":[]}"#;
 const EMPTY_STATUS_JSON: &str = r#"{"statuses":[]}"#;
 const PASSING_CHECK_RUNS_JSON: &str =
     r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"success"}]}"#;
+const SKIPPED_FAIL_FAST_CHECK_RUNS_JSON: &str = r#"{"check_runs":[{"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped"}]}"#;
 const PASSING_STATUS_JSON: &str =
     r#"{"statuses":[{"context":"Supply-Chain Gate","state":"success"}]}"#;
 const GIT_IS_SHALLOW: &[&str] = &["rev-parse", "--is-shallow-repository"];
@@ -556,11 +557,9 @@ fn evaluate_pr_readiness_ignores_fail_fast_helpers_and_rejects_skipped_gates() -
 }
 
 #[test]
-fn validate_ancestor_checks_accepts_cooccurring_or_superseded_merge_conflict_skipped()
+fn validate_ancestor_checks_accepts_a_skipped_merge_conflict_gate_but_no_skipped_gate()
 -> Result<(), String> {
     let anc_sha = FullGitSha::try_new(BASE_SHA.to_owned()).map_err(|e| e.to_string())?;
-    let descendant_passing =
-        BTreeSet::from(["Merge Conflict Gate".to_owned(), "CI Gate".to_owned()]);
 
     // Skipped fail-fast helpers are accepted on ancestors.
     assert_eq!(
@@ -572,7 +571,7 @@ fn validate_ancestor_checks_accepts_cooccurring_or_superseded_merge_conflict_ski
         )?,
         AncestorCheckOutcome::Green
     );
-    // Passing fail-fast helper alone does NOT count as green (counted as superseded/skipped-only).
+    // Passing fail-fast helper alone does NOT count as green (counted as without a passing gate).
     assert_eq!(
         validate_ancestor_commit_checks(
             &anc_sha,
@@ -580,7 +579,7 @@ fn validate_ancestor_checks_accepts_cooccurring_or_superseded_merge_conflict_ski
             EMPTY_STATUS_JSON,
             None,
         )?,
-        AncestorCheckOutcome::SupersededOrSkippedOnly
+        AncestorCheckOutcome::NoPassingGate
     );
     // Co-occurring SKIPPED + SUCCESS Merge Conflict Gate on an ancestor (collapsed what-if SHA) is accepted.
     assert_eq!(
@@ -592,34 +591,34 @@ fn validate_ancestor_checks_accepts_cooccurring_or_superseded_merge_conflict_ski
         )?,
         AncestorCheckOutcome::Green
     );
-    // Merge Conflict Gate SKIPPED superseded by a passing descendant is accepted on an ancestor as superseded/skipped-only.
+    // A `workflow_dispatch` run always skips the Merge Conflict Gate, which judges only the head of
+    // a pull request. The skip is accepted, but is no passing gate.
     assert_eq!(
         validate_ancestor_commit_checks(
             &anc_sha,
             r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"}]}"#,
             EMPTY_STATUS_JSON,
-            Some(&descendant_passing),
+            None,
         )?,
-        AncestorCheckOutcome::SupersededOrSkippedOnly
+        AncestorCheckOutcome::NoPassingGate
     );
-    // Lone unsuperseded Merge Conflict Gate SKIPPED without a co-occurring CheckRun pass fails closed,
-    // even when a passing legacy StatusContext with the same name exists on the commit.
+    // It does not satisfy a branch rule on a feature head.
     assert!(
         validate_ancestor_commit_checks(
             &anc_sha,
             r#"{"check_runs":[{"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped"}]}"#,
-            r#"{"statuses":[{"context":"Merge Conflict Gate","state":"success"}]}"#,
-            None,
+            EMPTY_STATUS_JSON,
+            Some(&BTreeSet::from(["Merge Conflict Gate".to_owned()])),
         )
         .is_err()
     );
-    // Standard VerificationGate SKIPPED always fails closed even with a co-occurring pass or descendant.
+    // Standard VerificationGate SKIPPED always fails closed even with a co-occurring pass.
     assert!(
         validate_ancestor_commit_checks(
             &anc_sha,
             r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"skipped"},{"name":"CI Gate","status":"completed","conclusion":"success"}]}"#,
             EMPTY_STATUS_JSON,
-            Some(&descendant_passing),
+            None,
         )
         .is_err()
     );
@@ -697,12 +696,7 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
     assert_eq!(outcome.required_checks, 3);
     assert_eq!(
         outcome.ancestor_summary,
-        AncestorVerificationSummary {
-            checked: 1,
-            green: 1,
-            superseded_or_skipped: 0,
-            zero_check: 0
-        }
+        AncestorVerificationSummary { checked: 1, green: 1, no_passing_gate: 0, zero_check: 0 }
     );
     let expected_branch =
         GitBranchName::try_new("dkubb/add/xtask-merge-pr".to_owned()).map_err(|e| e.to_string())?;
@@ -718,7 +712,7 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
     for needle in [
         "fast-forwarded PR #12",
         "fast-forwarded local `main`",
-        "1 checked (1 green, 0 superseded/skipped-only, 0 with zero recorded checks)",
+        "1 checked (1 green, 0 without a passing gate, 0 with zero recorded checks)",
         "local branch `dkubb/add/xtask-merge-pr` is now merged",
         "linked worktree `/tmp/wt-pr12` is now merged",
     ] {
@@ -766,20 +760,14 @@ fn run_with_runner_supports_dry_run_on_stacked_base() -> Result<(), String> {
     assert!(!dry_outcome.local_branch_fast_forwarded);
     assert_eq!(
         dry_outcome.ancestor_summary,
-        AncestorVerificationSummary {
-            checked: 1,
-            green: 0,
-            superseded_or_skipped: 0,
-            zero_check: 1,
-        }
+        AncestorVerificationSummary { checked: 1, green: 0, no_passing_gate: 0, zero_check: 1 }
     );
     assert_eq!(dry_outcome.cleanup_report, PostMergeCleanupReport::default());
     let dry_text = format_outcome(&dry_outcome);
     assert!(dry_text.contains("merge-pr (dry-run)"));
     assert!(
-        dry_text.contains(
-            "1 checked (0 green, 0 superseded/skipped-only, 1 with zero recorded checks)"
-        )
+        dry_text
+            .contains("1 checked (0 green, 0 without a passing gate, 1 with zero recorded checks)")
     );
     assert!(dry_text.contains(&format!(
         "git push --porcelain --atomic --no-follow-tags --force-with-lease=refs/heads/dkubb/add/stream-a:{BASE_SHA} --force-with-lease=refs/heads/dkubb/add/stream-b:{HEAD_SHA} origin {HEAD_SHA}^{{commit}}:refs/heads/dkubb/add/stream-a {HEAD_SHA}^{{commit}}:refs/heads/dkubb/add/stream-b"
@@ -1830,22 +1818,17 @@ fn remote_url_verification_enforces_single_url_and_redacts_secrets() -> Result<(
 }
 
 #[test]
-fn validate_ancestor_commit_checks_distinguishes_superseded_cancelled_from_failures()
--> Result<(), String> {
+fn validate_ancestor_commit_checks_rejects_cancelled_and_failed_checks() -> Result<(), String> {
     let base_sha = FullGitSha::try_new(BASE_SHA.to_owned()).map_err(|e| e.to_string())?;
-    let superseded_checks: BTreeSet<String> = ["CI Gate".to_owned()].into_iter().collect();
-    // Cancelled run accepted ONLY when superseded by a later commit that passed that check,
-    // and reported as SupersededOrSkippedOnly (NOT Green).
-    assert_eq!(
-        validate_ancestor_commit_checks(
-            &base_sha,
-            r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"cancelled"}]}"#,
-            EMPTY_STATUS_JSON,
-            Some(&superseded_checks),
-        )?,
-        AncestorCheckOutcome::SupersededOrSkippedOnly
-    );
-    // Cancelled run rejected when not superseded (e.g., on origin/<base>) or check not passed on descendant.
+    for conclusion in ["cancelled", "failure"] {
+        let checks = PASSING_CHECK_RUNS_JSON.replace("success", conclusion);
+        let err = validate_ancestor_commit_checks(&base_sha, &checks, EMPTY_STATUS_JSON, None)
+            .err()
+            .ok_or("non-passing run must fail")?;
+        for detail in [BASE_SHA, "CI Gate", conclusion, "gh run rerun", "rebase"] {
+            assert!(err.contains(detail), "{err}");
+        }
+    }
     assert!(
         validate_ancestor_commit_checks(
             &base_sha,
@@ -1860,17 +1843,17 @@ fn validate_ancestor_commit_checks_distinguishes_superseded_cancelled_from_failu
             &base_sha,
             r#"{"check_runs":[{"name":"Other Gate","status":"completed","conclusion":"cancelled"}]}"#,
             EMPTY_STATUS_JSON,
-            Some(&superseded_checks),
+            None,
         )
         .is_err()
     );
-    // Mixed cancelled + real failure MUST still block even when superseded checks passed.
+    // A cancelled run and a failed run also block when both are present.
     assert!(
         validate_ancestor_commit_checks(
             &base_sha,
             r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"cancelled"},{"name":"Coverage Gate","status":"completed","conclusion":"failure"}]}"#,
             EMPTY_STATUS_JSON,
-            Some(&superseded_checks),
+            None,
         )
         .is_err()
     );
@@ -1883,7 +1866,7 @@ fn validate_ancestor_commit_checks_distinguishes_superseded_cancelled_from_failu
             &base_sha,
             r#"{"check_runs":[{"name":"CI Gate","status":"in_progress","conclusion":null}]}"#,
             EMPTY_STATUS_JSON,
-            Some(&superseded_checks),
+            None,
         )
         .is_err()
     );
@@ -1892,7 +1875,7 @@ fn validate_ancestor_commit_checks_distinguishes_superseded_cancelled_from_failu
             &base_sha,
             r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"failure"}]}"#,
             EMPTY_STATUS_JSON,
-            Some(&superseded_checks),
+            None,
         )
         .is_err()
     );
@@ -1901,7 +1884,7 @@ fn validate_ancestor_commit_checks_distinguishes_superseded_cancelled_from_failu
             &base_sha,
             EMPTY_CHECK_RUNS_JSON,
             r#"{"statuses":[{"context":"Supply-Chain Gate","state":"pending"}]}"#,
-            Some(&superseded_checks),
+            None,
         )
         .is_err()
     );
@@ -1963,8 +1946,8 @@ fn run_with_runner_enforces_minimal_dag_merge_topology() -> Result<(), String> {
             err_out(1, "", ""),
         ),
         ("git", GIT_REV_LIST_RANGE, ok_out(&format!("{HEAD_SHA}\n{FEATURE_SHA}\n"))),
-        ("gh", GH_BASE_CHECK_RUNS, ok_out(PASSING_CHECK_RUNS_JSON)),
-        ("gh", GH_BASE_STATUS, ok_out(PASSING_STATUS_JSON)),
+        ("gh", GH_BASE_CHECK_RUNS, ok_out(SKIPPED_FAIL_FAST_CHECK_RUNS_JSON)),
+        ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         (
             "gh",
             &["api", "--paginate", "--hostname", "github.com", FEATURE_CHECK_RUNS_API],
@@ -1984,12 +1967,7 @@ fn run_with_runner_enforces_minimal_dag_merge_topology() -> Result<(), String> {
     assert!(outcome.dry_run);
     assert_eq!(
         outcome.ancestor_summary,
-        AncestorVerificationSummary {
-            checked: 2,
-            green: 2,
-            superseded_or_skipped: 0,
-            zero_check: 0,
-        }
+        AncestorVerificationSummary { checked: 2, green: 1, no_passing_gate: 1, zero_check: 0 }
     );
 
     // 2. Valid non-HEAD dag-chart sibling join [OTHER_SHA, SIBLING_SHA] (neither parent on first-parent(old_base)) is permitted.
@@ -2214,9 +2192,9 @@ fn run_with_runner_enforces_ancestor_ci_unchanged_base_and_error_paths() -> Resu
     let pr_view_args: &[&str] = &["pr", "view", "12", "--json", PR_VIEW_JSON_FIELDS];
     let ff_prefix = merge_ff_prefix(&pr_json, pr_view_args);
 
-    // 1. Accepts superseded cancelled ancestor inside base..HEAD when HEAD passed all required checks.
-    let mut cancelled_superseded = ff_prefix.clone();
-    let cancelled_superseded_tail: Vec<MockStep<'_>> = vec![
+    // 1. Rejects a cancelled ancestor inside base..HEAD even when HEAD passed the same check.
+    let mut cancelled_ancestor = ff_prefix.clone();
+    let cancelled_ancestor_tail: Vec<MockStep<'_>> = vec![
         ("git", GIT_REV_LIST_MERGES, ok_out("")),
         ("git", GIT_REV_LIST_RANGE, ok_out(&format!("{HEAD_SHA}\n{FEATURE_SHA}\n"))),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(PASSING_CHECK_RUNS_JSON)),
@@ -2234,26 +2212,18 @@ fn run_with_runner_enforces_ancestor_ci_unchanged_base_and_error_paths() -> Resu
             ok_out(EMPTY_STATUS_JSON),
         ),
     ];
-    cancelled_superseded.extend(cancelled_superseded_tail);
-    let mut cancelled_superseded_runner = MockRunner::new(cancelled_superseded);
-    let outcome = run_with_runner(
-        Path::new("."),
-        &s(&["12", "--dry-run"]),
-        &mut cancelled_superseded_runner,
-    )?;
-    cancelled_superseded_runner.assert_drained();
-    assert!(outcome.dry_run);
-    assert_eq!(
-        outcome.ancestor_summary,
-        AncestorVerificationSummary {
-            checked: 2,
-            green: 1,
-            superseded_or_skipped: 1,
-            zero_check: 0,
-        }
-    );
+    cancelled_ancestor.extend(cancelled_ancestor_tail);
+    let mut cancelled_ancestor_runner = MockRunner::new(cancelled_ancestor);
+    let err =
+        run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut cancelled_ancestor_runner)
+            .err()
+            .ok_or("cancelled ancestor must fail after a passing PR head")?;
+    cancelled_ancestor_runner.assert_drained();
+    for detail in [FEATURE_SHA, "CI Gate", "cancelled", "gh run rerun", "rebase"] {
+        assert!(err.contains(detail), "{err}");
+    }
 
-    // 2. Rejects cancelled check run on origin/<base> itself (never superseded by PR head).
+    // 2. Rejects cancelled check run on origin/<base> itself.
     let mut cancelled_base = ff_prefix.clone();
     let cancelled_base_tail: Vec<MockStep<'_>> = vec![
         ("git", GIT_REV_LIST_MERGES, ok_out("")),
@@ -2305,10 +2275,9 @@ fn run_with_runner_enforces_ancestor_ci_unchanged_base_and_error_paths() -> Resu
 }
 
 #[test]
-fn run_with_runner_rejects_legacy_status_context_superseding_ancestor_check_run()
--> Result<(), String> {
+fn run_with_runner_accepts_a_skipped_merge_conflict_gate_below_the_head() -> Result<(), String> {
     let pr_view_args: &[&str] = &["pr", "view", "12", "--json", PR_VIEW_JSON_FIELDS];
-    let legacy_mc_head_pr = format!(
+    let dispatch_head_pr = format!(
         r#"{{
             "number": 12,
             "url": "https://github.com/dkubb/symbiote/pull/12",
@@ -2327,8 +2296,8 @@ fn run_with_runner_rejects_legacy_status_context_superseding_ancestor_check_run(
             ]
         }}"#
     );
-    let mut legacy_mc_steps = merge_ff_prefix(&legacy_mc_head_pr, pr_view_args);
-    let legacy_tail: Vec<MockStep<'_>> = vec![
+    let mut dispatch_steps = merge_ff_prefix(&dispatch_head_pr, pr_view_args);
+    let dispatch_tail: Vec<MockStep<'_>> = vec![
         ("git", GIT_REV_LIST_MERGES, ok_out("")),
         ("git", GIT_REV_LIST_RANGE, ok_out(&format!("{HEAD_SHA}\n{FEATURE_SHA}\n"))),
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
@@ -2346,15 +2315,11 @@ fn run_with_runner_rejects_legacy_status_context_superseding_ancestor_check_run(
             ok_out(EMPTY_STATUS_JSON),
         ),
     ];
-    legacy_mc_steps.extend(legacy_tail);
-    let mut legacy_mc_runner = MockRunner::new(legacy_mc_steps);
-    let legacy_err =
-        run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut legacy_mc_runner)
-            .err()
-            .ok_or("legacy StatusContext must not supersede ancestor CheckRun")?;
-    legacy_mc_runner.assert_drained();
-    assert!(legacy_err.contains("ancestor commit"));
-    assert!(legacy_err.contains("Merge Conflict Gate"));
+    dispatch_steps.extend(dispatch_tail);
+    let mut dispatch_runner = MockRunner::new(dispatch_steps);
+    let outcome = run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut dispatch_runner)?;
+    dispatch_runner.assert_drained();
+    assert_eq!(outcome.ancestor_summary.no_passing_gate, 1);
     Ok(())
 }
 
@@ -2390,7 +2355,9 @@ fn run_with_runner_rejects_failed_ancestor_and_base_drift() -> Result<(), String
         run_with_runner(Path::new("."), &s(&["12", "--dry-run"]), &mut failing_ancestor_runner)
             .err()
             .ok_or("failing ancestor build must fail")?;
-    assert!(err.contains("all ancestor builds must pass"));
+    for detail in [FEATURE_SHA, "CI Gate", "failure", "gh run rerun", "rebase"] {
+        assert!(err.contains(detail), "{err}");
+    }
 
     // 5. Rejects remote base branch drift right before push.
     let mut base_moved_steps = ff_prefix;
