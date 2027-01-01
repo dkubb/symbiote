@@ -26,6 +26,12 @@ messages, and review comments:
 Keep every pull request brief, reviewable, and specific to the branch.
 
 - **Title:** Use conventional commit syntax (`type(scope): imperative summary`).
+- **Description:** Follow
+    [`.github/pull_request_template.md`](pull_request_template.md), which
+    structures every pull request with `## Intent` and `## Design`, plus
+    optional `## Dependencies` and `## Acceptance` sections omitted when
+    unused. Replace or remove every HTML comment reminder (`<!-- ... -->`)
+    before publishing.
 
 ## Commit Messages
 
