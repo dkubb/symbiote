@@ -632,6 +632,9 @@ impl From<symbiote_babl_runner::RunnerError> for AppError {
                     "signal log `{signal_log}` is already locked by another active writer"
                 ),
             },
+            symbiote_babl_runner::RunnerError::Interrupted => Self::Interrupted {
+                resumability: InterruptResumability::Clean(BudgetStopResumability::Transient),
+            },
         }
     }
 }

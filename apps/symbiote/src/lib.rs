@@ -270,12 +270,16 @@ fn execute_command_dyn(
         }
         CliCommand::Reconcile(opts) => reconcile_session_jobs(opts)
             .map(|summary| format_reconcile_summary(&summary, opts.format)),
-        CliCommand::Review(opts) => execute_review_with_runner(opts, runner)
-            .map_err(AppError::from)
-            .map(|summary| format_review_summary(&summary, opts.format)),
-        CliCommand::BablF(cmd) => execute_babl_f_with_ports(cmd, runner, clock, temp_id)
-            .map_err(AppError::from)
-            .map(|output| format_babl_f_output(&output, cmd.format())),
+        CliCommand::Review(opts) => {
+            execute_review_with_runner_and_interrupt(opts, runner, interrupt)
+                .map_err(AppError::from)
+                .map(|summary| format_review_summary(&summary, opts.format))
+        }
+        CliCommand::BablF(cmd) => {
+            execute_babl_f_with_ports_and_interrupt(cmd, runner, clock, temp_id, interrupt)
+                .map_err(AppError::from)
+                .map(|output| format_babl_f_output(&output, cmd.format()))
+        }
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(runner);
             let output = execute_plan_with_ports(
@@ -465,14 +469,15 @@ pub use symbiote_babl_runner::{
     append_signals_jsonl, bounded_output_split_budgets, decode_babl_f_signal_log_str,
     default_scratch_dir_under, default_signal_log_path, default_watch_scratch_dir,
     execute_babl_f_backtest_with_ports, execute_babl_f_decide, execute_babl_f_propose,
-    execute_babl_f_report, execute_babl_f_with_ports, execute_review_with_runner,
-    execute_review_with_runner_and_default_preferences, execute_watch_with_ports,
-    format_bounded_pass_output, has_dst_finished_window_receipt, load_active_stratum_rubrics,
-    load_signal_log, next_harness_failure_streak, parse_and_replay_signal_log,
-    parse_autofix_tool_kind_arg, parse_babl_f_preferences_markdown, parse_burndown_mode_arg,
-    parse_candidate_detector_kind_arg, parse_dst_cov_reading, parse_dst_failure_line,
-    parse_dst_failure_records, parse_dst_failure_witnesses, parse_dst_finished_window_receipt_line,
-    parse_event_id_arg, parse_human_verdict_arg, parse_pack_manifest, parse_preferences_markdown,
+    execute_babl_f_report, execute_babl_f_with_ports, execute_babl_f_with_ports_and_interrupt,
+    execute_review_with_runner, execute_review_with_runner_and_default_preferences,
+    execute_review_with_runner_and_interrupt, execute_watch_with_ports, format_bounded_pass_output,
+    has_dst_finished_window_receipt, load_active_stratum_rubrics, load_signal_log,
+    next_harness_failure_streak, parse_and_replay_signal_log, parse_autofix_tool_kind_arg,
+    parse_babl_f_preferences_markdown, parse_burndown_mode_arg, parse_candidate_detector_kind_arg,
+    parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
+    parse_dst_failure_witnesses, parse_dst_finished_window_receipt_line, parse_event_id_arg,
+    parse_human_verdict_arg, parse_pack_manifest, parse_preferences_markdown,
     parse_surviving_mutant_witness, plan_build_cache_action, resolve_common_git_dir,
     resolve_default_signal_log_path, resolve_pack_paths, resolve_pinned_range,
     resolve_signal_log_path, scratch_dir_key, watch_artifacts_dir,

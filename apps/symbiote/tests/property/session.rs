@@ -169,6 +169,21 @@ mod app_error {
                                 if detail.contains(&scratch_dir) && detail.contains("already locked")
                         );
                         prop_assert!(log_locked_ok);
+
+                        let interrupted = AppError::from(RunnerError::Interrupted);
+                        let interrupted_ok = matches!(
+                            interrupted,
+                            AppError::Interrupted {
+                                resumability: symbiote::InterruptResumability::Clean(
+                                    symbiote::BudgetStopResumability::Transient,
+                                ),
+                            }
+                        );
+                        prop_assert!(interrupted_ok);
+                        prop_assert_eq!(
+                            interrupted.cli_exit_code(),
+                            symbiote::CliExitCode::Interrupted
+                        );
                     }
                 }
             }

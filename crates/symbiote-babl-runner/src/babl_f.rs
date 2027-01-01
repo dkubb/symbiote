@@ -7,6 +7,7 @@
 //! compaction analysis, and records validated proposals or human rulings back
 //! into the causal signal log with explicit fsync durability.
 
+use core::sync::atomic::AtomicBool;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -29,9 +30,9 @@ use symbiote_runtime::{
 };
 
 use crate::backtest::{
-    BablFBacktestOptions, BablFBacktestOutput, execute_babl_f_backtest_with_ports,
+    BablFBacktestOptions, BablFBacktestOutput, execute_babl_f_backtest_with_ports_and_interrupt,
 };
-use crate::error::RunnerError;
+use crate::error::{RunnerError, check_optional_interrupt};
 use crate::review::{PreferencesPath, SignalLogPath};
 use crate::types::{
     ExclusiveFileGuard, LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat,
@@ -42,7 +43,7 @@ use crate::types::{
 use crate::watch::WATCH_PRODUCER_ID;
 use crate::watch::{
     DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, SignalLogRecord as WatchSignalLogRecord, WatchRepoPath,
-    resolve_signal_log_path,
+    resolve_signal_log_path_with_interrupt,
 };
 
 verin::verus! {
@@ -844,10 +845,12 @@ impl LockedBablSignalLog {
         (&mut self.log, &mut self.heads)
     }
 
-    pub(crate) fn append_line_result(
+    pub(crate) fn append_lines_result_with_interrupt(
         &mut self,
-        line: &str,
+        lines: &[&str],
+        interrupt: Option<&AtomicBool>,
     ) -> Result<LockedAppendResult, RunnerError> {
+        check_optional_interrupt(interrupt)?;
         if let Some(committed_len) = self.pending_torn_tail_len {
             let _ = truncate_and_sync_file(self.lock.file_mut(), committed_len)
                 .and_then(|_| io::Seek::seek(self.lock.file_mut(), io::SeekFrom::End(0)))
@@ -856,10 +859,14 @@ impl LockedBablSignalLog {
                     detail: err.to_string(),
                 })?;
             self.pending_torn_tail_len = None;
+            check_optional_interrupt(interrupt)?;
         }
-        let mut buf = String::with_capacity(line.len() + 1);
-        buf.push_str(line);
-        buf.push('\n');
+        let total_cap: usize = lines.iter().map(|line| line.len() + 1).sum();
+        let mut buf = String::with_capacity(total_cap);
+        for line in lines {
+            buf.push_str(line);
+            buf.push('\n');
+        }
         let write_op = self.ops.write;
         append_locked_file(
             self.lock.file_mut(),
@@ -873,8 +880,20 @@ impl LockedBablSignalLog {
         )
     }
 
-    pub(crate) fn append_line(&mut self, line: &str) -> Result<(), RunnerError> {
-        self.append_line_result(line).and_then(LockedAppendResult::into_result)
+    pub(crate) fn append_line_result(
+        &mut self,
+        line: &str,
+    ) -> Result<LockedAppendResult, RunnerError> {
+        self.append_lines_result_with_interrupt(&[line], None)
+    }
+
+    pub(crate) fn append_lines_if_not_interrupted(
+        &mut self,
+        lines: &[&str],
+        interrupt: Option<&AtomicBool>,
+    ) -> Result<(), RunnerError> {
+        self.append_lines_result_with_interrupt(lines, interrupt)
+            .and_then(LockedAppendResult::into_result)
     }
 }
 
@@ -993,13 +1012,34 @@ fn resolve_babl_f_signal_log(
     explicit: Option<&SignalLogPath>,
     repo_path: &WatchRepoPath,
     runner: &mut dyn ProcessRunner,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<SignalLogPath, RunnerError> {
-    resolve_signal_log_path(
+    resolve_signal_log_path_with_interrupt(
         explicit,
         runner,
         repo_path,
         CliTimeoutSecs::const_new::<DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS>(),
+        interrupt,
     )
+}
+
+fn execute_babl_f_report_with_interrupt(
+    opts: &BablFReportOptions,
+    runner: &mut dyn ProcessRunner,
+    interrupt: Option<&AtomicBool>,
+) -> Result<BablFReportOutput, RunnerError> {
+    check_optional_interrupt(interrupt)?;
+    let signal_log =
+        resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner, interrupt)?;
+    let (log, _) = load_signal_log_file(&signal_log)?;
+    let prefs = load_optional_preferences(opts.preferences.as_ref())?;
+    let report = analyze_signal_log(&log, &prefs);
+    let preference_counts = BablFPreferenceCounts::from_rules(&report.preferences);
+    check_optional_interrupt(interrupt).map(|()| BablFReportOutput {
+        signal_log,
+        preference_counts,
+        report,
+    })
 }
 
 /// Execute `sym babl-f report`: read the causal signal log (defaulting to the
@@ -1015,12 +1055,7 @@ pub fn execute_babl_f_report(
     opts: &BablFReportOptions,
     runner: &mut dyn ProcessRunner,
 ) -> Result<BablFReportOutput, RunnerError> {
-    let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
-    let (log, _) = load_signal_log_file(&signal_log)?;
-    let prefs = load_optional_preferences(opts.preferences.as_ref())?;
-    let report = analyze_signal_log(&log, &prefs);
-    let preference_counts = BablFPreferenceCounts::from_rules(&report.preferences);
-    Ok(BablFReportOutput { signal_log, preference_counts, report })
+    execute_babl_f_report_with_interrupt(opts, runner, None)
 }
 
 fn proposal_already_recorded(log: &SignalLog, proposal: &PromotionProposal) -> bool {
@@ -1048,12 +1083,15 @@ fn proposal_already_recorded(log: &SignalLog, proposal: &PromotionProposal) -> b
 /// Returns [`RunnerError::SignalLogLocked`] if recording contends with another
 /// active writer, or [`RunnerError`] if resolving, reading, validating,
 /// admitting, or syncing fails.
-pub fn execute_babl_f_propose_with_fallback(
+fn execute_babl_f_propose_with_fallback_and_interrupt(
     opts: &BablFProposeOptions,
     runner: &mut dyn ProcessRunner,
     fallback_hex: Option<&str>,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<BablFProposeOutput, RunnerError> {
-    let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
+    check_optional_interrupt(interrupt)?;
+    let signal_log =
+        resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner, interrupt)?;
     let mut recorded_event_ids = Vec::new();
 
     if opts.record_mode.writes_to_log() {
@@ -1072,14 +1110,20 @@ pub fn execute_babl_f_propose_with_fallback(
             .filter(|proposal| !proposal_already_recorded(locked.log(), proposal))
             .filter_map(|proposal| proposal.to_signal_event(commit_oid.clone()).ok())
             .collect();
+        let mut encoded_lines = Vec::with_capacity(pending_events.len());
         for event in pending_events {
             let (log_mut, heads_mut) = locked.parts_mut();
             let (admitted_id, encoded) =
                 admit_and_encode_proposal_event(log_mut, heads_mut, event)?;
-            locked.append_line(&encoded)?;
+            encoded_lines.push(encoded);
             recorded_event_ids.push(admitted_id);
         }
-        return Ok(BablFProposeOutput {
+        if !encoded_lines.is_empty() {
+            let line_refs: Vec<&str> = encoded_lines.iter().map(String::as_str).collect();
+            locked.append_lines_if_not_interrupted(&line_refs, interrupt)?;
+        }
+        let final_interrupt = if encoded_lines.is_empty() { interrupt } else { None };
+        return check_optional_interrupt(final_interrupt).map(|()| BablFProposeOutput {
             signal_log,
             commit_oid,
             record_mode: opts.record_mode,
@@ -1093,13 +1137,34 @@ pub fn execute_babl_f_propose_with_fallback(
     let commit_oid = resolve_propose_commit_oid(opts.commit_oid.as_ref(), &log, fallback_hex)?;
     let plan = plan_promotions(&log, &prefs);
 
-    Ok(BablFProposeOutput {
+    check_optional_interrupt(interrupt).map(|()| BablFProposeOutput {
         signal_log,
         commit_oid,
         record_mode: opts.record_mode,
         recorded_event_ids,
         plan,
     })
+}
+
+/// Execute `sym babl-f propose` with an explicit fallback commit OID hex string.
+///
+/// In [`BablFRecordMode::DryRun`], reads the signal log strictly read-only
+/// without acquiring a writer lock or mutating the file. In
+/// [`BablFRecordMode::AppendToLog`], acquires the exclusive writer lock before
+/// reading, planning, allocating producer sequence numbers, repairing any torn
+/// trailing line, and appending new proposals durably under that single lock.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::SignalLogLocked`] if recording contends with another
+/// active writer, or [`RunnerError`] if resolving, reading, validating,
+/// admitting, or syncing fails.
+pub fn execute_babl_f_propose_with_fallback(
+    opts: &BablFProposeOptions,
+    runner: &mut dyn ProcessRunner,
+    fallback_hex: Option<&str>,
+) -> Result<BablFProposeOutput, RunnerError> {
+    execute_babl_f_propose_with_fallback_and_interrupt(opts, runner, fallback_hex, None)
 }
 
 /// Execute `sym babl-f propose`: rank promotion proposals alongside the
@@ -1131,11 +1196,14 @@ pub fn execute_babl_f_propose(
 /// holds the exclusive lock, or [`RunnerError`] fail-closed without mutating
 /// `--signal-log` if resolution, target lookup, lifecycle transition, trade-off
 /// validation, preference transition, retirement gate, or file persistence fails.
-pub fn execute_babl_f_decide(
+fn execute_babl_f_decide_with_interrupt(
     opts: &BablFDecideOptions,
     runner: &mut dyn ProcessRunner,
+    interrupt: Option<&AtomicBool>,
 ) -> Result<BablFDecideOutput, RunnerError> {
-    let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
+    check_optional_interrupt(interrupt)?;
+    let signal_log =
+        resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner, interrupt)?;
     let mut locked = LockedBablSignalLog::open(
         Path::new(signal_log.as_str()),
         false,
@@ -1188,7 +1256,7 @@ pub fn execute_babl_f_decide(
         target_depth.saturating_add(1),
         &outcome.event,
     );
-    locked.append_line(&encoded)?;
+    locked.append_lines_if_not_interrupted(&[encoded.as_str()], interrupt)?;
 
     Ok(BablFDecideOutput {
         signal_log,
@@ -1201,6 +1269,26 @@ pub fn execute_babl_f_decide(
         transitioned_rules: outcome.transitioned_rules,
         event: outcome.event,
     })
+}
+
+/// Execute `sym babl-f decide`: acquire the exclusive writer lock on
+/// `--signal-log` first, then read and replay the log, validate causal parent
+/// linkage, `ClaimStatus` transitions, optional trade-off case study,
+/// preference supersession, and retirement mutation exit gate, allocate the
+/// next monotonic ruling sequence number, and durably append the `HumanRuling`
+/// signal under that same held exclusive lock.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::SignalLogLocked`] if another active writer already
+/// holds the exclusive lock, or [`RunnerError`] fail-closed without mutating
+/// `--signal-log` if resolution, target lookup, lifecycle transition, trade-off
+/// validation, preference transition, retirement gate, or file persistence fails.
+pub fn execute_babl_f_decide(
+    opts: &BablFDecideOptions,
+    runner: &mut dyn ProcessRunner,
+) -> Result<BablFDecideOutput, RunnerError> {
+    execute_babl_f_decide_with_interrupt(opts, runner, None)
 }
 
 /// Execute `sym babl-f report` directly over an injected [`SignalLogStore`]
@@ -1329,6 +1417,45 @@ pub fn execute_babl_f_decide_with_store(
 }
 
 /// Dispatch a validated [`BablFCommand`] into its report, propose, decide, or
+/// backtest handler using injectable [`ProcessRunner`], [`ClockPort`],
+/// [`TempIdPort`], and cooperative `interrupt` flag (`SIGINT`/`SIGTERM`).
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Interrupted`] if `interrupt` is set before or during
+/// execution (without writing to the signal log while still running backtest
+/// scratch cleanup), or propagates another [`RunnerError`] from the selected
+/// `babl-f` subcommand.
+pub fn execute_babl_f_with_ports_and_interrupt(
+    command: &BablFCommand,
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    interrupt: &AtomicBool,
+) -> Result<BablFOutput, RunnerError> {
+    let flag = Some(interrupt);
+    match command {
+        BablFCommand::Report(opts) => {
+            execute_babl_f_report_with_interrupt(opts, runner, flag).map(BablFOutput::Report)
+        }
+        BablFCommand::Propose(opts) => execute_babl_f_propose_with_fallback_and_interrupt(
+            opts,
+            runner,
+            Some(FALLBACK_COMMIT_OID_HEX),
+            flag,
+        )
+        .map(BablFOutput::Propose),
+        BablFCommand::Decide(opts) => {
+            execute_babl_f_decide_with_interrupt(opts, runner, flag).map(BablFOutput::Decide)
+        }
+        BablFCommand::Backtest(opts) => {
+            execute_babl_f_backtest_with_ports_and_interrupt(opts, runner, clock, temp_id, flag)
+                .map(|out| BablFOutput::Backtest(Box::new(out)))
+        }
+    }
+}
+
+/// Dispatch a validated [`BablFCommand`] into its report, propose, decide, or
 /// backtest handler using injectable [`ProcessRunner`], [`ClockPort`], and
 /// [`TempIdPort`] seams.
 ///
@@ -1348,7 +1475,7 @@ pub fn execute_babl_f_with_ports(
         }
         BablFCommand::Decide(opts) => execute_babl_f_decide(opts, runner).map(BablFOutput::Decide),
         BablFCommand::Backtest(opts) => {
-            execute_babl_f_backtest_with_ports(opts, runner, clock, temp_id)
+            execute_babl_f_backtest_with_ports_and_interrupt(opts, runner, clock, temp_id, None)
                 .map(|out| BablFOutput::Backtest(Box::new(out)))
         }
     }

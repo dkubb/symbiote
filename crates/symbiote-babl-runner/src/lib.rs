@@ -25,7 +25,8 @@ pub use crate::babl_f::{
     BablFRecordMode, BablFReportOptions, BablFReportOutput, BablFSubcommand, BablFTradeOffInput,
     decode_babl_f_signal_log_str, execute_babl_f_decide, execute_babl_f_decide_with_store,
     execute_babl_f_propose, execute_babl_f_propose_with_store, execute_babl_f_report,
-    execute_babl_f_report_with_store, execute_babl_f_with_ports, load_babl_f_signal_log_file,
+    execute_babl_f_report_with_store, execute_babl_f_with_ports,
+    execute_babl_f_with_ports_and_interrupt, load_babl_f_signal_log_file,
     parse_babl_f_preferences_markdown, parse_event_id_arg, parse_human_verdict_arg,
 };
 pub use crate::backtest::{
@@ -60,9 +61,9 @@ pub use crate::review::{
     PackVersionShape, PackVersionShapeError, PatchFileParity, PinnedRange, PreferencesPath,
     ReviewIsolation, ReviewMode, ReviewOptions, ReviewSummary, RevisionRange, RevisionRangeError,
     RubricFileRef, SafeGitRefSpec, StratumRubric, append_signals_jsonl, execute_review_with_runner,
-    execute_review_with_runner_and_default_preferences, load_active_stratum_rubrics,
-    parse_pack_manifest, parse_preferences_markdown, record_review_signals_to_store,
-    resolve_pack_paths, resolve_pinned_range,
+    execute_review_with_runner_and_default_preferences, execute_review_with_runner_and_interrupt,
+    load_active_stratum_rubrics, parse_pack_manifest, parse_preferences_markdown,
+    record_review_signals_to_store, resolve_pack_paths, resolve_pinned_range,
 };
 pub use crate::telemetry::{
     ActiveBreachDecision, CompletionBreachDecision, CostBudgetMicros, DEFAULT_MAX_COST_MICROS,
