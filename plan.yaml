@@ -1231,6 +1231,29 @@ tasks:
   git_base_revision: 4b3dde6d35738bc9e74aba23845efa3067b08aec
   git_head_revision: 823fa65254ee75eed768e35d424c845e217eda40
   evidence: 'Completed across three vertical slices on origin/main: (1) PR #290 (a49c45243) added candidate-range commit-msg validation (72-col wrap, closed 9-verb subjects, action lines, strict monotonic UTC timestamps, canonical merge subjects + Task trailer); (2) PR #292 (596f1d694) added cargo xtask wt-gc (Verus-proved safety classifier, live-process/reflog/bare/index guards) and cargo xtask wt-add (CoW worktree setup); (3) Slice 3 (6bc869cc0..823fa6525) hardened live cargo xtask merge-pr with minimal-DAG merge topology enforcement (rejecting foxtrot, stacked, buried, redundant, octopus HEAD, and shallow merges while permitting interior multi-parent prerequisite joins), non-destructive --prepare candidate creation with candidate-tree plan.yaml + optional docs/plan-archive.yaml validation and monotonic UTC timestamps, ephemeral single-rewrite verified remote binding with 128-bit /dev/urandom entropy preserving GIT_CONFIG_COUNT, pre-push gh pr view readiness/repo/CheckRun refresh, paginated ancestor check-run completeness + combined status validation, and fork-safe post-merge cleanup inspection. Uncalled merge-loop orchestration is deferred to T-ADD-LAND-PR-LOOP per Dan''s 2026-12-31 direction. Verified with cargo xtask fmt-check, docs, verify, commit-msg --candidate, clippy --all-targets -D warnings, 100.00% 4-axis fixed & PROPTEST_RNG_SEED=0 property coverage, and dual APPROVED (0 S0-S2) reviews from GPT (gpt-6.3-astra via sym run-plan) and Claude Opus.'
+- id: T-ADD-MERGE-QUEUE-CORE
+  title: Show the merge line and its next steps without changing anything
+  description: |-
+    Maturity: publishable. First part of T-ADD-MERGE-QUEUE: the rules of the line as pure code, and a command that shows the next steps without doing them. So the rules can be checked on real pull requests before anything is pushed.
+
+    Core, in its own module of xtask, without calls to git or gh: it gets one observation and returns the list of next steps. The observation holds main and, per PR, its number, feature head, whether it is ready, its merge commit with first parent and place in the line, and the result of each of the two builds (missing, running, passed, failed, cancelled). The steps are: fast-forward main to a merge commit, take a PR out with the reason, give a PR a new merge commit on a given parent, let a PR join, say that a ready PR cannot join, or wait. Cancelling needs no step, since pushing a new merge commit cancels the old build.
+
+    Rules:
+    - The order is stable. A PR gets a place when it joins and keeps it in each new merge commit. Nothing overtakes inside the line.
+    - First in, first out. If several PRs are ready at once, the one with the lowest PR number joins first, whichever session makes the call. An older PR that gets ready later joins at the end.
+    - A PR leaves the line if it is not ready, if its feature build fails or is cancelled, if its own merge build fails or is cancelled, or if it conflicts with main or the PRs that stay ahead. Conflicts come from trial merges.
+    - A failed or cancelled merge build counts against a PR only if everything below it passed. Until then the PRs behind go around it, and it keeps its place. If something below left or changed, it is built again.
+    - A build without a result is waited for.
+    - Main moves only to a merge commit that passed, whose feature head passed by itself, and whose first parent is main or the merge commit that lands just before it.
+
+    Command: cargo xtask merge-pr --show-line reads GitHub and prints the line, the state of each open PR that is no draft, and the next steps. It changes no ref, branch or pull request, but it can fetch missing commits. It leaves out PRs that have landed, and fails if the branch rules require no check. merge-pr can still refuse a step, since the command does not check older commits, redundant merges, reviews or the merge state of GitHub. It judges builds by the same decisions as merge-pr and never shows a build as passed that merge-pr refuses. PRs of other repositories are ignored.
+
+    Prove with Verus that a fast-forward step exists only for a passed feature build and a passed merge build, whose first parent is main or the merge commit that lands just before it. So nothing lands past a PR of the chain that is not green. That the PRs stand in the order of their places, and that the chain ends at a PR that needs a new merge commit, is tested here, not proved; T-ADD-MERGE-QUEUE adds both proofs. The other rules are checked by simulating many calls with the core alone: main moves, builds end late or never, PRs fail, hang, conflict, become drafts or close, and a head is replaced. In each run, each healthy PR lands.
+
+    What makes a PR ready is one function with its own test. T-ADD-MERGE-QUEUE gives it the exact rule.
+    Pass cargo xtask ci, cargo xtask coverage, cargo xtask verus, cargo xtask verify and cargo xtask commit-msg.
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-ADD-MERGE-QUEUE
   title: Let merge-pr merge stacked pull requests like a merge queue
   description: |-
