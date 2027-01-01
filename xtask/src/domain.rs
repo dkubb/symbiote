@@ -1785,6 +1785,74 @@ mod try_reparent_proofs {
                 },
         {
         }
+
+        /// Closed relationship between local and remote tips of the parent branch.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ParentTipRelation {
+            /// Parent exists only locally and was confirmed absent on the remote.
+            LocalOnly,
+            /// Parent exists only on the remote tracking ref.
+            RemoteOnly,
+            /// Local and remote parent refs point to the same commit SHA.
+            Equal,
+            /// Local parent ref is strictly ahead of the remote tracking ref.
+            LocalAhead,
+            /// Remote parent ref is strictly ahead of the local ref.
+            RemoteAhead,
+            /// Local and remote parent refs have diverged without ancestry.
+            Diverged,
+        }
+
+        /// Closed resolution decision for selecting the canonical parent tip.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ParentTipChoice {
+            /// Use the local `refs/heads/<parent>` commit SHA.
+            UseLocal,
+            /// Use the fetched `refs/remotes/<remote>/<parent>` commit SHA.
+            UseRemote,
+            /// Refuse to proceed because local and remote parent tips diverged.
+            RejectDiverged,
+        }
+
+        /// Specification selector for canonical parent branch tip resolution.
+        pub open spec fn spec_resolve_parent_tip(relation: ParentTipRelation) -> ParentTipChoice {
+            match relation {
+                ParentTipRelation::LocalOnly
+                | ParentTipRelation::Equal
+                | ParentTipRelation::LocalAhead => ParentTipChoice::UseLocal,
+                ParentTipRelation::RemoteOnly | ParentTipRelation::RemoteAhead => {
+                    ParentTipChoice::UseRemote
+                }
+                ParentTipRelation::Diverged => ParentTipChoice::RejectDiverged,
+            }
+        }
+
+        /// Select the canonical parent tip from the local-vs-remote ancestry relationship.
+        #[inline]
+        #[must_use]
+        pub const fn resolve_parent_tip(relation: ParentTipRelation) -> (out: ParentTipChoice)
+            ensures
+                out == spec_resolve_parent_tip(relation),
+                (relation == ParentTipRelation::RemoteAhead
+                    || relation == ParentTipRelation::RemoteOnly)
+                    ==> out == ParentTipChoice::UseRemote,
+                (relation == ParentTipRelation::Diverged)
+                    ==> out == ParentTipChoice::RejectDiverged,
+                (relation == ParentTipRelation::LocalOnly
+                    || relation == ParentTipRelation::Equal
+                    || relation == ParentTipRelation::LocalAhead)
+                    ==> out == ParentTipChoice::UseLocal,
+        {
+            match relation {
+                ParentTipRelation::LocalOnly
+                | ParentTipRelation::Equal
+                | ParentTipRelation::LocalAhead => ParentTipChoice::UseLocal,
+                ParentTipRelation::RemoteOnly | ParentTipRelation::RemoteAhead => {
+                    ParentTipChoice::UseRemote
+                }
+                ParentTipRelation::Diverged => ParentTipChoice::RejectDiverged,
+            }
+        }
     }
 }
 

@@ -345,9 +345,107 @@ fn wt_remove_step(wt_str: &str) -> MockStep {
     ok_step("git", &["worktree", "remove", "--force", wt_str], "")
 }
 
+fn remote_url_step(remote: &str) -> MockStep {
+    ok_step("git", &["remote", "get-url", remote], "https://github.com/dkubb/symbiote.git\n")
+}
+
+fn fetch_branch_step(remote: &str, branch: &str) -> MockStep {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    ok_step("git", &["fetch", "--no-tags", "--refmap=", remote, &refspec], "")
+}
+
+fn verified_fetch_branch_step(remote: &str, branch: &str) -> MockStep {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    ok_step(
+        "git",
+        &["fetch", "--no-tags", "--refmap=", crate::merge_pr::VERIFIED_REMOTE_SLOT, &refspec],
+        "",
+    )
+}
+
+fn status_step(
+    program: &'static str,
+    args: &[&str],
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> MockStep {
+    MockStep {
+        program,
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        result: Ok(CommandOutput {
+            status_code: Some(code),
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        }),
+    }
+}
+
+fn ls_remote_missing_step(remote: &str, branch: &str) -> MockStep {
+    let remote_head = format!("refs/heads/{branch}");
+    status_step("git", &["ls-remote", "--exit-code", "--heads", remote, &remote_head], 2, "", "")
+}
+
+fn verified_ls_remote_missing_step(branch: &str) -> MockStep {
+    ls_remote_missing_step(crate::merge_pr::VERIFIED_REMOTE_SLOT, branch)
+}
+
+fn ls_remote_exists_step(remote: &str, branch: &str, sha: &str) -> MockStep {
+    let remote_head = format!("refs/heads/{branch}");
+    ok_step(
+        "git",
+        &["ls-remote", "--exit-code", "--heads", remote, &remote_head],
+        &format!("{sha}\t{remote_head}\n"),
+    )
+}
+
+fn ref_missing_step(qualified_ref: &str) -> MockStep {
+    status_step("git", &["rev-parse", "--verify", "--quiet", qualified_ref], 1, "", "")
+}
+
+fn parent_local_only_steps() -> [MockStep; 2] {
+    [
+        ok_step(
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+            SHA_PARENT,
+        ),
+        ls_remote_missing_step("origin", "dkubb/add/parent"),
+    ]
+}
+
+fn verified_parent_local_only_steps() -> [MockStep; 2] {
+    [
+        ok_step(
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+            SHA_PARENT,
+        ),
+        verified_ls_remote_missing_step("dkubb/add/parent"),
+    ]
+}
+
+fn is_ancestor_ok_step() -> MockStep {
+    ok_step("git", &["merge-base", "--is-ancestor", SHA_PARENT, SHA_BRANCH], "")
+}
+
 fn hosted_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
     let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
-    steps.extend(local_stage2_prefix(wt_str));
+    steps.push(verified_fetch_branch_step("origin", "main"));
+    steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
+    steps.extend(verified_parent_local_only_steps());
+    steps.extend([
+        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+        is_ancestor_ok_step(),
+        ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
+        log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
+        show_ts_step(SHA_GP, TS_TARGET),
+        ok_step("git", &["worktree", "add", "--detach", wt_str, SHA_GP], ""),
+        pick_ok_step(),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step("check"),
+        cargo_xtask_ok_step("test"),
+    ]);
     steps
 }
 
@@ -862,10 +960,19 @@ fn tries_grandparent_head_first_and_runs_local_stage2() -> Result<(), String> {
             &["pr", "view", "dkubb/add/child", "--json", "baseRefName", "--jq", ".baseRefName"],
             "dkubb/add/parent\n",
         ),
-        ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-        fail_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], "not local"),
-        ok_step("git", &["rev-parse", "--verify", "origin/dkubb/add/parent"], SHA_PARENT),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+        remote_url_step("origin"),
+        fetch_branch_step("origin", "main"),
+        ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+        ref_missing_step("refs/heads/dkubb/add/parent"),
+        ls_remote_exists_step("origin", "dkubb/add/parent", SHA_PARENT),
+        fetch_branch_step("origin", "dkubb/add/parent"),
+        ok_step(
+            "git",
+            &["rev-parse", "--verify", "refs/remotes/origin/dkubb/add/parent"],
+            SHA_PARENT,
+        ),
+        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+        is_ancestor_ok_step(),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_FORK),
         log_source_step(&format!(
             "{}\n{}\n",
@@ -915,10 +1022,12 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
 {
     let (owned, wt) = owned_wt()?;
     let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
+    steps.push(verified_fetch_branch_step("origin", "main"));
+    steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
+    steps.extend(verified_parent_local_only_steps());
     steps.extend([
-        ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+        is_ancestor_ok_step(),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_FORK),
         log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
         show_ts_step(SHA_GP, TS_TARGET),
@@ -995,10 +1104,12 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
 fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
     let mut steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
+    steps.push(verified_fetch_branch_step("origin", "main"));
+    steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
+    steps.extend(verified_parent_local_only_steps());
     steps.extend([
-        ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+        is_ancestor_ok_step(),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
         log_source_step(&format!(
             "{}\n{}\n",
@@ -1313,13 +1424,19 @@ fn rejects_parent_inference_empty_range_conflict_and_local_stage2_failures() -> 
     );
 
     // Empty branch range beyond parent.
-    let mut r_empty = MockRunner::new(vec![
-        ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+    let mut empty_steps = vec![
+        remote_url_step("origin"),
+        fetch_branch_step("origin", "main"),
+        ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+    ];
+    empty_steps.extend(parent_local_only_steps());
+    empty_steps.extend([
+        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+        is_ancestor_ok_step(),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
         log_source_step(""),
     ]);
+    let mut r_empty = MockRunner::new(empty_steps);
     assert!(
         run_with_runner(
             Path::new("/repo"),
@@ -1601,24 +1718,18 @@ fn err_step(program: &'static str, args: &[&str], msg: &str) -> MockStep {
 }
 
 fn git_resolve_prefix() -> Vec<MockStep> {
-    vec![
-        ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+    let mut steps = vec![
+        remote_url_step("origin"),
+        fetch_branch_step("origin", "main"),
+        ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+    ];
+    steps.extend(parent_local_only_steps());
+    steps.extend([
+        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+        is_ancestor_ok_step(),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
         log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
         show_ts_step(SHA_GP, TS_TARGET),
-    ]
-}
-
-fn local_stage2_prefix(wt_str: &str) -> Vec<MockStep> {
-    let mut steps = git_resolve_prefix();
-    steps.extend([
-        ok_step("git", &["worktree", "add", "--detach", wt_str, SHA_GP], ""),
-        pick_ok_step(),
-        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
-        cargo_xtask_ok_step("check"),
-        cargo_xtask_ok_step("test"),
     ]);
     steps
 }
@@ -1646,33 +1757,70 @@ fn propagates_git_ref_resolution_errors_fail_closed() -> Result<(), String> {
     );
 
     let err_cases: Vec<Vec<MockStep>> = vec![
-        vec![fail_step("git", &["rev-parse", "--verify", "origin/main"], "no gp")],
         vec![
-            ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-            fail_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], "no local"),
-            fail_step("git", &["rev-parse", "--verify", "origin/dkubb/add/parent"], "no remote"),
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            fail_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], "no gp"),
         ],
         vec![
-            ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-            fail_step("git", &["rev-parse", "--verify", "dkubb/add/child"], "no branch"),
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+            ref_missing_step("refs/heads/dkubb/add/parent"),
+            ls_remote_missing_step("origin", "dkubb/add/parent"),
         ],
         vec![
-            ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+            ok_step(
+                "git",
+                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+                SHA_PARENT,
+            ),
+            ls_remote_missing_step("origin", "dkubb/add/parent"),
+            fail_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], "no branch"),
+        ],
+        vec![
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+            ok_step(
+                "git",
+                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+                SHA_PARENT,
+            ),
+            ls_remote_missing_step("origin", "dkubb/add/parent"),
+            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+            is_ancestor_ok_step(),
             fail_step("git", &["merge-base", SHA_PARENT, SHA_GP], "no base"),
         ],
         vec![
-            ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+            ok_step(
+                "git",
+                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+                SHA_PARENT,
+            ),
+            ls_remote_missing_step("origin", "dkubb/add/parent"),
+            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+            is_ancestor_ok_step(),
             ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], "not-a-sha"),
         ],
         vec![
-            ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+            ok_step(
+                "git",
+                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+                SHA_PARENT,
+            ),
+            ls_remote_missing_step("origin", "dkubb/add/parent"),
+            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+            is_ancestor_ok_step(),
             ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
             fail_step(
                 "git",
@@ -1690,9 +1838,17 @@ fn propagates_git_ref_resolution_errors_fail_closed() -> Result<(), String> {
             ),
         ],
         vec![
-            ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-            ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+            ok_step(
+                "git",
+                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+                SHA_PARENT,
+            ),
+            ls_remote_missing_step("origin", "dkubb/add/parent"),
+            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+            is_ancestor_ok_step(),
             ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
             log_source_step("x"),
         ],
@@ -1820,10 +1976,16 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
 
     let long_branch = "a".repeat(250);
     let mut long_steps = verify_remote_steps().into_iter().collect::<Vec<_>>();
+    long_steps.push(verified_fetch_branch_step("origin", "main"));
+    long_steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
+    long_steps.extend(verified_parent_local_only_steps());
     long_steps.extend([
-        ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-        ok_step("git", &["rev-parse", "--verify", &long_branch], SHA_BRANCH),
+        ok_step(
+            "git",
+            &["rev-parse", "--verify", &format!("refs/heads/{long_branch}")],
+            SHA_BRANCH,
+        ),
+        is_ancestor_ok_step(),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_GP),
         log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
         show_ts_step(SHA_GP, TS_TARGET),
@@ -2030,9 +2192,14 @@ fn propagates_stage3_git_and_checkout_errors() -> Result<(), String> {
 fn bisects_fork_point_index_zero_when_grandparent_head_check_fails() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
     let mut steps = vec![
-        ok_step("git", &["rev-parse", "--verify", "origin/main"], SHA_GP),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/parent"], SHA_PARENT),
-        ok_step("git", &["rev-parse", "--verify", "dkubb/add/child"], SHA_BRANCH),
+        remote_url_step("origin"),
+        fetch_branch_step("origin", "main"),
+        ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+    ];
+    steps.extend(parent_local_only_steps());
+    steps.extend([
+        ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+        is_ancestor_ok_step(),
         ok_step("git", &["merge-base", SHA_PARENT, SHA_GP], SHA_FORK),
         log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
         show_ts_step(SHA_GP, TS_TARGET),
@@ -2041,7 +2208,7 @@ fn bisects_fork_point_index_zero_when_grandparent_head_check_fails() -> Result<(
         ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
         cargo_xtask_fail_step("check", "grandparent head check rejected"),
         ok_step("git", &["rev-list", "--reverse", &format!("{SHA_FORK}..{SHA_PARENT}")], SHA_P1),
-    ];
+    ]);
     steps.extend(reuse_wt_steps(SHA_P1));
     steps.extend([
         pick_ok_step(),

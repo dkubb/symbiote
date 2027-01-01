@@ -25,10 +25,10 @@ use serde::Deserialize;
 
 use crate::domain::{
     BisectProbeOutcome, BisectWindow, CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateExit,
-    GateKind, GitBranchName, GitRemoteName, HeadCheckRunDecision, HeadCheckScope,
-    ReparentTargetKind, ReplayExit, TaskId, WhatIfCiState, classify_check_run_outcome,
-    classify_check_run_role, classify_gate_exit, classify_replay_exit, decide_head_check_run,
-    next_deterministic_committer_timestamp,
+    GateKind, GitBranchName, GitRemoteName, HeadCheckRunDecision, HeadCheckScope, ParentTipChoice,
+    ParentTipRelation, ReparentTargetKind, ReplayExit, TaskId, WhatIfCiState,
+    classify_check_run_outcome, classify_check_run_role, classify_gate_exit, classify_replay_exit,
+    decide_head_check_run, next_deterministic_committer_timestamp, resolve_parent_tip,
 };
 use crate::merge_pr::{
     CommandOutput, CommandRunner, SystemCommandRunner, VERIFIED_REMOTE_SLOT,
@@ -790,6 +790,53 @@ impl VerifiedGitHubRemote {
     }
 }
 
+/// Proof-carrying fully qualified Git ref (`refs/heads/...` or `refs/remotes/...`).
+///
+/// Prevents ambiguous abbreviated ref names from being passed to `git rev-parse`.
+struct QualifiedGitRef(String);
+
+impl QualifiedGitRef {
+    fn local_head(branch: &GitBranchName) -> Self {
+        Self(format!("refs/heads/{branch}"))
+    }
+
+    fn remote_tracking(remote: &GitRemoteName, branch: &GitBranchName) -> Self {
+        Self(format!("refs/remotes/{remote}/{branch}"))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Proof-carrying canonical parent branch tip selected by [`resolve_parent_tip`].
+///
+/// Only constructible after reconciling local and remote parent tips via
+/// [`ParentTipRelation`], and required as the sole parent input to [`verify_parent_is_ancestor`].
+struct ResolvedParentTip(FullGitSha);
+
+impl ResolvedParentTip {
+    fn into_sha(self) -> FullGitSha {
+        self.0
+    }
+}
+
+/// Proof-carrying `(parent_head, branch_head)` pair verified via `git merge-base --is-ancestor`.
+struct VerifiedParentAncestry {
+    parent_head: FullGitSha,
+    branch_head: FullGitSha,
+}
+
+impl VerifiedParentAncestry {
+    const fn parent_head(&self) -> &FullGitSha {
+        &self.parent_head
+    }
+
+    const fn branch_head(&self) -> &FullGitSha {
+        &self.branch_head
+    }
+}
+
 /// Execute `try-reparent` with an injected [`CommandRunner`].
 pub(crate) fn run_with_runner(
     repo_root: &Path,
@@ -806,45 +853,55 @@ pub(crate) fn run_with_runner(
     };
     let parent = resolve_parent_branch(runner, repo_root, &args, verified_remote.as_ref())?;
 
-    let grandparent_ref = format!("{}/{}", args.remote, args.grandparent);
-    let grandparent_head = resolve_ref_sha(runner, repo_root, &grandparent_ref)?;
-    let parent_head = resolve_parent_sha(runner, repo_root, &args.remote, &parent)?;
-    let branch_head = resolve_ref_sha(runner, repo_root, args.branch.as_str())?;
+    let (grandparent_head, has_remote) = resolve_grandparent_sha(
+        runner,
+        repo_root,
+        &args.remote,
+        &args.grandparent,
+        verified_remote.as_ref(),
+    )?;
+    let parent_tip = resolve_parent_sha(
+        runner,
+        repo_root,
+        &args.remote,
+        &parent,
+        has_remote,
+        verified_remote.as_ref(),
+    )?;
+    let branch_ref = QualifiedGitRef::local_head(&args.branch);
+    let branch_head = resolve_ref_sha(runner, repo_root, &branch_ref)?;
+    let ancestry = verify_parent_is_ancestor(
+        runner,
+        repo_root,
+        &args.branch,
+        &parent,
+        parent_tip,
+        branch_head,
+    )?;
     let fork_point = parse_fetched_sha(
         &run_checked(
             runner,
             "git",
-            &["merge-base", parent_head.as_str(), grandparent_head.as_str()],
+            &["merge-base", ancestry.parent_head().as_str(), grandparent_head.as_str()],
             repo_root,
         )?,
         "git merge-base",
     )?;
 
-    let branch_range = format!("{parent_head}..{branch_head}");
-    let branch_commits = parse_source_commit_metadata_lines(&run_checked(
-        runner,
-        "git",
-        &[
-            "-c",
-            "i18n.commitEncoding=UTF-8",
-            "-c",
-            "i18n.logOutputEncoding=UTF-8",
-            "log",
-            "--reverse",
-            SOURCE_COMMIT_LOG_FORMAT,
-            &branch_range,
-        ],
-        repo_root,
-    )?)?;
+    let branch_commits = read_source_commit_metadata(runner, repo_root, &ancestry)?;
     if branch_commits.is_empty() {
         return Err(format!(
-            "branch `{}` has no commits beyond parent `{parent}` (`{parent_head}`)",
-            args.branch
+            "branch `{}` has no commits beyond parent `{parent}` (`{}`)",
+            args.branch,
+            ancestry.parent_head()
         ));
     }
 
-    let replay_ctx =
-        ReplayContext { repo_root, parent_head: &parent_head, branch_commits: &branch_commits };
+    let replay_ctx = ReplayContext {
+        repo_root,
+        parent_head: ancestry.parent_head(),
+        branch_commits: &branch_commits,
+    };
 
     let grandparent_ts = read_commit_timestamp(runner, repo_root, &grandparent_head)?;
     let mut guard =
@@ -864,7 +921,7 @@ pub(crate) fn run_with_runner(
         &args,
         verified_remote.as_ref(),
         &parent,
-        &branch_head,
+        ancestry.branch_head(),
         dag_chart_bin,
         target_kind,
         target_sha,
@@ -904,23 +961,19 @@ fn resolve_parent_branch(
 fn resolve_ref_sha(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
-    ref_name: &str,
+    ref_name: &QualifiedGitRef,
 ) -> Result<FullGitSha, String> {
-    let out = run_checked(runner, "git", &["rev-parse", "--verify", ref_name], repo_root)?;
-    parse_fetched_sha(&out, ref_name)
+    let out = run_checked(runner, "git", &["rev-parse", "--verify", ref_name.as_str()], repo_root)?;
+    parse_fetched_sha(&out, ref_name.as_str())
 }
 
-fn resolve_parent_sha(
+fn remote_is_configured(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
     remote: &GitRemoteName,
-    parent: &GitBranchName,
-) -> Result<FullGitSha, String> {
-    if let Ok(sha) = resolve_ref_sha(runner, repo_root, parent.as_str()) {
-        return Ok(sha);
-    }
-    let remote_ref = format!("{remote}/{parent}");
-    resolve_ref_sha(runner, repo_root, &remote_ref)
+) -> Result<bool, String> {
+    let out = runner.run("git", &["remote", "get-url", remote.as_str()], repo_root)?;
+    Ok(out.success())
 }
 
 fn has_non_hint_stderr(stderr: &str) -> bool {
@@ -928,6 +981,220 @@ fn has_non_hint_stderr(stderr: &str) -> bool {
         let trimmed = line.trim();
         !trimmed.is_empty() && !trimmed.starts_with("hint:")
     })
+}
+
+fn resolve_optional_ref_sha(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    ref_name: &QualifiedGitRef,
+) -> Result<Option<FullGitSha>, String> {
+    let out =
+        runner.run("git", &["rev-parse", "--verify", "--quiet", ref_name.as_str()], repo_root)?;
+    if out.success() {
+        return Ok(Some(parse_fetched_sha(&out.stdout, ref_name.as_str())?));
+    }
+    if out.status_code == Some(1) && !has_non_hint_stderr(&out.stderr) {
+        return Ok(None);
+    }
+    Err(format!("failed to inspect ref `{}`: {}", ref_name.as_str(), out.stderr.trim()))
+}
+
+fn remote_branch_exists(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    verified: Option<&VerifiedGitHubRemote>,
+    branch: &GitBranchName,
+) -> Result<bool, String> {
+    let remote_head = QualifiedGitRef::local_head(branch);
+    let out = match verified {
+        Some(v) => v.run_git(
+            runner,
+            repo_root,
+            &["ls-remote", "--exit-code", "--heads", VERIFIED_REMOTE_SLOT, remote_head.as_str()],
+        )?,
+        None => runner.run(
+            "git",
+            &["ls-remote", "--exit-code", "--heads", remote.as_str(), remote_head.as_str()],
+            repo_root,
+        )?,
+    };
+    if out.success() {
+        return Ok(true);
+    }
+    if out.status_code == Some(2) && !has_non_hint_stderr(&out.stderr) {
+        return Ok(false);
+    }
+    Err(format!(
+        "failed to probe remote `{remote}` for `{}`: {}",
+        remote_head.as_str(),
+        out.stderr.trim()
+    ))
+}
+
+fn is_git_ancestor(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    ancestor: &FullGitSha,
+    descendant: &FullGitSha,
+) -> Result<bool, String> {
+    let out = runner.run(
+        "git",
+        &["merge-base", "--is-ancestor", ancestor.as_str(), descendant.as_str()],
+        repo_root,
+    )?;
+    if out.success() {
+        return Ok(true);
+    }
+    if out.status_code == Some(1) && !has_non_hint_stderr(&out.stderr) {
+        return Ok(false);
+    }
+    Err(format!("failed to check ancestry `{ancestor}..{descendant}`: {}", out.stderr.trim()))
+}
+
+fn fetch_remote_branch(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    verified: Option<&VerifiedGitHubRemote>,
+    branch: &GitBranchName,
+) -> Result<(), String> {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    match verified {
+        Some(v) => {
+            drop(v.run_git_checked(
+                runner,
+                repo_root,
+                &["fetch", "--no-tags", "--refmap=", VERIFIED_REMOTE_SLOT, &refspec],
+            )?);
+        }
+        None => {
+            drop(run_checked(
+                runner,
+                "git",
+                &["fetch", "--no-tags", "--refmap=", remote.as_str(), &refspec],
+                repo_root,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn verify_parent_is_ancestor(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    branch: &GitBranchName,
+    parent: &GitBranchName,
+    parent_tip: ResolvedParentTip,
+    branch_head: FullGitSha,
+) -> Result<VerifiedParentAncestry, String> {
+    let parent_head = parent_tip.into_sha();
+    if !is_git_ancestor(runner, repo_root, &parent_head, &branch_head)? {
+        return Err(format!(
+            "parent `{parent}` (`{parent_head}`) is not an ancestor of branch `{branch}` (`{branch_head}`). Rebase or pass the current `--parent` before running `try-reparent`"
+        ));
+    }
+    Ok(VerifiedParentAncestry { parent_head, branch_head })
+}
+
+fn read_source_commit_metadata(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    ancestry: &VerifiedParentAncestry,
+) -> Result<Vec<SourceCommitMetadata>, String> {
+    let branch_range = format!("{}..{}", ancestry.parent_head(), ancestry.branch_head());
+    parse_source_commit_metadata_lines(&run_checked(
+        runner,
+        "git",
+        &[
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "log",
+            "--reverse",
+            SOURCE_COMMIT_LOG_FORMAT,
+            &branch_range,
+        ],
+        repo_root,
+    )?)
+}
+
+fn resolve_grandparent_sha(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    grandparent: &GitBranchName,
+    verified: Option<&VerifiedGitHubRemote>,
+) -> Result<(FullGitSha, bool), String> {
+    let has_remote = verified.is_some() || remote_is_configured(runner, repo_root, remote)?;
+    let remote_ref = QualifiedGitRef::remote_tracking(remote, grandparent);
+    if has_remote {
+        fetch_remote_branch(runner, repo_root, remote, verified, grandparent)?;
+        let sha = resolve_ref_sha(runner, repo_root, &remote_ref)?;
+        return Ok((sha, true));
+    }
+    let local_ref = QualifiedGitRef::local_head(grandparent);
+    let sha = match resolve_ref_sha(runner, repo_root, &remote_ref) {
+        Ok(sha) => sha,
+        Err(_) => resolve_ref_sha(runner, repo_root, &local_ref)?,
+    };
+    Ok((sha, false))
+}
+
+fn resolve_parent_sha(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    parent: &GitBranchName,
+    has_remote: bool,
+    verified: Option<&VerifiedGitHubRemote>,
+) -> Result<ResolvedParentTip, String> {
+    let local_ref = QualifiedGitRef::local_head(parent);
+    let remote_ref = QualifiedGitRef::remote_tracking(remote, parent);
+    let local_sha = resolve_optional_ref_sha(runner, repo_root, &local_ref)?;
+    let remote_sha = if has_remote {
+        if remote_branch_exists(runner, repo_root, remote, verified, parent)? {
+            fetch_remote_branch(runner, repo_root, remote, verified, parent)?;
+            Some(resolve_ref_sha(runner, repo_root, &remote_ref)?)
+        } else {
+            None
+        }
+    } else {
+        resolve_optional_ref_sha(runner, repo_root, &remote_ref)?
+    };
+
+    let relation = match (&local_sha, &remote_sha) {
+        (Some(_), None) => ParentTipRelation::LocalOnly,
+        (None, Some(_)) => ParentTipRelation::RemoteOnly,
+        (None, None) => {
+            return Err(format!(
+                "parent branch `{parent}` was not found at `{}` or `{}`",
+                local_ref.as_str(),
+                remote_ref.as_str()
+            ));
+        }
+        (Some(local), Some(rem)) => {
+            if local == rem {
+                ParentTipRelation::Equal
+            } else if is_git_ancestor(runner, repo_root, local, rem)? {
+                ParentTipRelation::RemoteAhead
+            } else if is_git_ancestor(runner, repo_root, rem, local)? {
+                ParentTipRelation::LocalAhead
+            } else {
+                ParentTipRelation::Diverged
+            }
+        }
+    };
+    match (resolve_parent_tip(relation), local_sha, remote_sha) {
+        (ParentTipChoice::UseLocal, Some(local), _) => Ok(ResolvedParentTip(local)),
+        (ParentTipChoice::UseRemote, _, Some(rem)) => Ok(ResolvedParentTip(rem)),
+        _ => Err(format!(
+            "parent branch `{parent}` diverged between local `{}` and remote `{}`. Reconcile the parent branch before running `try-reparent`",
+            local_ref.as_str(),
+            remote_ref.as_str()
+        )),
+    }
 }
 
 fn parse_unix_timestamp(raw: &str, label: &str) -> Result<u64, String> {
