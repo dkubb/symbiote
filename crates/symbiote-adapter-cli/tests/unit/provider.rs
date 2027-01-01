@@ -15,8 +15,51 @@ use crate::env_policy::{
 };
 use crate::runner::{CommandArg, ProgramName, WorkingDir};
 
+mod built_in_option {
+    use super::*;
+
+    mod wire_str {
+        use super::*;
+
+        #[test]
+        fn matches_as_str_and_constructs_nul_free_command_arg_for_every_member() {
+            for &option in BuiltInOption::members() {
+                assert_eq!(option.wire_str(), option.as_str());
+                assert!(!option.wire_str().contains('\0'));
+                let arg = CommandArg::from(option);
+                assert_eq!(arg.as_str(), option.as_str());
+            }
+        }
+    }
+}
+
 mod extra_cli_args {
     use super::*;
+
+    mod empty {
+        use super::*;
+
+        #[test]
+        fn returns_empty_extra_cli_args() {
+            let empty = ExtraCliArgs::empty();
+            assert!(empty.is_empty());
+            assert_eq!(empty.as_slice(), []);
+            assert_eq!(ExtraCliArgs::default(), empty);
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        #[test]
+        fn borrows_exact_validated_arguments_in_order() {
+            let first = CliArg::from_str("--alpha").expect("first");
+            let second = CliArg::from_str("--beta=1").expect("second");
+            let built = ExtraCliArgs::try_new(vec![first.clone(), second.clone()]).expect("extra");
+            assert_eq!(built.as_slice(), &[first, second]);
+            assert_eq!(ExtraCliArgs::empty().as_slice(), []);
+        }
+    }
 
     #[test]
     fn enforces_bounds_and_round_trips_serde() {
@@ -975,6 +1018,115 @@ mod build_command_spec {
             }
         });
         assert_eq!(checked, Some(()));
+    }
+}
+
+mod build_command_spec_with_output_schema {
+    use super::*;
+
+    #[test]
+    fn constructs_complete_argv_stdin_and_working_dir_for_both_providers_with_and_without_schema() {
+        let prompt = PromptText::from_str("Execute step 1").expect("prompt");
+        let model = ModelName::from_str("gpt-5.4").expect("model");
+        let working_dir = WorkingDir::try_new("/tmp/symbiote-work".to_owned()).expect("dir");
+        let custom_agy = ProgramName::from_str("/opt/custom/agy-bin").expect("agy bin");
+        let custom_codex = ProgramName::from_str("/opt/custom/codex-bin").expect("codex bin");
+        let expected_max_extras: usize = 64;
+        assert_eq!(MAX_EXTRA_CLI_ARGS, expected_max_extras);
+        let extra_raw: Vec<String> =
+            (0..expected_max_extras).map(|idx| format!("--extra-{idx}")).collect();
+        let extra = ExtraCliArgs::try_new(
+            extra_raw.iter().map(|raw| CliArg::from_str(raw).expect("arg")).collect(),
+        )
+        .expect("64 extras");
+        let schema_path = OutputSchemaPath::from_str("/tmp/codex-schema.json").expect("schema");
+        let expected_schema = provider_response_json_schema().to_string();
+
+        for (mode, expected_mode_arg) in
+            [(CliExecutionMode::ReadOnly, "plan"), (CliExecutionMode::WorkspaceWrite, "auto")]
+        {
+            let mut agy_cfg = CliProviderConfig::agy().with_execution_mode(mode);
+            agy_cfg.program = custom_agy.clone();
+            agy_cfg.model = Some(model.clone());
+            agy_cfg.working_dir = Some(working_dir.clone());
+            agy_cfg.extra_args = extra.clone();
+
+            let mut expected_agy = vec![
+                "--sandbox".to_owned(),
+                "--output-format".to_owned(),
+                "json".to_owned(),
+                "--mode".to_owned(),
+                expected_mode_arg.to_owned(),
+                "--json-schema".to_owned(),
+                expected_schema.clone(),
+                "--model".to_owned(),
+                "gpt-5.4".to_owned(),
+                "--print=Execute step 1".to_owned(),
+            ];
+            expected_agy.extend(extra_raw.iter().cloned());
+
+            for schema_opt in [None, Some(&schema_path)] {
+                let spec = build_command_spec_with_output_schema(&agy_cfg, &prompt, schema_opt);
+                assert_eq!(spec.program, custom_agy);
+                assert_eq!(spec.args.as_slice(), expected_agy.as_slice());
+                assert_eq!(spec.stdin.as_str(), "");
+                assert_eq!(spec.working_dir.as_ref(), Some(&working_dir));
+            }
+        }
+
+        for (mode, expected_sandbox) in [
+            (CliExecutionMode::ReadOnly, "read-only"),
+            (CliExecutionMode::WorkspaceWrite, "workspace-write"),
+        ] {
+            let mut codex_cfg = CliProviderConfig::codex().with_execution_mode(mode);
+            codex_cfg.program = custom_codex.clone();
+            codex_cfg.model = Some(model.clone());
+            codex_cfg.working_dir = Some(working_dir.clone());
+            codex_cfg.extra_args = extra.clone();
+
+            let mut expected_without = vec![
+                "exec".to_owned(),
+                "--json".to_owned(),
+                "--ephemeral".to_owned(),
+                "--sandbox".to_owned(),
+                expected_sandbox.to_owned(),
+                "--color".to_owned(),
+                "never".to_owned(),
+                "--model".to_owned(),
+                "gpt-5.4".to_owned(),
+                "-".to_owned(),
+            ];
+            expected_without.extend(extra_raw.iter().cloned());
+
+            let codex_without = build_command_spec_with_output_schema(&codex_cfg, &prompt, None);
+            assert_eq!(codex_without.program, custom_codex);
+            assert_eq!(codex_without.args.as_slice(), expected_without.as_slice());
+            assert_eq!(codex_without.stdin.as_str(), "Execute step 1");
+            assert_eq!(codex_without.working_dir.as_ref(), Some(&working_dir));
+
+            let mut expected_with = vec![
+                "exec".to_owned(),
+                "--json".to_owned(),
+                "--ephemeral".to_owned(),
+                "--sandbox".to_owned(),
+                expected_sandbox.to_owned(),
+                "--color".to_owned(),
+                "never".to_owned(),
+                "--output-schema".to_owned(),
+                "/tmp/codex-schema.json".to_owned(),
+                "--model".to_owned(),
+                "gpt-5.4".to_owned(),
+                "-".to_owned(),
+            ];
+            expected_with.extend(extra_raw.iter().cloned());
+
+            let codex_with =
+                build_command_spec_with_output_schema(&codex_cfg, &prompt, Some(&schema_path));
+            assert_eq!(codex_with.program, custom_codex);
+            assert_eq!(codex_with.args.as_slice(), expected_with.as_slice());
+            assert_eq!(codex_with.stdin.as_str(), "Execute step 1");
+            assert_eq!(codex_with.working_dir.as_ref(), Some(&working_dir));
+        }
     }
 }
 

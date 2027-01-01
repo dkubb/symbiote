@@ -2,12 +2,68 @@ use proptest::prelude::*;
 use symbiote_provider_contract::{ModelName, PromptText, provider_response_json_schema};
 
 use super::{
-    CliArg, CliExecutionMode, CliProviderConfig, CliProviderKind, ExtraCliArgs, MAX_EXTRA_CLI_ARGS,
-    build_command_spec, extract_cli_assistant_text,
+    BuiltInOption, CliArg, CliExecutionMode, CliProviderConfig, CliProviderKind, ExtraCliArgs,
+    MAX_EXTRA_CLI_ARGS, OutputSchemaPath, build_command_spec,
+    build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
+use crate::runner::CommandArg;
+
+mod built_in_option {
+    use super::*;
+
+    mod wire_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_as_str_and_yields_nul_free_command_arg_for_every_member(
+                idx in 0usize..BuiltInOption::members().len(),
+            ) {
+                let option = BuiltInOption::members()[idx];
+                prop_assert_eq!(option.wire_str(), option.as_str());
+                prop_assert!(!option.wire_str().contains('\0'));
+                let arg = CommandArg::from(option);
+                prop_assert_eq!(arg.as_str(), option.as_str());
+            }
+        }
+    }
+}
 
 mod extra_cli_args {
     use super::*;
+
+    mod empty {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_returns_empty_slice(_seed in 0u8..4) {
+                let empty = ExtraCliArgs::empty();
+                prop_assert!(empty.is_empty());
+                prop_assert!(empty.as_slice().is_empty());
+                prop_assert_eq!(ExtraCliArgs::default(), empty);
+            }
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_exact_extra_arg_sequence(count in 0usize..=16) {
+                let mut args = Vec::with_capacity(count);
+                for idx in 0..count {
+                    let arg = CliArg::try_new(format!("--extra-{idx}"))
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    args.push(arg);
+                }
+                let built = ExtraCliArgs::try_new(args.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(built.as_slice(), args.as_slice());
+            }
+        }
+    }
 
     mod try_new {
         use super::*;
@@ -164,6 +220,140 @@ mod build_command_spec {
                     prop_assert!(!msg.contains("sekrit"), "{msg}");
                 }
             }
+        }
+    }
+}
+
+mod build_command_spec_with_output_schema {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn builds_complete_argv_stdin_and_working_dir_for_both_providers(
+            prompt_raw in "[-a-zA-Z0-9_{}\":, \\n]{1,48}",
+            model_raw in prop::option::of("[a-z0-9.-]{1,16}"),
+            custom_prog_tag in prop::option::of("[a-z0-9_-]{1,12}"),
+            mode_idx in 0usize..2,
+            include_schema in any::<bool>(),
+            include_dir in any::<bool>(),
+            extra_count in prop_oneof![Just(0usize), 1usize..=4usize, Just(64usize)],
+        ) {
+            prop_assert_eq!(MAX_EXTRA_CLI_ARGS, 64);
+            let prompt = PromptText::try_new(prompt_raw.clone())
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let mode = CliExecutionMode::members()[mode_idx];
+            let expected_agy_mode = match mode {
+                CliExecutionMode::ReadOnly => "plan",
+                CliExecutionMode::WorkspaceWrite => "auto",
+            };
+            let expected_codex_sandbox = match mode {
+                CliExecutionMode::ReadOnly => "read-only",
+                CliExecutionMode::WorkspaceWrite => "workspace-write",
+            };
+            let model = match model_raw {
+                Some(raw_model) => Some(
+                    ModelName::try_new(raw_model)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?,
+                ),
+                None => None,
+            };
+            let working_dir = if include_dir {
+                Some(
+                    crate::runner::WorkingDir::try_new("/tmp/prop-work".to_owned())
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let mut extra_items = Vec::with_capacity(extra_count);
+            for idx in 0..extra_count {
+                let arg = CliArg::try_new(format!("--extra-{idx}"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                extra_items.push(arg);
+            }
+            let extra = ExtraCliArgs::try_new(extra_items)
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let schema_path = if include_schema {
+                Some(
+                    OutputSchemaPath::try_new("/tmp/prop-schema.json".to_owned())
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let expected_schema = provider_response_json_schema().to_string();
+
+            let mut agy_cfg = CliProviderConfig::agy().with_execution_mode(mode);
+            let expected_agy_prog = if let Some(tag) = custom_prog_tag.as_ref() {
+                let custom = crate::runner::ProgramName::try_new(format!("/opt/agy-{tag}"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                agy_cfg.program = custom.clone();
+                custom
+            } else {
+                crate::runner::ProgramName::AGY
+            };
+            agy_cfg.model.clone_from(&model);
+            agy_cfg.working_dir.clone_from(&working_dir);
+            agy_cfg.extra_args = extra.clone();
+            let agy_spec =
+                build_command_spec_with_output_schema(&agy_cfg, &prompt, schema_path.as_ref());
+            let mut expected_agy = vec![
+                "--sandbox".to_owned(),
+                "--output-format".to_owned(),
+                "json".to_owned(),
+                "--mode".to_owned(),
+                expected_agy_mode.to_owned(),
+                "--json-schema".to_owned(),
+                expected_schema,
+            ];
+            if let Some(m) = model.as_ref() {
+                expected_agy.push("--model".to_owned());
+                expected_agy.push(m.as_str().to_owned());
+            }
+            expected_agy.push(format!("--print={prompt_raw}"));
+            expected_agy.extend(extra.iter().map(|a| a.as_str().to_owned()));
+            prop_assert_eq!(agy_spec.program, expected_agy_prog);
+            prop_assert_eq!(agy_spec.args.as_slice(), expected_agy.as_slice());
+            prop_assert_eq!(agy_spec.stdin.as_str(), "");
+            prop_assert_eq!(&agy_spec.working_dir, &working_dir);
+
+            let mut codex_cfg = CliProviderConfig::codex().with_execution_mode(mode);
+            let expected_codex_prog = if let Some(tag) = custom_prog_tag.as_ref() {
+                let custom = crate::runner::ProgramName::try_new(format!("/opt/codex-{tag}"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                codex_cfg.program = custom.clone();
+                custom
+            } else {
+                crate::runner::ProgramName::CODEX
+            };
+            codex_cfg.model = model.clone();
+            codex_cfg.working_dir.clone_from(&working_dir);
+            codex_cfg.extra_args = extra.clone();
+            let codex_spec =
+                build_command_spec_with_output_schema(&codex_cfg, &prompt, schema_path.as_ref());
+            let mut expected_codex = vec![
+                "exec".to_owned(),
+                "--json".to_owned(),
+                "--ephemeral".to_owned(),
+                "--sandbox".to_owned(),
+                expected_codex_sandbox.to_owned(),
+                "--color".to_owned(),
+                "never".to_owned(),
+            ];
+            if let Some(path) = schema_path.as_ref() {
+                expected_codex.push("--output-schema".to_owned());
+                expected_codex.push(path.as_str().to_owned());
+            }
+            if let Some(m) = model.as_ref() {
+                expected_codex.push("--model".to_owned());
+                expected_codex.push(m.as_str().to_owned());
+            }
+            expected_codex.push("-".to_owned());
+            expected_codex.extend(extra.iter().map(|a| a.as_str().to_owned()));
+            prop_assert_eq!(codex_spec.program, expected_codex_prog);
+            prop_assert_eq!(codex_spec.args.as_slice(), expected_codex.as_slice());
+            prop_assert_eq!(codex_spec.stdin.as_str(), prompt_raw.as_str());
+            prop_assert_eq!(&codex_spec.working_dir, &working_dir);
         }
     }
 }
