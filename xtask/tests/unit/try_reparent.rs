@@ -8,9 +8,9 @@ use crate::domain::{FullGitSha, GitBranchName, ReparentTargetKind, TaskId, WhatI
 use crate::merge_pr::{CommandOutput, CommandRunner};
 
 use super::{
-    LatestDispatchAttempt, OwnedTempDir, SOURCE_COMMIT_LOG_FORMAT, VerifiedProgress,
-    WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs, format_outcome, parse_args,
-    run_and_print, run_with_runner,
+    CollapsePlan, LatestDispatchAttempt, OutcomeStage, OwnedTempDir, SOURCE_COMMIT_LOG_FORMAT,
+    TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs,
+    format_outcome, parse_args, run_and_print, run_with_runner,
 };
 
 const TS_TARGET: u64 = 1_700_000_000;
@@ -153,13 +153,6 @@ struct MockStep {
     args: Vec<String>,
     result: Result<CommandOutput, String>,
     write_file: Option<(PathBuf, String)>,
-}
-
-impl MockStep {
-    fn with_write_file(mut self, path: PathBuf, content: &str) -> Self {
-        self.write_file = Some((path, content.to_owned()));
-        self
-    }
 }
 
 struct MockRunner {
@@ -588,11 +581,12 @@ fn parses_valid_and_invalid_cli_arguments() {
         assert_eq!(cfg.grandparent.as_str(), "main");
         assert_eq!(cfg.parent.as_ref().map(GitBranchName::as_str), Some("dkubb/add/parent"));
         assert_eq!(cfg.remote.as_str(), "upstream");
-        assert!(cfg.push_what_if);
-        assert!(cfg.collapse);
         assert!(cfg.bisect_parent_prefix);
+        let TryReparentMode::Collapse { task_edge } = &cfg.mode else {
+            panic!("expected Collapse mode");
+        };
         assert_eq!(
-            cfg.task_edge.as_ref().map(|e| (e.task_id().as_str(), e.dep_id().as_str())),
+            task_edge.as_ref().map(|e| (e.task_id().as_str(), e.dep_id().as_str())),
             Some(("T-CHILD", "T-PARENT"))
         );
         assert!(TaskId::try_new("T-CHILD".to_owned()).is_ok());
@@ -934,7 +928,7 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
     ]);
     let mut r_pending = MockRunner::new(steps);
     let out = run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_pending)?;
-    assert_eq!(out.what_if_ci, WhatIfCiState::Pending);
+    assert!(matches!(out.stage, OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Pending, .. }));
     r_pending.assert_drained();
 
     let mut empty_rules_steps = hosted_stage2_prefix(&wt);
@@ -947,7 +941,10 @@ fn parses_workflow_dispatch_suite_ids_and_binds_stage2_check_suites() -> Result<
     let mut r_empty_rules = MockRunner::new(empty_rules_steps);
     let out_empty_rules =
         run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_empty_rules)?;
-    assert_eq!(out_empty_rules.what_if_ci, WhatIfCiState::Pending);
+    assert!(matches!(
+        out_empty_rules.stage,
+        OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Pending, .. }
+    ));
     r_empty_rules.assert_drained();
 
     for wd_reply in [
@@ -1002,7 +999,10 @@ fn stage2_verifies_helper_only_and_mixed_suite_workflow_dispatch_runs() -> Resul
     let mut r_helper_only = MockRunner::new(helper_only_steps);
     let out_helper_only =
         run_with_runner(Path::new("/repo"), &push_args, &owned, "dag-chart", &mut r_helper_only)?;
-    assert_eq!(out_helper_only.what_if_ci, WhatIfCiState::Pending);
+    assert!(matches!(
+        out_helper_only.stage,
+        OutcomeStage::WhatIf { what_if_ci: WhatIfCiState::Pending, .. }
+    ));
     r_helper_only.assert_drained();
 
     let mixed_suite_json = r#"{"total_count":2,"check_runs":[{"id":1,"name":"External Lint","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"id":2,"name":"Merge Conflict Gate","status":"completed","conclusion":"skipped","check_suite":{"id":9001}}]}"#;
@@ -1156,10 +1156,15 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
     );
     assert!(outcome.is_ok());
     if let Ok(out) = outcome {
-        assert_eq!(out.target_kind, ReparentTargetKind::ForkPoint);
-        assert_eq!(out.target_sha.as_str(), SHA_FORK);
-        assert_eq!(out.what_if_ci, WhatIfCiState::Dispatched);
-        assert!(!out.collapsed);
+        assert!(matches!(
+            &out.stage,
+            OutcomeStage::WhatIf {
+                target_kind: ReparentTargetKind::ForkPoint,
+                target_sha,
+                what_if_ci: WhatIfCiState::Dispatched,
+                ..
+            } if target_sha.as_str() == SHA_FORK
+        ));
         assert!(format_outcome(&out).contains("fork-point"));
     }
     runner.assert_drained();
@@ -1169,14 +1174,7 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
 #[test]
 fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
-    let (plan_dir, _) = owned_wt()?;
-    let plan_path = plan_dir.path.as_path().join("plan.yaml");
-    fs::write(
-        &plan_path,
-        "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-PARENT\n      - T-OTHER\n",
-    )
-    .map_err(|e| e.to_string())?;
-    let mut steps = collapse_preflight_steps(true);
+    let mut steps = collapse_preflight_steps(false);
     steps.extend(verify_remote_steps());
     steps.push(verified_fetch_branch_step("origin", "main"));
     steps.push(ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP));
@@ -1243,38 +1241,26 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
         wd_runs_step(SHA_NEW_2, &wd_success_json(SHA_NEW_2)),
         checks_api_step(SHA_NEW_2, CHECKS_GREEN_JSON),
     ]);
-    steps.extend(collapse_preflight_steps(true));
+    steps.extend(collapse_preflight_steps(false));
     steps.extend([
-        // Collapse: CAS update-ref + clean recheck + dag-chart dependency remove + delete temp ref.
         ok_step(
             "git",
             &["update-ref", "--no-deref", "refs/heads/dkubb/add/child", SHA_NEW_2, SHA_BRANCH],
             "",
         ),
-        ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], ""),
-        ok_step(
-            "dag-chart",
-            &["--file", "plan.yaml", "dependency", "remove", "--", "T-CHILD", "T-PARENT"],
-            "",
-        )
-        .with_write_file(plan_path, "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-OTHER\n"),
         delete_probe_step_for(SHA_NEW_2),
         wt_remove_step(&wt),
     ]);
     let mut runner = MockRunner::new(steps);
 
     let outcome = run_with_runner(
-        plan_dir.path.as_path(),
+        Path::new("/repo"),
         &args_vec(&[
             "dkubb/add/child",
             "--onto",
             "main",
             "--parent",
             "dkubb/add/parent",
-            "--task",
-            "T-CHILD",
-            "--dep",
-            "T-PARENT",
             "--collapse",
             "--bisect-parent-prefix",
         ]),
@@ -1284,14 +1270,18 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
     );
     assert!(outcome.is_ok());
     if let Ok(out) = outcome {
-        assert_eq!(out.target_kind, ReparentTargetKind::ParentPrefix);
-        assert_eq!(out.target_sha.as_str(), SHA_P2);
-        assert_eq!(out.what_if_ci, WhatIfCiState::Passed);
-        assert_eq!(out.rti_commits_verified, 2);
-        assert!(out.collapsed);
+        assert!(matches!(
+            &out.stage,
+            OutcomeStage::Collapsed {
+                plan: CollapsePlan::PromoteOntoParentPrefix { target_sha },
+                rti_commits_verified: 2,
+                ..
+            } if target_sha.as_str() == SHA_P2
+        ));
         let summary = format_outcome(&out);
-        assert!(summary.contains("collapsed `dkubb/add/child`"));
-        assert!(summary.contains("T-CHILD -> T-PARENT"));
+        assert!(
+            summary.contains("collapsed `dkubb/add/child` onto `dkubb/add/parent` (parent-prefix)")
+        );
     }
     runner.assert_drained();
     Ok(())
@@ -2161,7 +2151,9 @@ fn propagates_bisect_command_errors_and_overlong_what_if_ref() -> Result<(), Str
         "dag-chart",
         &mut r_long,
     )?;
-    assert_eq!(long_out.what_if_ref, Some(long_ref));
+    assert!(
+        matches!(&long_out.stage, OutcomeStage::WhatIf { what_if_ref, .. } if what_if_ref == &long_ref)
+    );
     r_long.assert_drained();
     Ok(())
 }
@@ -2405,8 +2397,11 @@ fn bisects_fork_point_index_zero_when_grandparent_head_check_fails() -> Result<(
         "dag-chart",
         &mut runner,
     )?;
-    assert_eq!(out.target_kind, ReparentTargetKind::ForkPoint);
-    assert_eq!(out.target_sha.as_str(), SHA_FORK);
+    assert!(matches!(
+        &out.stage,
+        OutcomeStage::Local { target_kind: ReparentTargetKind::ForkPoint, target_sha, .. }
+            if target_sha.as_str() == SHA_FORK
+    ));
     runner.assert_drained();
     Ok(())
 }

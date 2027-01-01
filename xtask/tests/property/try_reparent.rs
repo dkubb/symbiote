@@ -8,13 +8,11 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::{
-    LatestDispatchAttempt, OwnedTempDir, TaskEdge, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
-    evaluate_what_if_check_runs, format_outcome, parse_args, resolve_dag_chart_bin, run,
-    run_and_print, run_with_runner,
+    CollapsePlan, GrandparentTarget, LatestDispatchAttempt, OutcomeStage, OwnedTempDir, TaskEdge,
+    TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs,
+    format_outcome, parse_args, resolve_dag_chart_bin, run, run_and_print, run_with_runner,
 };
-use crate::domain::{
-    FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
-};
+use crate::domain::{FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId};
 use crate::merge_pr::{CommandOutput, CommandRunner};
 
 enum ScriptedReply {
@@ -166,9 +164,8 @@ proptest! {
         let parsed = parse_args(&args);
         prop_assert!(parsed.is_ok());
         if let Ok(cfg) = parsed {
-            prop_assert!(cfg.push_what_if);
-            prop_assert!(cfg.collapse);
-            prop_assert!(cfg.task_edge.is_some());
+            let is_collapse = matches!(cfg.mode, TryReparentMode::Collapse { task_edge: Some(_) });
+            prop_assert!(is_collapse);
         }
 
         // Every parse error branch
@@ -324,22 +321,25 @@ proptest! {
                 parent: pa_n.clone(),
                 grandparent: gp_n.clone(),
                 remote: rm_n.clone(),
-                target_kind: ReparentTargetKind::GrandparentHead,
-                target_sha: t_sha.clone(),
                 reparented_head: h_sha.clone(),
                 commit_count: 1,
-                what_if_ref: None,
-                what_if_ci: WhatIfCiState::NotRequested,
-                rti_commits_verified: 0,
-                collapsed: false,
-                dependency_removed: None,
+                stage: OutcomeStage::Local {
+                    target_kind: ReparentTargetKind::GrandparentHead,
+                    target_sha: t_sha.clone(),
+                },
             };
             prop_assert!(format_outcome(&o1).contains("verified `"));
             let edge = TaskEdge::try_new(t_id, d_id).map_err(TestCaseError::fail)?;
             let o2 = super::TryReparentOutcome {
-                collapsed: true,
-                rti_commits_verified: 1,
-                dependency_removed: Some(edge),
+                stage: OutcomeStage::Collapsed {
+                    plan: CollapsePlan::PromoteOntoGrandparent {
+                        target: GrandparentTarget::GrandparentHead(t_sha),
+                        task_edge: Some(edge),
+                    },
+                    what_if_ref: WhatIfRef::for_branch(&br_n),
+                    rti_commits_verified: 1,
+                    cleanup_warning: None,
+                },
                 ..o1
             };
             let s2 = format_outcome(&o2);
@@ -457,7 +457,9 @@ proptest! {
         let out_fp = run_with_runner(repo, &base_args, wt, "dc", &mut r_fp);
         prop_assert!(out_fp.is_ok());
         if let Ok(o) = out_fp {
-            prop_assert_eq!(o.target_kind, ReparentTargetKind::ForkPoint);
+            let is_fp =
+                matches!(o.stage, OutcomeStage::Local { target_kind: ReparentTargetKind::ForkPoint, .. });
+            prop_assert!(is_fp);
         }
 
         let mut both_seq = resolve_local(&fp_sha);
@@ -527,7 +529,11 @@ proptest! {
         let b_res = run_with_runner(repo, &bisect_args, wt, "dc", &mut ScriptedRunner::new(b_ok_seq));
         prop_assert!(b_res.is_ok());
         if let Ok(o) = b_res {
-            prop_assert_eq!(o.target_kind, ReparentTargetKind::ParentPrefix);
+            let is_pp = matches!(
+                o.stage,
+                OutcomeStage::Local { target_kind: ReparentTargetKind::ParentPrefix, .. }
+            );
+            prop_assert!(is_pp);
         }
 
         // 7) --push-what-if paths: Empty (dispatches push + workflow), Pending (dispatched), Failed, Passed, plus API errors

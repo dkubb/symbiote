@@ -459,9 +459,7 @@ fn print_usage() {
                 "  ci-fail-fast --run-id <ID> --sha <SHA> [--repo <OWNER/REPO>] [--workflow <FILE>] [--dry-run]"
             );
         } else if variant == TaskCommand::TryReparent {
-            eprintln!(
-                "  try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]"
-            );
+            eprintln!("  {}", try_reparent::CLI_USAGE_SPEC);
         } else if variant == TaskCommand::Preferences {
             eprintln!("  preferences [--stratum <L4|L3|L2|L1>]");
         } else if variant == TaskCommand::WtGc {

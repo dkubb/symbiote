@@ -52,7 +52,7 @@ const MAX_WHAT_IF_SLUG_BYTES: usize =
     MAX_WHAT_IF_REF_BYTES - TEMP_REF_PREFIX.len() - WHAT_IF_HASH_SUFFIX_BYTES;
 const SOURCE_COMMIT_LOG_FORMAT: &str = "--format=%H%x1f%cn%x1f%ce%x1f%ct";
 
-const USAGE_HINT: &str = "usage: cargo xtask try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]";
+pub(crate) const CLI_USAGE_SPEC: &str = "try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]";
 
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -155,6 +155,17 @@ impl std::fmt::Display for WhatIfRef {
     }
 }
 
+/// Closed execution mode for `cargo xtask try-reparent`.
+///
+/// Eliminates invalid flag combinations such as `--task`/`--dep` without `--collapse`
+/// or `--collapse` without hosted what-if CI verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TryReparentMode {
+    Local,
+    PushWhatIf,
+    Collapse { task_edge: Option<TaskEdge> },
+}
+
 /// Parsed CLI arguments for `cargo xtask try-reparent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TryReparentArgs {
@@ -162,10 +173,29 @@ pub(crate) struct TryReparentArgs {
     pub(crate) grandparent: GitBranchName,
     pub(crate) parent: Option<GitBranchName>,
     pub(crate) remote: GitRemoteName,
-    pub(crate) task_edge: Option<TaskEdge>,
-    pub(crate) push_what_if: bool,
-    pub(crate) collapse: bool,
+    pub(crate) mode: TryReparentMode,
     pub(crate) bisect_parent_prefix: bool,
+}
+
+/// Closed stage-specific outcome eliminating impossible flat field combinations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutcomeStage {
+    Local {
+        target_kind: ReparentTargetKind,
+        target_sha: FullGitSha,
+    },
+    WhatIf {
+        target_kind: ReparentTargetKind,
+        target_sha: FullGitSha,
+        what_if_ref: WhatIfRef,
+        what_if_ci: WhatIfCiState,
+    },
+    Collapsed {
+        plan: CollapsePlan,
+        what_if_ref: WhatIfRef,
+        rti_commits_verified: usize,
+        cleanup_warning: Option<String>,
+    },
 }
 
 /// Verified outcome of a `cargo xtask try-reparent` invocation.
@@ -175,15 +205,9 @@ pub(crate) struct TryReparentOutcome {
     pub(crate) parent: GitBranchName,
     pub(crate) grandparent: GitBranchName,
     pub(crate) remote: GitRemoteName,
-    pub(crate) target_kind: ReparentTargetKind,
-    pub(crate) target_sha: FullGitSha,
     pub(crate) reparented_head: FullGitSha,
     pub(crate) commit_count: usize,
-    pub(crate) what_if_ref: Option<WhatIfRef>,
-    pub(crate) what_if_ci: WhatIfCiState,
-    pub(crate) rti_commits_verified: usize,
-    pub(crate) collapsed: bool,
-    pub(crate) dependency_removed: Option<TaskEdge>,
+    pub(crate) stage: OutcomeStage,
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,6 +233,34 @@ struct RawCommitCheckRun {
     conclusion: Option<String>,
     #[serde(default)]
     check_suite: Option<RawCheckSuiteRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWhatIfWorkflowRunsPage {
+    #[serde(default)]
+    total_count: Option<usize>,
+    #[serde(default)]
+    workflow_runs: Vec<RawWhatIfWorkflowRun>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct RawWhatIfWorkflowRun {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    run_number: Option<u64>,
+    #[serde(default)]
+    run_attempt: Option<u64>,
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    head_sha: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    check_suite_id: Option<u64>,
 }
 
 /// Completeness-verified paginated GitHub check runs for one candidate commit.
@@ -258,34 +310,6 @@ impl CompleteCheckRuns {
         }
         Ok(Self { check_runs: by_id.into_values().collect() })
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct RawWhatIfWorkflowRunsPage {
-    #[serde(default)]
-    total_count: Option<usize>,
-    #[serde(default)]
-    workflow_runs: Vec<RawWhatIfWorkflowRun>,
-}
-
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-struct RawWhatIfWorkflowRun {
-    #[serde(default)]
-    id: Option<u64>,
-    #[serde(default)]
-    run_number: Option<u64>,
-    #[serde(default)]
-    run_attempt: Option<u64>,
-    #[serde(default)]
-    event: String,
-    #[serde(default)]
-    head_sha: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    conclusion: Option<String>,
-    #[serde(default)]
-    check_suite_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,6 +662,57 @@ impl SelectedTarget {
     }
 }
 
+/// Type-safe collapse plan making `plan.yaml` dependency removal on a `ParentPrefix` unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CollapsePlan {
+    PromoteOntoGrandparent { target: GrandparentTarget, task_edge: Option<TaskEdge> },
+    PromoteOntoParentPrefix { target_sha: FullGitSha },
+}
+
+impl CollapsePlan {
+    fn try_new(
+        selected: SelectedTarget,
+        task_edge: Option<TaskEdge>,
+        branch: &GitBranchName,
+        parent: &GitBranchName,
+    ) -> Result<Self, String> {
+        match selected {
+            SelectedTarget::Grandparent(target) => {
+                Ok(Self::PromoteOntoGrandparent { target, task_edge })
+            }
+            SelectedTarget::ParentPrefix(target_sha) => {
+                if task_edge.is_some() {
+                    return Err(format!(
+                        "refusing to remove `plan.yaml` dependency because `{branch}` still requires parent prefix `{target_sha}` of `{parent}`. Drop `--task` and `--dep` or remove the parent dependency first"
+                    ));
+                }
+                Ok(Self::PromoteOntoParentPrefix { target_sha })
+            }
+        }
+    }
+
+    const fn target_kind(&self) -> ReparentTargetKind {
+        match self {
+            Self::PromoteOntoGrandparent { target, .. } => target.kind(),
+            Self::PromoteOntoParentPrefix { .. } => ReparentTargetKind::ParentPrefix,
+        }
+    }
+
+    const fn target_sha(&self) -> &FullGitSha {
+        match self {
+            Self::PromoteOntoGrandparent { target, .. } => target.sha(),
+            Self::PromoteOntoParentPrefix { target_sha } => target_sha,
+        }
+    }
+
+    const fn task_edge(&self) -> Option<&TaskEdge> {
+        match self {
+            Self::PromoteOntoGrandparent { task_edge, .. } => task_edge.as_ref(),
+            Self::PromoteOntoParentPrefix { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SourceCommitMetadata {
     sha: FullGitSha,
@@ -863,7 +938,9 @@ pub(crate) fn parse_args(extra_args: &[String]) -> Result<TryReparentArgs, Strin
             set_unique_flag(slot, label, consumed.0)?;
             idx += consumed.1;
         } else if arg.starts_with('-') {
-            return Err(format!("unsupported try-reparent argument: `{arg}` ({USAGE_HINT})"));
+            return Err(format!(
+                "unsupported try-reparent argument: `{arg}` (usage: cargo xtask {CLI_USAGE_SPEC})"
+            ));
         } else {
             set_unique_flag(&mut raw_branch, "<BRANCH>", arg)?;
             idx += 1;
@@ -923,7 +1000,9 @@ fn parse_opt_value<'a, 'b>(
     if let Some(val) = inline {
         Ok(Some((slot, label, (val, 1))))
     } else {
-        let val = next.ok_or_else(|| format!("`{label}` requires a value ({USAGE_HINT})"))?;
+        let val = next.ok_or_else(|| {
+            format!("`{label}` requires a value (usage: cargo xtask {CLI_USAGE_SPEC})")
+        })?;
         Ok(Some((slot, label, (val, 2))))
     }
 }
@@ -934,7 +1013,7 @@ fn set_unique_flag<'a>(
     value: &'a str,
 ) -> Result<(), String> {
     if slot.is_some() {
-        return Err(format!("duplicate `{label}` argument ({USAGE_HINT})"));
+        return Err(format!("duplicate `{label}` argument (usage: cargo xtask {CLI_USAGE_SPEC})"));
     }
     *slot = Some(value);
     Ok(())
@@ -955,12 +1034,14 @@ fn build_validated_args(
     collapse: bool,
     bisect_parent_prefix: bool,
 ) -> Result<TryReparentArgs, String> {
-    let branch_str = raw_branch.ok_or_else(|| format!("missing `<BRANCH>` ({USAGE_HINT})"))?;
+    let branch_str = raw_branch
+        .ok_or_else(|| format!("missing `<BRANCH>` (usage: cargo xtask {CLI_USAGE_SPEC})"))?;
     let branch = GitBranchName::try_new(branch_str.to_owned())
         .map_err(|err| format!("invalid `<BRANCH>` `{branch_str}`: {err}"))?;
 
-    let onto_str =
-        raw_onto.ok_or_else(|| format!("missing `--onto <GRANDPARENT>` ({USAGE_HINT})"))?;
+    let onto_str = raw_onto.ok_or_else(|| {
+        format!("missing `--onto <GRANDPARENT>` (usage: cargo xtask {CLI_USAGE_SPEC})")
+    })?;
     let grandparent = GitBranchName::try_new(onto_str.to_owned())
         .map_err(|err| format!("invalid `--onto` branch `{onto_str}`: {err}"))?;
 
@@ -986,7 +1067,9 @@ fn build_validated_args(
         (None, None) => None,
         (Some(t), Some(d)) => {
             if !collapse {
-                return Err(format!("`--task` and `--dep` require `--collapse` ({USAGE_HINT})"));
+                return Err(format!(
+                    "`--task` and `--dep` require `--collapse` (usage: cargo xtask {CLI_USAGE_SPEC})"
+                ));
             }
             let task = TaskId::try_new(t.to_owned())
                 .map_err(|err| format!("invalid `--task` ID `{t}`: {err}"))?;
@@ -995,20 +1078,21 @@ fn build_validated_args(
             Some(TaskEdge::try_new(task, dep)?)
         }
         _ => {
-            return Err(format!("`--task` and `--dep` must be provided together ({USAGE_HINT})"));
+            return Err(format!(
+                "`--task` and `--dep` must be provided together (usage: cargo xtask {CLI_USAGE_SPEC})"
+            ));
         }
     };
 
-    Ok(TryReparentArgs {
-        branch,
-        grandparent,
-        parent,
-        remote,
-        task_edge,
-        push_what_if,
-        collapse,
-        bisect_parent_prefix,
-    })
+    let mode = if collapse {
+        TryReparentMode::Collapse { task_edge }
+    } else if push_what_if {
+        TryReparentMode::PushWhatIf
+    } else {
+        TryReparentMode::Local
+    };
+
+    Ok(TryReparentArgs { branch, grandparent, parent, remote, mode, bisect_parent_prefix })
 }
 
 fn validate_distinct_parent(
@@ -1220,6 +1304,23 @@ impl VerifiedGitHubRemote {
     }
 }
 
+/// Execution mode bound to a [`VerifiedGitHubRemote`] proof token whenever
+/// hosted GitHub queries or remote mutations are enabled.
+enum VerifiedMode {
+    Local,
+    PushWhatIf(VerifiedGitHubRemote),
+    Collapse { remote: VerifiedGitHubRemote, task_edge: Option<TaskEdge> },
+}
+
+impl VerifiedMode {
+    const fn verified_remote(&self) -> Option<&VerifiedGitHubRemote> {
+        match self {
+            Self::Local => None,
+            Self::PushWhatIf(remote) | Self::Collapse { remote, .. } => Some(remote),
+        }
+    }
+}
+
 /// Execute `try-reparent` with an injected [`CommandRunner`].
 pub(crate) fn run_with_runner(
     repo_root: &Path,
@@ -1229,37 +1330,37 @@ pub(crate) fn run_with_runner(
     runner: &mut impl CommandRunner,
 ) -> Result<TryReparentOutcome, String> {
     let args = parse_args(extra_args)?;
-    if args.collapse {
-        let _preflight = verify_collapse_local_guards(
-            runner,
-            repo_root,
-            &args.branch,
-            args.task_edge.is_some(),
-            dag_chart_bin,
-        )?;
-    }
-    let verified_remote = if args.push_what_if {
-        Some(VerifiedGitHubRemote::verify(runner, repo_root, &args.remote)?)
-    } else {
-        None
+    let verified_mode = match &args.mode {
+        TryReparentMode::Local => VerifiedMode::Local,
+        TryReparentMode::PushWhatIf => {
+            VerifiedMode::PushWhatIf(VerifiedGitHubRemote::verify(runner, repo_root, &args.remote)?)
+        }
+        TryReparentMode::Collapse { task_edge } => {
+            let _preflight = verify_collapse_local_guards(
+                runner,
+                repo_root,
+                &args.branch,
+                task_edge.is_some(),
+                dag_chart_bin,
+            )?;
+            VerifiedMode::Collapse {
+                remote: VerifiedGitHubRemote::verify(runner, repo_root, &args.remote)?,
+                task_edge: task_edge.clone(),
+            }
+        }
     };
-    let parent = resolve_parent_branch(runner, repo_root, &args, verified_remote.as_ref())?;
+    let verified_remote = verified_mode.verified_remote();
+    let parent = resolve_parent_branch(runner, repo_root, &args, verified_remote)?;
 
     let (grandparent_head, has_remote) = resolve_grandparent_sha(
         runner,
         repo_root,
         &args.remote,
         &args.grandparent,
-        verified_remote.as_ref(),
+        verified_remote,
     )?;
-    let parent_tip = resolve_parent_sha(
-        runner,
-        repo_root,
-        &args.remote,
-        &parent,
-        has_remote,
-        verified_remote.as_ref(),
-    )?;
+    let parent_tip =
+        resolve_parent_sha(runner, repo_root, &args.remote, &parent, has_remote, verified_remote)?;
     let branch_ref = QualifiedGitRef::local_head(&args.branch);
     let branch_head = resolve_ref_sha(runner, repo_root, &branch_ref)?;
     let ancestry = verify_parent_is_ancestor(
@@ -1294,29 +1395,27 @@ pub(crate) fn run_with_runner(
         parent_head: ancestry.parent_head(),
         branch_commits: &branch_commits,
     };
-
-    let grandparent_ts = read_commit_timestamp(runner, repo_root, &grandparent_head)?;
-    let mut guard =
+    let first_target_ts = read_commit_timestamp(runner, repo_root, &grandparent_head)?;
+    let mut wt_guard =
         ArmedWorktreeGuard::create_detached(runner, repo_root, owned_dir, &grandparent_head)?;
+
     let (selected_target, reparented_head) = select_and_stage2_local(
-        &mut guard,
+        &mut wt_guard,
         &replay_ctx,
         &grandparent_head,
-        grandparent_ts,
+        first_target_ts,
         &fork_point,
         args.bisect_parent_prefix,
     )?;
-    let (target_kind, target_sha) = selected_target.into_parts();
 
     finish_after_local_stage2(
-        &mut guard,
+        &mut wt_guard,
         &args,
-        verified_remote.as_ref(),
+        &verified_mode,
         &parent,
         ancestry.branch_head(),
         dag_chart_bin,
-        target_kind,
-        target_sha,
+        selected_target,
         reparented_head,
         branch_commits.len(),
         repo_root,
@@ -1765,17 +1864,17 @@ fn try_stage1_replay(
 
 fn run_cargo_xtask(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
-    xtask_args: &[&str],
+    sub_args: &[&str],
 ) -> Result<(), String> {
     let target_dir = guard.target_dir().to_string_lossy().into_owned();
     let wt = guard.worktree_dir();
-    let mut args = Vec::with_capacity(xtask_args.len() + 1);
-    args.push("xtask");
-    args.extend_from_slice(xtask_args);
+    let mut cargo_args = Vec::with_capacity(sub_args.len() + 1);
+    cargo_args.push("xtask");
+    cargo_args.extend_from_slice(sub_args);
     drop(run_checked_with_env(
         guard.runner(),
         "cargo",
-        &args,
+        &cargo_args,
         wt,
         &[("CARGO_TARGET_DIR", target_dir.as_str())],
     )?);
@@ -1947,159 +2046,118 @@ fn bisect_unmerged_parent_prefix(
 fn finish_after_local_stage2(
     guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
     args: &TryReparentArgs,
-    verified_remote: Option<&VerifiedGitHubRemote>,
+    verified_mode: &VerifiedMode,
     parent: &GitBranchName,
     original_branch_head: &FullGitSha,
     dag_chart_bin: &str,
-    target_kind: ReparentTargetKind,
-    target_sha: FullGitSha,
+    selected_target: SelectedTarget,
     reparented_head: FullGitSha,
     commit_count: usize,
     repo_root: &Path,
 ) -> Result<TryReparentOutcome, String> {
-    let Some(verified) = verified_remote else {
-        return Ok(TryReparentOutcome {
-            branch: args.branch.clone(),
-            parent: parent.clone(),
-            grandparent: args.grandparent.clone(),
-            remote: args.remote.clone(),
-            target_kind,
-            target_sha,
-            reparented_head,
-            commit_count,
-            what_if_ref: None,
-            what_if_ci: WhatIfCiState::NotRequested,
-            rti_commits_verified: 0,
-            collapsed: false,
-            dependency_removed: None,
-        });
-    };
-
-    let temp_ref = WhatIfRef::for_branch(&args.branch);
-
-    if !args.collapse {
-        let what_if_ci = run_stage2_push_what_if_ci(
-            guard.runner(),
-            repo_root,
-            verified,
-            &args.grandparent,
-            &temp_ref,
-            &reparented_head,
-        )?;
-        return Ok(TryReparentOutcome {
-            branch: args.branch.clone(),
-            parent: parent.clone(),
-            grandparent: args.grandparent.clone(),
-            remote: args.remote.clone(),
-            target_kind,
-            target_sha,
-            reparented_head,
-            commit_count,
-            what_if_ref: Some(temp_ref),
-            what_if_ci,
-            rti_commits_verified: 0,
-            collapsed: false,
-            dependency_removed: None,
-        });
-    }
-
-    let _initial_hosted = verify_stage2_collapse_ci(
-        guard.runner(),
-        repo_root,
-        verified,
-        &args.grandparent,
-        &temp_ref,
-        &reparented_head,
-        HostedCheckPhase::BeforeRti,
-    )?;
-
-    let rti_verified =
-        match run_stage3_per_commit_rti(guard, &target_sha, &reparented_head, commit_count) {
-            Ok(verified_range) => verified_range,
-            Err(failure) => {
-                return Err(handle_collapse_failure(
-                    guard.runner(),
-                    repo_root,
-                    verified,
-                    &temp_ref,
-                    &reparented_head,
-                    failure,
-                ));
-            }
-        };
-    let promotable = verify_stage2_collapse_after_rti(
-        guard.runner(),
-        repo_root,
-        verified,
-        &args.grandparent,
-        &temp_ref,
-        &rti_verified,
-    )?;
-
-    let preflight = verify_collapse_local_guards(
-        guard.runner(),
-        repo_root,
-        &args.branch,
-        args.task_edge.is_some(),
-        dag_chart_bin,
-    )?;
-
-    if let Err(failure) =
-        promote_branch_cas(guard.runner(), repo_root, original_branch_head, &preflight, &promotable)
-    {
-        return Err(handle_collapse_failure(
-            guard.runner(),
-            repo_root,
-            verified,
-            &temp_ref,
-            promotable.head(),
-            failure,
-        ));
-    }
-
-    let dependency_removed = if let Some(edge) = &args.task_edge {
-        let post_result = verify_clean_working_tree(guard.runner(), repo_root)
-            .map_err(|err| {
-                let snap = read_plan_snapshot(&repo_root.join("plan.yaml"));
-                let plan_outcome = classify_plan_edit_outcome(&snap, &snap, edge);
-                (err, plan_outcome)
-            })
-            .and_then(|clean| {
-                remove_plan_dependency(guard.runner(), repo_root, dag_chart_bin, edge, &clean)
-            });
-        if let Err((err, plan_outcome)) = post_result {
-            return Err(rollback_promoted_branch_cas(
+    let stage = match verified_mode {
+        VerifiedMode::Local => {
+            let (target_kind, target_sha) = selected_target.into_parts();
+            OutcomeStage::Local { target_kind, target_sha }
+        }
+        VerifiedMode::PushWhatIf(verified) => {
+            let (target_kind, target_sha) = selected_target.into_parts();
+            let what_if_ref = WhatIfRef::for_branch(&args.branch);
+            let what_if_ci = run_stage2_push_what_if_ci(
                 guard.runner(),
                 repo_root,
-                &args.branch,
-                original_branch_head,
-                promotable.head(),
-                &err,
-                plan_outcome,
-            ));
+                verified,
+                &args.grandparent,
+                &what_if_ref,
+                &reparented_head,
+            )?;
+            OutcomeStage::WhatIf { target_kind, target_sha, what_if_ref, what_if_ci }
         }
-        Some(edge.clone())
-    } else {
-        None
+        VerifiedMode::Collapse { remote: verified, task_edge } => {
+            let plan =
+                CollapsePlan::try_new(selected_target, task_edge.clone(), &args.branch, parent)?;
+            let what_if_ref = WhatIfRef::for_branch(&args.branch);
+            let hosted_passed = verify_stage2_collapse_ci(
+                guard.runner(),
+                repo_root,
+                verified,
+                &args.grandparent,
+                &what_if_ref,
+                &reparented_head,
+                HostedCheckPhase::BeforeRti,
+            )?;
+            let (rti_commits_verified, cleanup_warning) = run_collapse_mutations(
+                guard,
+                args,
+                verified,
+                &plan,
+                &hosted_passed,
+                original_branch_head,
+                commit_count,
+                dag_chart_bin,
+                &reparented_head,
+                &what_if_ref,
+                repo_root,
+            )?;
+            OutcomeStage::Collapsed { plan, what_if_ref, rti_commits_verified, cleanup_warning }
+        }
     };
-
-    drop(delete_remote_temp_ref(guard.runner(), repo_root, verified, &temp_ref, promotable.head()));
 
     Ok(TryReparentOutcome {
         branch: args.branch.clone(),
         parent: parent.clone(),
         grandparent: args.grandparent.clone(),
         remote: args.remote.clone(),
-        target_kind,
-        target_sha,
         reparented_head,
         commit_count,
-        what_if_ref: Some(temp_ref),
-        what_if_ci: WhatIfCiState::Passed,
-        rti_commits_verified: promotable.verified_count(),
-        collapsed: true,
-        dependency_removed,
+        stage,
     })
+}
+
+/// Classified Stage 3 / promotion failure routed through [`decide_probe_disposition`].
+enum CollapseFailure {
+    CandidateRejected(String),
+    BranchMoved(String),
+    Infrastructure(String),
+}
+
+impl CollapseFailure {
+    const fn kind(&self) -> CollapseFailureKind {
+        match self {
+            Self::CandidateRejected(_) => CollapseFailureKind::CandidateRejected,
+            Self::BranchMoved(_) => CollapseFailureKind::BranchMoved,
+            Self::Infrastructure(_) => CollapseFailureKind::Infrastructure,
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::CandidateRejected(msg) | Self::BranchMoved(msg) | Self::Infrastructure(msg) => {
+                msg
+            }
+        }
+    }
+}
+
+fn handle_collapse_failure(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    verified: &VerifiedGitHubRemote,
+    temp_ref: &WhatIfRef,
+    reparented_head: &FullGitSha,
+    failure: CollapseFailure,
+) -> String {
+    let disposition = decide_probe_disposition(failure.kind());
+    let msg = failure.into_message();
+    match disposition {
+        ProbeDisposition::DeleteWithLease => {
+            match delete_remote_temp_ref(runner, repo_root, verified, temp_ref, reparented_head) {
+                Ok(()) => msg,
+                Err(cleanup_err) => format!("{msg} (cleanup warning: {cleanup_err})"),
+            }
+        }
+        ProbeDisposition::PreserveProbe => msg,
+    }
 }
 
 /// Proof token witnessing that Stage 2 hosted what-if CI passed for `head`.
@@ -2224,50 +2282,94 @@ fn verify_stage2_collapse_after_rti(
     Ok(PromotableCandidate { head: refreshed_hosted.head, verified_count: rti.verified_count() })
 }
 
-/// Classified Stage 3 / promotion failure routed through [`decide_probe_disposition`].
-enum CollapseFailure {
-    CandidateRejected(String),
-    BranchMoved(String),
-    Infrastructure(String),
-}
-
-impl CollapseFailure {
-    const fn kind(&self) -> CollapseFailureKind {
-        match self {
-            Self::CandidateRejected(_) => CollapseFailureKind::CandidateRejected,
-            Self::BranchMoved(_) => CollapseFailureKind::BranchMoved,
-            Self::Infrastructure(_) => CollapseFailureKind::Infrastructure,
-        }
-    }
-
-    fn into_message(self) -> String {
-        match self {
-            Self::CandidateRejected(msg) | Self::BranchMoved(msg) | Self::Infrastructure(msg) => {
-                msg
-            }
-        }
-    }
-}
-
-fn handle_collapse_failure(
-    runner: &mut impl CommandRunner,
-    repo_root: &Path,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "collapse coordinator needs verified remote, plan, proof tokens, candidate, probe ref, and original head for rollback"
+)]
+fn run_collapse_mutations(
+    guard: &mut ArmedWorktreeGuard<'_, impl CommandRunner>,
+    args: &TryReparentArgs,
     verified: &VerifiedGitHubRemote,
-    temp_ref: &WhatIfRef,
+    plan: &CollapsePlan,
+    _initial_hosted_passed: &HostedChecksPassed,
+    original_branch_head: &FullGitSha,
+    expected_commit_count: usize,
+    dag_chart_bin: &str,
     reparented_head: &FullGitSha,
-    failure: CollapseFailure,
-) -> String {
-    let disposition = decide_probe_disposition(failure.kind());
-    let msg = failure.into_message();
-    match disposition {
-        ProbeDisposition::DeleteWithLease => {
-            match delete_remote_temp_ref(runner, repo_root, verified, temp_ref, reparented_head) {
-                Ok(()) => msg,
-                Err(cleanup_err) => format!("{msg} (cleanup warning: {cleanup_err})"),
-            }
+    temp_ref: &WhatIfRef,
+    repo_root: &Path,
+) -> Result<(usize, Option<String>), String> {
+    let rti_verified = match run_stage3_per_commit_rti(
+        guard,
+        plan.target_sha(),
+        reparented_head,
+        expected_commit_count,
+    ) {
+        Ok(verified_range) => verified_range,
+        Err(failure) => {
+            return Err(handle_collapse_failure(
+                guard.runner(),
+                repo_root,
+                verified,
+                temp_ref,
+                reparented_head,
+                failure,
+            ));
         }
-        ProbeDisposition::PreserveProbe => msg,
+    };
+    let promotable = verify_stage2_collapse_after_rti(
+        guard.runner(),
+        repo_root,
+        verified,
+        &args.grandparent,
+        temp_ref,
+        &rti_verified,
+    )?;
+    let preflight = verify_collapse_local_guards(
+        guard.runner(),
+        repo_root,
+        &args.branch,
+        plan.task_edge().is_some(),
+        dag_chart_bin,
+    )?;
+    if let Err(failure) =
+        promote_branch_cas(guard.runner(), repo_root, original_branch_head, &preflight, &promotable)
+    {
+        return Err(handle_collapse_failure(
+            guard.runner(),
+            repo_root,
+            verified,
+            temp_ref,
+            promotable.head(),
+            failure,
+        ));
     }
+    if let Some(edge) = plan.task_edge() {
+        let post_result = verify_clean_working_tree(guard.runner(), repo_root)
+            .map_err(|err| {
+                let snap = read_plan_snapshot(&repo_root.join("plan.yaml"));
+                let plan_outcome = classify_plan_edit_outcome(&snap, &snap, edge);
+                (err, plan_outcome)
+            })
+            .and_then(|clean| {
+                remove_plan_dependency(guard.runner(), repo_root, dag_chart_bin, edge, &clean)
+            });
+        if let Err((err, plan_outcome)) = post_result {
+            return Err(rollback_promoted_branch_cas(
+                guard.runner(),
+                repo_root,
+                &args.branch,
+                original_branch_head,
+                promotable.head(),
+                &err,
+                plan_outcome,
+            ));
+        }
+    }
+    let cleanup_warning =
+        delete_remote_temp_ref(guard.runner(), repo_root, verified, temp_ref, promotable.head())
+            .err();
+    Ok((promotable.verified_count(), cleanup_warning))
 }
 
 fn query_what_if_ci_verdict(
@@ -3263,31 +3365,53 @@ fn remove_temp_worktree(runner: &mut impl CommandRunner, repo_root: &Path, workt
 /// Render a human-readable summary of a completed `try-reparent` run.
 #[must_use]
 pub(crate) fn format_outcome(outcome: &TryReparentOutcome) -> String {
-    let action = if outcome.collapsed {
-        format!(
-            "collapsed `{}` onto `{}` ({}) at `{}` ({} commit(s) RTI-verified)",
+    let target_label = |kind: ReparentTargetKind| match kind {
+        ReparentTargetKind::ParentPrefix => outcome.parent.as_str(),
+        ReparentTargetKind::GrandparentHead | ReparentTargetKind::ForkPoint => {
+            outcome.grandparent.as_str()
+        }
+    };
+    match &outcome.stage {
+        OutcomeStage::Local { target_kind, .. } => format!(
+            "try-reparent: verified `{}` onto `{}` ({}) at `{}` ({} commit(s), what-if CI: {})\n",
             outcome.branch,
-            outcome.grandparent,
-            outcome.target_kind.as_str(),
-            outcome.reparented_head,
-            outcome.rti_commits_verified,
-        )
-    } else {
-        format!(
-            "verified `{}` onto `{}` ({}) at `{}` ({} commit(s), what-if CI: {})",
-            outcome.branch,
-            outcome.grandparent,
-            outcome.target_kind.as_str(),
+            target_label(*target_kind),
+            target_kind.as_str(),
             outcome.reparented_head,
             outcome.commit_count,
-            outcome.what_if_ci.as_str(),
-        )
-    };
-    let dep_note = match &outcome.dependency_removed {
-        Some(edge) => format!(", removed plan.yaml edge `{} -> {}`", edge.task_id(), edge.dep_id()),
-        None => String::new(),
-    };
-    format!("try-reparent: {action}{dep_note}\n")
+            WhatIfCiState::NotRequested.as_str(),
+        ),
+        OutcomeStage::WhatIf { target_kind, what_if_ci, .. } => format!(
+            "try-reparent: verified `{}` onto `{}` ({}) at `{}` ({} commit(s), what-if CI: {})\n",
+            outcome.branch,
+            target_label(*target_kind),
+            target_kind.as_str(),
+            outcome.reparented_head,
+            outcome.commit_count,
+            what_if_ci.as_str(),
+        ),
+        OutcomeStage::Collapsed { plan, rti_commits_verified, cleanup_warning, .. } => {
+            let kind = plan.target_kind();
+            let dep_note = match plan.task_edge() {
+                Some(edge) => {
+                    format!(" and removed plan.yaml edge `{} -> {}`", edge.task_id(), edge.dep_id())
+                }
+                None => String::new(),
+            };
+            let warn_note = match cleanup_warning {
+                Some(warn) => format!(" (cleanup warning: {warn})"),
+                None => String::new(),
+            };
+            format!(
+                "try-reparent: collapsed `{}` onto `{}` ({}) at `{}` ({} commit(s) RTI-verified){dep_note}{warn_note}\n",
+                outcome.branch,
+                target_label(kind),
+                kind.as_str(),
+                outcome.reparented_head,
+                rti_commits_verified,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
