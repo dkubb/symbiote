@@ -683,6 +683,23 @@ pub(crate) fn parse_required_checks_from_branch_rules(
     Ok(required)
 }
 
+fn read_required_checks(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    repo: &str,
+    base: &GitBranchName,
+) -> Result<BTreeSet<String>, String> {
+    let endpoint =
+        format!("repos/{repo}/rules/branches/{}?per_page=100", encode_branch_path_segment(base));
+    let json = run_checked(
+        runner,
+        "gh",
+        &["api", "--paginate", "--hostname", "github.com", &endpoint],
+        cwd,
+    )?;
+    parse_required_checks_from_branch_rules(&json)
+}
+
 /// Percent-encode a validated [`GitBranchName`] for use as a single GitHub REST path segment.
 #[must_use]
 pub(crate) fn encode_branch_path_segment(branch: &GitBranchName) -> String {
@@ -882,17 +899,9 @@ pub(crate) fn run_with_runner(
     )?)?;
     verify_pr_url_matches_repo(&snapshot, &repo_nwo)?;
     let verified_url = verify_remote_matches_gh_repo(runner, repo_root, &args.remote, &repo_nwo)?;
-    let rules_endpoint = format!(
-        "repos/{repo_nwo}/rules/branches/{}?per_page=100",
-        encode_branch_path_segment(&snapshot.base_ref_name)
-    );
-    let rules_json = run_checked(
-        runner,
-        "gh",
-        &["api", "--paginate", "--hostname", "github.com", &rules_endpoint],
-        repo_root,
-    )?;
-    let required_checks = parse_required_checks_from_branch_rules(&rules_json)?;
+
+    let required_checks =
+        read_required_checks(runner, repo_root, &repo_nwo, &snapshot.base_ref_name)?;
 
     let (passed_checks, head_passing_checks) = evaluate_pr_readiness_with_passing(
         &snapshot,
