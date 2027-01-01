@@ -74,3 +74,6 @@ locations, inputs, and consequences needed to act on each finding.
 - **Review summaries:** Keep review summaries uniform and free of clutter:
     - Use uniform `Round N` headers (`Round 1`, `Round 2`, and so on) across
         review passes on a pull request.
+    - Do not repeat Conventional Comments prefix markers (such as
+        `(__suggestion:__)` or `(__comment:__)`) inside review summary bodies
+        when inline comments already carry those prefixes.
