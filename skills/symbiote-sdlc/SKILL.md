@@ -108,10 +108,10 @@ strictly an existing feature failing an intended contract — never an unpropose
 capability or imperative-harness stereotype; Symbiote targets the minimum
 declarative Petri-net primitive set, simpler by design than model-driven
 imperative loops; exhaust the current featureset first, never add features
-speculatively, and align new features with Dan's intent), five-rung shift-left
-ladder `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose` per
-`spec/PREFERENCES.md` §1, four-stage convergence
-(`cargo xtask gate --level provisional` +
+speculatively, and align new features with Dan's intent), universal five-rung
+shift-left ladder `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`
+(covering bug fixes and every Stage 2 review finding) per `spec/PREFERENCES.md`
+§1, four-stage convergence (`cargo xtask gate --level provisional` +
 `lint`/`verify`/conditional `docs`/`verus` during Stage 1 → focused
 single-skill review with the other two model families **in parallel** with
 coverage-only `"$RTI_BIN" --coverage` across the unverified Stage 2 range in
@@ -196,17 +196,23 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   `./tests/integration/`, and `./tests/property/` following
   `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`
   ([`references/gates.md`](references/gates.md) §4).
-- **Bug-fix shift-left gate & async sibling fan-out** (`sdlc`
-  `references/recursive-improvement.md` §2): apply `surface-hardening` along
-  `spec/PREFERENCES.md` §1
-  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`).
-  Before patching, answer: *"Which leftmost practical rung makes this bug
-  unrepresentable (Types), proves its invariant (Proofs), blocks it statically
-  (Lints), or verifies the remaining runtime behavior with regression tests
-  (Tests), capturing residual judgment in Prose only when mechanization is not
-  yet practical?"* and *"What twin stores, readers, or callers share the same
-  invariant?"* Land the fix with compiler-enforced callers and same-module
-  twins atomically, and register an async `T-SWEEP-*` task in `plan.yaml` via
+- **Universal finding-to-ladder gate & async sibling fan-out** (`sdlc`
+  `references/recursive-improvement.md` §2): apply `surface-hardening`
+  (`references/failure-to-rule.md` and `references/proof-migration.md`) and
+  `state-space-minimization` along `spec/PREFERENCES.md` §1
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`) not only to
+  initial bug fixes, but to **every Stage 2 review finding** before patching.
+  Before patching, prefer changing to a design that eliminates the bug class
+  up-front (`#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`,
+  Rust sum type or typestate token, or `verin::verus!` proof) whenever doing
+  so causes zero regressions elsewhere instead of layering defensive runtime
+  `if`-branches, respecting the pure-vs-boundary guardrail (pure domain
+  invariants, state transitions, parsers, join algebras, and cross-field
+  contracts vs. raw OS/filesystem/subprocess/network I/O and external untyped
+  AST types such as `syn::Item` or `syn::Attribute`). Check twin stores,
+  readers, and callers sharing the same invariant, land the fix with
+  compiler-enforced callers and same-module twins atomically, and for confirmed
+  production bugs register an async `T-SWEEP-*` task in `plan.yaml` via
   `dag-chart` (`<5 min` fast-disprove `ast-grep` probe at `<fix-commit>~1`).
 - **Conventions, `now`-only docs, and immediate capture**: report new refactor
   conventions in `Outputs` §5 for a separate SDLC commit (or enforce them via a
@@ -234,9 +240,9 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   conditional `docs`/`verus`) during Stage 1, converge code via focused
   single-skill cross-model review with the other two model families in parallel
   with direct coverage-only `"$RTI_BIN" --coverage` (plus E2E/DST checks as
-  soon as their input commit exists, fixing review findings before remaining
-  coverage gaps, and leaving mechanical test-mutant grinding to Stage 4
-  per-commit `cargo xtask rti` and
+  soon as their input commit exists, fixing review findings through the
+  universal finding-to-ladder gate before remaining coverage gaps, and leaving
+  mechanical test-mutant grinding to Stage 4 per-commit `cargo xtask rti` and
   `cargo xtask gate --level publishable --base HEAD^1` `cargo mutants --in-diff`
   fallback once code and proof surfaces stabilize) in Stage 2, shape canonical
   atomic commits
@@ -285,12 +291,16 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   only current `main` (zero ADRs or stale historical snapshots). Every new
   preference, check, or allowlist carries provenance (`stratum`, `origin_task`,
   `enforcement_owner`, `Revisit when:`).
-- Confirmed bug fixes followed
-  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`, triaged inherited
-  flaws separately under `spec/PREFERENCES.md` §4 (`promote cleanly`, tracked
-  `plan.yaml` task ID, or `Outputs` §5 for unproposed features), updated twins,
-  queued `T-SWEEP-*` (or closed via `<fix-commit>~1` probe), and escalated
-  `>= 2` clusters to `T-ARCH-*` or `T-RATCHET-*`. Every defect caught
+- Confirmed bug fixes and Stage 2 review findings followed the universal
+  finding-to-ladder gate
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), applied
+  `surface-hardening` (`references/failure-to-rule.md` and
+  `references/proof-migration.md`) and `state-space-minimization`, obeyed the
+  pure-vs-boundary guardrail, triaged inherited flaws separately under
+  `spec/PREFERENCES.md` §4 (`promote cleanly`, tracked `plan.yaml` task ID, or
+  `Outputs` §5 for unproposed features), updated twins, queued `T-SWEEP-*` for
+  confirmed production bugs (or closed via `<fix-commit>~1` probe), and
+  escalated `>= 2` clusters to `T-ARCH-*` or `T-RATCHET-*`. Every defect caught
   in the session (pre-merge or post-merge) recorded `severity` (`S0`–`S3`),
   `caught_at`, `fixed_at` (or `open (<T-BUG-ID>)`), and `shift_left_candidate`
   in `Outputs` §5 (with `Severity`, `caught_at`, and `shift_left_candidate` on

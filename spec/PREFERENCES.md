@@ -168,20 +168,23 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` `cargo xtask coverage --fixed` or
       `cargo xtask coverage --property` is extended to non-default feature sets
       (such as `symbiote-atlas/routing`) or replaced by per-function RTI in CI.
-- **Shift-left bug-prevention ladder:** When you fix a bug, design a new
-    boundary, or graduate a recurring preference, first apply
-    `surface-hardening`, then move guarantees as far left as practical along
-    one unified five-rung shift-left ladder
+- **Shift-left bug-prevention ladder:** When you fix a bug, remediate any
+    Stage 2 review finding, design a new boundary, or graduate a recurring
+    preference, first apply `surface-hardening`
+    (`references/failure-to-rule.md` and `references/proof-migration.md`) and
+    `state-space-minimization`, then move guarantees as far left as practical
+    along one unified five-rung shift-left ladder
     (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`, adopted from
     portable `sdlc` `2026-12-v6`):
     1. **Types (`Types/Verin`):** Make impossible states unrepresentable via
        tighter `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`,
        sealed visibility, Rust sum types, and proof-carrying typestate tokens.
-       Prefer fixing a bug by tightening the type, closed enum, or typestate so
-       the buggy state fails to compile rather than layering a defensive
-       runtime `if`-guard onto a loose representation. When a tighter
-       representation causes an existing bug to fail compilation, land the
-       representation change and the fix together in one atomic commit.
+       Prefer fixing a bug or Stage 2 finding by tightening the type, closed
+       enum, or typestate so the buggy state fails to compile rather than
+       layering a defensive runtime `if`-guard onto a loose representation.
+       When a tighter representation causes an existing bug to fail
+       compilation, land the representation change and the fix together in one
+       atomic commit.
     1. **Proofs (`Proofs/Verus`):** Encode universal semantic invariants over
        values, arithmetic, pure helpers, parsers, join algebras, cross-field
        contracts, and state transitions in `verin::verus!` `requires`,
@@ -239,10 +242,13 @@ stratum rubric plus compact hard constraints:
       out of scope.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
-      `T-SDLC-BUG-SHIFT-LEFT-LADDER` and folding
-      `T-BUG-BUDGET-STATUS-AND-FLOOD`).
-    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
-      pre-context and post-context review) (`active`).
+      `T-SDLC-BUG-SHIFT-LEFT-LADDER`, folding
+      `T-BUG-BUDGET-STATUS-AND-FLOOD`, and expanded to every Stage 2 review
+      finding in `T-SDLC-SURFACE-HARDEN-REVIEW-FEEDBACK`).
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/workflow-nets.md`,
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`, and
+      `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` domain types, Verus proofs, and deterministic lints
       exhaustively prevent in-repo bug classes and remaining defects occur
       strictly at external I/O boundaries.

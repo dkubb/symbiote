@@ -169,20 +169,20 @@ qualifies):
   `syn::Item` or `syn::Attribute`), where `Lints` or `Tests` remain the right
   leftmost prevention rung (with fail-closed runtime guards in the structural
   fix, while pure invariants on validated return values retain full
-  `verin`/Verus obligations). Fixers triage `inherited` findings separately
-  under `spec/PREFERENCES.md` §4 (promote cleanly in-PR, defer with a tracked
-  `plan.yaml` task ID using `T-BUG-*` strictly for contract violations or an
-  authorized hardening/refactoring/docs task otherwise, or route unproposed
-  features to Dan in `Outputs` §5, carrying each deferred disposition (tracked
-  `plan.yaml` task ID or `Outputs` §5 reference, plus out-of-scope rationale)
-  into subsequent sweeps). For every bug fix, audit the bug-fix shift-left gate
-  and twins check (`spec/PREFERENCES.md` §1:
-  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`):
-  *"Which leftmost practical rung makes this bug unrepresentable (Types), proves
-  its invariant (Proofs), blocks it statically (Lints), or verifies the
-  remaining runtime behavior with regression tests (Tests) while reserving Prose
-  for residual judgment, and did you update all twin stores, readers, or callers
-  together?"* For `xtask`,
+  `verin`/Verus obligations).
+  Apply the **Universal Finding-to-Ladder Gate** not only to initial bug fixes
+  but to **every Stage 2 review finding** before patching: run
+  `surface-hardening` (`references/failure-to-rule.md` +
+  `references/proof-migration.md`) and `state-space-minimization` along
+  `spec/PREFERENCES.md` §1
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), update all twin
+  stores, readers, and callers together, and triage `inherited` findings
+  separately under `spec/PREFERENCES.md` §4 (promote cleanly in-PR, defer with
+  a tracked `plan.yaml` task ID using `T-BUG-*` strictly for contract
+  violations or an authorized hardening/refactoring/docs task otherwise, or
+  route unproposed features to Dan in `Outputs` §5, carrying each deferred
+  disposition (tracked `plan.yaml` task ID or `Outputs` §5 reference, plus
+  out-of-scope rationale) into subsequent sweeps). For `xtask`,
   audit the parsing hierarchy (`syn`/`serde_json` → `regex-lite` `LazyLock`
   with `regex-review` → hand scanning). Audit `T-BUG-*` additions against
   `spec/PREFERENCES.md` §4 (confirm each cites an existing feature failing its

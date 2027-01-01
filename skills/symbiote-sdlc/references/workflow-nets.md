@@ -298,13 +298,17 @@ test-mutant grinding runs in Stage 4 per-commit
 `cargo xtask rti --jobs 4 --verbose HEAD` (and the
 `cargo xtask gate --level publishable --base HEAD^1` `cargo mutants --in-diff`
 fallback per `docs/verification.md`) rather than multi-round LLM hand-tracing.
-Triage `inherited` findings separately from `diff-introduced` surfaces under
-`spec/PREFERENCES.md` §4 (promote cleanly in-PR, defer with a tracked
-`plan.yaml` task ID using `T-BUG-*` strictly for existing contract violations
-or an authorized hardening/refactoring/docs task otherwise, or route unproposed
-features to Dan in `Outputs` §5, carrying each deferred disposition (tracked
-`plan.yaml` task ID or `Outputs` §5 reference, plus out-of-scope rationale)
-into the `Deferred inherited dispositions` slot of subsequent sweeps).
+Before applying any Stage 2 remediation patch, run the universal
+finding-to-ladder gate (`surface-hardening` `references/failure-to-rule.md` +
+`references/proof-migration.md` and `state-space-minimization`) per
+`spec/PREFERENCES.md` §1: triage `inherited` findings separately from
+`diff-introduced` surfaces under `spec/PREFERENCES.md` §4 (promote cleanly
+in-PR, defer with a tracked `plan.yaml` task ID using `T-BUG-*` strictly for
+existing contract violations or an authorized hardening/refactoring/docs task
+otherwise, or route unproposed features to Dan in `Outputs` §5, carrying each
+deferred disposition (tracked `plan.yaml` task ID or `Outputs` §5 reference,
+plus out-of-scope rationale) into the `Deferred inherited dispositions` slot of
+subsequent sweeps).
 During intermediate `fixup!` rounds (checked with
 `cargo xtask gate --level provisional`, plus `lint`/`verify`/`docs`/`verus`
 when applicable), follow this clean-pin order: **fix review findings first** →
