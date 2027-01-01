@@ -219,6 +219,25 @@ mod command_arg {
         }
     }
 
+    mod from_path_text {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{CommandArg, OutputSchemaPath};
+
+        proptest! {
+            #[test]
+            fn preserves_exact_validated_path_bytes_across_utf8_widths(
+                seg in "[a-zA-Z0-9é日😀_-]{1,24}",
+            ) {
+                let raw = format!("/tmp/{seg}/schema.json");
+                let path = OutputSchemaPath::try_new(raw.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let arg = CommandArg::from_path_text(&path);
+                prop_assert_eq!(arg.as_str(), raw.as_str());
+                prop_assert!(!arg.as_str().contains('\0'));
+            }
+        }
+    }
+
     mod from_prompt {
         use proptest::prelude::*;
         use symbiote_adapter_cli::{CommandArg, PromptText};
@@ -452,7 +471,13 @@ mod command_args {
                     prop_assert!(msg.contains(&format!("command argument {bad_index}")), "{msg}");
                     prop_assert!(!msg.contains("sekrit"), "{msg}");
                 }
-                prop_assert!(CommandArgs::try_new(vec!["x".to_owned(); MAX_COMMAND_ARGS + 1]).is_err());
+                prop_assert_eq!(MAX_COMMAND_ARGS, 128);
+                let max_raw: Vec<String> =
+                    (0..128).map(|idx| format!("--{prefix}-{idx}")).collect();
+                let at_max = CommandArgs::try_new(max_raw.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(at_max.as_slice(), max_raw.as_slice());
+                prop_assert!(CommandArgs::try_new(vec!["x".to_owned(); 129]).is_err());
             }
         }
     }
@@ -660,9 +685,10 @@ mod command_args {
                         obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
                         Some("array")
                     );
+                    proptest::prop_assert_eq!(symbiote_adapter_cli::MAX_COMMAND_ARGS, 128);
                     proptest::prop_assert_eq!(
                         obj.and_then(|m| m.get("maxItems")).and_then(serde_json::Value::as_u64),
-                        Some(symbiote_adapter_cli::MAX_COMMAND_ARGS as u64)
+                        Some(128)
                     );
                     let items =
                         obj.and_then(|m| m.get("items")).and_then(serde_json::Value::as_object);
@@ -717,6 +743,18 @@ mod command_args {
                     prop_assert!(msg.contains(&expected_pos), "{msg}");
                     prop_assert!(!msg.contains(&prefix_canary), "{msg}");
                     prop_assert!(!msg.contains(&suffix_canary), "{msg}");
+                    let max_raw: Vec<String> =
+                        (0..128).map(|idx| format!("--{prefix}-{idx}")).collect();
+                    let max_json = serde_json::to_string(&max_raw)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    let decoded_max = serde_json::from_str::<CommandArgs>(&max_json)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    prop_assert_eq!(decoded_max.as_slice(), max_raw.as_slice());
+                    let mut over_raw = max_raw;
+                    over_raw.push(format!("--{suffix}-128"));
+                    let over_json = serde_json::to_string(&over_raw)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    prop_assert!(serde_json::from_str::<CommandArgs>(&over_json).is_err());
                     prop_assert!(serde_json::from_str::<CommandArgs>("123").is_err());
                 }
             }
@@ -770,9 +808,23 @@ mod program_name {
 
             proptest::proptest! {
                 #[test]
-                fn emits_exact_bounded_nul_and_control_excluding_schema(_seed in 0u8..=4u8) {
+                fn emits_exact_bounded_path_text_schema_matching_constructor_and_serde(
+                    name in "[a-zA-Z0-9._/-]{1,24}",
+                ) {
+                    const EXPECTED_PATTERN: &str = concat!(
+                        "^[\\u0009\\u000a\\u000c\\u000d ]*",
+                        "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
+                        "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
+                        "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
+                        "[\\u0009\\u000a\\u000c\\u000d ]*$",
+                    );
+
                     let prog_schema = schemars::schema_for!(symbiote_adapter_cli::ProgramName);
                     let prog_obj = prog_schema.as_object();
+                    proptest::prop_assert_eq!(
+                        prog_obj.and_then(|m| m.get("title")).and_then(serde_json::Value::as_str),
+                        Some("ProgramName")
+                    );
                     proptest::prop_assert_eq!(
                         prog_obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
                         Some("string")
@@ -793,14 +845,38 @@ mod program_name {
                         prog_obj
                             .and_then(|m| m.get("pattern"))
                             .and_then(serde_json::Value::as_str),
-                        Some(concat!(
-                            "^[\\u0009\\u000a\\u000c\\u000d ]*",
-                            "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
-                            "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
-                            "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
-                            "[\\u0009\\u000a\\u000c\\u000d ]*$",
-                        ))
+                        Some(EXPECTED_PATTERN)
                     );
+
+                    let padded = format!("\t{name}\n");
+                    let parsed = symbiote_adapter_cli::ProgramName::try_new(padded.clone())
+                        .map_err(|err| proptest::test_runner::TestCaseError::fail(err.to_string()))?;
+                    proptest::prop_assert_eq!(parsed.as_str(), name.as_str());
+                    let padded_json = serde_json::to_string(&padded)
+                        .map_err(|err| proptest::test_runner::TestCaseError::fail(err.to_string()))?;
+                    let decoded =
+                        serde_json::from_str::<symbiote_adapter_cli::ProgramName>(&padded_json)
+                            .map_err(|err| proptest::test_runner::TestCaseError::fail(err.to_string()))?;
+                    proptest::prop_assert_eq!(decoded.as_str(), name.as_str());
+
+                    for bad in [
+                        " \t\n\r ".to_owned(),
+                        format!("{name}\0"),
+                        format!("{name}\u{0085}"),
+                        format!("{name}\u{202e}"),
+                        format!("{name}\u{fffd}"),
+                    ] {
+                        proptest::prop_assert!(
+                            symbiote_adapter_cli::ProgramName::try_new(bad.clone()).is_err()
+                        );
+                        let bad_json = serde_json::to_string(&bad).map_err(|err| {
+                            proptest::test_runner::TestCaseError::fail(err.to_string())
+                        })?;
+                        proptest::prop_assert!(
+                            serde_json::from_str::<symbiote_adapter_cli::ProgramName>(&bad_json)
+                                .is_err()
+                        );
+                    }
                 }
             }
         }

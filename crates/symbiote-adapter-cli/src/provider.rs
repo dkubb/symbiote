@@ -23,8 +23,10 @@ use crate::runner::{
 };
 use crate::static_command_arg;
 
-/// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
-pub const MAX_EXTRA_CLI_ARGS: usize = 64;
+verin::verus! {
+    /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
+    pub const MAX_EXTRA_CLI_ARGS: usize = 64;
+}
 
 /// Validated single-line extra CLI argument (`1..=4096` printable bytes).
 #[verin::domain(bytes(1..=4096), printable_line)]
@@ -345,25 +347,134 @@ fn option_left_open<'a>(open_option: Option<&'a str>, arg: &'a str) -> Option<&'
     (!arg.contains('=') && !is_switch(arg)).then_some(arg)
 }
 
-/// Bounded sequence of validated extra CLI arguments (`0..=64` entries).
-///
-/// Refuses each option that Symbiote passes itself, and a list of others that set the same
-/// things: the sandbox, the execution and approval mode, the working directory, the model,
-/// the instructions, the prompt, and the output with its schema. The list is not complete:
-/// `-i` is a prompt for `agy` but an image for `codex`, so it stays valid.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct ExtraCliArgs {
-    items: Vec<CliArg>,
+verin::verus! {
+    /// Bounded sequence of validated extra CLI arguments (`0..=64` entries).
+    ///
+    /// Refuses each option that Symbiote passes itself, and a list of others that set the same
+    /// things: the sandbox, the execution and approval mode, the working directory, the model,
+    /// the instructions, the prompt, and the output with its schema. The list is not complete:
+    /// `-i` is a prompt for `agy` but an image for `codex`, so it stays valid.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct ExtraCliArgs {
+        items: Vec<CliArg>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for ExtraCliArgs {
+        type V = vstd::prelude::Seq<CliArg>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<CliArg> {
+            self.items@
+        }
+    }
+
+    /// Length-verified intermediate holding at most [`MAX_EXTRA_CLI_ARGS`] [`CliArg`] entries
+    /// before reserved-option validation constructs [`ExtraCliArgs`].
+    struct VerifiedExtraCliVec {
+        items: Vec<CliArg>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for VerifiedExtraCliVec {
+        type V = vstd::prelude::Seq<CliArg>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<CliArg> {
+            self.items@
+        }
+    }
+
+    impl VerifiedExtraCliVec {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_EXTRA_CLI_ARGS
+        }
+
+        fn try_new(items: Vec<CliArg>) -> (out: Result<Self, usize>)
+            ensures
+                match out {
+                    Ok(bounded) => bounded@ == items@ && items@.len() <= MAX_EXTRA_CLI_ARGS,
+                    Err(actual) => actual == items@.len() && items@.len() > MAX_EXTRA_CLI_ARGS,
+                },
+        {
+            if items.len() > MAX_EXTRA_CLI_ARGS {
+                Err(items.len())
+            } else {
+                Ok(Self { items })
+            }
+        }
+
+        #[inline]
+        fn as_slice(&self) -> (out: &[CliArg])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_EXTRA_CLI_ARGS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+
+        #[inline]
+        fn into_extra_cli_args(self) -> (out: ExtraCliArgs)
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_EXTRA_CLI_ARGS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            ExtraCliArgs { items: self.items }
+        }
+    }
+
+    impl ExtraCliArgs {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_EXTRA_CLI_ARGS
+        }
+
+        /// Construct an empty [`ExtraCliArgs`] list.
+        #[inline]
+        #[must_use]
+        pub const fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Borrow the underlying slice of validated [`CliArg`] entries.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[CliArg])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_EXTRA_CLI_ARGS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+    }
+}
+
+impl Clone for ExtraCliArgs {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+impl Default for ExtraCliArgs {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl ExtraCliArgs {
-    /// Construct an empty [`ExtraCliArgs`] list.
-    #[inline]
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self { items: Vec::new() }
-    }
-
     /// Validate `args` against [`MAX_EXTRA_CLI_ARGS`] and the settings that Symbiote
     /// reserves, and construct [`ExtraCliArgs`].
     ///
@@ -373,11 +484,13 @@ impl ExtraCliArgs {
     /// is an option that Symbiote passes, is on the list of [`ExtraCliArgs`], or is a word
     /// that can only be a prompt.
     pub fn try_new(args: Vec<CliArg>) -> Result<Self, ExtraCliArgsError> {
-        let items = ValidExtraCliArgs::try_new(args)
-            .map_err(|err| ExtraCliArgsError(err.to_string()))?
-            .into_inner();
+        let bounded = VerifiedExtraCliVec::try_new(args).map_err(|actual| {
+            ExtraCliArgsError(format!(
+                "extra CLI argument count {actual} exceeds maximum {MAX_EXTRA_CLI_ARGS}"
+            ))
+        })?;
         let mut open_option = None;
-        for (index, arg) in items.iter().enumerate() {
+        for (index, arg) in bounded.as_slice().iter().enumerate() {
             if let Some(reserved) = ReservedFor::classify(open_option, arg.as_str()) {
                 // The argument may hold a secret, so the error only counts to it.
                 return Err(ExtraCliArgsError(format!(
@@ -388,14 +501,7 @@ impl ExtraCliArgs {
             }
             open_option = option_left_open(open_option, arg.as_str());
         }
-        Ok(Self { items })
-    }
-
-    /// Borrow the underlying slice of validated [`CliArg`] entries.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[CliArg] {
-        &self.items
+        Ok(bounded.into_extra_cli_args())
     }
 }
 

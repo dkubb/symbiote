@@ -185,6 +185,20 @@ mod command_arg {
         }
     }
 
+    mod from_path_text {
+        use core::str::FromStr;
+
+        use symbiote_adapter_cli::{CommandArg, OutputSchemaPath};
+
+        #[test]
+        fn converts_validated_path_text_preserving_multibyte_utf8_without_nul() {
+            let path = OutputSchemaPath::from_str("/tmp/café-日-😀/schema.json").expect("path");
+            let arg = CommandArg::from_path_text(&path);
+            assert_eq!(arg.as_str(), path.as_str());
+            assert!(!arg.as_str().contains('\0'));
+        }
+    }
+
     mod from_prompt {
         use core::str::FromStr;
 
@@ -307,7 +321,15 @@ mod command_args {
             let first_nul = CommandArgs::try_new(vec!["\0".to_owned()])
                 .expect_err("leading NUL byte must fail closed");
             assert!(first_nul.to_string().contains("command argument 1"), "{first_nul}");
-            let too_many = CommandArgs::try_new(vec!["x".to_owned(); MAX_COMMAND_ARGS + 1]);
+            assert_eq!(MAX_COMMAND_ARGS, 128);
+            let max_raw: Vec<String> = (0..128).map(|idx| format!("--arg-{idx}")).collect();
+            let at_max = CommandArgs::try_new(max_raw.clone()).expect("128 args must be accepted");
+            assert_eq!(at_max.len(), 128);
+            assert_eq!(
+                at_max.as_slice().iter().map(CommandArg::as_str).collect::<Vec<_>>(),
+                max_raw.iter().map(String::as_str).collect::<Vec<_>>()
+            );
+            let too_many = CommandArgs::try_new(vec!["x".to_owned(); 129]);
             assert!(too_many.as_ref().is_err_and(|e| !e.to_string().is_empty()));
             if let Err(err) = too_many {
                 let dyn_err: &dyn core::error::Error = &err;
@@ -510,9 +532,10 @@ mod command_args {
                     obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
                     Some("array")
                 );
+                assert_eq!(symbiote_adapter_cli::MAX_COMMAND_ARGS, 128);
                 assert_eq!(
                     obj.and_then(|m| m.get("maxItems")).and_then(serde_json::Value::as_u64),
-                    Some(symbiote_adapter_cli::MAX_COMMAND_ARGS as u64)
+                    Some(128)
                 );
                 let items = obj.and_then(|m| m.get("items")).and_then(serde_json::Value::as_object);
                 assert_eq!(
@@ -539,6 +562,15 @@ mod command_args {
                     encoded.as_deref().and_then(|s| serde_json::from_str::<CommandArgs>(s).ok()),
                     valid.ok()
                 );
+
+                let max_raw: Vec<String> = (0..128).map(|idx| format!("--arg-{idx}")).collect();
+                let max_json = serde_json::to_string(&max_raw).expect("encode 128 args");
+                let decoded_max = serde_json::from_str::<CommandArgs>(&max_json)
+                    .expect("128 JSON args must be accepted");
+                assert_eq!(decoded_max.as_slice(), max_raw.as_slice());
+                let over_raw: Vec<String> = (0..129).map(|idx| format!("--arg-{idx}")).collect();
+                let over_json = serde_json::to_string(&over_raw).expect("encode 129 args");
+                assert!(serde_json::from_str::<CommandArgs>(&over_json).is_err());
 
                 for (payload, expected_pos) in [
                     (r#"["pref-a\u0000suff-a","--tail-1","--tail-2"]"#, "command argument 1"),
@@ -595,9 +627,21 @@ mod program_name {
             }
 
             #[test]
-            fn emits_bounded_string_schema_excluding_nul_and_controls() {
+            fn emits_bounded_string_schema_delegating_to_path_text_pattern() {
+                const EXPECTED_PATTERN: &str = concat!(
+                    "^[\\u0009\\u000a\\u000c\\u000d ]*",
+                    "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
+                    "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
+                    "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
+                    "[\\u0009\\u000a\\u000c\\u000d ]*$",
+                );
+
                 let prog_schema = schemars::schema_for!(symbiote_adapter_cli::ProgramName);
                 let prog_obj = prog_schema.as_object();
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("title")).and_then(serde_json::Value::as_str),
+                    Some("ProgramName")
+                );
                 assert_eq!(
                     prog_obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
                     Some("string")
@@ -612,14 +656,43 @@ mod program_name {
                 );
                 assert_eq!(
                     prog_obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
-                    Some(concat!(
-                        "^[\\u0009\\u000a\\u000c\\u000d ]*",
-                        "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
-                        "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
-                        "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
-                        "[\\u0009\\u000a\\u000c\\u000d ]*$",
-                    ))
+                    Some(EXPECTED_PATTERN)
                 );
+
+                // Constructor and serde parity witnesses matching the PathText schema pattern.
+                let padded = symbiote_adapter_cli::ProgramName::try_new("\t/bin/sh\n".to_owned());
+                assert_eq!(
+                    padded.as_ref().map(symbiote_adapter_cli::ProgramName::as_str),
+                    Ok("/bin/sh")
+                );
+                let padded_serde =
+                    serde_json::from_str::<symbiote_adapter_cli::ProgramName>("\"\\t/bin/sh\\n\"");
+                assert_eq!(
+                    padded_serde.ok().as_ref().map(symbiote_adapter_cli::ProgramName::as_str),
+                    Some("/bin/sh")
+                );
+                for disallowed in [
+                    " \t\n\r\x0c ",
+                    "/bin/a\0b",
+                    "/bin/a\u{0085}b",
+                    "/bin/a\u{009f}b",
+                    "/bin/a\u{061c}b",
+                    "/bin/a\u{200e}b",
+                    "/bin/a\u{2028}b",
+                    "/bin/a\u{202e}b",
+                    "/bin/a\u{2066}b",
+                    "/bin/a\u{fffd}b",
+                ] {
+                    assert!(
+                        symbiote_adapter_cli::ProgramName::try_new(disallowed.to_owned()).is_err(),
+                        "{disallowed:?}"
+                    );
+                    let json = serde_json::to_string(disallowed).expect("json");
+                    assert!(
+                        serde_json::from_str::<symbiote_adapter_cli::ProgramName>(&json).is_err(),
+                        "{disallowed:?}"
+                    );
+                }
             }
         }
     }
