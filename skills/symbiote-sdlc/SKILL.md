@@ -109,8 +109,9 @@ capability or imperative-harness stereotype; Symbiote targets the minimum
 declarative Petri-net primitive set, simpler by design than model-driven
 imperative loops; exhaust the current featureset first, never add features
 speculatively, and align new features with Dan's intent), five-rung shift-left
-ladder `Types -> Proofs -> Lints -> Tests -> Prose` per `spec/PREFERENCES.md`
-§1, four-stage convergence (`cargo xtask gate --level provisional` +
+ladder `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose` per
+`spec/PREFERENCES.md` §1, four-stage convergence
+(`cargo xtask gate --level provisional` +
 `lint`/`verify`/conditional `docs`/`verus` during Stage 1 → focused
 single-skill review with the other two model families **in parallel** with
 coverage-only `"$RTI_BIN" --coverage` across the unverified Stage 2 range in
@@ -197,7 +198,8 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   ([`references/gates.md`](references/gates.md) §4).
 - **Bug-fix shift-left gate & async sibling fan-out** (`sdlc`
   `references/recursive-improvement.md` §2): apply `surface-hardening` along
-  `spec/PREFERENCES.md` §1 (`Types -> Proofs -> Lints -> Tests -> Prose`).
+  `spec/PREFERENCES.md` §1
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`).
   Before patching, answer: *"Which leftmost practical rung makes this bug
   unrepresentable (Types), proves its invariant (Proofs), blocks it statically
   (Lints), or verifies the remaining runtime behavior with regression tests
@@ -279,9 +281,10 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   only current `main` (zero ADRs or stale historical snapshots). Every new
   preference, check, or allowlist carries provenance (`stratum`, `origin_task`,
   `enforcement_owner`, `Revisit when:`).
-- Confirmed bug fixes followed `Types -> Proofs -> Lints -> Tests -> Prose`,
-  updated twins, queued `T-SWEEP-*` (or closed via `<fix-commit>~1` probe), and
-  escalated `>= 2` clusters to `T-ARCH-*` or `T-RATCHET-*`. Every defect caught
+- Confirmed bug fixes followed
+  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`, updated twins,
+  queued `T-SWEEP-*` (or closed via `<fix-commit>~1` probe), and escalated
+  `>= 2` clusters to `T-ARCH-*` or `T-RATCHET-*`. Every defect caught
   in the session (pre-merge or post-merge) recorded `severity` (`S0`–`S3`),
   `caught_at`, `fixed_at` (or `open (<T-BUG-ID>)`), and `shift_left_candidate`
   in `Outputs` §5 (with `Severity`, `caught_at`, and `shift_left_candidate` on

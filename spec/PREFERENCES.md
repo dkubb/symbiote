@@ -168,16 +168,16 @@ stratum rubric plus compact hard constraints:
     boundary, or graduate a recurring preference, first apply
     `surface-hardening`, then move guarantees as far left as practical along
     one unified five-rung shift-left ladder
-    (`Types -> Proofs -> Lints -> Tests -> Prose`, adopted from portable `sdlc`
-    `2026-12-v6`):
-    1. **Types:** Make impossible states unrepresentable via tighter
-       `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, sealed
-       visibility, and typestates. Prefer fixing a bug by tightening the type,
-       closed enum, or typestate so the buggy state fails to compile rather
-       than layering a runtime guard onto a loose representation. When a
+    (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`, adopted from
+    portable `sdlc` `2026-12-v6`):
+    1. **Types (`Types/Verin`):** Make impossible states unrepresentable via
+       tighter `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`,
+       sealed visibility, and typestates. Prefer fixing a bug by tightening the
+       type, closed enum, or typestate so the buggy state fails to compile
+       rather than layering a runtime guard onto a loose representation. When a
        tighter representation causes an existing bug to fail compilation, land
        the representation change and the fix together in one atomic commit.
-    1. **Proofs:** Encode universal semantic invariants over values,
+    1. **Proofs (`Proofs/Verus`):** Encode universal semantic invariants over values,
        arithmetic, and state transitions in Verus `requires`, `ensures`,
        `#[verifier::type_invariant]`, and lemmas (plus sparing Lean at
        cross-cutting edges). Prefer encoding buggy state invariants in Verus so

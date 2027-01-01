@@ -282,8 +282,8 @@ Symbiote-specific `rti` notes:
 For every `publishable` change and bug fix:
 
 1. Apply `spec/PREFERENCES.md` §1's unified five-rung shift-left ladder
-   (`Types -> Proofs -> Lints -> Tests -> Prose`). Structural and API-misuse
-   classes skip Proofs.
+   (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`). Structural and
+   API-misuse classes skip Proofs.
 1. Implement the minimal change plus regression tests (`tests/unit` and
    `tests/property`, plus integration or `.feature` tests when boundary
    behavior changed).

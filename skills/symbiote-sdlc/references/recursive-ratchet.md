@@ -141,7 +141,8 @@ qualifies):
   reserving `git-review` and `atomic-changes` for the dedicated Stage 3
   [`workflow-nets.md`](workflow-nets.md) §3 history pass once code stops
   changing. For every bug fix, audit the bug-fix shift-left gate and twins
-  check (`spec/PREFERENCES.md` §1: `Types -> Proofs -> Lints -> Tests -> Prose`):
+  check (`spec/PREFERENCES.md` §1:
+  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`):
   *"Which leftmost practical rung makes this bug unrepresentable (Types), proves
   its invariant (Proofs), blocks it statically (Lints), or verifies the
   remaining runtime behavior with regression tests (Tests) while reserving Prose
@@ -218,8 +219,9 @@ qualifies):
   or post-milestone sweeps, validate candidate detectors in detached
   `<fix-commit>~1` worktrees, graduate proven DST oracles into `verin`/Verus
   with compile/construction exit witnesses, and promote rules leftward along
-  `spec/PREFERENCES.md` §1 (`Types -> Proofs -> Lints -> Tests -> Prose` —
-  reserving `skills/symbiote-sdlc/` strictly for cross-skill composition and
+  `spec/PREFERENCES.md` §1
+  (`Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose` — reserving
+  `skills/symbiote-sdlc/` strictly for cross-skill composition and
   Symbiote-local bindings). Obtain Dan's ratification, bump `metadata.version`
   in `SKILL.md`, run `read-back`, and prune rules whose cost exceeds their
   value.
