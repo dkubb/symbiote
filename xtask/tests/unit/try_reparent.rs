@@ -14,8 +14,8 @@ use crate::merge_pr::{CommandOutput, CommandRunner, SystemCommandRunner};
 
 use super::{
     BranchRollbackOutcome, CollapsePlan, CompleteCheckRuns, LatestDispatchAttempt, OutcomeStage,
-    OwnedTempDir, PlanEditOutcome, RtiCandidateRange, SOURCE_COMMIT_LOG_FORMAT, TaskEdge,
-    TryReparentArgs, TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
+    OwnedTempDir, OwnedTempDirError, PlanEditOutcome, RtiCandidateRange, SOURCE_COMMIT_LOG_FORMAT,
+    TaskEdge, TryReparentArgs, TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
     classify_plan_edit_outcome, count_plan_yaml_edge_matches, evaluate_what_if_check_runs,
     find_active_worktree_for_branch, format_outcome, next_deterministic_committer_timestamp,
     parse_args, parse_bisect_start, parse_observed_probe_oid, parse_rebase_head_name,
@@ -176,6 +176,21 @@ fn mock_step(
         result: Ok(CommandOutput {
             status_code: Some(status),
             stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        }),
+    }
+}
+
+fn signal_step(program: &'static str, args: &[&str], stderr: &str) -> MockStep {
+    MockStep {
+        program,
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        expected_cwd: None,
+        expected_envs: None,
+        write_file: None,
+        result: Ok(CommandOutput {
+            status_code: None,
+            stdout: String::new(),
             stderr: stderr.to_owned(),
         }),
     }
@@ -5842,5 +5857,527 @@ fn verifies_semantic_plan_yaml_edge_removal_and_rejects_reformat_or_wrong_edge()
         !updated_plan.contains("T-PARENT") && updated_plan.contains("T-OTHER"),
         "target edge removed and unrelated edge preserved: {updated_plan}"
     );
+    Ok(())
+}
+
+#[test]
+fn propagates_collapse_worktree_list_and_status_errors_fail_closed() -> Result<(), String> {
+    let (owned, wt) = owned_wt()?;
+    let (c_args, ce_args) = (collapse_args_vec(false), collapse_args_vec(true));
+    let sym = &["symbolic-ref", "--quiet", "refs/heads/dkubb/add/child"];
+    let sym_ok = || not_symbolic_ref_step("dkubb/add/child");
+    let pre_cases: Vec<(&Vec<String>, Vec<MockStep>, &str)> = vec![
+        (&c_args, vec![ok_step("git", sym, "refs/heads/other\n")], "symbolic ref"),
+        (
+            &c_args,
+            vec![mock_step("git", sym, None, 1, "", "unexpected stderr")],
+            "failed to verify symbolic-ref status",
+        ),
+        (
+            &c_args,
+            vec![mock_step("git", sym, None, 128, "", "fatal")],
+            "failed to verify symbolic-ref status",
+        ),
+        (
+            &c_args,
+            vec![mock_step("git", sym, None, 128, "", "")],
+            "failed to verify symbolic-ref status",
+        ),
+        (&c_args, vec![signal_step("git", sym, "")], "failed to verify symbolic-ref status"),
+        (&c_args, vec![err_step("git", sym, "spawn err")], "spawn err"),
+        (
+            &c_args,
+            vec![sym_ok(), fail_step("git", &["worktree", "list", "--porcelain"], "wt err")],
+            "wt err",
+        ),
+        (
+            &c_args,
+            vec![sym_ok(), ok_step("git", &["worktree", "list", "--porcelain"], "")],
+            "zero worktrees",
+        ),
+        (
+            &c_args,
+            vec![
+                sym_ok(),
+                ok_step(
+                    "git",
+                    &["worktree", "list", "--porcelain"],
+                    "worktree /wt/active\nbranch refs/heads/dkubb/add/child\n\n",
+                ),
+            ],
+            "/wt/active",
+        ),
+        (
+            &ce_args,
+            vec![
+                sym_ok(),
+                worktree_list_clean_step(),
+                fail_step("git", &["status", "--porcelain", "--untracked-files=normal"], "err"),
+            ],
+            "err",
+        ),
+        (
+            &ce_args,
+            vec![
+                sym_ok(),
+                worktree_list_clean_step(),
+                ok_step(
+                    "git",
+                    &["status", "--porcelain", "--untracked-files=normal"],
+                    " M README.md\n",
+                ),
+            ],
+            "dirty working tree",
+        ),
+        (
+            &ce_args,
+            vec![
+                sym_ok(),
+                worktree_list_clean_step(),
+                clean_status_step(),
+                fail_step("dag-chart", &["--version"], "not found"),
+            ],
+            "not found",
+        ),
+    ];
+    for (args, steps, expected) in pre_cases {
+        let mut r = MockRunner::new(steps);
+        let err = run_with_runner(Path::new("/repo"), args, &owned, "dag-chart", &mut r)
+            .err()
+            .ok_or("expected collapse guard failure")?;
+        assert!(err.contains(expected), "expected `{expected}` in `{err}`");
+        r.assert_drained();
+    }
+    let mut recheck_steps = green_collapse_stage3_prefix(&wt, true);
+    recheck_steps.extend([
+        sym_ok(),
+        worktree_list_clean_step(),
+        ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], " M plan.yaml\n"),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut r_recheck = MockRunner::new(recheck_steps);
+    assert!(
+        run_with_runner(Path::new("/repo"), &ce_args, &owned, "dag-chart", &mut r_recheck).is_err()
+    );
+    r_recheck.assert_drained();
+    Ok(())
+}
+
+#[test]
+fn allocates_exclusive_owned_temp_dir_and_reconciles_parent_tips() -> Result<(), String> {
+    let base = TempDirGuard::new("owned-temp-unit")?;
+    let taken = base.path().join("taken");
+    fs::create_dir(&taken).map_err(|e| e.to_string())?;
+    assert_eq!(
+        OwnedTempDir::create_exclusive_at(taken).err(),
+        Some(OwnedTempDirError::AlreadyExists)
+    );
+    let mut attempt = 0usize;
+    let retried = OwnedTempDir::create_exclusive_with(base.path(), 3, &mut || {
+        attempt += 1;
+        if attempt == 1 { "taken".to_owned() } else { "fresh".to_owned() }
+    })?;
+    assert!(retried.worktree_dir().starts_with(base.path().join("fresh")));
+    drop(retried);
+    assert!(!base.path().join("fresh").exists());
+    assert!(
+        OwnedTempDir::create_exclusive_with(base.path(), 2, &mut || "taken".to_owned()).is_err()
+    );
+    assert!(OwnedTempDir::create_exclusive_in(&base.path().join("missing/nested")).is_err());
+
+    // Parent tip reconciliation: Equal, RemoteAhead, and LocalAhead select canonical tip.
+    let (owned, wt) = owned_wt()?;
+    let dry_args = args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent"]);
+    for (local_sha, remote_sha, anc_steps, chosen_sha) in [
+        (SHA_PARENT, SHA_PARENT, vec![], SHA_PARENT),
+        (
+            SHA_P1,
+            SHA_PARENT,
+            vec![ok_step("git", &["merge-base", "--is-ancestor", SHA_P1, SHA_PARENT], "")],
+            SHA_PARENT,
+        ),
+        (
+            SHA_PARENT,
+            SHA_P1,
+            vec![
+                mock_step(
+                    "git",
+                    &["merge-base", "--is-ancestor", SHA_PARENT, SHA_P1],
+                    None,
+                    1,
+                    "",
+                    "\nhint: grafts deprecated\n",
+                ),
+                ok_step("git", &["merge-base", "--is-ancestor", SHA_P1, SHA_PARENT], ""),
+            ],
+            SHA_PARENT,
+        ),
+    ] {
+        let mut steps = vec![
+            remote_url_step("origin"),
+            fetch_branch_step("origin", "main"),
+            ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+            ok_step(
+                "git",
+                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+                local_sha,
+            ),
+            ls_remote_exists_step("origin", "dkubb/add/parent", remote_sha),
+            fetch_branch_step("origin", "dkubb/add/parent"),
+            ok_step(
+                "git",
+                &["rev-parse", "--verify", "refs/remotes/origin/dkubb/add/parent"],
+                remote_sha,
+            ),
+        ];
+        steps.extend(anc_steps);
+        steps.extend([
+            ok_step("git", &["rev-parse", "--verify", "refs/heads/dkubb/add/child"], SHA_BRANCH),
+            ok_step("git", &["merge-base", "--is-ancestor", chosen_sha, SHA_BRANCH], ""),
+            ok_step("git", &["merge-base", chosen_sha, SHA_GP], SHA_GP),
+            log_source_step(&source_log_line(SHA_NEW_1, TS_COMMIT_1)),
+            show_ts_step(SHA_GP, TS_TARGET),
+            ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+            pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+            ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+            cargo_xtask_ok_step(&wt, "check"),
+            cargo_xtask_ok_step(&wt, "test"),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ]);
+        let mut r = MockRunner::new(steps);
+        assert!(
+            run_with_runner(Path::new("/repo"), &dry_args, &owned, "dag-chart", &mut r).is_ok()
+        );
+        r.assert_drained();
+    }
+    Ok(())
+}
+
+#[test]
+fn handles_detached_head_and_malformed_bisect_start_files() -> Result<(), String> {
+    let (owned, _) = owned_wt()?;
+    let child_branch =
+        GitBranchName::try_new("dkubb/add/child".to_owned()).map_err(|e| e.to_string())?;
+    let head_bisect = owned.path.join("head-bisect");
+    fs::create_dir_all(head_bisect.join(".git")).map_err(|e| e.to_string())?;
+    fs::write(head_bisect.join(".git/BISECT_START"), "HEAD\n").map_err(|e| e.to_string())?;
+    let head_bisect_porc =
+        format!("worktree {}\nHEAD {SHA_GP}\nbranch refs/heads/main\n", head_bisect.display());
+    assert_eq!(find_active_worktree_for_branch(&head_bisect_porc, &child_branch)?, None);
+    fs::write(head_bisect.join(".git/BISECT_START"), "bad branch\n").map_err(|e| e.to_string())?;
+    assert!(find_active_worktree_for_branch(&head_bisect_porc, &child_branch).is_err());
+    Ok(())
+}
+
+fn replay_pick_step(status: Option<i32>, stderr: &str) -> MockStep {
+    let date = format!("@{TS_COMMIT_1} +0000");
+    let cp_args = [
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "rerere.enabled=false",
+        "-c",
+        "i18n.commitEncoding=UTF-8",
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
+        "cherry-pick",
+        SHA_NEW_1,
+    ];
+    MockStep {
+        program: "git",
+        args: cp_args.iter().map(|s| (*s).to_owned()).collect(),
+        expected_cwd: None,
+        expected_envs: Some(vec![
+            ("GIT_COMMITTER_NAME".to_owned(), "Dev".to_owned()),
+            ("GIT_COMMITTER_EMAIL".to_owned(), "dev@example.com".to_owned()),
+            ("GIT_COMMITTER_DATE".to_owned(), date),
+        ]),
+        write_file: None,
+        result: Ok(CommandOutput {
+            status_code: status,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        }),
+    }
+}
+
+#[test]
+fn aborts_replay_and_bisect_on_cherry_pick_infrastructure_errors() -> Result<(), String> {
+    let (owned, wt) = owned_wt()?;
+    let bisect_args = args_vec(&[
+        "dkubb/add/child",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--bisect-parent-prefix",
+    ]);
+    let cph = ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"];
+    let diff = ["diff", "--cached", "--quiet", "HEAD"];
+    for (pick_step, extra_steps) in [
+        (replay_pick_step(None, "killed by SIGKILL"), Vec::new()),
+        (replay_pick_step(Some(128), "fatal: corrupt object"), Vec::new()),
+        (
+            replay_pick_step(Some(1), "lock error without conflict"),
+            vec![ok_step("git", &["ls-files", "-u"], ""), mock_step("git", &cph, None, 1, "", "")],
+        ),
+        (
+            replay_pick_step(Some(1), "staged diff without unmerged entries"),
+            vec![
+                ok_step("git", &["ls-files", "-u"], ""),
+                ok_step("git", &cph, SHA_NEW_1),
+                mock_step("git", &diff, None, 1, "", ""),
+            ],
+        ),
+    ] {
+        let mut steps = git_resolve_prefix();
+        steps.extend([
+            show_ts_step(SHA_GP, TS_TARGET),
+            ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+            pick_step,
+        ]);
+        steps.extend(extra_steps);
+        steps.extend([
+            ok_step("git", &["cherry-pick", "--abort"], "").with_cwd(owned.worktree_dir()),
+            ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+        ]);
+        let mut r = MockRunner::new(steps);
+        let err = run_with_runner(Path::new("/repo"), &bisect_args, &owned, "dag-chart", &mut r)
+            .err()
+            .ok_or("cherry-pick infra error must abort immediately")?;
+        assert!(err.contains("infrastructure error"), "err={err}");
+        r.assert_drained();
+    }
+    Ok(())
+}
+
+#[test]
+fn classifies_empty_cherry_pick_conflict_and_propagates_ls_files_error() -> Result<(), String> {
+    let (owned, wt) = owned_wt()?;
+    let cph = ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"];
+    let diff = ["diff", "--cached", "--quiet", "HEAD"];
+    let bisect_args = args_vec(&[
+        "dkubb/add/child",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--bisect-parent-prefix",
+    ]);
+    let mut empty_pick_steps = git_resolve_prefix();
+    empty_pick_steps.extend([
+        show_ts_step(SHA_GP, TS_TARGET),
+        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+        replay_pick_step(Some(1), "le cherry-pick precedent est maintenant vide"),
+        ok_step("git", &["ls-files", "-u"], ""),
+        ok_step("git", &cph, SHA_NEW_1),
+        ok_step("git", &diff, ""),
+        ok_step("git", &["cherry-pick", "--abort"], ""),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut r_empty = MockRunner::new(empty_pick_steps);
+    let empty_err = run_with_runner(
+        Path::new("/repo"),
+        &args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent"]),
+        &owned,
+        "dag-chart",
+        &mut r_empty,
+    )
+    .err()
+    .ok_or("empty cherry-pick conflict must error")?;
+    assert!(empty_err.contains("Stage 1 clean-apply conflict"), "err={empty_err}");
+    r_empty.assert_drained();
+
+    let empty_ls = || ok_step("git", &["ls-files", "-u"], "");
+    let ok_cph = || ok_step("git", &cph, SHA_NEW_1);
+    let cases = [
+        (vec![fail_step("git", &["ls-files", "-u"], "corrupt index")], "corrupt index"),
+        (vec![empty_ls(), err_step("git", &cph, "cph spawn")], "cph spawn"),
+        (vec![empty_ls(), fail_step("git", &cph, "cph fatal")], "CHERRY_PICK_HEAD"),
+        (vec![empty_ls(), ok_cph(), err_step("git", &diff, "diff spawn")], "diff spawn"),
+        (vec![empty_ls(), ok_cph(), fail_step("git", &diff, "diff fatal")], "staged diff"),
+        (
+            vec![empty_ls(), ok_cph(), mock_step("git", &diff, None, 128, "", "corrupt index")],
+            "staged diff",
+        ),
+        (
+            vec![ls_files_conflict_step(), fail_step("git", &["cherry-pick", "--abort"], "wedged")],
+            "cherry-pick --abort",
+        ),
+        (
+            vec![ls_files_conflict_step(), err_step("git", &["cherry-pick", "--abort"], "spawn")],
+            "spawn",
+        ),
+    ];
+    for (tail, expect_substr) in cases {
+        let mut err_steps = git_resolve_prefix();
+        err_steps.extend([
+            show_ts_step(SHA_GP, TS_TARGET),
+            ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+            pick_fail_step(SHA_NEW_1, TS_COMMIT_1),
+        ]);
+        err_steps.extend(tail);
+        err_steps.push(ok_step("git", &["worktree", "remove", "--force", &wt], ""));
+        let mut r_err = MockRunner::new(err_steps);
+        let msg =
+            run_with_runner(Path::new("/repo"), &bisect_args, &owned, "dag-chart", &mut r_err)
+                .err()
+                .ok_or("expected replay probe/abort error")?;
+        assert!(msg.contains(expect_substr), "msg={msg}");
+        r_err.assert_drained();
+    }
+    Ok(())
+}
+
+#[test]
+fn real_git_detects_content_conflict_and_already_applied_empty_cherry_pick() -> Result<(), String> {
+    let tmp = TempDirGuard::new("real-git-conflict-and-empty")?;
+    let repo = tmp.path().join("repo");
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+    drop(git_ok(&mut sys, &repo, &["init", "-b", "main"], &[])?);
+    fs::write(repo.join("shared.txt"), "base\n").map_err(|e| e.to_string())?;
+    drop(git_ok(&mut sys, &repo, &["add", "shared.txt"], &[])?);
+    drop(git_ok(&mut sys, &repo, &["commit", "-m", "base"], &[])?);
+    drop(git_ok(&mut sys, &repo, &["checkout", "-b", "dkubb/add/parent"], &[])?);
+    fs::write(repo.join("shared.txt"), "parent-line\n").map_err(|e| e.to_string())?;
+    drop(git_ok(&mut sys, &repo, &["add", "shared.txt"], &[])?);
+    drop(git_ok(&mut sys, &repo, &["commit", "-m", "parent"], &[])?);
+    drop(git_ok(&mut sys, &repo, &["checkout", "-b", "dkubb/add/child-conflict"], &[])?);
+    fs::write(repo.join("shared.txt"), "child-conflict-line\n").map_err(|e| e.to_string())?;
+    drop(git_ok(&mut sys, &repo, &["add", "shared.txt"], &[])?);
+    drop(git_ok(&mut sys, &repo, &["commit", "-m", "child conflict"], &[])?);
+    drop(git_ok(
+        &mut sys,
+        &repo,
+        &["checkout", "-b", "dkubb/add/child-empty", "dkubb/add/parent"],
+        &[],
+    )?);
+    fs::write(repo.join("shared.txt"), "base\n").map_err(|e| e.to_string())?;
+    drop(git_ok(&mut sys, &repo, &["add", "shared.txt"], &[])?);
+    drop(git_ok(&mut sys, &repo, &["commit", "-m", "revert to base"], &[])?);
+    drop(git_ok(&mut sys, &repo, &["checkout", "main"], &[])?);
+
+    for (branch, wt_name) in
+        [("dkubb/add/child-conflict", "wt-conflict"), ("dkubb/add/child-empty", "wt-empty")]
+    {
+        let mut runner = HybridGitRunner::new("@1700025000 +0000");
+        let err = run_with_runner(
+            &repo,
+            &args_vec(&[branch, "--onto", "main", "--parent", "dkubb/add/parent"]),
+            &owned_at(tmp.path().join(wt_name))?,
+            "dag-chart",
+            &mut runner,
+        )
+        .err()
+        .ok_or("conflict and empty cherry-pick must fail Stage 1")?;
+        assert!(err.contains("Stage 1 clean-apply conflict"), "branch={branch} err={err}");
+        assert!(!tmp.path().join(wt_name).join("wt").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn binds_verified_remote_url_on_toctou_mutation_and_pins_hosted_pr_repo() -> Result<(), String> {
+    // 1) Hosted `gh pr view` passes host-qualified `--repo github.com/<owner>/<repo>` when `--parent` is omitted.
+    let (owned, wt) = owned_wt()?;
+    let temp_ref = child_temp_ref();
+    let mut pr_steps = Vec::from(verify_remote_steps());
+    pr_steps.push(ok_step(
+        "gh",
+        &[
+            "pr",
+            "view",
+            "dkubb/add/child",
+            "--repo",
+            "github.com/dkubb/symbiote",
+            "--json",
+            "baseRefName",
+            "--jq",
+            ".baseRefName",
+        ],
+        "dkubb/add/parent\n",
+    ));
+    pr_steps.extend(git_resolve_prefix_with_fetch(false));
+    pr_steps.extend([
+        show_ts_step(SHA_GP, TS_TARGET),
+        ok_step("git", &["worktree", "add", "--detach", &wt, SHA_GP], ""),
+        pick_ok_step(SHA_NEW_1, TS_COMMIT_1),
+        ok_step("git", &["rev-parse", "HEAD"], SHA_NEW_1),
+        cargo_xtask_ok_step(&wt, "check"),
+        cargo_xtask_ok_step(&wt, "test"),
+        rules_api_step(RULES_JSON),
+        wd_runs_ok_step(SHA_NEW_1),
+        checks_api_step(SHA_NEW_1, CHECKS_GREEN_JSON),
+        ok_step("git", &["worktree", "remove", "--force", &wt], ""),
+    ]);
+    let mut r_pr = MockRunner::new(pr_steps);
+    let pr_out = run_with_runner(
+        Path::new("/repo"),
+        &args_vec(&["dkubb/add/child", "--onto", "main", "--push-what-if"]),
+        &owned,
+        "dag-chart",
+        &mut r_pr,
+    )?;
+    assert_eq!(pr_out.parent.as_str(), "dkubb/add/parent");
+    r_pr.assert_drained();
+
+    // 2) Real-Git TOCTOU: mutating `remote.origin.url` to an evil bare repo right after
+    //    `VerifiedGitHubRemote::verify` cannot redirect fetch, ls-remote, push, or delete!
+    let (tmp, repo, _orig_child, _sha1) = setup_pushed_child_repo("remote-toctou")?;
+    let mut sys = SystemCommandRunner::new(GateKind::LocalHelper);
+    let orig_bare =
+        git_ok(&mut sys, &repo, &["remote", "get-url", "origin"], &[])?.trim().to_owned();
+    let evil_bare = tmp.path().join("evil-remote.git");
+    fs::create_dir_all(&evil_bare).map_err(|e| e.to_string())?;
+    drop(git_ok(&mut sys, &evil_bare, &["init", "--bare", "-q"], &[])?);
+    let probe_full_ref = format!("refs/heads/{temp_ref}");
+    drop(git_ok(&mut sys, &repo, &["push", &orig_bare, &format!(":{probe_full_ref}")], &[])?);
+
+    let push_args = args_vec(&[
+        "dkubb/add/child",
+        "--onto",
+        "main",
+        "--parent",
+        "dkubb/add/parent",
+        "--push-what-if",
+    ]);
+    let mut r_toctou = HybridGitRunner::new("@1700030000 +0000");
+    r_toctou.mutate_remote_to_evil_after_verify = Some(evil_bare.to_string_lossy().into_owned());
+    let pushed = run_with_runner(
+        &repo,
+        &push_args,
+        &owned_at(tmp.path().join("wt-toctou-push"))?,
+        "dag-chart",
+        &mut r_toctou,
+    )?;
+    assert_eq!(
+        git_ok(&mut sys, &repo, &["remote", "get-url", "origin"], &[])?.trim(),
+        evil_bare.to_string_lossy()
+    );
+    assert!(
+        git_ok(&mut sys, &evil_bare, &["for-each-ref"], &[])?.trim().is_empty(),
+        "mutated evil remote must never receive probe push"
+    );
+    let orig_probe = git_ok(&mut sys, &repo, &["ls-remote", &orig_bare, &probe_full_ref], &[])?;
+    assert!(orig_probe.starts_with(pushed.reparented_head.as_str()), "orig_probe={orig_probe}");
+
+    // Restore origin URL for verify, then mutate again before collapse deletion!
+    drop(git_ok(&mut sys, &repo, &["remote", "set-url", "origin", &orig_bare], &[])?);
+    r_toctou.set_latest_suite_outcome("completed", Some("success"));
+    r_toctou.mutate_remote_to_evil_after_verify = Some(evil_bare.to_string_lossy().into_owned());
+    let collapsed = run_with_runner(
+        &repo,
+        &collapse_args_vec(false),
+        &owned_at(tmp.path().join("wt-toctou-col"))?,
+        "dag-chart",
+        &mut r_toctou,
+    )?;
+    assert_eq!(collapsed.reparented_head, pushed.reparented_head);
+    assert_eq!(
+        git_ok(&mut sys, &repo, &["ls-remote", &orig_bare, &probe_full_ref], &[])?.trim(),
+        ""
+    );
+    assert_eq!(git_ok(&mut sys, &evil_bare, &["for-each-ref"], &[])?.trim(), "");
     Ok(())
 }
