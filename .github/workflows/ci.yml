@@ -328,7 +328,7 @@ jobs:
           fi
           printf '%s\n' "${PWD}/.tools/verus-x86-linux" >> "${GITHUB_PATH:?}"
       - name: Install cargo-nextest 0.9.152
-        uses: taiki-e/install-action@v2.90.19
+        uses: taiki-e/install-action@v2.91.16
         with:
           tool: cargo-nextest@0.9.152
       - name: Run cargo xtask ci
@@ -380,7 +380,7 @@ jobs:
         with:
           workspaces: xtask -> target
       - name: Install cargo-deny 0.22.3
-        uses: taiki-e/install-action@v2.90.19
+        uses: taiki-e/install-action@v2.91.16
         with:
           tool: cargo-deny@0.22.3
       - name: Run cargo xtask deny (workspace and xtask)
@@ -441,11 +441,11 @@ jobs:
             . -> target
             xtask -> target
       - name: Install cargo-llvm-cov 0.8.7
-        uses: taiki-e/install-action@v2.90.19
+        uses: taiki-e/install-action@v2.91.16
         with:
           tool: cargo-llvm-cov@0.8.7
       - name: Install cargo-nextest 0.9.152
-        uses: taiki-e/install-action@v2.90.19
+        uses: taiki-e/install-action@v2.91.16
         with:
           tool: cargo-nextest@0.9.152
       - name: Cache mado 0.4.0
