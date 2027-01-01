@@ -286,7 +286,9 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   preference, check, or allowlist carries provenance (`stratum`, `origin_task`,
   `enforcement_owner`, `Revisit when:`).
 - Confirmed bug fixes followed
-  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`, updated twins,
+  `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`, triaged inherited
+  flaws separately under `spec/PREFERENCES.md` §4 (`promote cleanly`, tracked
+  `plan.yaml` task ID, or `Outputs` §5 for unproposed features), updated twins,
   queued `T-SWEEP-*` (or closed via `<fix-commit>~1` probe), and escalated
   `>= 2` clusters to `T-ARCH-*` or `T-RATCHET-*`. Every defect caught
   in the session (pre-merge or post-merge) recorded `severity` (`S0`–`S3`),

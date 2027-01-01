@@ -208,6 +208,18 @@ stratum rubric plus compact hard constraints:
        mechanized. Prose cannot be mechanized completely at the limit, yet it
        stays on the ladder because it nudges humans and agents in the right
        direction while marking rules that have not yet graduated leftward.
+
+    - **Provenance triage (`diff-introduced` vs. `inherited`):** Stage 2
+      reviewers tag every finding with provenance (`diff-introduced` or
+      `inherited`). Fixers triage `inherited` findings strictly under §4 (Bug
+      vs. Missing Feature): promote cleanly in-PR, defer with a tracked
+      `plan.yaml` task ID (`T-BUG-*` strictly when an existing contract is
+      violated, or an authorized hardening, refactoring, or docs task ID
+      otherwise), or route unproposed feature ideas to Dan in `Outputs` §5
+      without blocking `VERDICT: CLEAN`. Carry each deferred `inherited`
+      finding's disposition (tracked `plan.yaml` task ID or `Outputs` §5
+      reference, plus out-of-scope rationale) into subsequent sweeps,
+      suppressing it only while the current diff leaves it out of scope.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
       `T-SDLC-BUG-SHIFT-LEFT-LADDER` and folding

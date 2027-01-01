@@ -146,8 +146,15 @@ qualifies):
   per-commit `cargo xtask rti --jobs 4 --verbose HEAD` (and the
   `cargo xtask gate --level publishable --base HEAD^1`
   `cargo mutants --in-diff` fallback per `docs/verification.md`) rather than
-  multi-round LLM hand-tracing. For every bug fix, audit the bug-fix shift-left
-  gate and twins check (`spec/PREFERENCES.md` §1:
+  multi-round LLM hand-tracing. Stage 2 reviewers tag every finding with
+  provenance (`diff-introduced` or `inherited`), and fixers triage `inherited`
+  findings separately under `spec/PREFERENCES.md` §4 (promote cleanly in-PR,
+  defer with a tracked `plan.yaml` task ID using `T-BUG-*` strictly for
+  contract violations or an authorized hardening/refactoring/docs task
+  otherwise, or route unproposed features to Dan in `Outputs` §5, carrying each
+  deferred disposition (tracked `plan.yaml` task ID or `Outputs` §5 reference,
+  plus out-of-scope rationale) into subsequent sweeps). For every bug fix,
+  audit the bug-fix shift-left gate and twins check (`spec/PREFERENCES.md` §1:
   `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`):
   *"Which leftmost practical rung makes this bug unrepresentable (Types), proves
   its invariant (Proofs), blocks it statically (Lints), or verifies the
