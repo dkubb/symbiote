@@ -1,5 +1,6 @@
 //! Bounded command, exit, and timeout domain types for local CLI execution.
 
+use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -7,11 +8,12 @@ use core::num::NonZeroU16;
 use core::ops::Deref;
 use core::str::FromStr;
 use core::time::Duration;
+use std::ffi::OsStr;
 
 use symbiote_kernel::PathText;
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View};
+use vstd::prelude::{Seq, View, int, reveal_strlit, use_type_invariant};
 
 /// Default per-job wall-clock timeout in seconds for local CLI processes (`300`).
 pub const DEFAULT_CLI_TIMEOUT_SECS: u16 = 300;
@@ -343,10 +345,10 @@ verin::verus! {
     }
 }
 
-/// Maximum number of command-line arguments permitted in [`CommandArgs`].
-pub const MAX_COMMAND_ARGS: usize = 128;
-
 verin::verus! {
+    /// Maximum number of command-line arguments permitted in [`CommandArgs`].
+    pub const MAX_COMMAND_ARGS: usize = 128;
+
     /// Maximum UTF-8 byte length permitted in [`CommandStdin`] (`4 MiB`).
     ///
     /// Sized strictly above the worst-case escaped `curl -K -` stdin config
@@ -408,8 +410,14 @@ impl ProgramName {
     /// Built-in `PATH`-resolved `curl` executable (`"curl"`).
     pub const CURL: Self = Self(ProgramNameRepr::Builtin("curl"));
 
-    /// POSIX shell that the containment self-test runs (`"/bin/sh"`).
-    pub(super) const POSIX_SHELL: Self = Self(ProgramNameRepr::Builtin("/bin/sh"));
+    /// POSIX shell executable (`"/bin/sh"`).
+    pub const POSIX_SHELL: Self = Self(ProgramNameRepr::Builtin("/bin/sh"));
+
+    /// System process-signaling helper executable (`"/bin/kill"`).
+    pub const KILL: Self = Self(ProgramNameRepr::Builtin("/bin/kill"));
+
+    /// System process-table inspection helper executable (`"/bin/ps"`).
+    pub const PS: Self = Self(ProgramNameRepr::Builtin("/bin/ps"));
 
     /// Validate `raw` and construct a [`ProgramName`].
     ///
@@ -508,8 +516,16 @@ impl<'de> serde::Deserialize<'de> for ProgramName {
 }
 
 impl schemars::JsonSchema for ProgramName {
+    fn inline_schema() -> bool {
+        true
+    }
+
     fn schema_name() -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed("ProgramName")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("symbiote_adapter_cli::ProgramName")
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -683,24 +699,436 @@ impl CommandChar {
     }
 }
 
-const fn is_nul_free(mut bytes: &[u8]) -> bool {
-    while let [first, rest @ ..] = bytes {
-        if *first == 0 {
-            return false;
-        }
-        bytes = rest;
+verin::verus! {
+    /// Spec predicate asserting `bytes` contains no embedded NUL (`0x00`) byte.
+    pub open spec fn spec_cli_bytes_nul_free(bytes: Seq<u8>) -> bool {
+        forall|i: int| 0 <= i < bytes.len() ==> (#[trigger] bytes[i]) != 0u8
     }
-    true
+
+    pub(crate) proof fn lemma_cli_ascii_encode_utf8_len(chars: Seq<char>)
+        requires
+            forall|i: int| 0 <= i < chars.len() ==> ((#[trigger] chars[i]) as u32) < 0x80,
+        ensures
+            vstd::utf8::encode_utf8(chars).len() == chars.len(),
+            forall|i: int|
+                0 <= i < chars.len()
+                    ==> (#[trigger] vstd::utf8::encode_utf8(chars)[i]) == (chars[i] as u8),
+        decreases chars.len(),
+    {
+        if chars.len() > 0 {
+            vstd::utf8::encode_utf8_first_scalar(chars);
+            let cp = chars[0] as u32;
+            assert(vstd::utf8::leading_byte_width_1(cp) == (cp as u8)) by (bit_vector)
+                requires cp < 0x80u32;
+            lemma_cli_ascii_encode_utf8_len(chars.skip(1));
+        }
+    }
+
+    /// Return `true` iff `bytes` contains no embedded NUL (`0x00`) byte.
+    fn bytes_are_nul_free(bytes: &[u8]) -> (out: bool)
+        ensures
+            out <==> spec_cli_bytes_nul_free(bytes@),
+    {
+        let mut i: usize = 0;
+        while i < bytes.len()
+            invariant
+                0 <= i <= bytes.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] bytes@[j]) != 0u8,
+            decreases bytes.len() - i,
+        {
+            if bytes[i] == 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Validated single command-line argument guaranteed free of embedded NUL (`\0`) bytes.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CommandArg {
+        inner: String,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for CommandArg {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            vstd::utf8::encode_utf8(self.inner@)
+        }
+    }
+
+    impl CommandArg {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(self.inner@))
+        }
+
+        /// Validate `raw` against embedded NUL bytes inside Verus and construct [`CommandArg`].
+        fn try_new_verified(raw: String) -> (out: Option<Self>)
+            ensures
+                out is Some <==> spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(raw@)),
+                out matches Some(arg) ==> arg@ == vstd::utf8::encode_utf8(raw@),
+        {
+            #[expect(
+                clippy::redundant_as_str,
+                reason = "Verus specs str::as_bytes on String via as_str"
+            )]
+            if bytes_are_nul_free(raw.as_str().as_bytes()) {
+                Some(Self { inner: raw })
+            } else {
+                None
+            }
+        }
+
+        proof fn lemma_safe_unicode_scalar_utf8_nul_free(ch: char)
+            requires
+                symbiote_kernel::spec_is_safe_unicode_scalar(ch as u32),
+            ensures
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(vstd::prelude::seq![ch])),
+        {
+            let chars = vstd::prelude::seq![ch];
+            vstd::utf8::encode_utf8_first_scalar(chars);
+            assert(chars.skip(1) =~= Seq::empty());
+            assert(vstd::utf8::encode_utf8(Seq::empty()) =~= Seq::empty());
+            let cp = ch as u32;
+            let bytes = vstd::utf8::encode_scalar(cp);
+            assert(vstd::utf8::encode_utf8(chars) =~= bytes);
+            assert(cp >= 0x20u32);
+            if cp <= 0x7fu32 {
+                assert(bytes.len() == 1);
+                assert(vstd::utf8::leading_byte_width_1(cp) != 0u8) by (bit_vector)
+                    requires
+                        0x20u32 <= cp && cp <= 0x7fu32;
+                assert(bytes[0] == vstd::utf8::leading_byte_width_1(cp));
+            } else if cp <= 0x7ffu32 {
+                assert(bytes.len() == 2);
+                assert(vstd::utf8::leading_byte_width_2(cp) != 0u8) by (bit_vector);
+                assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+            } else if cp <= 0xffffu32 {
+                assert(bytes.len() == 3);
+                assert(vstd::utf8::leading_byte_width_3(cp) != 0u8) by (bit_vector);
+                assert(vstd::utf8::second_last_continuation_byte(cp) != 0u8) by (bit_vector);
+                assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+            } else {
+                assert(bytes.len() == 4);
+                assert(vstd::utf8::leading_byte_width_4(cp) != 0u8) by (bit_vector);
+                assert(vstd::utf8::third_last_continuation_byte(cp) != 0u8) by (bit_vector);
+                assert(vstd::utf8::second_last_continuation_byte(cp) != 0u8) by (bit_vector);
+                assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+            }
+        }
+
+        proof fn lemma_safe_unicode_line_bytes_nul_free(chars: Seq<char>)
+            requires
+                symbiote_kernel::spec_chars_safe_unicode_line(chars),
+            ensures
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(chars)),
+            decreases chars.len(),
+        {
+            if chars.len() == 0 {
+                assert(vstd::utf8::encode_utf8(chars).len() == 0);
+            } else {
+                let first = vstd::prelude::seq![chars[0]];
+                let rest = chars.skip(1);
+                assert(chars =~= first + rest);
+                assert(symbiote_kernel::spec_is_safe_unicode_scalar(chars[0] as u32));
+                Self::lemma_safe_unicode_scalar_utf8_nul_free(chars[0]);
+                assert forall|i: int| 0 <= i < rest.len() implies
+                    symbiote_kernel::spec_is_safe_unicode_scalar((#[trigger] rest[i]) as u32) by {
+                    assert(rest[i] == chars[i + 1]);
+                };
+                Self::lemma_safe_unicode_line_bytes_nul_free(rest);
+                vstd::utf8::encode_utf8_concat(first, rest);
+                Self::lemma_cli_bytes_nul_free_concat(
+                    vstd::utf8::encode_utf8(first),
+                    vstd::utf8::encode_utf8(rest),
+                );
+            }
+        }
+
+        /// Construct [`CommandArg`] infallibly from a validated [`PathText`],
+        /// proving NUL freedom from [`PathText`]'s safe single-line Unicode invariant.
+        #[must_use]
+        pub fn from_path_text<Role, const MAX_BYTES: usize>(
+            path: &PathText<Role, MAX_BYTES>,
+        ) -> (out: Self)
+            ensures
+                out@ == vstd::utf8::encode_utf8(path@),
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = path.as_str();
+            proof {
+                Self::lemma_safe_unicode_line_bytes_nul_free(raw@);
+            }
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Construct [`CommandArg`] infallibly from a validated NUL-free
+        /// [`symbiote_provider_contract::PromptText`], preserving its Verus NUL-freedom proof.
+        #[must_use]
+        pub fn from_prompt(prompt: &symbiote_provider_contract::PromptText) -> (out: Self)
+            ensures
+                out@ == prompt@,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = prompt.as_str();
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Construct [`CommandArg`] infallibly from a validated printable-ASCII
+        /// [`crate::provider::CliArg`], preserving its Verus NUL-freedom proof.
+        #[must_use]
+        pub(crate) fn from_cli_arg(arg: &crate::provider::CliArg) -> (out: Self)
+            ensures
+                out@ == arg@,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = arg.as_str();
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Construct [`CommandArg`] infallibly from a validated
+        /// [`symbiote_provider_contract::ModelName`], preserving its Verus NUL-freedom proof.
+        #[must_use]
+        pub(crate) fn from_model_name(
+            model: &symbiote_provider_contract::ModelName,
+        ) -> (out: Self)
+            ensures
+                out@ == model@,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = model.as_str();
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Construct [`CommandArg`] infallibly from a reserved [`crate::provider::BuiltInOption`],
+        /// proving every built-in CLI flag wire token is NUL-free inside Verus.
+        #[must_use]
+        pub(crate) fn from_built_in_option(option: crate::provider::BuiltInOption) -> (out: Self)
+            ensures
+                out@ == option.spec_wire_bytes(),
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = option.wire_str();
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Spec UTF-8 byte concatenation of a sequence of validated [`CommandArg`] parts.
+        pub open spec fn spec_concat_bytes(parts: Seq<CommandArg>) -> Seq<u8>
+            decreases parts.len(),
+        {
+            if parts.len() == 0 {
+                Seq::empty()
+            } else {
+                Self::spec_concat_bytes(parts.drop_last()) + parts.last()@
+            }
+        }
+
+        proof fn lemma_cli_bytes_nul_free_concat(a: Seq<u8>, b: Seq<u8>)
+            requires
+                spec_cli_bytes_nul_free(a),
+                spec_cli_bytes_nul_free(b),
+            ensures
+                spec_cli_bytes_nul_free(a + b),
+        {
+            assert forall|i: int| 0 <= i < (a + b).len() implies (#[trigger] (a + b)[i]) != 0u8 by {
+                if i < a.len() {
+                    assert((a + b)[i] == a[i]);
+                } else {
+                    assert((a + b)[i] == b[i - a.len()]);
+                }
+            };
+        }
+
+        /// Concatenate a slice of validated NUL-free [`CommandArg`] parts inside Verus,
+        /// proving the result carries the exact concatenated UTF-8 bytes without NUL bytes.
+        #[must_use]
+        pub fn concat_slice(parts: &[CommandArg]) -> (out: Self)
+            ensures
+                out@ == Self::spec_concat_bytes(parts@),
+                spec_cli_bytes_nul_free(out@),
+        {
+            let mut combined = String::new();
+            let mut i: usize = 0;
+            while i < parts.len()
+                invariant
+                    0 <= i <= parts@.len(),
+                    vstd::utf8::encode_utf8(combined@)
+                        == Self::spec_concat_bytes(parts@.take(i as int)),
+                    spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(combined@)),
+                decreases parts@.len() - i,
+            {
+                let part_str = parts[i].as_str();
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_chars = combined@;
+                combined.push_str(part_str);
+                proof {
+                    vstd::utf8::encode_utf8_concat(prev_chars, part_str@);
+                    Self::lemma_cli_bytes_nul_free_concat(
+                        vstd::utf8::encode_utf8(prev_chars),
+                        vstd::utf8::encode_utf8(part_str@),
+                    );
+                    assert(parts@.take((i + 1) as int).drop_last() =~= parts@.take(i as int));
+                    assert(parts@.take((i + 1) as int).last() == parts@[i as int]);
+                }
+                i += 1;
+            }
+            proof {
+                assert(parts@.take(parts@.len() as int) =~= parts@);
+            }
+            Self { inner: combined }
+        }
+
+        /// Borrow the underlying NUL-free argument string.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(self);
+            }
+            self.inner.as_str()
+        }
+
+        /// Consume this [`CommandArg`] and return the underlying NUL-free `String`.
+        #[inline]
+        #[must_use]
+        pub fn into_inner(self) -> (out: String)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            self.inner
+        }
+    }
 }
 
-/// Validated single command-line argument guaranteed free of embedded NUL (`\0`) bytes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommandArg(String);
+impl Clone for CommandArg {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl Deref for CommandArg {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CommandArg {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<OsStr> for CommandArg {
+    #[inline]
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(self.as_str())
+    }
+}
+
+impl AsRef<std::path::Path> for CommandArg {
+    #[inline]
+    fn as_ref(&self) -> &std::path::Path {
+        std::path::Path::new(self.as_str())
+    }
+}
+
+impl Borrow<str> for CommandArg {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for CommandArg {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<str> for CommandArg {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CommandArg {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for CommandArg {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl serde::Serialize for CommandArg {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl schemars::JsonSchema for CommandArg {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CommandArg")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("symbiote_adapter_cli::CommandArg")
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^[^\\u0000]*$"
+        })
+    }
+}
 
 impl<Role, const MAX_BYTES: usize> From<&PathText<Role, MAX_BYTES>> for CommandArg {
+    #[inline]
     fn from(path: &PathText<Role, MAX_BYTES>) -> Self {
-        // PathText excludes all control characters, including NUL.
-        Self(path.as_str().to_owned())
+        Self::from_path_text(path)
+    }
+}
+
+impl From<&symbiote_provider_contract::PromptText> for CommandArg {
+    #[inline]
+    fn from(prompt: &symbiote_provider_contract::PromptText) -> Self {
+        Self::from_prompt(prompt)
+    }
+}
+
+impl From<crate::provider::BuiltInOption> for CommandArg {
+    #[inline]
+    fn from(option: crate::provider::BuiltInOption) -> Self {
+        Self::from_built_in_option(option)
     }
 }
 
@@ -712,10 +1140,8 @@ impl CommandArg {
     /// Returns [`CommandArgsError`] if `raw` contains a NUL (`\0`) byte, without
     /// echoing the argument contents.
     pub fn try_new(raw: String) -> Result<Self, CommandArgsError> {
-        if !is_nul_free(raw.as_bytes()) {
-            return Err(CommandArgsError("command argument contains a NUL byte".to_owned()));
-        }
-        Ok(Self(raw))
+        Self::try_new_verified(raw)
+            .ok_or_else(|| CommandArgsError("command argument contains a NUL byte".to_owned()))
     }
 
     /// Construct [`CommandArg`] from a compile-time `&'static str` verified to contain no NUL byte.
@@ -735,12 +1161,13 @@ impl CommandArg {
     #[must_use]
     pub fn from_static<S: StaticCommandArg>() -> Self {
         const {
-            assert!(
-                is_nul_free(S::VALUE.as_bytes()),
-                "static command argument must not contain a NUL byte"
-            );
+            let mut bytes = S::VALUE.as_bytes();
+            while let [first, rest @ ..] = bytes {
+                assert!(*first != 0, "static command argument must not contain a NUL byte");
+                bytes = rest;
+            }
         }
-        Self(S::VALUE.to_owned())
+        Self { inner: S::VALUE.to_owned() }
     }
 
     /// Construct [`CommandArg`] infallibly from any [`verin::DomainType`] whose
@@ -826,68 +1253,53 @@ impl CommandArg {
         const {
             let () = <D::Predicate as NulFreeStrPredicate<M>>::ASSERT_NO_NUL;
         }
-        Self(value.as_refined().as_inner().clone())
+        Self { inner: value.as_refined().as_inner().clone() }
     }
 
     /// Construct [`CommandArg`] infallibly from a [`serde_json::Value`], whose RFC 8259
     /// JSON serialization escapes control characters and never emits a raw NUL byte.
     #[must_use]
     pub fn from_json(value: &serde_json::Value) -> Self {
-        Self(value.to_string())
+        Self { inner: value.to_string() }
     }
 
     /// Concatenate a fixed-size sequence of validated NUL-free [`CommandArg`] parts.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "owned fixed-array ergonomics delegate to Verus-verified concat_slice"
+    )]
     #[must_use]
     pub fn concat<const N: usize>(parts: [Self; N]) -> Self {
-        let total_len = parts.iter().map(|part| part.0.len()).sum();
-        let mut combined = String::with_capacity(total_len);
-        for part in parts {
-            combined.push_str(&part.0);
-        }
-        Self(combined)
+        Self::concat_slice(&parts)
     }
 
     /// Iterate over the validated non-NUL characters of this argument.
     pub fn chars(&self) -> impl Iterator<Item = CommandChar> + '_ {
-        self.0.chars().map(CommandChar)
+        self.inner.chars().map(CommandChar)
     }
 
     /// Append one validated non-NUL [`CommandChar`] to this argument.
     pub fn push_char(&mut self, ch: CommandChar) {
-        self.0.push(ch.0);
+        self.inner.push(ch.0);
     }
 
     /// Remove and return the last [`CommandChar`], if any.
     pub fn pop(&mut self) -> Option<CommandChar> {
-        self.0.pop().map(CommandChar)
-    }
-
-    /// Borrow the underlying NUL-free argument string.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Consume this [`CommandArg`] and return the underlying NUL-free `String`.
-    #[inline]
-    #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0
+        self.inner.pop().map(CommandChar)
     }
 }
 
 impl From<u32> for CommandArg {
     #[inline]
     fn from(value: u32) -> Self {
-        Self(value.to_string())
+        Self { inner: value.to_string() }
     }
 }
 
 impl From<u64> for CommandArg {
     #[inline]
     fn from(value: u64) -> Self {
-        Self(value.to_string())
+        Self { inner: value.to_string() }
     }
 }
 
@@ -904,30 +1316,487 @@ macro_rules! static_command_arg {
     }};
 }
 
-fn reject_embedded_nul(args: &[String]) -> Result<(), CommandArgsError> {
-    for (index, arg) in args.iter().enumerate() {
-        if arg.as_bytes().contains(&0) {
-            return Err(CommandArgsError(format!(
-                "command argument {} contains a NUL byte",
-                index + 1,
-            )));
+verin::verus! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CommandArgsRawError {
+        TooMany(usize),
+        EmbeddedNul { index: usize },
+    }
+
+    /// Validate every raw argument string in `args` inside Verus, returning either
+    /// the exact ordered [`CommandArg`] sequence or the 0-based index of the first
+    /// argument containing an embedded NUL byte.
+    fn validate_command_args_verified(args: &[String]) -> (out: Result<Vec<CommandArg>, usize>)
+        ensures
+            match out {
+                Ok(validated) => {
+                    validated@.len() == args@.len()
+                        && forall|i: int|
+                            0 <= i < validated@.len()
+                                ==> (#[trigger] validated@[i])@
+                                    == vstd::utf8::encode_utf8(args@[i]@)
+                }
+                Err(bad_index) => {
+                    bad_index < args@.len()
+                        && (forall|i: int|
+                            0 <= i < bad_index
+                                ==> spec_cli_bytes_nul_free(
+                                    vstd::utf8::encode_utf8((#[trigger] args@[i])@)
+                                ))
+                        && !spec_cli_bytes_nul_free(
+                            vstd::utf8::encode_utf8(args@[bad_index as int]@)
+                        )
+                }
+            },
+    {
+        let mut validated: Vec<CommandArg> = Vec::with_capacity(args.len());
+        let mut idx: usize = 0;
+        while idx < args.len()
+            invariant
+                0 <= idx <= args@.len(),
+                validated@.len() == idx,
+                forall|k: int|
+                    0 <= k < idx
+                        ==> (#[trigger] validated@[k])@
+                            == vstd::utf8::encode_utf8(args@[k]@),
+                forall|k: int|
+                    0 <= k < idx
+                        ==> spec_cli_bytes_nul_free(
+                            vstd::utf8::encode_utf8((#[trigger] args@[k])@)
+                        ),
+            decreases args@.len() - idx,
+        {
+            let raw = args[idx].as_str().to_owned();
+            match CommandArg::try_new_verified(raw) {
+                Some(arg) => {
+                    validated.push(arg);
+                    idx += 1;
+                }
+                None => return Err(idx),
+            }
+        }
+        Ok(validated)
+    }
+
+    /// Bounded sequence of validated NUL-free command-line arguments (`0..=128` entries).
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct CommandArgs {
+        items: Vec<CommandArg>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for CommandArgs {
+        type V = Seq<CommandArg>;
+
+        closed spec fn view(&self) -> Seq<CommandArg> {
+            self.items@
         }
     }
-    Ok(())
+
+    impl CommandArgs {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_COMMAND_ARGS
+        }
+
+        /// Construct an empty [`CommandArgs`] list.
+        #[inline]
+        #[must_use]
+        pub const fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Validate raw argument strings against [`MAX_COMMAND_ARGS`] and NUL-byte
+        /// freedom inside Verus, discharging the type invariant without unverified
+        /// caller preconditions.
+        fn try_from_raw_slice_verified(args: &[String]) -> (out: Result<Self, CommandArgsRawError>)
+            ensures
+                match out {
+                    Ok(validated) => {
+                        args@.len() <= MAX_COMMAND_ARGS
+                            && validated@.len() == args@.len()
+                            && forall|i: int|
+                                0 <= i < validated@.len()
+                                    ==> (#[trigger] validated@[i])@
+                                        == vstd::utf8::encode_utf8(args@[i]@)
+                    }
+                    Err(CommandArgsRawError::TooMany(actual)) => {
+                        actual == args@.len() && args@.len() > MAX_COMMAND_ARGS
+                    }
+                    Err(CommandArgsRawError::EmbeddedNul { index }) => {
+                        args@.len() <= MAX_COMMAND_ARGS
+                            && index < args@.len()
+                            && !spec_cli_bytes_nul_free(
+                                vstd::utf8::encode_utf8(args@[index as int]@),
+                            )
+                            && forall|k: int|
+                                0 <= k < index as int
+                                    ==> spec_cli_bytes_nul_free(
+                                        #[trigger] vstd::utf8::encode_utf8(args@[k]@),
+                                    )
+                    }
+                },
+        {
+            if args.len() > MAX_COMMAND_ARGS {
+                return Err(CommandArgsRawError::TooMany(args.len()));
+            }
+            match validate_command_args_verified(args) {
+                Ok(items) => Ok(Self { items }),
+                Err(index) => Err(CommandArgsRawError::EmbeddedNul { index }),
+            }
+        }
+
+        /// Construct [`CommandArgs`] from a compile-time-bounded array collected
+        /// into a `Vec` of validated [`CommandArg`] entries.
+        fn from_const_bounded_array_vec(items: Vec<CommandArg>) -> (out: Self)
+            requires
+                items@.len() <= MAX_COMMAND_ARGS,
+            ensures
+                out@ == items@,
+        {
+            Self { items }
+        }
+
+        /// Spec byte-sequence projection of a validated [`CommandArg`] sequence.
+        pub open spec fn spec_arg_bytes(args: Seq<CommandArg>) -> Seq<Seq<u8>> {
+            args.map_values(|arg: CommandArg| arg@)
+        }
+
+        /// Spec canonical ordered byte sequence assembled by [`Self::from_verified_provider_parts`]:
+        /// `prefix + schema_flag? + model? + [prompt] + extra`.
+        pub(crate) open spec fn spec_provider_parts_bytes(
+            prefix: Seq<CommandArg>,
+            schema_flag: Option<(crate::provider::BuiltInOption, CommandArg)>,
+            model: Option<CommandArg>,
+            prompt: CommandArg,
+            extra: Seq<CommandArg>,
+        ) -> Seq<Seq<u8>> {
+            let schema_seq = match schema_flag {
+                Some((flag, schema)) => vstd::prelude::seq![flag.spec_wire_bytes(), schema@],
+                None => Seq::empty(),
+            };
+            let model_seq = match model {
+                Some(model_arg) => vstd::prelude::seq![
+                    crate::provider::BuiltInOption::Model.spec_wire_bytes(),
+                    model_arg@,
+                ],
+                None => Seq::empty(),
+            };
+            Self::spec_arg_bytes(prefix)
+                + schema_seq
+                + model_seq
+                + vstd::prelude::seq![prompt@]
+                + Self::spec_arg_bytes(extra)
+        }
+
+        fn append_cloned_args(
+            mut items: Vec<CommandArg>,
+            src: &[CommandArg],
+        ) -> (out: Vec<CommandArg>)
+            ensures
+                out@.len() == items@.len() + src@.len(),
+                Self::spec_arg_bytes(out@)
+                    == Self::spec_arg_bytes(items@) + Self::spec_arg_bytes(src@),
+        {
+            #[cfg(verus_keep_ghost)]
+            let ghost base = items@;
+            let mut idx: usize = 0;
+            while idx < src.len()
+                invariant
+                    0 <= idx <= src@.len(),
+                    items@.len() == base.len() + idx,
+                    Self::spec_arg_bytes(items@)
+                        == Self::spec_arg_bytes(base)
+                            + Self::spec_arg_bytes(src@.take(idx as int)),
+                decreases src@.len() - idx,
+            {
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_items = items@;
+                let cloned = CommandArg { inner: src[idx].as_str().to_owned() };
+                items.push(cloned);
+                proof {
+                    let target = Self::spec_arg_bytes(base)
+                        + Self::spec_arg_bytes(src@.take((idx + 1) as int));
+                    assert(items@.len() == target.len());
+                    assert forall|k: int| 0 <= k < target.len() implies
+                        Self::spec_arg_bytes(items@)[k] == (#[trigger] target[k]) by {
+                        if k < prev_items.len() {
+                            assert(items@[k] == prev_items[k]);
+                            if k < base.len() {
+                                assert(Self::spec_arg_bytes(prev_items)[k] == base[k]@);
+                            } else {
+                                let offset = k - base.len();
+                                assert(Self::spec_arg_bytes(prev_items)[k]
+                                    == src@.take(idx as int)[offset]@);
+                            }
+                        } else {
+                            assert(items@[k]@ == src@[idx as int]@);
+                        }
+                    };
+                    assert(Self::spec_arg_bytes(items@) =~= target);
+                }
+                idx += 1;
+            }
+            proof {
+                assert(src@.take(src@.len() as int) =~= src@);
+            }
+            items
+        }
+
+        /// Assemble provider CLI arguments inside Verus while preserving every
+        /// [`CommandArg`] NUL-freedom invariant, the exact argument order, and
+        /// the [`MAX_COMMAND_ARGS`] bound.
+        #[expect(
+            clippy::single_match,
+            reason = "explicit match avoids invalid if-let mutations under Verus mutation testing"
+        )]
+        fn from_verified_provider_parts(
+            prefix: &[CommandArg],
+            schema_flag: Option<(crate::provider::BuiltInOption, CommandArg)>,
+            model: Option<CommandArg>,
+            prompt: CommandArg,
+            extra: &[CommandArg],
+        ) -> (out: Self)
+            requires
+                prefix@.len() + 5 + extra@.len() <= MAX_COMMAND_ARGS,
+            ensures
+                out@.len() <= MAX_COMMAND_ARGS,
+                Self::spec_arg_bytes(out@)
+                    == Self::spec_provider_parts_bytes(
+                        prefix@,
+                        schema_flag,
+                        model,
+                        prompt,
+                        extra@,
+                    ),
+        {
+            #[cfg(verus_keep_ghost)]
+            let ghost schema_seq = match &schema_flag {
+                Some((flag, schema)) => vstd::prelude::seq![flag.spec_wire_bytes(), schema@],
+                None => Seq::empty(),
+            };
+            #[cfg(verus_keep_ghost)]
+            let ghost model_seq = match &model {
+                Some(model_arg) => vstd::prelude::seq![
+                    crate::provider::BuiltInOption::Model.spec_wire_bytes(),
+                    model_arg@,
+                ],
+                None => Seq::empty(),
+            };
+            #[cfg(verus_keep_ghost)]
+            let ghost prompt_bytes = prompt@;
+
+            let mut items: Vec<CommandArg> = Self::append_cloned_args(Vec::new(), prefix);
+            proof {
+                assert(Self::spec_arg_bytes(items@) =~= Self::spec_arg_bytes(prefix@));
+            }
+            match schema_flag {
+                Some((flag, schema)) => {
+                    items.push(CommandArg::from_built_in_option(flag));
+                    items.push(schema);
+                }
+                None => {}
+            }
+            #[cfg(verus_keep_ghost)]
+            let ghost after_schema = items@;
+            proof {
+                assert(
+                    Self::spec_arg_bytes(after_schema)
+                        =~= Self::spec_arg_bytes(prefix@) + schema_seq
+                );
+            }
+            match model {
+                Some(model_arg) => {
+                    items.push(CommandArg::from_built_in_option(
+                        crate::provider::BuiltInOption::Model,
+                    ));
+                    items.push(model_arg);
+                }
+                None => {}
+            }
+            items.push(prompt);
+            #[cfg(verus_keep_ghost)]
+            let ghost before_extra = items@;
+            proof {
+                assert(
+                    Self::spec_arg_bytes(before_extra)
+                        =~= Self::spec_arg_bytes(prefix@)
+                            + schema_seq
+                            + model_seq
+                            + vstd::prelude::seq![prompt_bytes]
+                );
+            }
+            let items = Self::append_cloned_args(items, extra);
+            proof {
+                assert(
+                    Self::spec_arg_bytes(items@)
+                        =~= Self::spec_provider_parts_bytes(
+                            prefix@,
+                            schema_flag,
+                            model,
+                            prompt,
+                            extra@,
+                        )
+                );
+            }
+            Self { items }
+        }
+
+        /// Spec byte-sequence projection of validated [`crate::provider::CliArg`] entries.
+        pub(crate) open spec fn spec_cli_arg_bytes(
+            args: Seq<crate::provider::CliArg>,
+        ) -> Seq<Seq<u8>> {
+            args.map_values(|arg: crate::provider::CliArg| arg@)
+        }
+
+        /// Spec canonical ordered byte sequence assembled from typed provider inputs:
+        /// `prefix + schema_flag? + model? + [prompt] + extra`.
+        pub(crate) open spec fn spec_provider_inputs_bytes(
+            prefix: Seq<CommandArg>,
+            schema_flag: Option<(crate::provider::BuiltInOption, CommandArg)>,
+            model: Option<&symbiote_provider_contract::ModelName>,
+            prompt: CommandArg,
+            extra: Seq<crate::provider::CliArg>,
+        ) -> Seq<Seq<u8>> {
+            let schema_seq = match schema_flag {
+                Some((flag, schema)) => vstd::prelude::seq![flag.spec_wire_bytes(), schema@],
+                None => Seq::empty(),
+            };
+            let model_seq = match model {
+                Some(model_name) => vstd::prelude::seq![
+                    crate::provider::BuiltInOption::Model.spec_wire_bytes(),
+                    model_name@,
+                ],
+                None => Seq::empty(),
+            };
+            Self::spec_arg_bytes(prefix)
+                + schema_seq
+                + model_seq
+                + vstd::prelude::seq![prompt@]
+                + Self::spec_cli_arg_bytes(extra)
+        }
+
+        fn convert_extra_cli_args(
+            extra: &[crate::provider::CliArg],
+        ) -> (out: Vec<CommandArg>)
+            ensures
+                out@.len() == extra@.len(),
+                Self::spec_arg_bytes(out@) == Self::spec_cli_arg_bytes(extra@),
+        {
+            let mut out: Vec<CommandArg> = Vec::with_capacity(extra.len());
+            let mut idx: usize = 0;
+            while idx < extra.len()
+                invariant
+                    0 <= idx <= extra@.len(),
+                    out@.len() == idx,
+                    forall|k: int|
+                        0 <= k < idx ==> (#[trigger] out@[k])@ == extra@[k]@,
+                decreases extra@.len() - idx,
+            {
+                out.push(CommandArg::from_cli_arg(&extra[idx]));
+                idx += 1;
+            }
+            proof {
+                assert(Self::spec_arg_bytes(out@) =~= Self::spec_cli_arg_bytes(extra@));
+            }
+            out
+        }
+
+        #[expect(
+            clippy::manual_map,
+            reason = "explicit match avoids closure overhead inside Verus"
+        )]
+        fn from_verified_provider_inputs(
+            prefix: &[CommandArg],
+            schema_flag: Option<(crate::provider::BuiltInOption, CommandArg)>,
+            model: Option<&symbiote_provider_contract::ModelName>,
+            prompt: CommandArg,
+            extra: &crate::provider::ExtraCliArgs,
+        ) -> (out: Self)
+            requires
+                prefix@.len() + 5 + crate::provider::MAX_EXTRA_CLI_ARGS <= MAX_COMMAND_ARGS,
+            ensures
+                out@.len() <= MAX_COMMAND_ARGS,
+                Self::spec_arg_bytes(out@)
+                    == Self::spec_provider_inputs_bytes(
+                        prefix@,
+                        schema_flag,
+                        model,
+                        prompt,
+                        extra@,
+                    ),
+        {
+            let extra_slice = extra.as_slice();
+            let extra_args = Self::convert_extra_cli_args(extra_slice);
+            let model_arg = match model {
+                Some(model_name) => Some(CommandArg::from_model_name(model_name)),
+                None => None,
+            };
+            let out = Self::from_verified_provider_parts(
+                prefix,
+                schema_flag,
+                model_arg,
+                prompt,
+                extra_args.as_slice(),
+            );
+            proof {
+                assert(
+                    Self::spec_arg_bytes(out@)
+                        =~= Self::spec_provider_inputs_bytes(
+                            prefix@,
+                            schema_flag,
+                            model,
+                            prompt,
+                            extra@,
+                        )
+                );
+            }
+            out
+        }
+
+        /// Borrow the underlying validated [`CommandArg`] slice.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[CommandArg])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_COMMAND_ARGS,
+        {
+            proof {
+                use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+    }
 }
 
-/// Bounded sequence of command-line arguments (`0..=128` entries).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct CommandArgs {
-    items: Vec<String>,
+impl Clone for CommandArgs {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+impl Default for CommandArgs {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl CommandArgs {
-    /// Construct an empty [`CommandArgs`] list.
-    #[inline]
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self { items: Vec::new() }
+    fn try_from_raw_slice(args: &[String]) -> Result<Self, CommandArgsError> {
+        Self::try_from_raw_slice_verified(args).map_err(|err| match err {
+            CommandArgsRawError::TooMany(actual) => CommandArgsError(format!(
+                "command argument count {actual} exceeds maximum {MAX_COMMAND_ARGS}"
+            )),
+            CommandArgsRawError::EmbeddedNul { index } => {
+                CommandArgsError(format!("command argument {} contains a NUL byte", index + 1))
+            }
+        })
     }
 
     /// Validate `args` against [`MAX_COMMAND_ARGS`] and NUL-byte freedom and
@@ -937,12 +1806,12 @@ impl CommandArgs {
     ///
     /// Returns [`CommandArgsError`] if `args.len() > MAX_COMMAND_ARGS` or if
     /// any argument contains a NUL (`\0`) byte, without echoing argument contents.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public owned Vec API delegates directly to Verus-verified slice validation"
+    )]
     pub fn try_new(args: Vec<String>) -> Result<Self, CommandArgsError> {
-        let items = ValidCommandArgs::try_new(args)
-            .map_err(|err| CommandArgsError(err.to_string()))?
-            .into_inner();
-        reject_embedded_nul(&items)?;
-        Ok(Self { items })
+        Self::try_from_raw_slice(&args)
     }
 
     /// Validate that every element in the compile-time-bounded array is free of
@@ -952,12 +1821,15 @@ impl CommandArgs {
     ///
     /// Returns [`CommandArgsError`] if any argument contains a NUL (`\0`) byte,
     /// without echoing argument contents.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "owned fixed-array API delegates to Verus-verified slice validation"
+    )]
     pub fn from_array<const N: usize>(args: [String; N]) -> Result<Self, CommandArgsError> {
         const {
             assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
         }
-        reject_embedded_nul(&args)?;
-        Ok(Self { items: args.into_iter().collect() })
+        Self::try_from_raw_slice(&args)
     }
 
     /// Construct [`CommandArgs`] infallibly from a fixed-size array of
@@ -968,75 +1840,41 @@ impl CommandArgs {
         const {
             assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
         }
-        Self { items: args.into_iter().map(CommandArg::into_inner).collect() }
+        Self::from_const_bounded_array_vec(args.into_iter().collect())
     }
 
-    /// Construct [`CommandArgs`] from fixed provider prefix flags, an optional
-    /// schema flag pair, an optional validated model, the argument that gives the prompt, and
-    /// bounded [`crate::provider::ExtraCliArgs`].
+    /// Construct [`CommandArgs`] infallibly from validated NUL-free provider prefix
+    /// flags, an optional schema flag pair, an optional validated model, the
+    /// validated prompt argument, and bounded [`crate::provider::ExtraCliArgs`].
     ///
     /// The extra arguments come last. An option among them that takes a value can then take
     /// nothing that Symbiote passes.
     ///
     /// The maximum argument count is verified at compile time against [`MAX_COMMAND_ARGS`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CommandArgsError`] if any assembled argument contains an embedded
-    /// NUL (`\0`) byte, without echoing argument contents.
+    #[must_use]
     pub(crate) fn from_provider_parts<const PREFIX: usize>(
-        prefix: [&'static str; PREFIX],
-        schema_flag: Option<(crate::provider::BuiltInOption, String)>,
+        prefix: &[CommandArg; PREFIX],
+        schema_flag: Option<(crate::provider::BuiltInOption, CommandArg)>,
         model: Option<&symbiote_provider_contract::ModelName>,
-        prompt: String,
+        prompt: CommandArg,
         extra: &crate::provider::ExtraCliArgs,
-    ) -> Result<Self, CommandArgsError> {
+    ) -> Self {
         const {
             assert!(
-                PREFIX + 4 + crate::provider::MAX_EXTRA_CLI_ARGS < MAX_COMMAND_ARGS,
+                PREFIX + 5 + crate::provider::MAX_EXTRA_CLI_ARGS <= MAX_COMMAND_ARGS,
                 "provider command arguments must fit within MAX_COMMAND_ARGS"
             );
         }
-        Self::from_provider_parts_slice(&prefix, schema_flag, model, prompt, extra)
-    }
-
-    fn from_provider_parts_slice(
-        prefix: &[&'static str],
-        schema_flag: Option<(crate::provider::BuiltInOption, String)>,
-        model: Option<&symbiote_provider_contract::ModelName>,
-        prompt: String,
-        extra: &crate::provider::ExtraCliArgs,
-    ) -> Result<Self, CommandArgsError> {
-        let mut items = Vec::with_capacity(prefix.len() + 4 + extra.len() + 1);
-        items.extend(prefix.iter().copied().map(str::to_owned));
-        if let Some((flag, schema)) = schema_flag {
-            items.push(flag.as_str().to_owned());
-            items.push(schema);
-        }
-        if let Some(model_name) = model {
-            items.push(crate::provider::BuiltInOption::Model.as_str().to_owned());
-            items.push(model_name.as_str().to_owned());
-        }
-        items.push(prompt);
-        items.extend(extra.iter().map(|arg| arg.as_str().to_owned()));
-        reject_embedded_nul(&items)?;
-        Ok(Self { items })
-    }
-
-    /// Borrow the underlying argument slice.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[String] {
-        &self.items
+        Self::from_verified_provider_inputs(prefix, schema_flag, model, prompt, extra)
     }
 }
 
 impl Deref for CommandArgs {
-    type Target = [String];
+    type Target = [CommandArg];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.items
+        self.as_slice()
     }
 }
 
@@ -1060,12 +1898,23 @@ impl<'de> serde::Deserialize<'de> for CommandArgs {
 }
 
 impl schemars::JsonSchema for CommandArgs {
+    fn inline_schema() -> bool {
+        true
+    }
+
     fn schema_name() -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed("CommandArgs")
     }
 
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("symbiote_adapter_cli::CommandArgs")
+    }
+
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        ValidCommandArgs::json_schema(generator)
+        let mut schema = ValidCommandArgs::json_schema(generator);
+        let item_schema = CommandArg::json_schema(generator);
+        schema.insert("items".to_owned(), item_schema.into());
+        schema
     }
 }
 

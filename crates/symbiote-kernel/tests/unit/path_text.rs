@@ -116,12 +116,45 @@ fn reads_and_writes_capped_string_values() -> Result<(), serde_json::Error> {
 fn describes_an_inline_non_empty_string() {
     use schemars::JsonSchema;
 
+    const EXPECTED_PATTERN: &str = concat!(
+        "^[\\u0009\\u000a\\u000c\\u000d ]*",
+        "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
+        "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
+        "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
+        "[\\u0009\\u000a\\u000c\\u000d ]*$",
+    );
+
     assert_eq!(Path::schema_name(), "PathText");
     assert_eq!(Path::schema_id(), "symbiote_kernel::PathText<24>");
     assert_ne!(Path::schema_id(), PathText::<Role, 25>::schema_id());
     assert!(Path::inline_schema());
     assert_eq!(
         schemars::SchemaGenerator::default().subschema_for::<Path>(),
-        schemars::json_schema!({ "type": "string", "minLength": 1, "maxLength": 24 }),
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 24,
+            "pattern": EXPECTED_PATTERN
+        }),
     );
+
+    // Parity witnesses between schema pattern exclusions and PathText construction.
+    assert_eq!(
+        Path::try_new("\t/bin/sh\n".to_owned()).ok().as_ref().map(Path::as_str),
+        Some("/bin/sh")
+    );
+    for disallowed in [
+        " \t\n\r\x0c ",
+        "/bin/a\0b",
+        "/bin/a\u{0085}b",
+        "/bin/a\u{009f}b",
+        "/bin/a\u{061c}b",
+        "/bin/a\u{200e}b",
+        "/bin/a\u{2028}b",
+        "/bin/a\u{202e}b",
+        "/bin/a\u{2066}b",
+        "/bin/a\u{fffd}b",
+    ] {
+        assert!(Path::try_new(disallowed.to_owned()).is_err(), "{disallowed:?}");
+    }
 }

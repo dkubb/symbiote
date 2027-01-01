@@ -167,20 +167,153 @@ mod command_arg {
                 assert_eq!(CommandArg::from(u64::MAX).as_str(), u64::MAX.to_string());
             }
         }
+
+        mod symbiote_provider_contract {
+            mod prompt_text {
+                use core::str::FromStr;
+
+                use symbiote_adapter_cli::{CommandArg, PromptText};
+
+                #[test]
+                fn converts_validated_prompt_text_infallibly() {
+                    let prompt = PromptText::from_str("hello\nworld").expect("prompt");
+                    let arg = CommandArg::from(&prompt);
+                    assert_eq!(arg.as_str(), "hello\nworld");
+                    assert!(!arg.as_str().contains('\0'));
+                }
+            }
+        }
+    }
+
+    mod from_path_text {
+        use core::str::FromStr;
+
+        use symbiote_adapter_cli::{CommandArg, OutputSchemaPath};
+
+        #[test]
+        fn converts_validated_path_text_preserving_multibyte_utf8_without_nul() {
+            let path = OutputSchemaPath::from_str("/tmp/café-日-😀/schema.json").expect("path");
+            let arg = CommandArg::from_path_text(&path);
+            assert_eq!(arg.as_str(), path.as_str());
+            assert!(!arg.as_str().contains('\0'));
+        }
+    }
+
+    mod from_prompt {
+        use core::str::FromStr;
+
+        use symbiote_adapter_cli::{CommandArg, PromptText};
+
+        #[test]
+        fn converts_validated_prompt_text_preserving_exact_bytes() {
+            let prompt = PromptText::from_str("Execute step 1\nline 2").expect("prompt");
+            let arg = CommandArg::from_prompt(&prompt);
+            assert_eq!(arg.as_str(), prompt.as_str());
+            assert!(!arg.as_str().contains('\0'));
+        }
+    }
+
+    mod concat_slice {
+        use symbiote_adapter_cli::CommandArg;
+
+        #[test]
+        fn concatenates_empty_and_multi_part_validated_slices_in_order() {
+            assert_eq!(CommandArg::concat_slice(&[]).as_str(), "");
+            let parts = [
+                static_command_arg!("--print"),
+                static_command_arg!("="),
+                CommandArg::try_new("hello-é".to_owned()).expect("arg"),
+            ];
+            let combined = CommandArg::concat_slice(&parts);
+            assert_eq!(combined.as_str(), "--print=hello-é");
+            assert!(!combined.as_str().contains('\0'));
+        }
+    }
+
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                #[test]
+                fn marks_command_arg_schema_inline() {
+                    assert!(CommandArg::inline_schema());
+                }
+            }
+
+            mod schema_name {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                #[test]
+                fn reports_canonical_schema_name() {
+                    assert_eq!(CommandArg::schema_name().as_ref(), "CommandArg");
+                }
+            }
+
+            mod schema_id {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                #[test]
+                fn reports_canonical_schema_id() {
+                    assert_eq!(
+                        CommandArg::schema_id().as_ref(),
+                        "symbiote_adapter_cli::CommandArg"
+                    );
+                }
+            }
+
+            #[test]
+            fn emits_nul_excluding_string_schema() {
+                let schema = schemars::schema_for!(symbiote_adapter_cli::CommandArg);
+                let obj = schema.as_object();
+                assert_eq!(
+                    obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                    Some("string")
+                );
+                assert_eq!(
+                    obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                    Some("^[^\\u0000]*$")
+                );
+            }
+        }
     }
 }
 
 mod command_args {
     mod try_new {
-        use symbiote_adapter_cli::{CommandArgs, MAX_COMMAND_ARGS};
+        use symbiote_adapter_cli::{CommandArg, CommandArgs, MAX_COMMAND_ARGS};
 
         #[test]
         fn validates_bounds_and_rejects_nul_bytes_without_leaking_text() {
             let valid = CommandArgs::try_new(vec!["--sandbox".to_owned(), "value".to_owned()]);
             assert_eq!(
-                valid.as_ref().map(CommandArgs::as_slice),
-                Ok(&["--sandbox".to_owned(), "value".to_owned()][..])
+                valid.as_ref().map(|a| a
+                    .as_slice()
+                    .iter()
+                    .map(CommandArg::as_str)
+                    .collect::<Vec<_>>()),
+                Ok(vec!["--sandbox", "value"])
             );
+            if let Ok(args) = &valid {
+                let first = &args[0];
+                let borrowed_str: &str = core::borrow::Borrow::borrow(first);
+                let as_ref_str: &str = first.as_ref();
+                let as_ref_os: &std::ffi::OsStr = first.as_ref();
+                let as_ref_path: &std::path::Path = first.as_ref();
+                assert_eq!(borrowed_str, "--sandbox");
+                assert_eq!(as_ref_str, "--sandbox");
+                assert_eq!(as_ref_os, std::ffi::OsStr::new("--sandbox"));
+                assert_eq!(as_ref_path, std::path::Path::new("--sandbox"));
+                assert_eq!(first.to_string(), "--sandbox");
+                assert_eq!(first, "--sandbox");
+                assert_eq!(*first, *"--sandbox");
+                let expected_owned = String::from("--sandbox");
+                assert_eq!(*first, expected_owned);
+                assert_eq!(serde_json::to_string(first).ok().as_deref(), Some("\"--sandbox\""));
+            }
             let nul_err = CommandArgs::try_new(vec!["--ok".to_owned(), "secret\0arg".to_owned()])
                 .expect_err("NUL byte must fail closed");
             assert!(nul_err.to_string().contains("command argument 2"), "{nul_err}");
@@ -188,7 +321,15 @@ mod command_args {
             let first_nul = CommandArgs::try_new(vec!["\0".to_owned()])
                 .expect_err("leading NUL byte must fail closed");
             assert!(first_nul.to_string().contains("command argument 1"), "{first_nul}");
-            let too_many = CommandArgs::try_new(vec!["x".to_owned(); MAX_COMMAND_ARGS + 1]);
+            assert_eq!(MAX_COMMAND_ARGS, 128);
+            let max_raw: Vec<String> = (0..128).map(|idx| format!("--arg-{idx}")).collect();
+            let at_max = CommandArgs::try_new(max_raw.clone()).expect("128 args must be accepted");
+            assert_eq!(at_max.len(), 128);
+            assert_eq!(
+                at_max.as_slice().iter().map(CommandArg::as_str).collect::<Vec<_>>(),
+                max_raw.iter().map(String::as_str).collect::<Vec<_>>()
+            );
+            let too_many = CommandArgs::try_new(vec!["x".to_owned(); 129]);
             assert!(too_many.as_ref().is_err_and(|e| !e.to_string().is_empty()));
             if let Err(err) = too_many {
                 let dyn_err: &dyn core::error::Error = &err;
@@ -198,14 +339,18 @@ mod command_args {
     }
 
     mod from_array {
-        use symbiote_adapter_cli::CommandArgs;
+        use symbiote_adapter_cli::{CommandArg, CommandArgs};
 
         #[test]
         fn builds_bounded_args_and_rejects_nul_bytes_without_leaking_text() {
             let args = CommandArgs::from_array(["-q".to_owned(), "-sS".to_owned()]);
             assert_eq!(
-                args.as_ref().map(CommandArgs::as_slice),
-                Ok(&["-q".to_owned(), "-sS".to_owned()][..])
+                args.as_ref().map(|a| a
+                    .as_slice()
+                    .iter()
+                    .map(CommandArg::as_str)
+                    .collect::<Vec<_>>()),
+                Ok(vec!["-q", "-sS"])
             );
             let nul_err = CommandArgs::from_array(["--ok".to_owned(), "secret\0arg".to_owned()])
                 .expect_err("NUL byte must fail closed");
@@ -260,8 +405,7 @@ mod command_args {
             codex.model = Some(ModelName::from_str("gpt-5").expect("model"));
             codex.extra_args = extra;
             let codex_spec =
-                build_command_spec_with_output_schema(&codex, &prompt, Some(&schema_path))
-                    .expect("codex spec");
+                build_command_spec_with_output_schema(&codex, &prompt, Some(&schema_path));
             assert_eq!(
                 codex_spec.args.as_slice(),
                 &[
@@ -282,8 +426,7 @@ mod command_args {
             );
 
             let agy_spec =
-                build_command_spec_with_output_schema(&CliProviderConfig::agy(), &prompt, None)
-                    .expect("agy spec");
+                build_command_spec_with_output_schema(&CliProviderConfig::agy(), &prompt, None);
             let expected_schema = provider_response_json_schema().to_string();
             assert_eq!(
                 agy_spec.args.as_slice(),
@@ -300,8 +443,7 @@ mod command_args {
             );
 
             let codex_min =
-                build_command_spec_with_output_schema(&CliProviderConfig::codex(), &prompt, None)
-                    .expect("codex minimal spec");
+                build_command_spec_with_output_schema(&CliProviderConfig::codex(), &prompt, None);
             assert_eq!(
                 codex_min.args.as_slice(),
                 &[
@@ -324,26 +466,87 @@ mod command_args {
                 assert_eq!(decoded, spec.args);
             }
 
-            // Embedded NUL in PromptText fails closed for agy without echoing prompt contents.
-            let nul_prompt = PromptText::try_new("secret\0prompt".to_owned()).expect("prompt");
-            let err =
-                build_command_spec_with_output_schema(&CliProviderConfig::agy(), &nul_prompt, None)
-                    .expect_err("agy prompt with NUL must fail closed");
-            assert!(err.to_string().contains("command argument 8"), "{err}");
-            assert!(!err.to_string().contains("secret"), "{err}");
+            // Embedded NUL is rejected at PromptText construction before reaching provider specs.
+            let nul_err = PromptText::try_new("secret\0prompt".to_owned())
+                .expect_err("embedded NUL in PromptText must fail closed");
+            assert!(nul_err.to_string().contains("NUL byte"), "{nul_err}");
+            assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
+        }
+    }
 
-            // Codex streams prompts over stdin so its argv stays NUL-free and round-trips serde.
-            let codex_nul = build_command_spec_with_output_schema(
-                &CliProviderConfig::codex(),
-                &nul_prompt,
-                None,
-            )
-            .expect("codex streams prompt via stdin");
-            assert_eq!(codex_nul.stdin.as_str(), "secret\0prompt");
-            let encoded = serde_json::to_string(&codex_nul.args).expect("serialize codex args");
-            let decoded: CommandArgs =
-                serde_json::from_str(&encoded).expect("deserialize codex args");
-            assert_eq!(decoded, codex_nul.args);
+    mod as_slice {
+        use symbiote_adapter_cli::CommandArgs;
+
+        #[test]
+        fn borrows_exact_ordered_validated_slice() {
+            let empty = CommandArgs::empty();
+            assert_eq!(empty.as_slice(), <&[&str]>::default());
+            let args = CommandArgs::from_validated_array([
+                static_command_arg!("--sandbox"),
+                static_command_arg!("read-only"),
+            ]);
+            assert_eq!(args.as_slice(), ["--sandbox", "read-only"]);
+        }
+    }
+
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                #[test]
+                fn marks_command_args_schema_inline() {
+                    assert!(CommandArgs::inline_schema());
+                }
+            }
+
+            mod schema_name {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                #[test]
+                fn reports_canonical_schema_name() {
+                    assert_eq!(CommandArgs::schema_name().as_ref(), "CommandArgs");
+                }
+            }
+
+            mod schema_id {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                #[test]
+                fn reports_canonical_schema_id() {
+                    assert_eq!(
+                        CommandArgs::schema_id().as_ref(),
+                        "symbiote_adapter_cli::CommandArgs"
+                    );
+                }
+            }
+
+            #[test]
+            fn emits_bounded_array_schema_with_nul_excluding_items() {
+                let schema = schemars::schema_for!(symbiote_adapter_cli::CommandArgs);
+                let obj = schema.as_object();
+                assert_eq!(
+                    obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                    Some("array")
+                );
+                assert_eq!(symbiote_adapter_cli::MAX_COMMAND_ARGS, 128);
+                assert_eq!(
+                    obj.and_then(|m| m.get("maxItems")).and_then(serde_json::Value::as_u64),
+                    Some(128)
+                );
+                let items = obj.and_then(|m| m.get("items")).and_then(serde_json::Value::as_object);
+                assert_eq!(
+                    items.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                    Some("string")
+                );
+                assert_eq!(
+                    items.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                    Some("^[^\\u0000]*$")
+                );
+            }
         }
     }
 
@@ -352,18 +555,144 @@ mod command_args {
             use symbiote_adapter_cli::CommandArgs;
 
             #[test]
-            fn round_trips_valid_args_and_rejects_nul_bytes() {
+            fn round_trips_valid_args_and_rejects_nul_bytes_at_first_middle_and_final_positions() {
                 let valid = CommandArgs::try_new(vec!["--sandbox".to_owned()]);
                 let encoded = valid.as_ref().ok().and_then(|a| serde_json::to_string(a).ok());
                 assert_eq!(
                     encoded.as_deref().and_then(|s| serde_json::from_str::<CommandArgs>(s).ok()),
                     valid.ok()
                 );
-                let nul_err = serde_json::from_str::<CommandArgs>(r#"["--ok","secret\u0000arg"]"#)
-                    .expect_err("NUL byte in JSON must fail closed");
-                assert!(nul_err.to_string().contains("command argument 2"), "{nul_err}");
-                assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
+
+                let max_raw: Vec<String> = (0..128).map(|idx| format!("--arg-{idx}")).collect();
+                let max_json = serde_json::to_string(&max_raw).expect("encode 128 args");
+                let decoded_max = serde_json::from_str::<CommandArgs>(&max_json)
+                    .expect("128 JSON args must be accepted");
+                assert_eq!(decoded_max.as_slice(), max_raw.as_slice());
+                let over_raw: Vec<String> = (0..129).map(|idx| format!("--arg-{idx}")).collect();
+                let over_json = serde_json::to_string(&over_raw).expect("encode 129 args");
+                assert!(serde_json::from_str::<CommandArgs>(&over_json).is_err());
+
+                for (payload, expected_pos) in [
+                    (r#"["pref-a\u0000suff-a","--tail-1","--tail-2"]"#, "command argument 1"),
+                    (r#"["--head","pref-b\u0000suff-b","--tail"]"#, "command argument 2"),
+                    (r#"["--head","--mid","pref-c\u0000suff-c"]"#, "command argument 3"),
+                ] {
+                    let nul_err = serde_json::from_str::<CommandArgs>(payload)
+                        .expect_err("NUL byte in JSON must fail closed");
+                    let msg = nul_err.to_string();
+                    assert!(msg.contains(expected_pos), "{msg}");
+                    assert!(!msg.contains("pref-"), "{msg}");
+                    assert!(!msg.contains("suff-"), "{msg}");
+                }
                 assert!(serde_json::from_str::<CommandArgs>("123").is_err());
+            }
+        }
+    }
+}
+
+mod program_name {
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                #[test]
+                fn marks_program_name_schema_inline() {
+                    assert!(ProgramName::inline_schema());
+                }
+            }
+
+            mod schema_name {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                #[test]
+                fn reports_canonical_schema_name() {
+                    assert_eq!(ProgramName::schema_name().as_ref(), "ProgramName");
+                }
+            }
+
+            mod schema_id {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                #[test]
+                fn reports_canonical_schema_id() {
+                    assert_eq!(
+                        ProgramName::schema_id().as_ref(),
+                        "symbiote_adapter_cli::ProgramName"
+                    );
+                }
+            }
+
+            #[test]
+            fn emits_bounded_string_schema_delegating_to_path_text_pattern() {
+                const EXPECTED_PATTERN: &str = concat!(
+                    "^[\\u0009\\u000a\\u000c\\u000d ]*",
+                    "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
+                    "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
+                    "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
+                    "[\\u0009\\u000a\\u000c\\u000d ]*$",
+                );
+
+                let prog_schema = schemars::schema_for!(symbiote_adapter_cli::ProgramName);
+                let prog_obj = prog_schema.as_object();
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("title")).and_then(serde_json::Value::as_str),
+                    Some("ProgramName")
+                );
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                    Some("string")
+                );
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("minLength")).and_then(serde_json::Value::as_u64),
+                    Some(1)
+                );
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("maxLength")).and_then(serde_json::Value::as_u64),
+                    Some(256)
+                );
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                    Some(EXPECTED_PATTERN)
+                );
+
+                // Constructor and serde parity witnesses matching the PathText schema pattern.
+                let padded = symbiote_adapter_cli::ProgramName::try_new("\t/bin/sh\n".to_owned());
+                assert_eq!(
+                    padded.as_ref().map(symbiote_adapter_cli::ProgramName::as_str),
+                    Ok("/bin/sh")
+                );
+                let padded_serde =
+                    serde_json::from_str::<symbiote_adapter_cli::ProgramName>("\"\\t/bin/sh\\n\"");
+                assert_eq!(
+                    padded_serde.ok().as_ref().map(symbiote_adapter_cli::ProgramName::as_str),
+                    Some("/bin/sh")
+                );
+                for disallowed in [
+                    " \t\n\r\x0c ",
+                    "/bin/a\0b",
+                    "/bin/a\u{0085}b",
+                    "/bin/a\u{009f}b",
+                    "/bin/a\u{061c}b",
+                    "/bin/a\u{200e}b",
+                    "/bin/a\u{2028}b",
+                    "/bin/a\u{202e}b",
+                    "/bin/a\u{2066}b",
+                    "/bin/a\u{fffd}b",
+                ] {
+                    assert!(
+                        symbiote_adapter_cli::ProgramName::try_new(disallowed.to_owned()).is_err(),
+                        "{disallowed:?}"
+                    );
+                    let json = serde_json::to_string(disallowed).expect("json");
+                    assert!(
+                        serde_json::from_str::<symbiote_adapter_cli::ProgramName>(&json).is_err(),
+                        "{disallowed:?}"
+                    );
+                }
             }
         }
     }

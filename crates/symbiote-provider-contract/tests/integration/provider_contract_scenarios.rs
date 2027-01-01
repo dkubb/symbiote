@@ -14,10 +14,10 @@ use symbiote_context::{Context, EffectiveInput, MAX_CONTEXT_ITEMS, MAX_CONTEXT_T
 use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_provider_contract::{
-    MAX_PROMPT_BYTES, ParseError, PromptText, ProviderResponseDto, ResponseSchemaProfile,
-    parse_provider_response, parse_strict_json_value, provider_response_json_schema,
-    provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
-    serde_json_error_summary,
+    MAX_PROMPT_BYTES, ParseError, PromptText, PromptTextError, ProviderResponseDto,
+    ResponseSchemaProfile, parse_provider_response, parse_strict_json_value,
+    provider_response_json_schema, provider_response_openai_strict_schema, render_job_prompt,
+    render_job_prompt_for_profile, serde_json_error_summary,
 };
 use symbiote_runtime::{DispatchedJob, ExpansionProposal};
 
@@ -100,6 +100,13 @@ fn pc_01_prompt_text_bounds_and_response_schema_profile_closed_set() {
     assert!(PromptText::try_new("x".to_owned()).is_ok());
     assert!(PromptText::try_new("a".repeat(MAX_PROMPT_BYTES)).is_ok());
     assert!(PromptText::try_new("a".repeat(MAX_PROMPT_BYTES + 1)).is_err());
+    let nul_err = PromptText::try_new("secret\0prompt".to_owned())
+        .expect_err("embedded NUL in PromptText must fail closed");
+    assert_eq!(nul_err, PromptTextError::EmbeddedNul { byte_offset: 6 });
+    assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
+    let json_nul_err = serde_json::from_str::<PromptText>(r#""secret\u0000prompt""#)
+        .expect_err("JSON NUL in PromptText must fail closed");
+    assert!(!json_nul_err.to_string().contains("secret"), "{json_nul_err}");
 
     assert_eq!(
         ResponseSchemaProfile::members(),

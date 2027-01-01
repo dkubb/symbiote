@@ -1834,22 +1834,44 @@ mod cli_worker_port {
                     Some(CliFailureClass::PollFailed)
                 );
 
-                let nul_prompt = PromptText::try_new("secret\0prompt".to_owned()).expect("prompt");
-                let nul_rendered = RenderedCliJob::Prompt {
-                    prompt: nul_prompt,
-                    instructions: None,
-                    working_dir: None,
-                    answer_rule: crate::AnswerRule::AnyOutcome,
-                };
-                let nul_diag =
-                    prepare_cli_job(&CliProviderConfig::agy(), nul_rendered, &mut || {
-                        Err(io::Error::other("unused"))
-                    })
-                    .err()
-                    .expect("agy prompt with NUL must fail closed in prepare_cli_job");
-                assert_eq!(nul_diag.class(), CliFailureClass::ValidationRejected);
-                assert!(nul_diag.summary().contains("NUL byte"), "{}", nul_diag.summary());
-                assert!(!nul_diag.summary().contains("secret"), "{}", nul_diag.summary());
+                // Worker-level NUL-bearing context and steering guidance render into a valid
+                // NUL-free CommandSpec without failing or leaking raw NUL bytes to the CLI.
+                let nul_job = make_job(
+                    JobId::const_new::<2>(),
+                    CapabilityId::const_new::<1>(),
+                    vec!["ctx-left\0ctx-right"],
+                );
+                let nul_steering = symbiote_runtime::SteeringGuidance::try_new(
+                    "steer-left\0steer-right".to_owned(),
+                )
+                .expect("steering");
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(
+                    r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+                );
+                let mut worker = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+                assert_eq!(
+                    worker.dispatch_with_guidance(nul_job, core::slice::from_ref(&nul_steering)),
+                    Ok(())
+                );
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+                );
+                assert!(matches!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Succeeded { job, .. }) if job == JobId::const_new::<2>()
+                ));
+                let recorded = worker.runner().recorded();
+                assert_eq!(recorded.len(), 1);
+                assert!(recorded[0].args.iter().all(|arg| !arg.as_str().contains('\0')));
+                let sent_prompt = recorded[0]
+                    .args
+                    .iter()
+                    .find_map(|arg| arg.as_str().strip_prefix("--print="))
+                    .expect("agy prompt arg");
+                assert!(sent_prompt.contains(r#""ctx-left\u0000ctx-right""#));
+                assert!(sent_prompt.contains(r#""steer-left\0steer-right""#));
             });
             assert_eq!(checked, Some(()));
         }
@@ -3491,7 +3513,7 @@ pub(super) mod concurrent_cli_worker_port {
                     .windows(2)
                     .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()));
                 if let Some(raw_path) = schema_path {
-                    let path = std::path::PathBuf::from(raw_path);
+                    let path = std::path::PathBuf::from(raw_path.as_str());
                     if let Ok(text) = std::fs::read_to_string(&path)
                         && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
                         && let Ok(mut guard) = self.observed_schema.lock()
@@ -3574,7 +3596,7 @@ pub(super) mod concurrent_cli_worker_port {
                     .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()))
                     && let Ok(mut guard) = self.observed_path.lock()
                 {
-                    *guard = Some(std::path::PathBuf::from(raw));
+                    *guard = Some(std::path::PathBuf::from(raw.as_str()));
                 }
                 Ok(HoldingHandle { ready: Arc::clone(&self.ready) })
             }
@@ -7694,8 +7716,11 @@ pub(super) mod concurrent_cli_worker_port {
             assert_eq!(sent.program.as_str(), name);
             let model = sent.args.windows(2).find(|pair| pair[0] == "--model").map(|pair| &pair[1]);
             assert_eq!(recorded.prompt(), prompt.as_bytes());
-            assert_eq!(recorded.model().map(|name| name.as_str().to_owned()).as_ref(), model);
-            assert_eq!(model.map(String::as_str), Some("m-1"));
+            assert_eq!(
+                recorded.model().map(symbiote_provider_contract::ModelName::as_str),
+                model.map(crate::runner::CommandArg::as_str)
+            );
+            assert_eq!(model.map(crate::runner::CommandArg::as_str), Some("m-1"));
             assert_eq!(recorded.instructions(), Some(instructions.as_str().as_bytes()));
             assert!(prompt.contains(instructions.as_str()));
         }
@@ -7724,7 +7749,8 @@ pub(super) mod concurrent_cli_worker_port {
                 _cancelled: Option<&std::sync::atomic::AtomicBool>,
             ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
                 let schema = spec.args.windows(2).find(|pair| pair[0] == "--output-schema");
-                *self.schema.lock().expect("lock") = schema.map(|pair| pair[1].clone().into());
+                *self.schema.lock().expect("lock") =
+                    schema.map(|pair| std::path::PathBuf::from(pair[1].as_str()));
                 let handle = GatedUnconfirmedHandle(Arc::clone(&self.gate));
                 Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
                     ProcessError::IoFailed("pipe".to_owned()),

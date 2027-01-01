@@ -82,14 +82,28 @@ pub enum PsDialect {
     LinuxNlwp,
 }
 
+#[cfg(feature = "adapters")]
 impl PsDialect {
-    /// Return the `ps` command-line arguments (with separate `-o` flags) for this dialect.
-    #[inline]
+    /// Return the validated `ps` command-line arguments (with separate `-o` flags) for this dialect.
     #[must_use]
-    pub const fn ps_args(self) -> &'static [&'static str] {
+    pub fn command_args(self) -> symbiote_adapter_cli::CommandArgs {
         match self {
-            Self::BsdTwoColumn => &["-e", "-o", "pgid=", "-o", "stat="],
-            Self::LinuxNlwp => &["-e", "-o", "pgid=", "-o", "nlwp=", "-o", "stat="],
+            Self::BsdTwoColumn => symbiote_adapter_cli::CommandArgs::from_validated_array([
+                symbiote_adapter_cli::static_command_arg!("-e"),
+                symbiote_adapter_cli::static_command_arg!("-o"),
+                symbiote_adapter_cli::static_command_arg!("pgid="),
+                symbiote_adapter_cli::static_command_arg!("-o"),
+                symbiote_adapter_cli::static_command_arg!("stat="),
+            ]),
+            Self::LinuxNlwp => symbiote_adapter_cli::CommandArgs::from_validated_array([
+                symbiote_adapter_cli::static_command_arg!("-e"),
+                symbiote_adapter_cli::static_command_arg!("-o"),
+                symbiote_adapter_cli::static_command_arg!("pgid="),
+                symbiote_adapter_cli::static_command_arg!("-o"),
+                symbiote_adapter_cli::static_command_arg!("nlwp="),
+                symbiote_adapter_cli::static_command_arg!("-o"),
+                symbiote_adapter_cli::static_command_arg!("stat="),
+            ]),
         }
     }
 }
@@ -805,7 +819,7 @@ pub fn classify_ps_process_group_probe(
 /// malformed output.
 #[cfg(all(feature = "adapters", unix))]
 pub fn probe_process_group_alive(
-    ps_program: &str,
+    ps_program: &symbiote_adapter_cli::ProgramName,
     pgid: ProbePgid,
 ) -> Result<ProcessGroupProbeStatus, OracleError> {
     probe_process_group_alive_with_timeout(ps_program, pgid, core::time::Duration::from_secs(5))
@@ -821,14 +835,14 @@ pub fn probe_process_group_alive(
 /// malformed output.
 #[cfg(all(feature = "adapters", unix))]
 pub fn probe_process_group_alive_with_timeout(
-    ps_program: &str,
+    ps_program: &symbiote_adapter_cli::ProgramName,
     pgid: ProbePgid,
     timeout: core::time::Duration,
 ) -> Result<ProcessGroupProbeStatus, OracleError> {
     let dialect = HOST_PS_DIALECT;
-    let (exit_code, stdout) =
-        symbiote_adapter_cli::probe_helper_stdout(ps_program, dialect.ps_args(), timeout)
-            .map_err(classify_probe_helper_error)?;
+    let args = dialect.command_args();
+    let (exit_code, stdout) = symbiote_adapter_cli::probe_helper_stdout(ps_program, &args, timeout)
+        .map_err(classify_probe_helper_error)?;
     classify_ps_process_group_probe(dialect, exit_code, &stdout, pgid)
 }
 

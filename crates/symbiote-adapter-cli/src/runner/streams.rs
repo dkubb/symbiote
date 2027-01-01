@@ -348,7 +348,7 @@ impl StreamSlots {
                 BuiltInOption::Color.as_str(),
                 "never",
             ];
-            args.iter().take(prefix.len()).map(String::as_str).eq(prefix)
+            args.iter().take(prefix.len()).map(super::types::CommandArg::as_str).eq(prefix)
         });
         if codex {
             for (slot, stdout) in [

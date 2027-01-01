@@ -89,7 +89,7 @@ impl ProcessRunner for Repo<'_> {
                 String::new(),
             )));
         };
-        let start = args.get(start + 1).map_or("", String::as_str);
+        let start = args.get(start + 1).map_or("", symbiote_adapter_cli::CommandArg::as_str);
         let mut text = String::new();
         let _ = writeln!(
             text,

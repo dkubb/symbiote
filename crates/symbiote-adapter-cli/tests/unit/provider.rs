@@ -13,10 +13,53 @@ use super::{
 use crate::env_policy::{
     ChildEnvPolicy, ChildEnvPolicyError, EnvVarName, OperationalEnvVarName, SecretEnvVarName,
 };
-use crate::runner::{ProgramName, WorkingDir};
+use crate::runner::{CommandArg, ProgramName, WorkingDir};
+
+mod built_in_option {
+    use super::*;
+
+    mod wire_str {
+        use super::*;
+
+        #[test]
+        fn matches_as_str_and_constructs_nul_free_command_arg_for_every_member() {
+            for &option in BuiltInOption::members() {
+                assert_eq!(option.wire_str(), option.as_str());
+                assert!(!option.wire_str().contains('\0'));
+                let arg = CommandArg::from(option);
+                assert_eq!(arg.as_str(), option.as_str());
+            }
+        }
+    }
+}
 
 mod extra_cli_args {
     use super::*;
+
+    mod empty {
+        use super::*;
+
+        #[test]
+        fn returns_empty_extra_cli_args() {
+            let empty = ExtraCliArgs::empty();
+            assert!(empty.is_empty());
+            assert_eq!(empty.as_slice(), []);
+            assert_eq!(ExtraCliArgs::default(), empty);
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        #[test]
+        fn borrows_exact_validated_arguments_in_order() {
+            let first = CliArg::from_str("--alpha").expect("first");
+            let second = CliArg::from_str("--beta=1").expect("second");
+            let built = ExtraCliArgs::try_new(vec![first.clone(), second.clone()]).expect("extra");
+            assert_eq!(built.as_slice(), &[first, second]);
+            assert_eq!(ExtraCliArgs::empty().as_slice(), []);
+        }
+    }
 
     #[test]
     fn enforces_bounds_and_round_trips_serde() {
@@ -157,13 +200,13 @@ mod extra_cli_args {
                         let mut config =
                             CliProviderConfig::new(*provider).with_execution_mode(*mode);
                         config.model = model.and_then(|name| ModelName::from_str(name).ok());
-                        let spec = build_command_spec_with_output_schema(&config, &prompt, schema)
-                            .expect("valid prompt builds command spec");
+                        let spec = build_command_spec_with_output_schema(&config, &prompt, schema);
                         let options = spec.args.iter().filter(|arg| arg.starts_with("--"));
                         seen.extend(
                             options.filter_map(|arg| arg.split('=').next().map(str::to_owned)),
                         );
-                        let short = |arg: &String| arg.starts_with('-') && !arg.starts_with("--");
+                        let short =
+                            |arg: &CommandArg| arg.starts_with('-') && !arg.starts_with("--");
                         assert!(spec.args.iter().all(|arg| !short(arg) || arg == "-"));
                     }
                 }
@@ -776,7 +819,7 @@ mod build_command_spec {
                 agy_cfg.working_dir = Some(dir);
 
                 let expected_schema = provider_response_json_schema().to_string();
-                let agy_spec = build_command_spec(&agy_cfg, &dash_prompt).expect("agy spec");
+                let agy_spec = build_command_spec(&agy_cfg, &dash_prompt);
                 assert_eq!(agy_spec.program.as_str(), "agy");
                 assert_eq!(
                     agy_spec.args.as_slice(),
@@ -805,8 +848,7 @@ mod build_command_spec {
                 codex_cfg.model = Some(codex_model);
                 codex_cfg.extra_args = codex_extra;
 
-                let codex_spec =
-                    build_command_spec(&codex_cfg, &structured_prompt).expect("codex spec");
+                let codex_spec = build_command_spec(&codex_cfg, &structured_prompt);
                 assert_eq!(codex_spec.program.as_str(), "codex");
                 assert_eq!(
                     codex_spec.args.as_slice(),
@@ -827,16 +869,14 @@ mod build_command_spec {
                 assert_eq!(codex_spec.stdin.as_str(), "structured prompt");
                 assert_eq!(codex_spec.working_dir, None);
 
-                let minimal_agy =
-                    build_command_spec(&CliProviderConfig::agy(), &hi).expect("minimal agy");
+                let minimal_agy = build_command_spec(&CliProviderConfig::agy(), &hi);
                 assert!(!minimal_agy.args.iter().any(|arg| arg == "--model"));
-                assert_eq!(minimal_agy.args.get(5).map(String::as_str), Some("--json-schema"));
+                assert_eq!(minimal_agy.args.get(5).map(CommandArg::as_str), Some("--json-schema"));
                 assert_eq!(
-                    minimal_agy.args.get(6).map(String::as_str),
+                    minimal_agy.args.get(6).map(CommandArg::as_str),
                     Some(expected_schema.as_str())
                 );
-                let minimal_codex =
-                    build_command_spec(&CliProviderConfig::codex(), &hi).expect("minimal codex");
+                let minimal_codex = build_command_spec(&CliProviderConfig::codex(), &hi);
                 assert!(!minimal_codex.args.iter().any(|arg| arg == "--model"));
                 assert!(!minimal_codex.args.iter().any(|arg| arg == "--json-schema"));
             },
@@ -845,11 +885,11 @@ mod build_command_spec {
     }
 
     #[test]
-    fn rejects_nul_in_agy_prompt_and_round_trips_accepted_command_args() {
+    fn round_trips_accepted_command_args_and_rejects_nul_prompts_at_construction() {
         let hi = PromptText::from_str("hi").expect("prompt");
         for spec in [
-            build_command_spec(&CliProviderConfig::agy(), &hi).expect("agy spec"),
-            build_command_spec(&CliProviderConfig::codex(), &hi).expect("codex spec"),
+            build_command_spec(&CliProviderConfig::agy(), &hi),
+            build_command_spec(&CliProviderConfig::codex(), &hi),
         ] {
             let encoded = serde_json::to_string(&spec.args).expect("encode args");
             let decoded: crate::runner::CommandArgs =
@@ -857,19 +897,10 @@ mod build_command_spec {
             assert_eq!(decoded, spec.args);
         }
 
-        let nul_prompt = PromptText::try_new("secret\0prompt".to_owned()).expect("prompt");
-        let agy_err = build_command_spec(&CliProviderConfig::agy(), &nul_prompt)
-            .expect_err("agy must reject NUL in prompt");
-        assert!(agy_err.to_string().contains("NUL byte"), "{agy_err}");
-        assert!(!agy_err.to_string().contains("secret"), "{agy_err}");
-
-        let codex_nul = build_command_spec(&CliProviderConfig::codex(), &nul_prompt)
-            .expect("codex streams prompt via stdin");
-        assert_eq!(codex_nul.stdin.as_str(), "secret\0prompt");
-        let encoded = serde_json::to_string(&codex_nul.args).expect("encode codex args");
-        let decoded: crate::runner::CommandArgs =
-            serde_json::from_str(&encoded).expect("decode codex args");
-        assert_eq!(decoded, codex_nul.args);
+        let nul_err = PromptText::try_new("secret\0prompt".to_owned())
+            .expect_err("PromptText must reject embedded NUL bytes");
+        assert!(nul_err.to_string().contains("NUL byte"), "{nul_err}");
+        assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
     }
 
     #[test]
@@ -879,8 +910,7 @@ mod build_command_spec {
             let agy_write_spec = build_command_spec(
                 &CliProviderConfig::agy().with_execution_mode(CliExecutionMode::WorkspaceWrite),
                 &hi,
-            )
-            .expect("agy write spec");
+            );
             assert_eq!(
                 agy_write_spec.args.as_slice(),
                 &[
@@ -899,8 +929,7 @@ mod build_command_spec {
             let codex_write_spec = build_command_spec(
                 &CliProviderConfig::codex().with_execution_mode(CliExecutionMode::WorkspaceWrite),
                 &hi,
-            )
-            .expect("codex write spec");
+            );
             assert_eq!(
                 codex_write_spec.args.as_slice(),
                 &[
@@ -928,14 +957,14 @@ mod build_command_spec {
             [(CliProviderKind::Agy, "--print=hi", ""), (CliProviderKind::Codex, "-", "hi")]
         {
             let mut config = CliProviderConfig::new(provider);
-            let plain = build_command_spec(&config, &prompt).expect("plain spec");
+            let plain = build_command_spec(&config, &prompt);
             config.extra_args = ExtraCliArgs::try_new(extra.to_vec()).expect("extra arguments");
 
-            let spec = build_command_spec(&config, &prompt).expect("extra spec");
+            let spec = build_command_spec(&config, &prompt);
 
             let (own, last) = spec.args.split_at(plain.args.len());
             assert_eq!(own, plain.args.as_slice());
-            assert_eq!(own.last().map(String::as_str), Some(prompt_argument));
+            assert_eq!(own.last().map(CommandArg::as_str), Some(prompt_argument));
             assert_eq!(last, ["--note", "-x"]);
             assert_eq!(spec.stdin.as_str(), stdin);
         }
@@ -954,14 +983,14 @@ mod build_command_spec {
             let mut agy_cfg = CliProviderConfig::agy();
             agy_cfg.model = Some(model.clone());
             agy_cfg.extra_args = extra.clone();
-            let agy_spec = build_command_spec(&agy_cfg, &prompt).expect("agy max spec");
+            let agy_spec = build_command_spec(&agy_cfg, &prompt);
             assert_eq!(agy_spec.args.len(), 5 + 2 + 2 + MAX_EXTRA_CLI_ARGS + 1);
             assert_eq!(agy_spec.stdin.as_str(), "");
 
             let mut codex_cfg = CliProviderConfig::codex();
             codex_cfg.model = Some(model);
             codex_cfg.extra_args = extra;
-            let codex_spec = build_command_spec(&codex_cfg, &prompt).expect("codex max spec");
+            let codex_spec = build_command_spec(&codex_cfg, &prompt);
             assert_eq!(codex_spec.args.len(), 7 + 2 + MAX_EXTRA_CLI_ARGS + 1);
             assert_eq!(
                 codex_spec.stdin.as_str().len(),
@@ -972,25 +1001,132 @@ mod build_command_spec {
             assert!(schema_path_res.is_ok());
             if let Ok(schema_path) = schema_path_res {
                 let codex_with_schema =
-                    build_command_spec_with_output_schema(&codex_cfg, &prompt, Some(&schema_path))
-                        .expect("codex schema spec");
+                    build_command_spec_with_output_schema(&codex_cfg, &prompt, Some(&schema_path));
                 assert_eq!(codex_with_schema.args.len(), 7 + 2 + 2 + MAX_EXTRA_CLI_ARGS + 1);
                 assert_eq!(
-                    codex_with_schema.args.get(7).map(String::as_str),
+                    codex_with_schema.args.get(7).map(CommandArg::as_str),
                     Some("--output-schema")
                 );
                 assert_eq!(
-                    codex_with_schema.args.get(8).map(String::as_str),
+                    codex_with_schema.args.get(8).map(CommandArg::as_str),
                     Some("/tmp/symbiote-schema.json")
                 );
                 // Agy continues using inline --json-schema regardless of output_schema_path.
                 let agy_with_schema =
-                    build_command_spec_with_output_schema(&agy_cfg, &prompt, Some(&schema_path))
-                        .expect("agy schema spec");
+                    build_command_spec_with_output_schema(&agy_cfg, &prompt, Some(&schema_path));
                 assert_eq!(agy_with_schema, agy_spec);
             }
         });
         assert_eq!(checked, Some(()));
+    }
+}
+
+mod build_command_spec_with_output_schema {
+    use super::*;
+
+    #[test]
+    fn constructs_complete_argv_stdin_and_working_dir_for_both_providers_with_and_without_schema() {
+        let prompt = PromptText::from_str("Execute step 1").expect("prompt");
+        let model = ModelName::from_str("gpt-5.4").expect("model");
+        let working_dir = WorkingDir::try_new("/tmp/symbiote-work".to_owned()).expect("dir");
+        let custom_agy = ProgramName::from_str("/opt/custom/agy-bin").expect("agy bin");
+        let custom_codex = ProgramName::from_str("/opt/custom/codex-bin").expect("codex bin");
+        let expected_max_extras: usize = 64;
+        assert_eq!(MAX_EXTRA_CLI_ARGS, expected_max_extras);
+        let extra_raw: Vec<String> =
+            (0..expected_max_extras).map(|idx| format!("--extra-{idx}")).collect();
+        let extra = ExtraCliArgs::try_new(
+            extra_raw.iter().map(|raw| CliArg::from_str(raw).expect("arg")).collect(),
+        )
+        .expect("64 extras");
+        let schema_path = OutputSchemaPath::from_str("/tmp/codex-schema.json").expect("schema");
+        let expected_schema = provider_response_json_schema().to_string();
+
+        for (mode, expected_mode_arg) in
+            [(CliExecutionMode::ReadOnly, "plan"), (CliExecutionMode::WorkspaceWrite, "auto")]
+        {
+            let mut agy_cfg = CliProviderConfig::agy().with_execution_mode(mode);
+            agy_cfg.program = custom_agy.clone();
+            agy_cfg.model = Some(model.clone());
+            agy_cfg.working_dir = Some(working_dir.clone());
+            agy_cfg.extra_args = extra.clone();
+
+            let mut expected_agy = vec![
+                "--sandbox".to_owned(),
+                "--output-format".to_owned(),
+                "json".to_owned(),
+                "--mode".to_owned(),
+                expected_mode_arg.to_owned(),
+                "--json-schema".to_owned(),
+                expected_schema.clone(),
+                "--model".to_owned(),
+                "gpt-5.4".to_owned(),
+                "--print=Execute step 1".to_owned(),
+            ];
+            expected_agy.extend(extra_raw.iter().cloned());
+
+            for schema_opt in [None, Some(&schema_path)] {
+                let spec = build_command_spec_with_output_schema(&agy_cfg, &prompt, schema_opt);
+                assert_eq!(spec.program, custom_agy);
+                assert_eq!(spec.args.as_slice(), expected_agy.as_slice());
+                assert_eq!(spec.stdin.as_str(), "");
+                assert_eq!(spec.working_dir.as_ref(), Some(&working_dir));
+            }
+        }
+
+        for (mode, expected_sandbox) in [
+            (CliExecutionMode::ReadOnly, "read-only"),
+            (CliExecutionMode::WorkspaceWrite, "workspace-write"),
+        ] {
+            let mut codex_cfg = CliProviderConfig::codex().with_execution_mode(mode);
+            codex_cfg.program = custom_codex.clone();
+            codex_cfg.model = Some(model.clone());
+            codex_cfg.working_dir = Some(working_dir.clone());
+            codex_cfg.extra_args = extra.clone();
+
+            let mut expected_without = vec![
+                "exec".to_owned(),
+                "--json".to_owned(),
+                "--ephemeral".to_owned(),
+                "--sandbox".to_owned(),
+                expected_sandbox.to_owned(),
+                "--color".to_owned(),
+                "never".to_owned(),
+                "--model".to_owned(),
+                "gpt-5.4".to_owned(),
+                "-".to_owned(),
+            ];
+            expected_without.extend(extra_raw.iter().cloned());
+
+            let codex_without = build_command_spec_with_output_schema(&codex_cfg, &prompt, None);
+            assert_eq!(codex_without.program, custom_codex);
+            assert_eq!(codex_without.args.as_slice(), expected_without.as_slice());
+            assert_eq!(codex_without.stdin.as_str(), "Execute step 1");
+            assert_eq!(codex_without.working_dir.as_ref(), Some(&working_dir));
+
+            let mut expected_with = vec![
+                "exec".to_owned(),
+                "--json".to_owned(),
+                "--ephemeral".to_owned(),
+                "--sandbox".to_owned(),
+                expected_sandbox.to_owned(),
+                "--color".to_owned(),
+                "never".to_owned(),
+                "--output-schema".to_owned(),
+                "/tmp/codex-schema.json".to_owned(),
+                "--model".to_owned(),
+                "gpt-5.4".to_owned(),
+                "-".to_owned(),
+            ];
+            expected_with.extend(extra_raw.iter().cloned());
+
+            let codex_with =
+                build_command_spec_with_output_schema(&codex_cfg, &prompt, Some(&schema_path));
+            assert_eq!(codex_with.program, custom_codex);
+            assert_eq!(codex_with.args.as_slice(), expected_with.as_slice());
+            assert_eq!(codex_with.stdin.as_str(), "Execute step 1");
+            assert_eq!(codex_with.working_dir.as_ref(), Some(&working_dir));
+        }
     }
 }
 

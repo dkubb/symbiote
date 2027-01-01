@@ -4270,8 +4270,12 @@ mod execute_watch_with_ports {
 
     impl ProcessRunner for PlacedRunner {
         fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-            if let ["-C", _, "worktree", "add", "--detach", path, _] =
-                spec.args.as_slice().iter().map(String::as_str).collect::<Vec<_>>()[..]
+            if let ["-C", _, "worktree", "add", "--detach", path, _] = spec
+                .args
+                .as_slice()
+                .iter()
+                .map(symbiote_adapter_cli::CommandArg::as_str)
+                .collect::<Vec<_>>()[..]
             {
                 // `git -C` takes a relative path from the repository.
                 let made = fs::create_dir_all(self.repo.join(path));
@@ -4339,7 +4343,8 @@ mod execute_watch_with_ports {
 
     impl ProcessRunner for InspectingPlacedRunner {
         fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-            let args: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+            let args: Vec<&str> =
+                spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
             match args.as_slice() {
                 ["-C", _, "worktree", "add", "--detach", path, _] => {
                     self.added_worktrees.push((*path).to_owned());

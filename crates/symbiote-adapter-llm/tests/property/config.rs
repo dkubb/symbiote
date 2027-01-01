@@ -1,14 +1,17 @@
+use core::borrow::Borrow as _;
 use core::num::NonZeroU16;
 use core::str::FromStr as _;
 
 use proptest::prelude::*;
+use schemars::JsonSchema as _;
 use verin::Predicate;
 
 use super::{
-    BearerToken, EndpointUrl, GeminiApiKey, GeminiCachedContentError, GeminiCachedContentName,
-    GeminiCachedContentPredicate, GeminiConfig, GeminiConfigError, HttpScheme, HttpSchemeError,
-    MAX_TIMEOUT_SECS, ModelName, OpenResponsesConfig, OpenResponsesConfigError, PromptCacheKey,
-    SystemInstructions, TimeoutSecs, timeout_secs_from_u16, timeout_secs_saturating_from_u16,
+    BearerToken, EndpointUrl, EndpointUrlError, GeminiApiKey, GeminiCachedContentError,
+    GeminiCachedContentName, GeminiCachedContentPredicate, GeminiConfig, GeminiConfigError,
+    HttpScheme, HttpSchemeError, MAX_TIMEOUT_SECS, ModelName, OpenResponsesConfig,
+    OpenResponsesConfigError, PromptCacheKey, SystemInstructions, TimeoutSecs,
+    timeout_secs_from_u16, timeout_secs_saturating_from_u16,
 };
 use crate::accounting::{MicrosPerMillionTokens, TokenPricing, ToolDefinitions};
 
@@ -58,6 +61,46 @@ mod bearer_token {
             }
             prop_assert!(GeminiApiKey::try_new(" \n ").is_err());
             prop_assert!(serde_json::from_str::<GeminiApiKey>("\"\"").is_err());
+        }
+    }
+
+    mod expose_secret {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_trimmed_printable_ascii_secret(
+                secret in "tok-[a-zA-Z0-9_.-]{1,32}",
+                lead in "[ \\t\\r\\n]{0,3}",
+                trail in "[ \\t\\r\\n]{0,3}",
+            ) {
+                let token = BearerToken::try_new(format!("{lead}{secret}{trail}"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(token.expose_secret(), secret.as_str());
+                prop_assert!(token.expose_secret().bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            }
+        }
+    }
+}
+
+mod gemini_api_key {
+    use super::*;
+
+    mod expose_secret {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_trimmed_printable_ascii_secret(
+                secret in "AIza-[a-zA-Z0-9_.-]{1,32}",
+                lead in "[ \\t\\r\\n]{0,3}",
+                trail in "[ \\t\\r\\n]{0,3}",
+            ) {
+                let key = GeminiApiKey::try_new(format!("{lead}{secret}{trail}"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(key.expose_secret(), secret.as_str());
+                prop_assert!(key.expose_secret().bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            }
         }
     }
 }
@@ -197,6 +240,478 @@ mod http_scheme {
 mod endpoint_url {
     use super::*;
 
+    fn url_of_len(len: usize, fill: char) -> String {
+        let prefix = "http://a/";
+        if len <= 7 {
+            "http://".to_owned()
+        } else if len == 8 {
+            "http://a".to_owned()
+        } else {
+            let mut out = String::with_capacity(len);
+            out.push_str(prefix);
+            for _ in 0..(len - prefix.len()) {
+                out.push(fill);
+            }
+            out
+        }
+    }
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enforces_exact_byte_bounds_printable_ascii_nul_and_scheme(
+                len in prop_oneof![Just(7usize), Just(8), Just(2047), Just(2048), Just(2049)],
+                fill in prop_oneof![Just('a'), Just('x'), Just('9')],
+                host in "[a-z0-9]{1,8}",
+            ) {
+                let candidate = url_of_len(len, fill);
+                prop_assert_eq!(candidate.len(), len);
+                let parsed = EndpointUrl::try_new(candidate.clone());
+                if (8..=2048).contains(&len) {
+                    prop_assert_eq!(parsed.as_ref().map(EndpointUrl::as_str), Ok(candidate.as_str()));
+                } else {
+                    prop_assert_eq!(parsed, Err(EndpointUrlError::ByteLen { actual: len }));
+                }
+                let nul_offset = "https://".len() + host.len() + ".example/".len();
+                prop_assert_eq!(
+                    EndpointUrl::try_new(format!("https://{host}.example/\0bad")),
+                    Err(EndpointUrlError::InvalidChar { byte_offset: nul_offset, ch: '\0' })
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new(format!("https://{host}.example/é")),
+                    Err(EndpointUrlError::InvalidChar { byte_offset: nul_offset, ch: 'é' })
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new(format!("ftp://{host}.example/v1")),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::UnsupportedScheme))
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new("https://".to_owned()),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::MissingHost))
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new(format!("https:///{host}")),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::MissingHost))
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new(format!("http:///{host}")),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::MissingHost))
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new(format!("https://{host}.example/a b")),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::ContainsWhitespace))
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new(format!("https://:@{host}.example")),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::InvalidHost))
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new(format!("https://:{host}@{host}.example")),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::InvalidHost))
+                );
+                prop_assert_eq!(
+                    EndpointUrl::try_new("https://:8080".to_owned()),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::MissingHost))
+                );
+            }
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_validated_url(host in "[a-z0-9]{1,12}") {
+                let raw = format!("https://{host}.example/v1");
+                let url = EndpointUrl::try_new(raw.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(url.as_str(), raw.as_str());
+            }
+        }
+    }
+
+    mod as_inner {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn borrows_exact_validated_string(host in "[a-z0-9]{1,12}") {
+                let raw = format!("https://{host}.example/v1");
+                let url = EndpointUrl::try_new(raw.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(url.as_inner().as_str(), raw.as_str());
+            }
+        }
+    }
+
+    mod into_inner {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn recovers_exact_validated_string(host in "[a-z0-9]{1,12}") {
+                let raw = format!("https://{host}.example/v1");
+                let url = EndpointUrl::try_new(raw.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(url.into_inner(), raw);
+            }
+        }
+    }
+
+    mod clone {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn clones_equal_url(host in "[a-z0-9]{1,12}") {
+                let raw = format!("https://{host}.example/v1");
+                let url = EndpointUrl::try_new(raw)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let cloned = url.clone();
+                prop_assert_eq!(cloned, url);
+            }
+        }
+    }
+
+    mod as_ref {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_as_str(host in "[a-z0-9]{1,12}") {
+                    let raw = format!("https://{host}.example/v1");
+                    let url = EndpointUrl::try_new(raw.clone())
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    let borrowed: &str = url.as_ref();
+                    prop_assert_eq!(borrowed, raw.as_str());
+                }
+            }
+        }
+    }
+
+    mod borrow {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_as_str(host in "[a-z0-9]{1,12}") {
+                    let raw = format!("https://{host}.example/v1");
+                    let url = EndpointUrl::try_new(raw.clone())
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    let borrowed: &str = url.borrow();
+                    prop_assert_eq!(borrowed, raw.as_str());
+                }
+            }
+        }
+    }
+
+    mod fmt {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn displays_exact_url(host in "[a-z0-9]{1,12}") {
+                        let raw = format!("https://{host}.example/v1");
+                        let url = EndpointUrl::try_new(raw.clone())
+                            .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                        prop_assert_eq!(url.to_string(), raw);
+                    }
+                }
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn validates_canonical_and_padded_bounds_ascii_nul_and_scheme(
+                len in prop_oneof![Just(7usize), Just(8), Just(2047), Just(2048), Just(2049)],
+                fill in prop_oneof![Just('a'), Just('z')],
+                lead in "[ \\t\\r\\n]{0,3}",
+                trail in "[ \\t\\r\\n]{0,3}",
+                host in "[a-z0-9]{1,8}",
+            ) {
+                let canonical = url_of_len(len, fill);
+                let padded = format!("{lead}{canonical}{trail}");
+                for input in [&canonical, &padded] {
+                    let parsed = EndpointUrl::from_str(input);
+                    if (8..=2048).contains(&len) {
+                        let url = parsed.map_err(|err| TestCaseError::fail(err.to_string()))?;
+                        prop_assert_eq!(url.as_str(), canonical.as_str());
+                    } else {
+                        prop_assert_eq!(parsed, Err(EndpointUrlError::ByteLen { actual: len }));
+                    }
+                }
+
+                let nul_offset = "https://".len() + host.len() + ".example/".len();
+                let nul_raw = format!("{lead}https://{host}.example/\0bad{trail}");
+                prop_assert_eq!(
+                    EndpointUrl::from_str(&nul_raw),
+                    Err(EndpointUrlError::InvalidChar { byte_offset: nul_offset, ch: '\0' })
+                );
+                let non_ascii_raw = format!("{lead}https://{host}.example/é{trail}");
+                prop_assert_eq!(
+                    EndpointUrl::from_str(&non_ascii_raw),
+                    Err(EndpointUrlError::InvalidChar { byte_offset: nul_offset, ch: 'é' })
+                );
+                let bad_scheme_raw = format!("{lead}ftp://{host}.example/v1{trail}");
+                prop_assert_eq!(
+                    EndpointUrl::from_str(&bad_scheme_raw),
+                    Err(EndpointUrlError::HttpScheme(HttpSchemeError::UnsupportedScheme))
+                );
+                for edge in [
+                    format!("{lead}https://:@{host}.example{trail}"),
+                    format!("{lead}https://:{host}@{host}.example{trail}"),
+                    format!("{lead}https://:8080{trail}"),
+                ] {
+                    prop_assert_eq!(
+                        EndpointUrl::from_str(&edge),
+                        EndpointUrl::try_new(edge.clone())
+                    );
+                }
+            }
+        }
+    }
+
+    mod try_from {
+        use super::*;
+
+        mod string {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_try_new(host in "[a-z0-9]{1,12}") {
+                    let raw = format!("https://{host}.example/v1");
+                    prop_assert_eq!(EndpointUrl::try_from(raw.clone()), EndpointUrl::try_new(raw));
+                }
+            }
+        }
+
+        mod str {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_from_str(host in "[a-z0-9]{1,12}") {
+                    let raw = format!("https://{host}.example/v1");
+                    prop_assert_eq!(EndpointUrl::try_from(raw.as_str()), EndpointUrl::from_str(&raw));
+                    let nul_offset = "https://".len() + host.len() + ".example/".len();
+                    let nul_raw = format!("https://{host}.example/\0bad");
+                    prop_assert_eq!(
+                        EndpointUrl::try_from(nul_raw.as_str()),
+                        Err(EndpointUrlError::InvalidChar { byte_offset: nul_offset, ch: '\0' })
+                    );
+                }
+            }
+        }
+    }
+
+    mod serde {
+        use super::*;
+
+        mod serialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn serializes_identically_to_raw_string(host in "[a-z0-9]{1,12}") {
+                    let raw = format!("https://{host}.example/v1");
+                    let url = EndpointUrl::try_new(raw.clone())
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    prop_assert_eq!(
+                        serde_json::to_string(&url).ok(),
+                        serde_json::to_string(&raw).ok()
+                    );
+                }
+            }
+        }
+
+        mod deserialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_exact_bounds_round_trips_generated_urls_and_hides_canaries(
+                    len in prop_oneof![Just(7usize), Just(8), Just(2047), Just(2048), Just(2049)],
+                    fill in prop_oneof![Just('a'), Just('b')],
+                    lead in "[ \\t\\r\\n]{0,3}",
+                    trail in "[ \\t\\r\\n]{0,3}",
+                    https in any::<bool>(),
+                    host in "[a-z0-9]{1,10}",
+                    path in "[a-z0-9/_-]{0,16}",
+                    left in "[a-z0-9]{3,10}",
+                    right in "[a-z0-9]{3,10}",
+                ) {
+                    let canonical = url_of_len(len, fill);
+                    let padded = format!("{lead}{canonical}{trail}");
+                    let canonical_json = serde_json::to_string(&canonical)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    for input in [&canonical, &padded] {
+                        let json = serde_json::to_string(input)
+                            .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                        let decoded = serde_json::from_str::<EndpointUrl>(&json);
+                        if (8..=2048).contains(&len) {
+                            let url = decoded
+                                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                            prop_assert_eq!(url.as_str(), canonical.as_str());
+                            let serialized = serde_json::to_string(&url)
+                                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                            prop_assert_eq!(&serialized, &canonical_json);
+                            let round_tripped = serde_json::from_str::<EndpointUrl>(&serialized)
+                                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                            prop_assert_eq!(&round_tripped, &url);
+                        } else {
+                            prop_assert!(decoded.is_err());
+                        }
+                    }
+
+                    let scheme = if https { "https://" } else { "http://" };
+                    let generated_raw = format!("{scheme}{host}.example/{path}");
+                    let generated = EndpointUrl::try_new(generated_raw.clone())
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    let encoded = serde_json::to_string(&generated)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    let round_tripped = serde_json::from_str::<EndpointUrl>(&encoded)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    prop_assert_eq!(&round_tripped, &generated);
+                    prop_assert_eq!(round_tripped.as_str(), generated_raw.as_str());
+
+                    let pref = format!("pref-{left}-guard");
+                    let suff = format!("suff-{right}-guard");
+                    let over_with_nul = format!(
+                        "https://{pref}.example/{}\0",
+                        "x".repeat(2049 - ("https://.example/\0".len() + pref.len()))
+                    );
+                    let bad_cases = [
+                        format!("ftp://{pref}.example/{suff}"),
+                        format!("https://{pref}.example/\0{suff}"),
+                        format!("https://{pref}.example/é-{suff}"),
+                        format!("ftp://{pref}.example/a b-{suff}"),
+                        format!("https:///a b-{pref}-{suff}"),
+                        format!("ftp://{pref}.example/\0{suff}"),
+                        over_with_nul,
+                    ];
+                    for bad_raw in &bad_cases {
+                        let Err(via_try_new) = EndpointUrl::try_new(bad_raw.clone()) else {
+                            return Err(TestCaseError::fail("expected try_new rejection"));
+                        };
+                        prop_assert_eq!(EndpointUrl::from_str(bad_raw), Err(via_try_new));
+                        prop_assert_eq!(EndpointUrl::try_from(bad_raw.as_str()), Err(via_try_new));
+                        prop_assert_eq!(EndpointUrl::try_from(bad_raw.clone()), Err(via_try_new));
+                        let bad_json = serde_json::to_string(bad_raw)
+                            .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                        let rejected = serde_json::from_str::<EndpointUrl>(&bad_json);
+                        let Err(err) = rejected else {
+                            return Err(TestCaseError::fail("expected invalid EndpointUrl rejection"));
+                        };
+                        let msg = err.to_string();
+                        prop_assert_eq!(&msg, &via_try_new.to_string());
+                        prop_assert!(!msg.contains(&pref), "{msg}");
+                        prop_assert!(!msg.contains(&suff), "{msg}");
+                        prop_assert!(!msg.contains('é'), "{msg}");
+                    }
+                    prop_assert!(serde_json::from_str::<EndpointUrl>("123").is_err());
+                }
+            }
+        }
+    }
+
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use super::super::super::*;
+
+                proptest! {
+                    #[test]
+                    fn marks_endpoint_url_schema_inline(_seed in 0u8..=4u8) {
+                        prop_assert!(EndpointUrl::inline_schema());
+                    }
+                }
+            }
+
+            mod schema_name {
+                use super::super::super::*;
+
+                proptest! {
+                    #[test]
+                    fn reports_canonical_schema_name(_seed in 0u8..=4u8) {
+                        let name = EndpointUrl::schema_name();
+                        prop_assert_eq!(name.as_ref(), "EndpointUrl");
+                    }
+                }
+            }
+
+            mod schema_id {
+                use super::super::super::*;
+
+                proptest! {
+                    #[test]
+                    fn reports_canonical_schema_id(_seed in 0u8..=4u8) {
+                        let id = EndpointUrl::schema_id();
+                        prop_assert_eq!(id.as_ref(), "symbiote_adapter_llm::EndpointUrl");
+                    }
+                }
+            }
+
+            use super::super::*;
+
+            proptest! {
+                #[test]
+                fn delegates_to_printable_line_schema_matching_validator(_seed in 0u8..=4u8) {
+                    let mut gen_endpoint = ::schemars::SchemaGenerator::default();
+                    let mut gen_inner = ::schemars::SchemaGenerator::default();
+                    prop_assert_eq!(
+                        EndpointUrl::json_schema(&mut gen_endpoint),
+                        crate::config::ValidEndpointUrlStr::json_schema(&mut gen_inner)
+                    );
+
+                    let schema = ::schemars::schema_for!(EndpointUrl);
+                    let obj = schema.as_object();
+                    prop_assert_eq!(
+                        obj.and_then(|m| m.get("title")).and_then(serde_json::Value::as_str),
+                        Some("EndpointUrl")
+                    );
+                    prop_assert_eq!(
+                        obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                        Some("string")
+                    );
+                    prop_assert_eq!(
+                        obj.and_then(|m| m.get("minLength"))
+                            .and_then(serde_json::Value::as_u64),
+                        Some(8)
+                    );
+                    prop_assert_eq!(
+                        obj.and_then(|m| m.get("maxLength"))
+                            .and_then(serde_json::Value::as_u64),
+                        Some(2048)
+                    );
+                    prop_assert_eq!(
+                        obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                        Some("^[ -~]*$")
+                    );
+                }
+            }
+        }
+    }
+
     mod responses_url {
         use super::*;
 
@@ -214,17 +729,19 @@ mod endpoint_url {
                     Some(q) => format!("{scheme}{host}/v1{suffix}?{q}"),
                     None => format!("{scheme}{host}/v1{suffix}"),
                 };
-                if let Ok(url) = EndpointUrl::try_new(raw) {
-                    let computed = url.responses_url();
-                    let expected = match &query {
-                        Some(q) => format!("{scheme}{host}/v1/responses?{q}"),
-                        None => format!("{scheme}{host}/v1/responses"),
-                    };
-                    prop_assert_eq!(
-                        computed.as_ref().map(EndpointUrl::as_str).ok(),
-                        Some(expected.as_str())
-                    );
-                }
+                let url = match EndpointUrl::try_new(raw) {
+                    Ok(url) => url,
+                    Err(err) => return Err(TestCaseError::fail(format!("valid url failed: {err}"))),
+                };
+                let computed = url.responses_url();
+                let expected = match &query {
+                    Some(q) => format!("{scheme}{host}/v1/responses?{q}"),
+                    None => format!("{scheme}{host}/v1/responses"),
+                };
+                prop_assert_eq!(
+                    computed.as_ref().map(EndpointUrl::as_str).ok(),
+                    Some(expected.as_str())
+                );
             }
 
             #[test]

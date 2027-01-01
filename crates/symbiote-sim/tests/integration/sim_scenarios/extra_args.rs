@@ -288,8 +288,8 @@ fn run_job(
 }
 
 /// The arguments without the path of the schema file, which is new for each job.
-fn without_schema_path(args: &[String]) -> Vec<String> {
-    let mut kept = args.to_vec();
+fn without_schema_path(args: &[symbiote_adapter_cli::CommandArg]) -> Vec<String> {
+    let mut kept: Vec<String> = args.iter().map(|arg| arg.as_str().to_owned()).collect();
     if let Some(at) = kept.iter().position(|arg| arg == "--output-schema")
         && let Some(path) = kept.get_mut(at + 1)
     {
@@ -299,10 +299,10 @@ fn without_schema_path(args: &[String]) -> Vec<String> {
 }
 
 /// Whether `args` holds `option` once, followed by `value`.
-fn sets_once(args: &[String], option: &str, value: &str) -> bool {
-    let mut found = args.iter().enumerate().filter(|(_, arg)| *arg == option);
+fn sets_once(args: &[symbiote_adapter_cli::CommandArg], option: &str, value: &str) -> bool {
+    let mut found = args.iter().enumerate().filter(|(_, arg)| arg.as_str() == option);
     let first = found.next();
-    first.is_some_and(|(at, _)| args.get(at + 1).is_some_and(|next| next == value))
+    first.is_some_and(|(at, _)| args.get(at + 1).is_some_and(|next| next.as_str() == value))
         && found.next().is_none()
 }
 

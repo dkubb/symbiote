@@ -479,7 +479,7 @@ fn review_06_incomplete_patch_fails_closed_and_canonical_git_diff_flags_are_pass
         assert!(name_args.iter().any(|a| a == "--no-relative"));
         assert!(name_args.iter().any(|a| a == &pinned_range));
         assert!(!name_args.iter().any(|a| a == "main..HEAD"));
-        assert_eq!(name_args.last().map(String::as_str), Some("--"));
+        assert_eq!(name_args.last().map(symbiote_adapter_cli::CommandArg::as_str), Some("--"));
         let patch_args = cmds[3].args.as_slice();
         assert!(patch_args.iter().any(|a| a == "--unified=0"));
         assert!(patch_args.iter().any(|a| a == "--no-color"));
@@ -492,7 +492,7 @@ fn review_06_incomplete_patch_fails_closed_and_canonical_git_diff_flags_are_pass
         assert!(patch_args.iter().any(|a| a == "--dst-prefix=b/"));
         assert!(patch_args.iter().any(|a| a == &pinned_range));
         assert!(!patch_args.iter().any(|a| a == "main..HEAD"));
-        assert_eq!(patch_args.last().map(String::as_str), Some("--"));
+        assert_eq!(patch_args.last().map(symbiote_adapter_cli::CommandArg::as_str), Some("--"));
 
         // Patch containing an unexpected extra file absent from `--name-status -z` fails closed.
         let mut extra_runner = git_runner_with_base(

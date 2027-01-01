@@ -342,6 +342,29 @@ impl CliFailureDiagnostic {
         Self { kind, detail }
     }
 
+    /// Map a [`symbiote_provider_contract::PromptTextError`] exhaustively to a
+    /// structured [`CliFailureDiagnostic`] without echoing prompt contents.
+    #[must_use]
+    pub fn from_prompt_error(err: symbiote_provider_contract::PromptTextError) -> Self {
+        match err {
+            symbiote_provider_contract::PromptTextError::Empty => Self::from_kind(
+                CliFailureKind::ValidationRejected,
+                make_summary_detail("rendered instruction payload was empty"),
+            ),
+            symbiote_provider_contract::PromptTextError::TooLarge { .. } => {
+                Self::from_kind(CliFailureKind::PromptTooLarge, None)
+            }
+            symbiote_provider_contract::PromptTextError::EmbeddedNul { byte_offset } => {
+                Self::from_kind(
+                    CliFailureKind::ValidationRejected,
+                    make_summary_detail(&format!(
+                        "rendered instruction payload contained a NUL byte at byte offset {byte_offset}"
+                    )),
+                )
+            }
+        }
+    }
+
     /// Construct a [`CliFailureDiagnostic`] for a non-zero or signaled child exit.
     #[inline]
     #[must_use]

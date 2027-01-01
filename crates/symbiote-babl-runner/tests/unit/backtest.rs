@@ -3496,7 +3496,7 @@ mod execute_draft_branch_burndown {
                 .recorded
                 .iter()
                 .filter(|spec| spec.program.as_str() == "git")
-                .map(|spec| spec.args.as_slice().to_vec())
+                .map(|spec| spec.args.as_slice().iter().map(|a| a.as_str().to_owned()).collect())
                 .collect();
             assert_eq!(
                 &git_cmds[0][2..],
@@ -3965,7 +3965,7 @@ mod execute_draft_branch_burndown {
             assert!(!runner.recorded.iter().any(|spec| {
                 spec.program.as_str() == "git"
                     && matches!(
-                        spec.args.as_slice().get(2).map(String::as_str),
+                        spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str),
                         Some("add" | "commit" | "checkout" | "branch")
                     )
             }));
@@ -3988,7 +3988,8 @@ struct PlacedBacktestRunner {
 
 impl ProcessRunner for PlacedBacktestRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-        let args: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let args: Vec<&str> =
+            spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
         match args.as_slice() {
             ["-C", _, "worktree", "add", "--detach", path, _]
             | ["-C", _, "worktree", "add", "-b", _, path, _] => {

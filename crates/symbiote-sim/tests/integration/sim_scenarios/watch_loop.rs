@@ -283,7 +283,7 @@ impl Repo<'_> {
     fn check_command(
         &mut self,
         commit: usize,
-        args: &[String],
+        args: &[symbiote_adapter_cli::CommandArg],
         limit_ms: Option<u64>,
     ) -> WatchPassKind {
         let now = self.clock.now().as_millis();
@@ -317,7 +317,10 @@ impl Repo<'_> {
             WatchPassKind::DstCovProbe => &["dst-cov"],
             WatchPassKind::DstMutantsProbe => &["dst-mutants", "--base", &parent],
         };
-        let is_same = args.iter().map(String::as_str).eq(["xtask"].iter().chain(must).copied());
+        let is_same = args
+            .iter()
+            .map(symbiote_adapter_cli::CommandArg::as_str)
+            .eq(["xtask"].iter().chain(must).copied());
         self.must(is_same, "watch_command_not_as_planned");
         kind
     }
@@ -400,8 +403,11 @@ impl Repo<'_> {
         }
     }
 
-    fn git(&mut self, args: &[String]) -> Result<ProcessOutput, ProcessError> {
-        let word = |at: usize| args.get(at).map_or("", String::as_str);
+    fn git(
+        &mut self,
+        args: &[symbiote_adapter_cli::CommandArg],
+    ) -> Result<ProcessOutput, ProcessError> {
+        let word = |at: usize| args.get(at).map_or("", symbiote_adapter_cli::CommandArg::as_str);
         let ok =
             |stdout: String| Ok(ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new()));
         match (word(0), word(1)) {

@@ -2053,7 +2053,7 @@ fn verify_real_grandchild_cancel_and_descendant_pipe(
                 bg_clock.sleep(Duration::from_millis(10));
             }
             let alive = observed_pgid
-                .map(|pgid| probe_process_group_alive("/bin/ps", pgid).map(|s| (pgid, s)));
+                .map(|pgid| probe_process_group_alive(&ProgramName::PS, pgid).map(|s| (pgid, s)));
             cancel_bg.store(true, Ordering::Release);
             alive
         });
@@ -2072,7 +2072,7 @@ fn verify_real_grandchild_cancel_and_descendant_pipe(
         );
         if let Ok(Some(Ok((pgid, _)))) = probe_outcome {
             assert_eq!(
-                probe_process_group_alive("/bin/ps", pgid),
+                probe_process_group_alive(&ProgramName::PS, pgid),
                 Ok(ProcessGroupProbeStatus::Dead),
                 "cancelled process group {pgid} must be dead immediately after stop confirmation"
             );

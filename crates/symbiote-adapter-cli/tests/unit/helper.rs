@@ -19,6 +19,15 @@ use super::{
     Answer, Helpers, MOST_OUTPUT_BYTES, ProbeHelperError, Reads, ReadyPipe, TypedHelperError,
     Waited, read_all, spawn_helper_with_pipe, wait_for, wait_for_with, waited,
 };
+use crate::runner::{CommandArgs, ProgramName};
+
+fn program(raw: &str) -> ProgramName {
+    ProgramName::from_str(raw).expect("valid test program name")
+}
+
+fn sh_args(script: &str) -> CommandArgs {
+    CommandArgs::from_array(["-c".to_owned(), script.to_owned()]).expect("valid sh args")
+}
 
 /// Upper bound longer than any helper unit test may take.
 const ENOUGH: Duration = Duration::from_secs(20);
@@ -33,7 +42,7 @@ const fn helpers(answer_within: Duration) -> Helpers<SystemClock> {
 }
 
 fn shell(helpers: &Helpers<SystemClock>, script: &str, reads: Reads) -> io::Result<Answer> {
-    helpers.ask("/bin/sh", &["-c", script], reads)
+    helpers.ask(&ProgramName::POSIX_SHELL, &sh_args(script), reads)
 }
 
 fn kind<T>(result: &io::Result<T>) -> Option<io::ErrorKind> {
@@ -277,16 +286,31 @@ fn lock_stuck_recovers_from_poisoned_mutex() {
 
 #[test]
 fn missing_helper_is_an_error() {
-    let answer = helpers(ENOUGH).ask("/no/such/helper", &[], Reads::Stdout);
+    let answer =
+        helpers(ENOUGH).ask(&program("/no/such/helper"), &CommandArgs::empty(), Reads::Stdout);
     assert_eq!(kind(&answer), Some(io::ErrorKind::NotFound));
 }
 
-#[test]
-fn probe_helper_exit_code_returns_exit_code_and_propagates_spawn_error() {
-    let ok = super::probe_helper_exit_code("/bin/sh", &["-c", "exit 0"], ENOUGH);
-    assert_eq!(ok.ok(), Some(Some(0)));
-    let err = super::probe_helper_exit_code("/no/such/helper", &[], ENOUGH);
-    assert_eq!(kind(&err), Some(io::ErrorKind::NotFound));
+mod probe_helper_exit_code {
+    use super::*;
+
+    #[test]
+    fn returns_exit_code_and_propagates_spawn_error() {
+        let ok = super::super::probe_helper_exit_code(
+            &ProgramName::POSIX_SHELL,
+            &sh_args("exit 0"),
+            ENOUGH,
+        );
+        assert_eq!(ok.ok(), Some(Some(0)));
+        let err = super::super::probe_helper_exit_code(
+            &program("/no/such/helper"),
+            &CommandArgs::empty(),
+            ENOUGH,
+        );
+        assert_eq!(kind(&err), Some(io::ErrorKind::NotFound));
+        assert!(ProgramName::try_new("/bin/sh\0bad".to_owned()).is_err());
+        assert!(CommandArgs::from_array(["-c".to_owned(), "exit \0".to_owned()]).is_err());
+    }
 }
 
 mod probe_helper_stdout {
@@ -318,32 +342,41 @@ mod probe_helper_stdout {
 
     #[test]
     fn captures_exit_code_stdout_and_classifies_errors_without_string_matching() {
+        let empty = CommandArgs::empty();
         let ok = symbiote_adapter_cli::probe_helper_stdout(
-            "/bin/sh",
-            &["-c", "printf 'hello'; exit 0"],
+            &ProgramName::POSIX_SHELL,
+            &sh_args("printf 'hello'; exit 0"),
             ENOUGH,
         );
         assert_eq!(ok, Ok((Some(0), "hello".to_owned())));
 
         let nonzero = symbiote_adapter_cli::probe_helper_stdout(
-            "/bin/sh",
-            &["-c", "printf 'partial'; exit 7"],
+            &ProgramName::POSIX_SHELL,
+            &sh_args("printf 'partial'; exit 7"),
             ENOUGH,
         );
         assert_eq!(nonzero, Ok((Some(7), "partial".to_owned())));
 
-        let missing = symbiote_adapter_cli::probe_helper_stdout("/no/such/helper", &[], ENOUGH);
+        let missing =
+            symbiote_adapter_cli::probe_helper_stdout(&program("/no/such/helper"), &empty, ENOUGH);
         assert_eq!(missing, Err(ProbeHelperError::SpawnFailed));
 
         // ENOTDIR (`NotADirectory`) from treating regular file `/bin/sh` as a directory
         // MUST classify as `SpawnFailed`, never `IoFailed`.
-        let enotdir = symbiote_adapter_cli::probe_helper_stdout("/bin/sh/not-a-dir", &[], ENOUGH);
+        let enotdir = symbiote_adapter_cli::probe_helper_stdout(
+            &program("/bin/sh/not-a-dir"),
+            &empty,
+            ENOUGH,
+        );
         assert_eq!(enotdir, Err(ProbeHelperError::SpawnFailed));
 
         // A program path containing `"wrote too much"` MUST still classify by origin,
         // never by substring matching on the error message.
-        let path_with_phrase =
-            symbiote_adapter_cli::probe_helper_stdout("/no/such/wrote too much/ps", &[], ENOUGH);
+        let path_with_phrase = symbiote_adapter_cli::probe_helper_stdout(
+            &program("/no/such/wrote too much/ps"),
+            &empty,
+            ENOUGH,
+        );
         assert_eq!(path_with_phrase, Err(ProbeHelperError::SpawnFailed));
 
         let full_helpers = Helpers {
@@ -353,8 +386,8 @@ mod probe_helper_stdout {
             stuck: Mutex::new(Vec::new()),
         };
         let helper_limit = full_helpers.ask_with_timeout_typed(
-            "/tmp/wrote too much/ps",
-            &[],
+            &program("/tmp/wrote too much/ps"),
+            &empty,
             Reads::Stdout,
             ENOUGH,
         );
@@ -362,15 +395,15 @@ mod probe_helper_stdout {
 
         let pipe_err = spawn_helper_with_pipe(
             Err(io::Error::other("emfile")),
-            "/no/such/helper",
-            &[],
+            &program("/no/such/helper"),
+            &empty,
             Reads::Stdout,
         );
         assert_eq!(typed_kind(&pipe_err), Some(ProbeHelperError::IoFailed));
 
         let timed_out = symbiote_adapter_cli::probe_helper_stdout(
-            "/bin/sh",
-            &["-c", "printf 'x'"],
+            &ProgramName::POSIX_SHELL,
+            &sh_args("printf 'x'"),
             Duration::ZERO,
         );
         assert_eq!(timed_out, Err(ProbeHelperError::TimedOut));
@@ -382,8 +415,8 @@ mod probe_helper_stdout {
             stuck: Mutex::new(Vec::new()),
         };
         let exact_zero_timeout = zero_deadline_manual.ask_with_timeout_typed(
-            "/bin/sh",
-            &["-c", "exit 0"],
+            &ProgramName::POSIX_SHELL,
+            &sh_args("exit 0"),
             Reads::Stdout,
             Duration::ZERO,
         );

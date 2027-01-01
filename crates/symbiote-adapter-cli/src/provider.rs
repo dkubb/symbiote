@@ -18,12 +18,15 @@ use crate::env_policy::{
     SharedBuildCacheMode,
 };
 use crate::runner::{
-    CliTimeoutSecs, CommandArgs, CommandArgsError, CommandSpec, CommandStdin, LivenessPolicy,
+    CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin, LivenessPolicy,
     LivenessTimeoutSecs, ProgramName, WorkingDir,
 };
+use crate::static_command_arg;
 
-/// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
-pub const MAX_EXTRA_CLI_ARGS: usize = 64;
+verin::verus! {
+    /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
+    pub const MAX_EXTRA_CLI_ARGS: usize = 64;
+}
 
 /// Validated single-line extra CLI argument (`1..=4096` printable bytes).
 #[verin::domain(bytes(1..=4096), printable_line)]
@@ -100,6 +103,127 @@ impl BuiltInOption {
         }
     }
 }
+
+verin::verus! {
+    impl BuiltInOption {
+        /// Spec UTF-8 wire bytes for each reserved [`BuiltInOption`] flag.
+        pub(crate) open spec fn spec_wire_bytes(self) -> vstd::prelude::Seq<u8> {
+            match self {
+                Self::Sandbox => vstd::utf8::encode_utf8("--sandbox"@),
+                Self::Mode => vstd::utf8::encode_utf8("--mode"@),
+                Self::Model => vstd::utf8::encode_utf8("--model"@),
+                Self::Print => vstd::utf8::encode_utf8("--print"@),
+                Self::OutputFormat => vstd::utf8::encode_utf8("--output-format"@),
+                Self::Json => vstd::utf8::encode_utf8("--json"@),
+                Self::Color => vstd::utf8::encode_utf8("--color"@),
+                Self::JsonSchema => vstd::utf8::encode_utf8("--json-schema"@),
+                Self::OutputSchema => vstd::utf8::encode_utf8("--output-schema"@),
+                Self::Ephemeral => vstd::utf8::encode_utf8("--ephemeral"@),
+            }
+        }
+
+        /// Return the canonical NUL-free CLI flag string verified inside Verus
+        /// and compile-time locked to [`BuiltInOption::as_str`].
+        #[must_use]
+        pub(crate) const fn wire_str(self) -> (out: &'static str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self.spec_wire_bytes(),
+                crate::runner::types::spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            match self {
+                Self::Sandbox => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--sandbox");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--sandbox"@);
+                    }
+                    "--sandbox"
+                }
+                Self::Mode => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--mode");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--mode"@);
+                    }
+                    "--mode"
+                }
+                Self::Model => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--model");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--model"@);
+                    }
+                    "--model"
+                }
+                Self::Print => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--print");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--print"@);
+                    }
+                    "--print"
+                }
+                Self::OutputFormat => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--output-format");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--output-format"@);
+                    }
+                    "--output-format"
+                }
+                Self::Json => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--json");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--json"@);
+                    }
+                    "--json"
+                }
+                Self::Color => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--color");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--color"@);
+                    }
+                    "--color"
+                }
+                Self::JsonSchema => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--json-schema");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--json-schema"@);
+                    }
+                    "--json-schema"
+                }
+                Self::OutputSchema => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--output-schema");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--output-schema"@);
+                    }
+                    "--output-schema"
+                }
+                Self::Ephemeral => {
+                    proof {
+                        vstd::prelude::reveal_strlit("--ephemeral");
+                        crate::runner::types::lemma_cli_ascii_encode_utf8_len("--ephemeral"@);
+                    }
+                    "--ephemeral"
+                }
+            }
+        }
+    }
+}
+
+const _: () = {
+    let members = BuiltInOption::members();
+    let mut i = 0;
+    while i < members.len() {
+        let a = members[i].wire_str().as_bytes();
+        let b = members[i].as_str().as_bytes();
+        assert!(
+            a.len() == b.len(),
+            "BuiltInOption::wire_str length must match BuiltInOption::as_str"
+        );
+        let mut j = 0;
+        while j < a.len() {
+            assert!(a[j] == b[j], "BuiltInOption::wire_str bytes must match BuiltInOption::as_str");
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
 /// What Symbiote sets or records itself, so that no extra argument may set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,25 +347,134 @@ fn option_left_open<'a>(open_option: Option<&'a str>, arg: &'a str) -> Option<&'
     (!arg.contains('=') && !is_switch(arg)).then_some(arg)
 }
 
-/// Bounded sequence of validated extra CLI arguments (`0..=64` entries).
-///
-/// Refuses each option that Symbiote passes itself, and a list of others that set the same
-/// things: the sandbox, the execution and approval mode, the working directory, the model,
-/// the instructions, the prompt, and the output with its schema. The list is not complete:
-/// `-i` is a prompt for `agy` but an image for `codex`, so it stays valid.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct ExtraCliArgs {
-    items: Vec<CliArg>,
+verin::verus! {
+    /// Bounded sequence of validated extra CLI arguments (`0..=64` entries).
+    ///
+    /// Refuses each option that Symbiote passes itself, and a list of others that set the same
+    /// things: the sandbox, the execution and approval mode, the working directory, the model,
+    /// the instructions, the prompt, and the output with its schema. The list is not complete:
+    /// `-i` is a prompt for `agy` but an image for `codex`, so it stays valid.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct ExtraCliArgs {
+        items: Vec<CliArg>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for ExtraCliArgs {
+        type V = vstd::prelude::Seq<CliArg>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<CliArg> {
+            self.items@
+        }
+    }
+
+    /// Length-verified intermediate holding at most [`MAX_EXTRA_CLI_ARGS`] [`CliArg`] entries
+    /// before reserved-option validation constructs [`ExtraCliArgs`].
+    struct VerifiedExtraCliVec {
+        items: Vec<CliArg>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for VerifiedExtraCliVec {
+        type V = vstd::prelude::Seq<CliArg>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<CliArg> {
+            self.items@
+        }
+    }
+
+    impl VerifiedExtraCliVec {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_EXTRA_CLI_ARGS
+        }
+
+        fn try_new(items: Vec<CliArg>) -> (out: Result<Self, usize>)
+            ensures
+                match out {
+                    Ok(bounded) => bounded@ == items@ && items@.len() <= MAX_EXTRA_CLI_ARGS,
+                    Err(actual) => actual == items@.len() && items@.len() > MAX_EXTRA_CLI_ARGS,
+                },
+        {
+            if items.len() > MAX_EXTRA_CLI_ARGS {
+                Err(items.len())
+            } else {
+                Ok(Self { items })
+            }
+        }
+
+        #[inline]
+        fn as_slice(&self) -> (out: &[CliArg])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_EXTRA_CLI_ARGS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+
+        #[inline]
+        fn into_extra_cli_args(self) -> (out: ExtraCliArgs)
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_EXTRA_CLI_ARGS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            ExtraCliArgs { items: self.items }
+        }
+    }
+
+    impl ExtraCliArgs {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_EXTRA_CLI_ARGS
+        }
+
+        /// Construct an empty [`ExtraCliArgs`] list.
+        #[inline]
+        #[must_use]
+        pub const fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Borrow the underlying slice of validated [`CliArg`] entries.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[CliArg])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_EXTRA_CLI_ARGS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+    }
+}
+
+impl Clone for ExtraCliArgs {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+impl Default for ExtraCliArgs {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl ExtraCliArgs {
-    /// Construct an empty [`ExtraCliArgs`] list.
-    #[inline]
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self { items: Vec::new() }
-    }
-
     /// Validate `args` against [`MAX_EXTRA_CLI_ARGS`] and the settings that Symbiote
     /// reserves, and construct [`ExtraCliArgs`].
     ///
@@ -251,11 +484,13 @@ impl ExtraCliArgs {
     /// is an option that Symbiote passes, is on the list of [`ExtraCliArgs`], or is a word
     /// that can only be a prompt.
     pub fn try_new(args: Vec<CliArg>) -> Result<Self, ExtraCliArgsError> {
-        let items = ValidExtraCliArgs::try_new(args)
-            .map_err(|err| ExtraCliArgsError(err.to_string()))?
-            .into_inner();
+        let bounded = VerifiedExtraCliVec::try_new(args).map_err(|actual| {
+            ExtraCliArgsError(format!(
+                "extra CLI argument count {actual} exceeds maximum {MAX_EXTRA_CLI_ARGS}"
+            ))
+        })?;
         let mut open_option = None;
-        for (index, arg) in items.iter().enumerate() {
+        for (index, arg) in bounded.as_slice().iter().enumerate() {
             if let Some(reserved) = ReservedFor::classify(open_option, arg.as_str()) {
                 // The argument may hold a secret, so the error only counts to it.
                 return Err(ExtraCliArgsError(format!(
@@ -266,14 +501,7 @@ impl ExtraCliArgs {
             }
             open_option = option_left_open(open_option, arg.as_str());
         }
-        Ok(Self { items })
-    }
-
-    /// Borrow the underlying slice of validated [`CliArg`] entries.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[CliArg] {
-        &self.items
+        Ok(bounded.into_extra_cli_args())
     }
 }
 
@@ -609,16 +837,8 @@ pub enum CliGatewayError {
 ///
 /// [`CliProviderConfig::extra_args`] come last, so an extra option that takes a value can't take
 /// one of Symbiote's own arguments.
-///
-/// # Errors
-///
-/// Returns [`CommandArgsError`] if any resulting process argument contains an
-/// embedded NUL (`\0`) byte (for example, an `agy` `--print=` prompt containing
-/// a raw NUL byte), without echoing prompt contents.
-pub fn build_command_spec(
-    config: &CliProviderConfig,
-    prompt: &PromptText,
-) -> Result<CommandSpec, CommandArgsError> {
+#[must_use]
+pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
     build_command_spec_with_output_schema(config, prompt, None)
 }
 
@@ -630,34 +850,38 @@ pub fn build_command_spec(
 /// `codex` (such as [`crate::CliWorkerPort`] and
 /// [`crate::ConcurrentCliWorkerPort`]) manage the RAII temporary schema file
 /// lifecycle around child execution and pass its validated path here.
-///
-/// # Errors
-///
-/// Returns [`CommandArgsError`] if any resulting process argument contains an
-/// embedded NUL (`\0`) byte, without echoing prompt contents.
+#[must_use]
 pub fn build_command_spec_with_output_schema(
     config: &CliProviderConfig,
     prompt: &PromptText,
     output_schema_path: Option<&OutputSchemaPath>,
-) -> Result<CommandSpec, CommandArgsError> {
+) -> CommandSpec {
     let (args, stdin) = match config.provider {
         CliProviderKind::Agy => {
             let mode_arg = match config.execution_mode {
-                CliExecutionMode::ReadOnly => "plan",
-                CliExecutionMode::WorkspaceWrite => "auto",
+                CliExecutionMode::ReadOnly => static_command_arg!("plan"),
+                CliExecutionMode::WorkspaceWrite => static_command_arg!("auto"),
             };
+            let print_prompt = CommandArg::concat([
+                CommandArg::from(BuiltInOption::Print),
+                static_command_arg!("="),
+                CommandArg::from(prompt),
+            ]);
             (
                 CommandArgs::from_provider_parts(
-                    [
-                        BuiltInOption::Sandbox.as_str(),
-                        BuiltInOption::OutputFormat.as_str(),
-                        "json",
-                        BuiltInOption::Mode.as_str(),
+                    &[
+                        CommandArg::from(BuiltInOption::Sandbox),
+                        CommandArg::from(BuiltInOption::OutputFormat),
+                        static_command_arg!("json"),
+                        CommandArg::from(BuiltInOption::Mode),
                         mode_arg,
                     ],
-                    Some((BuiltInOption::JsonSchema, provider_response_json_schema().to_string())),
+                    Some((
+                        BuiltInOption::JsonSchema,
+                        CommandArg::from_json(&provider_response_json_schema()),
+                    )),
                     config.model.as_ref(),
-                    format!("{}={}", BuiltInOption::Print.as_str(), prompt.as_str()),
+                    print_prompt,
                     &config.extra_args,
                 ),
                 CommandStdin::empty(),
@@ -665,25 +889,25 @@ pub fn build_command_spec_with_output_schema(
         }
         CliProviderKind::Codex => {
             let sandbox_arg = match config.execution_mode {
-                CliExecutionMode::ReadOnly => "read-only",
-                CliExecutionMode::WorkspaceWrite => "workspace-write",
+                CliExecutionMode::ReadOnly => static_command_arg!("read-only"),
+                CliExecutionMode::WorkspaceWrite => static_command_arg!("workspace-write"),
             };
             let schema_flag = output_schema_path
-                .map(|path| (BuiltInOption::OutputSchema, path.as_str().to_owned()));
+                .map(|path| (BuiltInOption::OutputSchema, CommandArg::from(path)));
             (
                 CommandArgs::from_provider_parts(
-                    [
-                        "exec",
-                        BuiltInOption::Json.as_str(),
-                        BuiltInOption::Ephemeral.as_str(),
-                        BuiltInOption::Sandbox.as_str(),
+                    &[
+                        static_command_arg!("exec"),
+                        CommandArg::from(BuiltInOption::Json),
+                        CommandArg::from(BuiltInOption::Ephemeral),
+                        CommandArg::from(BuiltInOption::Sandbox),
                         sandbox_arg,
-                        BuiltInOption::Color.as_str(),
-                        "never",
+                        CommandArg::from(BuiltInOption::Color),
+                        static_command_arg!("never"),
                     ],
                     schema_flag,
                     config.model.as_ref(),
-                    "-".to_owned(),
+                    static_command_arg!("-"),
                     &config.extra_args,
                 ),
                 CommandStdin::from(prompt),
@@ -691,13 +915,12 @@ pub fn build_command_spec_with_output_schema(
         }
     };
 
-    let args = args?;
-    Ok(CommandSpec {
+    CommandSpec {
         program: config.program.clone(),
         args,
         stdin,
         working_dir: config.working_dir.clone(),
-    })
+    }
 }
 
 /// Extract the final assistant text payload from provider-specific CLI `stdout`.

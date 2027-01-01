@@ -12,7 +12,11 @@ use vstd::prelude::View;
 use super::helper::Answer;
 #[cfg(unix)]
 use super::helper::{Reads, ask};
+#[cfg(unix)]
+use super::types::{CommandArg, CommandArgs, ProgramName};
 use super::types::{ExitCode, ProcessExit};
+#[cfg(unix)]
+use crate::static_command_arg;
 
 /// Maximum valid signed POSIX process or process-group identifier (`i32::MAX as u32`).
 pub const MAX_POSIX_PID: u32 = i32::MAX as u32;
@@ -399,8 +403,13 @@ pub(super) fn classify_kill_output(success: bool, stderr: &str) -> io::Result<Gr
 
 #[cfg(unix)]
 pub(super) fn kill_process_group(pgid: PosixPid) -> io::Result<GroupKillOutcome> {
-    let target = format!("-{}", pgid.as_u32());
-    ask("/bin/kill", &["-s", "KILL", "--", &target], Reads::Stderr)
+    let args = CommandArgs::from_validated_array([
+        static_command_arg!("-s"),
+        static_command_arg!("KILL"),
+        static_command_arg!("--"),
+        CommandArg::concat([static_command_arg!("-"), CommandArg::from(pgid.as_u32())]),
+    ]);
+    ask(&ProgramName::KILL, &args, Reads::Stderr)
         .and_then(|output| classify_kill_output(output.succeeded, &output.text))
 }
 
@@ -474,8 +483,12 @@ pub(super) fn classify_kill_zero_output(success: bool, stderr: &str) -> io::Resu
 
 #[cfg(unix)]
 pub(super) fn process_group_is_absent_via_kill_zero(pgid: PosixPid) -> io::Result<bool> {
-    let target = format!("-{}", pgid.as_u32());
-    ask("/bin/kill", &["-0", "--", &target], Reads::Stderr)
+    let args = CommandArgs::from_validated_array([
+        static_command_arg!("-0"),
+        static_command_arg!("--"),
+        CommandArg::concat([static_command_arg!("-"), CommandArg::from(pgid.as_u32())]),
+    ]);
+    ask(&ProgramName::KILL, &args, Reads::Stderr)
         .and_then(|output| classify_kill_zero_output(output.succeeded, &output.text))
 }
 
@@ -483,8 +496,13 @@ pub(super) fn process_group_is_absent_via_kill_zero(pgid: PosixPid) -> io::Resul
 fn ask_about_group(pgid: PosixPid) -> io::Result<Answer> {
     // Only ps distinguishes a member still exiting or awaiting reap by another parent
     // from a live member we cannot signal. All three can give EPERM to signal 0.
-    let group = pgid.as_u32().to_string();
-    ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &group], Reads::Stdout)
+    let args = CommandArgs::from_validated_array([
+        static_command_arg!("-o"),
+        static_command_arg!("pid=,pgid=,stat="),
+        static_command_arg!("-g"),
+        CommandArg::from(pgid.as_u32()),
+    ]);
+    ask(&ProgramName::PS, &args, Reads::Stdout)
 }
 
 #[cfg(target_os = "macos")]
@@ -834,14 +852,25 @@ pub(super) fn probe_leader_is_zombie(pid: PosixPid) -> io::Result<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        probe_linux_leader_is_zombie_in(std::path::Path::new("/proc"), pid, &mut |pid_arg| {
-            ask("/bin/ps", &["-o", "stat=,nlwp=", "-p", pid_arg], Reads::Stdout)
+        probe_linux_leader_is_zombie_in(std::path::Path::new("/proc"), pid, &mut |_pid_arg| {
+            let args = CommandArgs::from_validated_array([
+                static_command_arg!("-o"),
+                static_command_arg!("stat=,nlwp="),
+                static_command_arg!("-p"),
+                CommandArg::from(pid.as_u32()),
+            ]);
+            ask(&ProgramName::PS, &args, Reads::Stdout)
         })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let pid_arg = pid.as_u32().to_string();
-        ask("/bin/ps", &["-o", "stat=", "-p", &pid_arg], Reads::Stdout).and_then(|output| {
+        let args = CommandArgs::from_validated_array([
+            static_command_arg!("-o"),
+            static_command_arg!("stat="),
+            static_command_arg!("-p"),
+            CommandArg::from(pid.as_u32()),
+        ]);
+        ask(&ProgramName::PS, &args, Reads::Stdout).and_then(|output| {
             if output.succeeded {
                 Ok(parse_ps_leader_is_zombie(&output.text).unwrap_or(false))
             } else {

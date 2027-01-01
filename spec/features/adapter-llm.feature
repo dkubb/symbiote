@@ -70,6 +70,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       When debug formatting renders the configuration and HTTP exchange and the curl transport sends a JSON POST
       Then debug output contains "<redacted>" and omits the raw bearer token
       And the curl transport invokes curl with -K - and passes the Authorization header strictly on stdin without exposing it in process argv
+      And HTTP request bodies reject embedded NUL bytes at construction and JSON decoding without echoing body text while curl stdin config escaping accepts only validated NUL-free values
 
   Rule: Validated configuration types enforce bounds and normalize endpoint URLs
 

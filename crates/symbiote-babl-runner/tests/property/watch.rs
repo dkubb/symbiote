@@ -3241,7 +3241,7 @@ mod execute_watch_with_ports {
             impl ProcessRunner for RelInspectRunner {
                 fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                     let args: Vec<&str> =
-                        spec.args.as_slice().iter().map(String::as_str).collect();
+                        spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
                     match args.as_slice() {
                         ["-C", _, "worktree", "add", "--detach", path, _] => {
                             self.added_wt.push((*path).to_owned());

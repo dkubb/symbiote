@@ -548,11 +548,28 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
 
         let spec = &transport.runner().recorded()[0];
         assert_eq!(spec.program.as_str(), "curl");
-        assert!(spec.args.contains(&"-K".to_owned()));
-        assert!(spec.args.contains(&"-".to_owned()));
+        assert!(spec.args.iter().any(|arg| arg == "-K"));
+        assert!(spec.args.iter().any(|arg| arg == "-"));
         assert!(!spec.args.iter().any(|arg| arg.contains("sk-scenario-secret")));
         assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
         assert!(spec.stdin.contains("header = \"Authorization: Bearer sk-scenario-secret\""));
+        assert!(!spec.stdin.contains('\0'));
+
+        let nul_body_err = HttpBody::try_new("{\"secret\":\"hidden\0tail\"}".to_owned());
+        assert_eq!(
+            nul_body_err,
+            Err(symbiote_adapter_llm::HttpBodyError::EmbeddedNul { byte_offset: 17 })
+        );
+        if let Err(err) = nul_body_err {
+            assert!(!err.to_string().contains("hidden"));
+            assert!(!err.to_string().contains("tail"));
+        }
+        let nul_json_err = serde_json::from_str::<HttpBody>("\"secret-json\\u0000tail\"");
+        assert!(nul_json_err.is_err());
+        if let Err(err) = nul_json_err {
+            assert!(!err.to_string().contains("secret-json"));
+            assert!(!err.to_string().contains("tail"));
+        }
         Some(())
     });
     assert_eq!(checked, Some(()));
@@ -2153,8 +2170,8 @@ fn allm_17_gemini_api_key_redacted_isolated_in_curl_stdin_and_rejected_on_plaint
 
         let spec = &transport.runner().recorded()[0];
         assert_eq!(spec.program.as_str(), "curl");
-        assert!(spec.args.contains(&"-K".to_owned()));
-        assert!(spec.args.contains(&"-".to_owned()));
+        assert!(spec.args.iter().any(|arg| arg == "-K"));
+        assert!(spec.args.iter().any(|arg| arg == "-"));
         assert!(!spec.args.iter().any(|arg| arg.contains("AIza-scenario-secret-key")));
         assert!(!spec.args.iter().any(|arg| arg.contains("x-goog-api-key")));
         assert!(spec.stdin.contains("header = \"x-goog-api-key: AIza-scenario-secret-key\""));

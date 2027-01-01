@@ -214,7 +214,7 @@ pub(super) fn render_cli_job(
     let rendered =
         render_steered_prompt(config, catalog_ids, instructions, job, answer_rule, steering);
     PromptText::try_new(rendered).map_or_else(
-        |_| refused(CliFailureKind::PromptTooLarge),
+        |err| RenderedCliJob::Refused(CliFailureDiagnostic::from_prompt_error(err)),
         |prompt| RenderedCliJob::Prompt {
             prompt,
             instructions: instructions.cloned(),
@@ -246,13 +246,7 @@ pub(super) fn prepare_cli_job(
         config,
         &prompt,
         schema_file.as_ref().map(CodexSchemaTempFile::arg),
-    )
-    .map_err(|err| {
-        CliFailureDiagnostic::from_kind(
-            CliFailureKind::ValidationRejected,
-            make_summary_detail(&err.to_string()),
-        )
-    })?;
+    );
     if let Some(dir) = working_dir {
         spec.working_dir = Some(dir);
     }

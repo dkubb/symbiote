@@ -160,8 +160,8 @@ fn acli_01_coordinator_drives_agy_session_with_pattern_ref_splice() {
         for spec in recorded {
             assert_eq!(spec.program.as_str(), "agy");
             assert!(spec.args.iter().any(|arg| arg == "--sandbox"));
-            assert_eq!(spec.args.get(5).map(String::as_str), Some("--json-schema"));
-            assert_eq!(spec.args.get(6).map(String::as_str), Some(expected_schema.as_str()));
+            assert_eq!(spec.args.get(5).map(symbiote_adapter_cli::CommandArg::as_str), Some("--json-schema"));
+            assert_eq!(spec.args.get(6).map(symbiote_adapter_cli::CommandArg::as_str), Some(expected_schema.as_str()));
             assert!(spec.args.last().is_some_and(|arg| arg.starts_with("--print=")));
             assert_eq!(spec.stdin.as_str(), "");
         }
@@ -240,14 +240,14 @@ fn acli_02_coordinator_drives_codex_session_with_inline_workflow_splice() {
         assert_eq!(recorded.len(), 2);
         for spec in recorded {
             assert_eq!(spec.program.as_str(), "codex");
-            assert_eq!(spec.args.first().map(String::as_str), Some("exec"));
+            assert_eq!(spec.args.first().map(symbiote_adapter_cli::CommandArg::as_str), Some("exec"));
             assert!(spec.args.iter().any(|arg| arg == "--json"));
             assert!(
                 spec.args
                     .windows(2)
                     .any(|pair| pair[0] == "--output-schema" && !pair[1].is_empty())
             );
-            assert_eq!(spec.args.last().map(String::as_str), Some("-"));
+            assert_eq!(spec.args.last().map(symbiote_adapter_cli::CommandArg::as_str), Some("-"));
             assert!(spec.stdin.contains("CapabilityId:"));
         }
         Some(())
@@ -442,7 +442,7 @@ fn acli_05_pre_execution_cancel_avoids_spawning_subprocess() {
 fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
     let checked = PromptText::from_str("--help should not run").ok().map(|prompt| {
         let expected_schema = provider_response_json_schema().to_string();
-        let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt).expect("agy spec");
+        let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt);
         assert_eq!(agy_spec.program.as_str(), "agy");
         assert_eq!(
             &agy_spec.args.as_slice()[..7],
@@ -456,14 +456,16 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
                 expected_schema.as_str(),
             ]
         );
-        assert_eq!(agy_spec.args.last().map(String::as_str), Some("--print=--help should not run"));
+        assert_eq!(
+            agy_spec.args.last().map(symbiote_adapter_cli::CommandArg::as_str),
+            Some("--print=--help should not run")
+        );
         assert_eq!(agy_spec.stdin.as_str(), "");
 
         let agy_write = build_command_spec(
             &CliProviderConfig::agy().with_execution_mode(CliExecutionMode::WorkspaceWrite),
             &prompt,
-        )
-        .expect("agy write spec");
+        );
         assert_eq!(
             &agy_write.args.as_slice()[..7],
             &[
@@ -478,26 +480,27 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
         );
         assert_eq!(agy_write.stdin.as_str(), "");
 
-        let codex_spec =
-            build_command_spec(&CliProviderConfig::codex(), &prompt).expect("codex spec");
+        let codex_spec = build_command_spec(&CliProviderConfig::codex(), &prompt);
         assert_eq!(codex_spec.program.as_str(), "codex");
         assert_eq!(
             &codex_spec.args.as_slice()[..7],
             &["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--color", "never"]
         );
-        assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
+        assert_eq!(codex_spec.args.last().map(symbiote_adapter_cli::CommandArg::as_str), Some("-"));
         assert_eq!(codex_spec.stdin.as_str(), "--help should not run");
 
         let codex_write = build_command_spec(
             &CliProviderConfig::codex().with_execution_mode(CliExecutionMode::WorkspaceWrite),
             &prompt,
-        )
-        .expect("codex write spec");
+        );
         assert_eq!(
             &codex_write.args.as_slice()[..7],
             &["exec", "--json", "--ephemeral", "--sandbox", "workspace-write", "--color", "never"]
         );
-        assert_eq!(codex_write.args.last().map(String::as_str), Some("-"));
+        assert_eq!(
+            codex_write.args.last().map(symbiote_adapter_cli::CommandArg::as_str),
+            Some("-")
+        );
         assert_eq!(codex_write.stdin.as_str(), "--help should not run");
     });
     assert_eq!(checked, Some(()));
@@ -3969,11 +3972,10 @@ fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
     let json_err = serde_json::from_str::<CommandArgs>(r#"["secret\u0000arg"]"#)
         .expect_err("NUL byte in JSON CommandArgs must fail closed");
     assert!(!json_err.to_string().contains("secret"), "{json_err}");
-    let nul_prompt = symbiote_provider_contract::PromptText::try_new("secret\0prompt".to_owned())
-        .expect("nul prompt");
-    let spec_nul_err = build_command_spec(&CliProviderConfig::agy(), &nul_prompt)
-        .expect_err("NUL byte in agy prompt must fail closed");
-    assert!(!spec_nul_err.to_string().contains("secret"), "{spec_nul_err}");
+    let prompt_nul_err =
+        symbiote_provider_contract::PromptText::try_new("secret\0prompt".to_owned())
+            .expect_err("NUL byte in PromptText must fail closed");
+    assert!(!prompt_nul_err.to_string().contains("secret"), "{prompt_nul_err}");
     let prompt: symbiote_provider_contract::PromptText = "hi".parse().expect("prompt");
     let mut passed_on: Vec<Vec<String>> = Vec::new();
     for (mut config, extra) in [
@@ -3991,11 +3993,67 @@ fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
         let args = extra.iter().map(|arg| arg.parse::<CliArg>().expect("arg")).collect();
         if let Ok(list) = ExtraCliArgs::try_new(args) {
             config.extra_args = list;
-            let spec = build_command_spec(&config, &prompt).expect("valid prompt spec");
-            passed_on.push(spec.args.iter().filter(|arg| !arg.starts_with('{')).cloned().collect());
+            let spec = build_command_spec(&config, &prompt);
+            passed_on.push(
+                spec.args
+                    .iter()
+                    .filter(|arg| !arg.starts_with('{'))
+                    .map(|arg| arg.as_str().to_owned())
+                    .collect(),
+            );
         }
     }
     assert_eq!(passed_on, Vec::<Vec<String>>::new(), "passed on");
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-06`).
+#[test]
+fn acli_06_bounded_probe_helpers_require_validated_program_and_args() {
+    use symbiote_adapter_cli::{CommandArgs, ProgramName};
+
+    // NUL-bearing program names and arguments fail closed at construction before execution.
+    let prog_err = ProgramName::try_new("/bin/pref\0suff".to_owned())
+        .expect_err("NUL byte in ProgramName must fail closed");
+    assert!(!prog_err.to_string().contains("pref"), "{prog_err}");
+    assert!(!prog_err.to_string().contains("suff"), "{prog_err}");
+
+    let args_err = CommandArgs::try_new(vec!["-c".to_owned(), "echo pref\0suff".to_owned()])
+        .expect_err("NUL byte in CommandArgs must fail closed");
+    assert!(args_err.to_string().contains("command argument 2"), "{args_err}");
+    assert!(!args_err.to_string().contains("pref"), "{args_err}");
+    assert!(!args_err.to_string().contains("suff"), "{args_err}");
+
+    #[cfg(unix)]
+    {
+        use core::time::Duration;
+
+        use symbiote_adapter_cli::{
+            ProbeHelperError, probe_helper_exit_code, probe_helper_stdout, static_command_arg,
+        };
+
+        type ProbeExitFn =
+            fn(&ProgramName, &CommandArgs, Duration) -> Result<Option<i32>, std::io::Error>;
+        type ProbeStdoutResult = Result<(Option<i32>, String), ProbeHelperError>;
+        type ProbeStdoutFn = fn(&ProgramName, &CommandArgs, Duration) -> ProbeStdoutResult;
+
+        // Compile-time signature check: both helper probes accept only validated ProgramName and CommandArgs.
+        let _: ProbeExitFn = probe_helper_exit_code;
+        let _: ProbeStdoutFn = probe_helper_stdout;
+
+        let args = CommandArgs::from_validated_array([
+            static_command_arg!("-c"),
+            static_command_arg!("printf ok"),
+        ]);
+        let exit = probe_helper_exit_code(&ProgramName::POSIX_SHELL, &args, Duration::from_secs(5))
+            .expect("valid probe_helper_exit_code must run");
+        assert_eq!(exit, Some(0));
+
+        let (code, stdout) =
+            probe_helper_stdout(&ProgramName::POSIX_SHELL, &args, Duration::from_secs(5))
+                .expect("valid probe_helper_stdout must run");
+        assert_eq!(code, Some(0));
+        assert_eq!(stdout, "ok");
+    }
 }
 
 #[test]

@@ -9,7 +9,9 @@ use symbiote_runtime::TempIdPort;
 
 use crate::provider::{CliProviderKind, OutputSchemaPath};
 #[cfg(unix)]
-use crate::runner::{Answer, Reads, ask};
+use crate::runner::{Answer, CommandArg, CommandArgs, ProgramName, Reads, ask};
+#[cfg(unix)]
+use crate::static_command_arg;
 
 pub(super) const CODEX_SCHEMA_DIR_PREFIX: &str = "symbiote-codex-schema-";
 pub(super) const CODEX_SCHEMA_FILE_NAME: &str = "provider-response.schema.json";
@@ -72,8 +74,12 @@ pub(super) fn says_that_process_is_dead(answer: &Answer) -> bool {
 pub(super) fn is_process_dead(pid: crate::runner::PosixPid) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        let pid_str = pid.as_u32().to_string();
-        ask("/bin/kill", &["-0", "--", &pid_str], Reads::Stderr)
+        let args = CommandArgs::from_validated_array([
+            static_command_arg!("-0"),
+            static_command_arg!("--"),
+            CommandArg::from(pid.as_u32()),
+        ]);
+        ask(&ProgramName::KILL, &args, Reads::Stderr)
             .map(|answer| says_that_process_is_dead(&answer))
     }
     #[cfg(not(unix))]

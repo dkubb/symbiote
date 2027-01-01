@@ -65,7 +65,7 @@ pub mod worker_log;
 
 pub use symbiote_provider_contract::{
     ExpansionDto, MAX_PROMPT_BYTES, ModelName, ParseError, ParsedProviderOutput, PromptText,
-    ProviderResponseDto, ResponseSchemaProfile, parse_provider_response,
+    PromptTextError, ProviderResponseDto, ResponseSchemaProfile, parse_provider_response,
     provider_response_json_schema, provider_response_openai_strict_schema, render_job_prompt,
     render_job_prompt_for_profile,
 };
