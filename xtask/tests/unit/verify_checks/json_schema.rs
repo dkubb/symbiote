@@ -961,3 +961,254 @@ fn generic_json_schema_id_covers_glob_imports_token_prefixes_and_nested_load_err
 
     Ok(())
 }
+
+#[test]
+fn json_schema_scope_overlay_preserves_nested_inheritance_and_sibling_isolation() {
+    // Nested blocks inherit outer aliases and mod edges without suffix fallback.
+    let nested_inherit = concat!(
+        "mod exports { pub use schemars::JsonSchema as OuterJS; }\n",
+        "fn f() {\n",
+        "    use exports as e;\n",
+        "    {\n",
+        "        use e::OuterJS as MidJS;\n",
+        "        {\n",
+        "            use std::fmt;\n",
+        "            impl<T> MidJS for DeepWrap<T> {}\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(nested_inherit), Ok(Some(8)));
+
+    // Violating qualified path inside a nested overlay resolves module alias from enclosing block.
+    let nested_qualified = concat!(
+        "mod exports { pub use schemars::JsonSchema as OuterJS; }\n",
+        "fn f() {\n",
+        "    use exports as e;\n",
+        "    {\n",
+        "        use std::fmt;\n",
+        "        impl<T> e::OuterJS for DeepQual<T> {}\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(nested_qualified),
+        Ok(Some(6))
+    );
+
+    // Block-local module export via glob reaches an inline child mod via use super::* and fails.
+    let block_glob_child_violation = concat!(
+        "fn f() {\n",
+        "    mod local_exp { pub use schemars::JsonSchema as LocalJS; }\n",
+        "    use local_exp::*;\n",
+        "    mod inner {\n",
+        "        use super::*;\n",
+        "        impl<T> LocalJS for BadWrap<T> {}\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(block_glob_child_violation),
+        Ok(Some(6))
+    );
+
+    // Block-local alias does not leak into a following sibling function.
+    let sibling_isolation = concat!(
+        "fn first() {\n",
+        "    mod local_exp { pub use schemars::JsonSchema as LocalJS; }\n",
+        "    use local_exp::*;\n",
+        "    mod inner {\n",
+        "        use super::*;\n",
+        "        impl<T> LocalJS for OkWrap<T> { fn schema_id() {} }\n",
+        "    }\n",
+        "}\n",
+        "fn second() {\n",
+        "    impl<T> LocalJS for Unrelated<T> {}\n",
+        "}\n",
+    );
+    assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(sibling_isolation), Ok(None));
+
+    // Inline child module inside a block overlay detects violations via super::LocalJS.
+    let nested_mod_violation = concat!(
+        "fn f() {\n",
+        "    use schemars::JsonSchema as LocalJS;\n",
+        "    mod inner {\n",
+        "        impl<T> super::LocalJS for BadWrap<T> {}\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(nested_mod_violation),
+        Ok(Some(4))
+    );
+
+    // Macro body resolves public crate:: exports without exposing private root aliases.
+    let macro_private_root_alias =
+        concat!("use schemars::JsonSchema as J;\n", "sample! { impl<T> crate::J for X<T> {} }\n",);
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(macro_private_root_alias),
+        Ok(None)
+    );
+    let macro_public_root_alias = concat!(
+        "pub use schemars::JsonSchema as J;\n",
+        "sample! { impl<T> crate::J for X<T> {} }\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(macro_public_root_alias),
+        Ok(Some(2))
+    );
+}
+
+#[test]
+fn json_schema_scope_overlay_rolls_back_macros() {
+    // Block-local non-forwarding macro does not suppress calls in a following sibling block.
+    let local_macro_removed = concat!(
+        "fn first() {\n",
+        "    macro_rules! local_eat { ($x:ident) => { struct $x; }; }\n",
+        "    local_eat!(impl<T> schemars::JsonSchema for Ignored<T> {});\n",
+        "}\n",
+        "fn second() {\n",
+        "    local_eat!(impl<T> schemars::JsonSchema for Caught<T> {});\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(local_macro_removed),
+        Ok(Some(6))
+    );
+
+    // Block defining a non-forwarding then forwarding macro does not hide sibling violations.
+    let double_transition_removed = concat!(
+        "fn first() {\n",
+        "    macro_rules! flip { ($x:ident) => { struct $x; }; }\n",
+        "    macro_rules! flip { ($($t:tt)*) => { $($t)* }; }\n",
+        "    flip!(impl<T> schemars::JsonSchema for OkWrap<T> { fn schema_id() {} });\n",
+        "}\n",
+        "fn second() {\n",
+        "    flip!(impl<T> schemars::JsonSchema for Caught<T> {});\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(double_transition_removed),
+        Ok(Some(7))
+    );
+
+    // Non-forwarding macro inside a block-local inline mod suppresses locally without leaking.
+    let nested_mod_macro_local_only = concat!(
+        "fn first() {\n",
+        "    mod inner {\n",
+        "        macro_rules! inner_eat { ($x:ident) => { struct $x; }; }\n",
+        "    }\n",
+        "    inner_eat!(impl<T> schemars::JsonSchema for Ignored<T> {});\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(nested_mod_macro_local_only),
+        Ok(None)
+    );
+    let nested_mod_macro_removed = concat!(
+        "fn first() {\n",
+        "    mod inner {\n",
+        "        macro_rules! inner_eat { ($x:ident) => { struct $x; }; }\n",
+        "    }\n",
+        "    inner_eat!(impl<T> schemars::JsonSchema for Ignored<T> {});\n",
+        "}\n",
+        "fn second() {\n",
+        "    inner_eat!(impl<T> schemars::JsonSchema for Caught<T> {});\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(nested_mod_macro_removed),
+        Ok(Some(8))
+    );
+
+    // Outer non-forwarding macro shadowed by forwarding macro catches inside block and restores.
+    let shadowed_macro_caught = concat!(
+        "macro_rules! eat { ($x:ident) => { struct $x; }; }\n",
+        "fn first() {\n",
+        "    macro_rules! eat { ($($t:tt)*) => { $($t)* }; }\n",
+        "    eat!(impl<T> schemars::JsonSchema for CaughtInner<T> {});\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(shadowed_macro_caught),
+        Ok(Some(4))
+    );
+
+    let shadowed_macro_restored = concat!(
+        "macro_rules! eat { ($x:ident) => { struct $x; }; }\n",
+        "fn first() {\n",
+        "    macro_rules! eat { ($($t:tt)*) => { $($t)* }; }\n",
+        "    eat!(impl<T> schemars::JsonSchema for OkWrap<T> { fn schema_id() {} });\n",
+        "}\n",
+        "fn second() {\n",
+        "    eat!(impl<T> schemars::JsonSchema for StillIgnored<T> {});\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(shadowed_macro_restored),
+        Ok(None)
+    );
+
+    // Duplicate forwarding macro_rules stays forwarding rather than toggling off.
+    let duplicate_forwarding = concat!(
+        "macro_rules! fwd_twice { ($($t:tt)*) => { $($t)* }; }\n",
+        "macro_rules! fwd_twice { ($($t:tt)*) => { $($t)* }; }\n",
+        "fwd_twice!(impl<T> schemars::JsonSchema for CaughtTwice<T> {});\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(duplicate_forwarding),
+        Ok(Some(3))
+    );
+}
+
+#[test]
+fn json_schema_scope_overlay_handles_parent_and_token_bindings() {
+    // Nested item and token overlays inherit non-root parent module resolution for super:: paths.
+    let item_parent_super = concat!(
+        "mod outer {\n",
+        "    use schemars::JsonSchema as J;\n",
+        "    mod m {\n",
+        "        fn f() {\n",
+        "            use std::fmt;\n",
+        "            impl<T> super::J for X<T> {}\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(item_parent_super),
+        Ok(Some(6))
+    );
+    let token_parent_super = concat!(
+        "mod outer {\n",
+        "    use schemars::JsonSchema as J;\n",
+        "    mod m {\n",
+        "        wrap!(use std::fmt; impl<T> super::J for X<T> {} ???);\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(token_parent_super),
+        Ok(Some(4))
+    );
+
+    // Token-level local use bindings inherit non-root enclosing function aliases without leaking.
+    let token_binding_inherits_fn_scope = concat!(
+        "fn f() {\n",
+        "    use schemars::JsonSchema as J;\n",
+        "    wrap!(use std::fmt; impl<T> J for X<T> {} ???);\n",
+        "}\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(token_binding_inherits_fn_scope),
+        Ok(Some(3))
+    );
+    let token_binding_isolation = concat!(
+        "wrap!(use schemars::JsonSchema as TokJS; impl<T> TokJS for OkWrap<T> { fn schema_id() {} } ???);\n",
+        "wrap!(impl<T> TokJS for Unrelated<T> {} ???);\n",
+    );
+    assert_eq!(
+        super::find_generic_json_schema_impl_missing_schema_id(token_binding_isolation),
+        Ok(None)
+    );
+}

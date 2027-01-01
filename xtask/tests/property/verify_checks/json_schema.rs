@@ -383,4 +383,187 @@ proptest! {
         let non_dir_res = check_generic_json_schema_id(&file_crates.path);
         prop_assert!(non_dir_res.is_err());
     }
+
+    #[test]
+    fn nested_scope_overlays_match_isomorphic_visibility_and_rollback_invariants(
+        alias in "[A-Z][a-z]{2,6}Ov",
+        ty_name in "[A-Z][a-z]{2,6}Ty",
+        depth in 1usize..=4,
+        leak_check in any::<bool>(),
+    ) {
+        use std::fmt::Write as _;
+
+        // Nested blocks inherit outer aliases and mod edges without suffix fallback,
+        // and local imports plus macro shadows roll back cleanly on scope exit.
+        let mut src = String::from(
+            "mod exports { pub use schemars::JsonSchema as BaseJS; }\n\
+            macro_rules! eat { ($x:ident) => { struct $x; }; }\n\
+            fn scoped() {\n",
+        );
+        let _ = write!(
+            src,
+            "    {{\n\
+                 use exports as e;\n\
+                 use e::BaseJS as {alias};\n\
+                 macro_rules! local_eat {{ ($x:ident) => {{ struct $x; }}; }}\n\
+                 macro_rules! eat {{ ($($t:tt)*) => {{ $($t)* }}; }}\n\
+                 local_eat!(impl<T> {alias} for Ignored<T> {{}});\n\
+                 eat!(impl<T> {alias} for OkWrap<T> {{ fn schema_id() {{}} }});\n",
+        );
+        for level in 0..depth {
+            let _ = writeln!(src, "        {{ use std::fmt as fmt_{level};");
+        }
+        if leak_check {
+            let _ = writeln!(src, "        impl<T> {alias} for {ty_name}<T> {{ fn schema_id() {{}} }}");
+        } else {
+            let _ = writeln!(src, "        impl<T> {alias} for {ty_name}<T> {{}}");
+        }
+        for _ in 0..depth {
+            src.push_str("        }\n");
+        }
+        src.push_str("    }\n");
+        let _ = write!(
+            src,
+            "    {{\n\
+                 impl<T> {alias} for Unrelated<T> {{}}\n\
+                 eat!(impl<T> schemars::JsonSchema for StillIgnored<T> {{}});\n\
+             }}\n\
+             wrap!(use schemars::JsonSchema as Tok{alias}; impl<T> Tok{alias} for OkTok<T> {{ fn schema_id() {{}} }} ???);\n\
+             wrap!(impl<T> Tok{alias} for UnrelatedTok<T> {{}} ???);\n\
+            }}\n",
+        );
+        let res = find_generic_json_schema_impl_missing_schema_id(&src)
+            .map_err(TestCaseError::fail)?;
+        if leak_check {
+            prop_assert_eq!(res, None);
+        } else {
+            let expected_line = 11 + depth;
+            prop_assert_eq!(res, Some(expected_line));
+        }
+
+        // Qualified path through an enclosing module alias inside a nested overlay is caught.
+        let qual_src = format!(
+            "mod exports {{ pub use schemars::JsonSchema as {alias}; }}\n\
+             fn f() {{ use exports as e; {{ use std::fmt; impl<T> e::{alias} for {ty_name}<T> {{}} }} }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&qual_src).map_err(TestCaseError::fail)?,
+            Some(2)
+        );
+
+        // Block-local module glob export reaches an inline child mod via use super::* and fails.
+        let glob_child_src = format!(
+            "fn f() {{ mod le {{ pub use schemars::JsonSchema as {alias}; }} use le::*; mod inner {{ use super::*; impl<T> {alias} for {ty_name}<T> {{}} }} }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&glob_child_src).map_err(TestCaseError::fail)?,
+            Some(1)
+        );
+
+        // Nested item and token overlays inherit non-root parent module resolution for super:: paths.
+        let item_parent_super = format!(
+            "mod outer {{ use schemars::JsonSchema as {alias};\n\
+             mod m {{ fn f() {{ use std::fmt; impl<T> super::{alias} for {ty_name}<T> {{}} }} }} }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&item_parent_super)
+                .map_err(TestCaseError::fail)?,
+            Some(2)
+        );
+        let token_parent_super = format!(
+            "mod outer {{ use schemars::JsonSchema as {alias};\n\
+             mod m {{ wrap!(use std::fmt; impl<T> super::{alias} for {ty_name}<T> {{}} ???); }} }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&token_parent_super)
+                .map_err(TestCaseError::fail)?,
+            Some(2)
+        );
+
+        // Token-level local use bindings inherit non-root enclosing function aliases.
+        let tok_inherit = format!(
+            "fn f() {{ use schemars::JsonSchema as {alias}; wrap!(use std::fmt; impl<T> {alias} for {ty_name}<T> {{}} ???); }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&tok_inherit)
+                .map_err(TestCaseError::fail)?,
+            Some(1)
+        );
+
+        // Macro body resolves public crate:: exports without exposing private root aliases.
+        let priv_mac = format!("use schemars::JsonSchema as {alias};\nsample! {{ impl<T> crate::{alias} for {ty_name}<T> {{}} }}\n");
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&priv_mac).map_err(TestCaseError::fail)?,
+            None
+        );
+        let pub_mac = format!("pub use schemars::JsonSchema as {alias};\nsample! {{ impl<T> crate::{alias} for {ty_name}<T> {{}} }}\n");
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&pub_mac).map_err(TestCaseError::fail)?,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn macro_forwarding_rollback_and_shadowing_hold_invariants(
+        ty_name in "[A-Z][a-z]{2,6}Mc",
+    ) {
+        // Local non-forwarding macro removed on exit so sibling call is scanned.
+        let removed_src = format!(
+            "fn a() {{ macro_rules! local_eat {{ ($x:ident) => {{ struct $x; }}; }} local_eat!(impl<T> schemars::JsonSchema for Ignored<T> {{}}); }}\n\
+             fn b() {{ local_eat!(impl<T> schemars::JsonSchema for {ty_name}<T> {{}}); }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&removed_src).map_err(TestCaseError::fail)?,
+            Some(2)
+        );
+
+        // Block defining a non-forwarding then forwarding macro does not hide sibling violations.
+        let flip_src = format!(
+            "fn a() {{ macro_rules! flip {{ ($x:ident) => {{ struct $x; }}; }} macro_rules! flip {{ ($($t:tt)*) => {{ $($t)* }}; }} flip!(impl<T> schemars::JsonSchema for Ok<T> {{ fn schema_id() {{}} }}); }}\n\
+             fn b() {{ flip!(impl<T> schemars::JsonSchema for {ty_name}<T> {{}}); }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&flip_src).map_err(TestCaseError::fail)?,
+            Some(2)
+        );
+
+        // Non-forwarding macro inside a block-local inline mod suppresses locally without leaking.
+        let inner_mod_local_src = format!(
+            "fn a() {{ mod inner {{ macro_rules! inner_eat {{ ($x:ident) => {{ struct $x; }}; }} }} inner_eat!(impl<T> schemars::JsonSchema for {ty_name}<T> {{}}); }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&inner_mod_local_src)
+                .map_err(TestCaseError::fail)?,
+            None
+        );
+        let inner_mod_src = format!(
+            "fn a() {{ mod inner {{ macro_rules! inner_eat {{ ($x:ident) => {{ struct $x; }}; }} }} inner_eat!(impl<T> schemars::JsonSchema for Ignored<T> {{}}); }}\n\
+             fn b() {{ inner_eat!(impl<T> schemars::JsonSchema for {ty_name}<T> {{}}); }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&inner_mod_src).map_err(TestCaseError::fail)?,
+            Some(2)
+        );
+
+        // Shadowing outer non-forwarding macro with forwarding macro catches sole inner violation.
+        let shadow_hit_src = format!(
+            "macro_rules! eat {{ ($x:ident) => {{ struct $x; }}; }}\n\
+             fn a() {{ macro_rules! eat {{ ($($t:tt)*) => {{ $($t)* }}; }} eat!(impl<T> schemars::JsonSchema for {ty_name}<T> {{}}); }}\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&shadow_hit_src).map_err(TestCaseError::fail)?,
+            Some(2)
+        );
+
+        // Duplicate forwarding macro_rules stays forwarding.
+        let dup_fwd_src = format!(
+            "macro_rules! fwd {{ ($($t:tt)*) => {{ $($t)* }}; }}\n\
+             macro_rules! fwd {{ ($($t:tt)*) => {{ $($t)* }}; }}\n\
+             fwd!(impl<T> schemars::JsonSchema for {ty_name}<T> {{}});\n"
+        );
+        prop_assert_eq!(
+            find_generic_json_schema_impl_missing_schema_id(&dup_fwd_src).map_err(TestCaseError::fail)?,
+            Some(3)
+        );
+    }
 }

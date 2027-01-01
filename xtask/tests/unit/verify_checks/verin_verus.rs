@@ -683,3 +683,229 @@ fn verin_verus_covers_globs_nested_load_errors_and_token_edge_cases() -> Result<
 
     Ok(())
 }
+
+#[test]
+fn verin_scope_overlay_preserves_nested_inheritance_and_sibling_isolation() {
+    // Nested blocks inherit outer aliases and mod edges without suffix fallback.
+    let nested_inherit = concat!(
+        "mod exports { pub use verin::domain as outer_dom; }\n",
+        "fn f() {\n",
+        "    use exports as e;\n",
+        "    {\n",
+        "        use e::outer_dom as mid_dom;\n",
+        "        {\n",
+        "            use std::fmt;\n",
+        "            #[mid_dom(1..=4)]\n",
+        "            struct Deep(u8);\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(nested_inherit), Ok(true));
+
+    // Violating qualified path inside a nested overlay resolves module alias from enclosing block.
+    let nested_qualified = concat!(
+        "mod exports { pub use verin::domain as outer_dom; }\n",
+        "fn f() {\n",
+        "    use exports as e;\n",
+        "    {\n",
+        "        use std::fmt;\n",
+        "        #[e::outer_dom(1..=4)]\n",
+        "        struct DeepQual(u8);\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(nested_qualified), Ok(true));
+
+    // Block-local module export via glob reaches an inline child mod via use super::* and hits.
+    let block_glob_child_hit = concat!(
+        "fn f() {\n",
+        "    mod local_exp { pub use verin::domain as local_dom; }\n",
+        "    use local_exp::*;\n",
+        "    mod inner {\n",
+        "        use super::*;\n",
+        "        #[local_dom(1..=4)]\n",
+        "        struct Caught(u8);\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(block_glob_child_hit), Ok(true));
+
+    // Block-local alias does not leak into a following sibling function.
+    let sibling_isolation = concat!(
+        "fn first() {\n",
+        "    mod local_exp { pub use verin::domain as local_dom; }\n",
+        "    use local_exp::*;\n",
+        "    mod inner {\n",
+        "        use super::*;\n",
+        "        struct Clean;\n",
+        "    }\n",
+        "}\n",
+        "fn second() {\n",
+        "    #[local_dom(1..=4)]\n",
+        "    struct Unrelated(u8);\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(sibling_isolation), Ok(false));
+
+    let nested_mod_hit = concat!(
+        "fn f() {\n",
+        "    use verin::domain as local_dom;\n",
+        "    mod inner {\n",
+        "        #[super::local_dom(1..=4)]\n",
+        "        struct Caught(u8);\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(nested_mod_hit), Ok(true));
+
+    // Macro body resolves public crate:: exports without exposing private root aliases.
+    let macro_private_root_alias =
+        concat!("use verin::domain as d;\n", "sample! { #[crate::d(1..=2)] struct S(u8); }\n",);
+    assert_eq!(super::source_uses_verin_macros(macro_private_root_alias), Ok(false));
+    let macro_public_root_alias =
+        concat!("pub use verin::domain as d;\n", "sample! { #[crate::d(1..=2)] struct S(u8); }\n",);
+    assert_eq!(super::source_uses_verin_macros(macro_public_root_alias), Ok(true));
+}
+
+#[test]
+fn verin_scope_overlay_rolls_back_macros() {
+    // Block-local non-forwarding macro does not suppress calls in a following sibling block.
+    let local_macro_removed = concat!(
+        "fn first() {\n",
+        "    macro_rules! local_eat { ($x:ident) => { struct $x; }; }\n",
+        "    local_eat!(#[verin::domain(1..=2)] struct Ignored(u8););\n",
+        "}\n",
+        "fn second() {\n",
+        "    local_eat!(#[verin::domain(1..=2)] struct Caught(u8););\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(local_macro_removed), Ok(true));
+
+    // Block defining a non-forwarding then forwarding macro does not hide sibling attributes.
+    let double_transition_removed = concat!(
+        "fn first() {\n",
+        "    macro_rules! flip { ($x:ident) => { struct $x; }; }\n",
+        "    macro_rules! flip { ($($t:tt)*) => { $($t)* }; }\n",
+        "    flip!(struct Clean;);\n",
+        "}\n",
+        "fn second() {\n",
+        "    flip!(#[verin::domain(1..=2)] struct Caught(u8););\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(double_transition_removed), Ok(true));
+
+    // Non-forwarding macro inside a block-local inline mod suppresses locally without leaking.
+    let nested_mod_macro_local_only = concat!(
+        "fn first() {\n",
+        "    mod inner {\n",
+        "        macro_rules! inner_eat { ($x:ident) => { struct $x; }; }\n",
+        "    }\n",
+        "    inner_eat!(#[verin::domain(1..=2)] struct Ignored(u8););\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(nested_mod_macro_local_only), Ok(false));
+    let nested_mod_macro_removed = concat!(
+        "fn first() {\n",
+        "    mod inner {\n",
+        "        macro_rules! inner_eat { ($x:ident) => { struct $x; }; }\n",
+        "    }\n",
+        "    inner_eat!(#[verin::domain(1..=2)] struct Ignored(u8););\n",
+        "}\n",
+        "fn second() {\n",
+        "    inner_eat!(#[verin::domain(1..=2)] struct Caught(u8););\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(nested_mod_macro_removed), Ok(true));
+
+    // Outer non-forwarding macro shadowed by forwarding macro catches inside block and restores.
+    let shadowed_macro_caught = concat!(
+        "macro_rules! eat { ($x:ident) => { struct $x; }; }\n",
+        "fn first() {\n",
+        "    macro_rules! eat { ($($t:tt)*) => { $($t)* }; }\n",
+        "    eat!(#[verin::domain(1..=2)] struct CaughtInner(u8););\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(shadowed_macro_caught), Ok(true));
+
+    let shadowed_macro_restored = concat!(
+        "macro_rules! eat { ($x:ident) => { struct $x; }; }\n",
+        "fn first() {\n",
+        "    macro_rules! eat { ($($t:tt)*) => { $($t)* }; }\n",
+        "    eat!(struct Clean;);\n",
+        "}\n",
+        "fn second() {\n",
+        "    eat!(#[verin::domain(1..=2)] struct StillIgnored(u8););\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(shadowed_macro_restored), Ok(false));
+
+    // Duplicate forwarding macro_rules stays forwarding rather than toggling off.
+    let duplicate_forwarding = concat!(
+        "macro_rules! fwd_twice { ($($t:tt)*) => { $($t)* }; }\n",
+        "macro_rules! fwd_twice { ($($t:tt)*) => { $($t)* }; }\n",
+        "fwd_twice!(#[verin::domain(1..=2)] struct CaughtTwice(u8););\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(duplicate_forwarding), Ok(true));
+}
+
+#[test]
+fn verin_scope_overlay_handles_parent_and_token_bindings() {
+    // Nested item and token overlays inherit non-root parent module resolution for super:: paths.
+    let item_parent_super = concat!(
+        "mod outer {\n",
+        "    use verin::domain as d;\n",
+        "    mod m {\n",
+        "        fn f() {\n",
+        "            use std::fmt;\n",
+        "            #[super::d(1..=2)]\n",
+        "            struct X(u8);\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(item_parent_super), Ok(true));
+    let token_parent_super = concat!(
+        "mod outer {\n",
+        "    use verin::domain as d;\n",
+        "    mod m {\n",
+        "        wrap!(use std::fmt; #[super::d(1..=2)] struct X(u8); ???);\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(token_parent_super), Ok(true));
+
+    // Token-level local use bindings inherit non-root enclosing function aliases without leaking.
+    let token_binding_inherits_fn_scope = concat!(
+        "fn f() {\n",
+        "    use verin::domain as d;\n",
+        "    wrap!(use std::fmt; #[d(1..=2)] struct X(u8); ???);\n",
+        "}\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(token_binding_inherits_fn_scope), Ok(true));
+    let token_binding_isolation = concat!(
+        "wrap!(use verin::domain as tok_dom; struct Clean; ???);\n",
+        "wrap!(#[tok_dom(1..=2)] struct Unrelated(u8); ???);\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(token_binding_isolation), Ok(false));
+
+    // Inner attribute resolves through a local use in the same macro body.
+    let macro_inner_attr_with_use =
+        "wrap!(#![local_dom(1..=2)] use verin::domain as local_dom; struct S(u8););\n";
+    assert_eq!(super::source_uses_verin_macros(macro_inner_attr_with_use), Ok(true));
+
+    // Duplicate non-forwarding macro, unbound metavars, non-macro_rules bang, and clean aliases.
+    let clean_macro_edges = concat!(
+        "macro_rules! dup_eat { ($x:ident) => { struct $x; }; }\n",
+        "macro_rules! dup_eat { ($x:ident, $y:ident) => { struct $x; }; }\n",
+        "macro_rules! unbound_var { ($t:tt) => { $unbound $t }; }\n",
+        "wrap!(other ! not_mr {} ???);\n",
+        "fn clean_stmt_macro() { 1 + 2; println!(\"ok\"); }\n",
+        "use other_mod::other_attr as renamed_other;\n",
+        "use single_other as renamed_single;\n",
+        "#[renamed_other]\n",
+        "#[renamed_single]\n",
+        "struct Plain;\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(clean_macro_edges), Ok(false));
+}
