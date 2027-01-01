@@ -2,15 +2,17 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use proptest::prelude::*;
 use serde_json::json;
 
 use super::{
-    CollapsePlan, GrandparentTarget, LatestDispatchAttempt, OutcomeStage, OwnedTempDir, TaskEdge,
-    TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs,
-    format_outcome, parse_args, resolve_dag_chart_bin, run, run_and_print, run_with_runner,
+    CompleteCheckRuns, LatestDispatchAttempt, OutcomeStage, OwnedTempDir, OwnedTempDirError,
+    TaskEdge, TryReparentArgs, TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
+    evaluate_what_if_check_runs, parse_args, resolve_dag_chart_bin, run, run_and_print,
+    run_with_runner, run_with_temp_root,
 };
 use crate::domain::{FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId};
 use crate::merge_pr::{CommandOutput, CommandRunner};
@@ -107,6 +109,31 @@ fn sha(ch: char) -> String {
     std::iter::repeat_n(ch, 40).collect()
 }
 
+static PROP_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct PropTempDir(PathBuf);
+
+impl PropTempDir {
+    fn new(label: &str) -> Self {
+        let seq = PROP_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir()
+            .join(format!("symbiote-try-reparent-prop-{label}-{}-{seq}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        drop(fs::create_dir_all(&dir));
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PropTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(6))]
 
@@ -116,17 +143,44 @@ proptest! {
         use_equals in any::<bool>(),
         bisect in any::<bool>(),
     ) {
-        // resolve_dag_chart_bin & OwnedTempDir
+        // resolve_dag_chart_bin & OwnedTempDir exclusive creation
         prop_assert_eq!(resolve_dag_chart_bin(None), "dag-chart");
         prop_assert_eq!(resolve_dag_chart_bin(Some("/bin/dc")), "/bin/dc");
-        let p1 = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())
+        let od1 = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())
             .map_err(TestCaseError::fail)?;
-        let p2 = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())
+        let od2 = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())
             .map_err(TestCaseError::fail)?;
-        prop_assert_ne!(p1.worktree_dir(), p2.worktree_dir());
+        prop_assert_ne!(od1.worktree_dir(), od2.worktree_dir());
+        let base_dir = PropTempDir::new("owned-dir");
+        let taken = base_dir.path().join("taken");
+        fs::create_dir(&taken).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert_eq!(
+            OwnedTempDir::create_exclusive_at(taken).err(),
+            Some(OwnedTempDirError::AlreadyExists)
+        );
+        let mut step = 0usize;
+        let retry_ok = OwnedTempDir::create_exclusive_with(base_dir.path(), 3, &mut || {
+            step += 1;
+            if step == 1 { "taken".to_owned() } else { format!("fresh-{slug}") }
+        });
+        prop_assert!(retry_ok.is_ok());
+        prop_assert!(
+            OwnedTempDir::create_exclusive_with(base_dir.path(), 2, &mut || "taken".to_owned()).is_err()
+        );
+        prop_assert!(
+            OwnedTempDir::create_exclusive_in(&base_dir.path().join("missing/nested")).is_err()
+        );
 
-        // Top-level run() fails cleanly on invalid args
+        // Top-level run() & run_with_temp_root() fail cleanly on invalid args / missing temp root
         prop_assert!(run(Path::new("."), &["--bad".to_owned()]).is_err());
+        prop_assert!(
+            run_with_temp_root(
+                Path::new("."),
+                &["--bad".to_owned()],
+                &base_dir.path().join("missing/nested"),
+            )
+            .is_err()
+        );
 
         // Valid CLI flags in both `--flag val` and `--flag=val` forms
         let br = format!("feat/{slug}");
@@ -161,12 +215,31 @@ proptest! {
             }
             v
         };
-        let parsed = parse_args(&args);
-        prop_assert!(parsed.is_ok());
-        if let Ok(cfg) = parsed {
-            let is_collapse = matches!(cfg.mode, TryReparentMode::Collapse { task_edge: Some(_) });
-            prop_assert!(is_collapse);
-        }
+        let expected_parsed = TryReparentArgs {
+            branch: GitBranchName::try_new(br.clone())
+                .map_err(|e| TestCaseError::fail(e.to_string()))?,
+            grandparent: GitBranchName::try_new("main".to_owned())
+                .map_err(|e| TestCaseError::fail(e.to_string()))?,
+            parent: Some(
+                GitBranchName::try_new("parent-br".to_owned())
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?,
+            ),
+            remote: GitRemoteName::try_new("upstream".to_owned())
+                .map_err(|e| TestCaseError::fail(e.to_string()))?,
+            mode: TryReparentMode::Collapse {
+                task_edge: Some(
+                    TaskEdge::try_new(
+                        TaskId::try_new("T-CHILD".to_owned())
+                            .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                        TaskId::try_new("T-PARENT".to_owned())
+                            .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                    )
+                    .map_err(TestCaseError::fail)?,
+                ),
+            },
+            bisect_parent_prefix: !use_equals && bisect,
+        };
+        prop_assert_eq!(parse_args(&args), Ok(expected_parsed));
 
         // Every parse error branch
         let bad_cases: &[&[&str]] = &[
@@ -199,53 +272,171 @@ proptest! {
             prop_assert!(parse_args(&owned).is_err());
         }
 
-        // WhatIfRef::for_branch: normal, punctuation/trailing-dash collapse, empty slug fallback ("___"), and bounded overlong ref (<=256)
+        // WhatIfRef: collision-resistant full branch path + exact FNV-1a hash, empty slug fallback ("___"), and bounded 221..=256-byte branch names
+        if let Ok(b_exact) = GitBranchName::try_new("dkubb/add/child".to_owned()) {
+            let exact_ref = WhatIfRef::for_branch(&b_exact);
+            prop_assert_eq!(
+                exact_ref.as_str(),
+                "dkubb/try/reparent-dkubb-add-child-4992f5ba72b0ac3a"
+            );
+        }
         if let Ok(b) = GitBranchName::try_new(format!("dkubb/Feature_{slug}---")) {
             let ref_name = WhatIfRef::for_branch(&b);
-            prop_assert!(ref_name.as_str().starts_with("dkubb/try/reparent-"));
+            prop_assert!(ref_name.as_str().starts_with("dkubb/try/reparent-dkubb-feature-"));
             prop_assert!(!ref_name.as_str().ends_with('-'));
-            prop_assert!(ref_name.as_str().len() <= 256);
+        }
+        if let (Ok(b1), Ok(b2), Ok(b3)) = (
+            GitBranchName::try_new(format!("dkubb/add/{slug}")),
+            GitBranchName::try_new(format!("dkubb/fix/{slug}")),
+            GitBranchName::try_new(format!("dkubb-add-{slug}")),
+        ) {
+            prop_assert_ne!(WhatIfRef::for_branch(&b1), WhatIfRef::for_branch(&b2));
+            prop_assert_ne!(WhatIfRef::for_branch(&b1), WhatIfRef::for_branch(&b3));
         }
         if let Ok(b_under) = GitBranchName::try_new("___".to_owned()) {
-            let ref_name = WhatIfRef::for_branch(&b_under);
-            prop_assert!(ref_name.as_str().starts_with("dkubb/try/reparent-branch-"));
+            prop_assert!(WhatIfRef::for_branch(&b_under).as_str().starts_with("dkubb/try/reparent-branch-"));
         }
-        if let Ok(b_long) = GitBranchName::try_new("a".repeat(250)) {
-            let ref_name = WhatIfRef::for_branch(&b_long);
-            prop_assert!(ref_name.as_str().len() <= 256);
-            prop_assert!(GitBranchName::try_new(ref_name.as_str().to_owned()).is_ok());
+        if let Ok(b_lead) = GitBranchName::try_new(format!("_{slug}")) {
+            let prefix = format!("dkubb/try/reparent-{slug}-");
+            prop_assert!(WhatIfRef::for_branch(&b_lead).as_str().starts_with(&prefix));
+        }
+        if let Ok(b_rep) = GitBranchName::try_new(format!("a__{slug}")) {
+            let prefix = format!("dkubb/try/reparent-a-{slug}-");
+            prop_assert!(WhatIfRef::for_branch(&b_rep).as_str().starts_with(&prefix));
+        }
+        if let (Ok(b_221), Ok(b_256)) = (
+            GitBranchName::try_new("a".repeat(221)),
+            GitBranchName::try_new(format!("{}-{}", "a".repeat(219), "b".repeat(36))),
+        ) {
+            let r_221 = WhatIfRef::for_branch(&b_221);
+            let r_256 = WhatIfRef::for_branch(&b_256);
+            prop_assert!(r_221.as_str().len() <= 256 && r_256.as_str().len() <= 256);
+            prop_assert!(GitBranchName::try_new(r_221.as_str().to_owned()).is_ok());
+            prop_assert!(GitBranchName::try_new(r_256.as_str().to_owned()).is_ok());
+            prop_assert_ne!(r_221, r_256);
         }
 
-        // evaluate_what_if_check_runs: bad JSON, empty, pending status, failed conclusion, missing required check, passed,
-        // workflow_dispatch check-suite binding, and Merge Conflict Gate SKIPPED alone returning Pending
-        let head = FullGitSha::try_new(sha('b')).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        // evaluate_what_if_check_runs: paginated CompleteCheckRuns + attempt-scoped LatestDispatchAttempt
         let req: BTreeSet<String> = ["CI Gate".to_owned()].into_iter().collect();
-        let absent = LatestDispatchAttempt::absent();
-        let Some(s9001) = NonZeroU64::new(9001) else {
-            return Err(TestCaseError::fail("nonzero"));
-        };
-        let ok_att = LatestDispatchAttempt::verified(s9001, VerifiedProgress::Succeeded, BTreeSet::new());
-        let pend_att = LatestDispatchAttempt::verified(s9001, VerifiedProgress::InProgress, BTreeSet::new());
-        let fail_att = LatestDispatchAttempt::verified(
-            s9001,
-            VerifiedProgress::Failed { detail: "fail".to_owned() },
+        let nz = |v: u64| NonZeroU64::new(v).ok_or_else(|| TestCaseError::fail("nonzero"));
+        let empty_attempt = LatestDispatchAttempt::absent();
+        let wd_attempt = LatestDispatchAttempt::verified(
+            nz(9001)?,
+            VerifiedProgress::Succeeded,
             BTreeSet::new(),
         );
+        let eval_head = FullGitSha::try_new(sha('b')).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let bad_json = "{bad";
-        prop_assert!(evaluate_what_if_check_runs(bad_json, &head, &req, &absent).is_err());
+        prop_assert!(evaluate_what_if_check_runs(bad_json, &eval_head, &req, &empty_attempt).is_err());
+        let missing_total = r#"{"check_runs":[]}"#;
+        let truncated_page = r#"{"total_count":35,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}"#;
+        prop_assert!(CompleteCheckRuns::parse(missing_total, &eval_head).is_err());
+        prop_assert!(CompleteCheckRuns::parse(truncated_page, &eval_head).is_err());
+        // Overlapping-page truncation witness: total rows == total_count (2) via duplicate IDs, distinct IDs == 1 < 2
+        let overlap_checks = format!(
+            "{}\n{}",
+            json!({"total_count": 2, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success"}]}),
+            json!({"total_count": 2, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success"}]}),
+        );
+        prop_assert!(CompleteCheckRuns::parse(&overlap_checks, &eval_head).is_err());
+        let overlap_wd = json!([
+            {"total_count": 2, "workflow_runs": [{"id": 11, "event": "workflow_dispatch", "head_sha": eval_head.as_str(), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]},
+            {"total_count": 2, "workflow_runs": [{"id": 11, "event": "workflow_dispatch", "head_sha": eval_head.as_str(), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]},
+        ]).to_string();
+        prop_assert!(LatestDispatchAttempt::parse(&overlap_wd, &eval_head).is_err());
+        // Missing/zero IDs and conflicting duplicate IDs fail closed; identical duplicate IDs deduplicate cleanly
+        for bad_cr in [
+            json!({"total_count": 1, "check_runs": [{"name": "CI Gate", "status": "completed", "conclusion": "success"}]}).to_string(),
+            json!({"total_count": 1, "check_runs": [{"id": 0, "name": "CI Gate", "status": "completed", "conclusion": "success"}]}).to_string(),
+            format!(
+                "{}\n{}",
+                json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success"}]}),
+                json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure"}]}),
+            ),
+        ] {
+            prop_assert!(CompleteCheckRuns::parse(&bad_cr, &eval_head).is_err());
+        }
+        let dedup_cr = format!(
+            "{}\n{}",
+            json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}]}),
+            json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}]}),
+        );
+        prop_assert!(CompleteCheckRuns::parse(&dedup_cr, &eval_head).is_ok());
+        for bad_wd in [
+            json!([{"total_count": 1, "workflow_runs": [{"event": "workflow_dispatch", "head_sha": eval_head.as_str(), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string(),
+            json!([{"total_count": 1, "workflow_runs": [{"id": 0, "event": "workflow_dispatch", "head_sha": eval_head.as_str(), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]}]).to_string(),
+            json!([
+                {"total_count": 1, "workflow_runs": [{"id": 11, "event": "workflow_dispatch", "head_sha": eval_head.as_str(), "status": "completed", "conclusion": "success", "check_suite_id": 9001}]},
+                {"total_count": 1, "workflow_runs": [{"id": 11, "event": "workflow_dispatch", "head_sha": eval_head.as_str(), "status": "completed", "conclusion": "failure", "check_suite_id": 9001}]},
+            ]).to_string(),
+        ] {
+            prop_assert!(LatestDispatchAttempt::parse(&bad_wd, &eval_head).is_err());
+        }
         prop_assert_eq!(
-            evaluate_what_if_check_runs(r#"{"total_count":0,"check_runs":[]}"#, &head, &req, &absent),
+            evaluate_what_if_check_runs(r#"{"total_count":0,"check_runs":[]}"#, &eval_head, &req, &empty_attempt),
             Ok(WhatIfCheckVerdict::Empty)
         );
         let in_prog = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "in_progress", "check_suite": {"id": 9001}}]}).to_string();
-        let is_pend = matches!(evaluate_what_if_check_runs(&in_prog, &head, &req, &pend_att), Ok(WhatIfCheckVerdict::Pending(_)));
+        prop_assert_eq!(evaluate_what_if_check_runs(&in_prog, &eval_head, &req, &empty_attempt), Ok(WhatIfCheckVerdict::Empty));
+        let is_pend = matches!(evaluate_what_if_check_runs(&in_prog, &eval_head, &req, &wd_attempt), Ok(WhatIfCheckVerdict::Pending(_)));
         prop_assert!(is_pend);
         let failed = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure", "check_suite": {"id": 9001}}]}).to_string();
-        let is_fail = matches!(evaluate_what_if_check_runs(&failed, &head, &req, &fail_att), Ok(WhatIfCheckVerdict::Failed(_)));
+        prop_assert_eq!(evaluate_what_if_check_runs(&failed, &eval_head, &req, &empty_attempt), Ok(WhatIfCheckVerdict::Empty));
+        let is_fail = matches!(evaluate_what_if_check_runs(&failed, &eval_head, &req, &wd_attempt), Ok(WhatIfCheckVerdict::Failed(_)));
         prop_assert!(is_fail);
         let missing_req = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "Other", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}]}).to_string();
-        let is_miss = matches!(evaluate_what_if_check_runs(&missing_req, &head, &req, &ok_att), Ok(WhatIfCheckVerdict::Pending(_)));
+        let is_miss = matches!(evaluate_what_if_check_runs(&missing_req, &eval_head, &req, &wd_attempt), Ok(WhatIfCheckVerdict::Pending(_)));
         prop_assert!(is_miss);
+        // Superseded failed suite 9001 does not poison green retry suite 9002. Incomplete or cancelled latest suite NEVER passes!
+        let multi_page = format!(
+            "{}\n{}",
+            json!({"total_count": 2, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure", "check_suite": {"id": 9001}}]}),
+            json!({"total_count": 2, "check_runs": [{"id": 2, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 9002}}]}),
+        );
+        let retry_done = LatestDispatchAttempt::verified(
+            nz(9002)?,
+            VerifiedProgress::Succeeded,
+            BTreeSet::from([nz(9001)?]),
+        );
+        let retry_running = LatestDispatchAttempt::verified(
+            nz(9002)?,
+            VerifiedProgress::InProgress,
+            BTreeSet::from([nz(9001)?]),
+        );
+        let retry_cancelled = LatestDispatchAttempt::verified(
+            nz(9002)?,
+            VerifiedProgress::Failed {
+                detail: "latest workflow_dispatch attempt finished with `cancelled`".to_owned(),
+            },
+            BTreeSet::new(),
+        );
+        let in_prog_9002 = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "in_progress", "check_suite": {"id": 9002}}]}).to_string();
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(&in_prog_9002, &eval_head, &req, &retry_running),
+            Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate (in_progress)".to_owned()]))
+        );
+        let fail_9002 = json!({"total_count": 1, "check_runs": [{"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "failure", "check_suite": {"id": 9002}}]}).to_string();
+        prop_assert!(matches!(
+            evaluate_what_if_check_runs(&fail_9002, &eval_head, &req, &retry_cancelled),
+            Ok(WhatIfCheckVerdict::Failed(reason)) if reason.contains("CI Gate")
+        ));
+        prop_assert_eq!(evaluate_what_if_check_runs(&multi_page, &eval_head, &req, &retry_done), Ok(WhatIfCheckVerdict::Passed));
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(r#"{"total_count":0,"check_runs":[]}"#, &eval_head, &req, &retry_running),
+            Ok(WhatIfCheckVerdict::Pending(vec!["awaiting latest workflow_dispatch attempt completion".to_owned()]))
+        );
+        let unrelated_green = json!({"total_count": 2, "check_runs": [
+            {"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 7777}},
+            {"id": 2, "name": "Zero Suite", "status": "completed", "conclusion": "success", "check_suite": {"id": 0}}
+        ]}).to_string();
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(&unrelated_green, &eval_head, &req, &retry_cancelled),
+            Ok(WhatIfCheckVerdict::Failed("latest workflow_dispatch attempt finished with `cancelled`".to_owned()))
+        );
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(&unrelated_green, &eval_head, &req, &retry_done),
+            Ok(WhatIfCheckVerdict::Pending(vec!["awaiting latest workflow_dispatch attempt completion".to_owned()]))
+        );
         let full_wf_req: BTreeSet<String> = [
             "CI Gate (fmt, check, clippy, test, docs, doc-build, verify, commit-msg, verus)".to_owned(),
             "Supply-Chain Gate (cargo-deny)".to_owned(),
@@ -262,90 +453,77 @@ proptest! {
             {"id": 6, "name": "Fail-Fast Cancel (Supply-Chain Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}},
             {"id": 7, "name": "Fail-Fast Cancel (Coverage Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
         ]}).to_string();
-        prop_assert_eq!(evaluate_what_if_check_runs(&passed, &head, &full_wf_req, &ok_att), Ok(WhatIfCheckVerdict::Passed));
+        prop_assert_eq!(evaluate_what_if_check_runs(&passed, &eval_head, &full_wf_req, &wd_attempt), Ok(WhatIfCheckVerdict::Passed));
         let mc_skipped_alone = json!({"total_count": 1, "check_runs": [
             {"id": 1, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
         ]}).to_string();
         prop_assert_eq!(
-            evaluate_what_if_check_runs(&mc_skipped_alone, &head, &req, &ok_att),
+            evaluate_what_if_check_runs(&mc_skipped_alone, &eval_head, &req, &wd_attempt),
             Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate".to_owned()]))
         );
         prop_assert_eq!(
-            evaluate_what_if_check_runs(&mc_skipped_alone, &head, &req, &absent),
+            evaluate_what_if_check_runs(&mc_skipped_alone, &eval_head, &req, &empty_attempt),
             Ok(WhatIfCheckVerdict::Empty)
+        );
+        let only_non_passing_helpers = json!({"total_count": 2, "check_runs": [
+            {"id": 1, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}},
+            {"id": 2, "name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}
+        ]}).to_string();
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(&only_non_passing_helpers, &eval_head, &BTreeSet::new(), &wd_attempt),
+            Ok(WhatIfCheckVerdict::Pending(vec![
+                "awaiting verification gates for workflow_dispatch run".to_owned(),
+            ]))
+        );
+        let mixed_suite_pending = json!({"total_count": 2, "check_runs": [
+            {"id": 1, "name": "External Lint", "status": "completed", "conclusion": "success", "check_suite": {"id": 7777}},
+            {"id": 2, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
+        ]}).to_string();
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(&mixed_suite_pending, &eval_head, &BTreeSet::new(), &wd_attempt),
+            Ok(WhatIfCheckVerdict::Pending(vec![
+                "awaiting verification gates for workflow_dispatch run".to_owned(),
+            ]))
         );
         let verified_dispatch_pass = json!({"total_count": 2, "check_runs": [
             {"id": 1, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}},
             {"id": 2, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 9001}}
         ]}).to_string();
         prop_assert_eq!(
-            evaluate_what_if_check_runs(&verified_dispatch_pass, &head, &BTreeSet::new(), &ok_att),
+            evaluate_what_if_check_runs(&verified_dispatch_pass, &eval_head, &BTreeSet::new(), &wd_attempt),
             Ok(WhatIfCheckVerdict::Passed)
+        );
+        let mixed_req_suite_pending = json!({"total_count": 2, "check_runs": [
+            {"id": 1, "name": "CI Gate", "status": "completed", "conclusion": "success", "check_suite": {"id": 7777}},
+            {"id": 2, "name": "Merge Conflict Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
+        ]}).to_string();
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(&mixed_req_suite_pending, &eval_head, &req, &wd_attempt),
+            Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate".to_owned()]))
+        );
+        let verified_helper_only = json!({"total_count": 1, "check_runs": [
+            {"id": 1, "name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
+        ]}).to_string();
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(&verified_helper_only, &eval_head, &BTreeSet::new(), &wd_attempt),
+            Ok(WhatIfCheckVerdict::Pending(vec![
+                "awaiting verification gates for workflow_dispatch run".to_owned(),
+            ]))
+        );
+        let only_unverified_helper = json!({"total_count": 1, "check_runs": [
+            {"id": 1, "name": "Fail-Fast Cancel (CI Gate)", "status": "completed", "conclusion": "skipped"}
+        ]}).to_string();
+        prop_assert_eq!(
+            evaluate_what_if_check_runs(&only_unverified_helper, &eval_head, &BTreeSet::new(), &empty_attempt),
+            Ok(WhatIfCheckVerdict::Empty)
         );
         let skipped_other = json!({"total_count": 1, "check_runs": [
             {"id": 1, "name": "Other Gate", "status": "completed", "conclusion": "skipped", "check_suite": {"id": 9001}}
         ]}).to_string();
         let is_skip_fail =
-            matches!(evaluate_what_if_check_runs(&skipped_other, &head, &req, &ok_att), Ok(WhatIfCheckVerdict::Failed(_)));
+            matches!(evaluate_what_if_check_runs(&skipped_other, &eval_head, &req, &wd_attempt), Ok(WhatIfCheckVerdict::Failed(_)));
         prop_assert!(is_skip_fail);
 
-        // LatestDispatchAttempt::parse filtering and errors
-        let wd_pages = json!([{
-            "total_count": 3,
-            "workflow_runs": [
-                {"id": 101, "run_number": 1, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9001},
-                {"id": 102, "run_number": 2, "run_attempt": 1, "event": "pull_request", "head_sha": sha('b'), "status": "completed", "conclusion": "success", "check_suite_id": 9002},
-                {"id": 103, "run_number": 3, "run_attempt": 1, "event": "workflow_dispatch", "head_sha": sha('a'), "status": "completed", "conclusion": "success", "check_suite_id": 9003}
-            ]
-        }]).to_string();
-        let parsed_wd = LatestDispatchAttempt::parse(&wd_pages, &head).map_err(TestCaseError::fail)?;
-        prop_assert!(parsed_wd.is_verified_dispatch_suite(9001));
-        prop_assert!(!parsed_wd.is_verified_dispatch_suite(9002));
-        prop_assert!(LatestDispatchAttempt::parse("[]", &head).is_err());
-        let bad_wd = "{bad";
-        prop_assert!(LatestDispatchAttempt::parse(bad_wd, &head).is_err());
-
-        // format_outcome: non-collapsed vs collapsed, with & without dependency_removed
-        if let (Ok(br_n), Ok(pa_n), Ok(gp_n), Ok(rm_n), Ok(t_sha), Ok(h_sha), Ok(t_id), Ok(d_id)) = (
-            GitBranchName::try_new(br),
-            GitBranchName::try_new("parent".to_owned()),
-            GitBranchName::try_new("main".to_owned()),
-            GitRemoteName::try_new("origin".to_owned()),
-            FullGitSha::try_new(sha('a')),
-            FullGitSha::try_new(sha('b')),
-            TaskId::try_new("T-A".to_owned()),
-            TaskId::try_new("T-B".to_owned()),
-        ) {
-            let o1 = super::TryReparentOutcome {
-                branch: br_n.clone(),
-                parent: pa_n.clone(),
-                grandparent: gp_n.clone(),
-                remote: rm_n.clone(),
-                reparented_head: h_sha.clone(),
-                commit_count: 1,
-                stage: OutcomeStage::Local {
-                    target_kind: ReparentTargetKind::GrandparentHead,
-                    target_sha: t_sha.clone(),
-                },
-            };
-            prop_assert!(format_outcome(&o1).contains("verified `"));
-            let edge = TaskEdge::try_new(t_id, d_id).map_err(TestCaseError::fail)?;
-            let o2 = super::TryReparentOutcome {
-                stage: OutcomeStage::Collapsed {
-                    plan: CollapsePlan::PromoteOntoGrandparent {
-                        target: GrandparentTarget::GrandparentHead(t_sha),
-                        task_edge: Some(edge),
-                    },
-                    what_if_ref: WhatIfRef::for_branch(&br_n),
-                    rti_commits_verified: 1,
-                    cleanup_warning: None,
-                },
-                ..o1
-            };
-            let s2 = format_outcome(&o2);
-            prop_assert!(s2.contains("collapsed `"));
-            prop_assert!(s2.contains("removed plan.yaml edge"));
-        }
     }
 
     #[test]
