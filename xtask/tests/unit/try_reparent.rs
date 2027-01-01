@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::fs;
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::domain::{FullGitSha, GitBranchName, ReparentTargetKind, TaskId, WhatIfCiState};
@@ -151,6 +152,14 @@ struct MockStep {
     program: &'static str,
     args: Vec<String>,
     result: Result<CommandOutput, String>,
+    write_file: Option<(PathBuf, String)>,
+}
+
+impl MockStep {
+    fn with_write_file(mut self, path: PathBuf, content: &str) -> Self {
+        self.write_file = Some((path, content.to_owned()));
+        self
+    }
 }
 
 struct MockRunner {
@@ -228,6 +237,9 @@ impl CommandRunner for MockRunner {
                 );
             }
         }
+        if let Some((path, content)) = step.write_file {
+            fs::write(&path, content).map_err(|e| format!("mock write {}: {e}", path.display()))?;
+        }
         step.result
     }
 }
@@ -241,6 +253,7 @@ fn ok_step(program: &'static str, args: &[&str], stdout: &str) -> MockStep {
             stdout: stdout.to_owned(),
             stderr: String::new(),
         }),
+        write_file: None,
     }
 }
 
@@ -253,6 +266,7 @@ fn fail_step(program: &'static str, args: &[&str], stderr: &str) -> MockStep {
             stdout: String::new(),
             stderr: stderr.to_owned(),
         }),
+        write_file: None,
     }
 }
 
@@ -356,6 +370,7 @@ fn cargo_xtask_fail_step(subcmd: &str, stderr: &str) -> MockStep {
             stdout: String::new(),
             stderr: stderr.to_owned(),
         }),
+        write_file: None,
     }
 }
 
@@ -436,6 +451,7 @@ fn status_step(
             stdout: stdout.to_owned(),
             stderr: stderr.to_owned(),
         }),
+        write_file: None,
     }
 }
 
@@ -576,7 +592,7 @@ fn parses_valid_and_invalid_cli_arguments() {
         assert!(cfg.collapse);
         assert!(cfg.bisect_parent_prefix);
         assert_eq!(
-            cfg.task_edge.as_ref().map(|(t, d)| (t.as_str(), d.as_str())),
+            cfg.task_edge.as_ref().map(|e| (e.task_id().as_str(), e.dep_id().as_str())),
             Some(("T-CHILD", "T-PARENT"))
         );
         assert!(TaskId::try_new("T-CHILD".to_owned()).is_ok());
@@ -1153,6 +1169,13 @@ fn falls_back_to_fork_point_on_grandparent_conflict_and_dispatches_what_if_ci() 
 #[test]
 fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
+    let (plan_dir, _) = owned_wt()?;
+    let plan_path = plan_dir.path.as_path().join("plan.yaml");
+    fs::write(
+        &plan_path,
+        "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-PARENT\n      - T-OTHER\n",
+    )
+    .map_err(|e| e.to_string())?;
     let mut steps = collapse_preflight_steps(true);
     steps.extend(verify_remote_steps());
     steps.push(verified_fetch_branch_step("origin", "main"));
@@ -1231,16 +1254,17 @@ fn bisects_unmerged_parent_prefix_and_collapses_after_green_ci_and_rti() -> Resu
         ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], ""),
         ok_step(
             "dag-chart",
-            &["--file", "plan.yaml", "dependency", "remove", "T-CHILD", "T-PARENT"],
+            &["--file", "plan.yaml", "dependency", "remove", "--", "T-CHILD", "T-PARENT"],
             "",
-        ),
+        )
+        .with_write_file(plan_path, "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-OTHER\n"),
         delete_probe_step_for(SHA_NEW_2),
         wt_remove_step(&wt),
     ]);
     let mut runner = MockRunner::new(steps);
 
     let outcome = run_with_runner(
-        Path::new("/repo"),
+        plan_dir.path.as_path(),
         &args_vec(&[
             "dkubb/add/child",
             "--onto",
@@ -1422,6 +1446,12 @@ fn cleans_up_temp_ref_when_cas_or_dag_chart_remove_fails() -> Result<(), String>
 #[test]
 fn cleans_up_temp_ref_when_dag_chart_dependency_remove_fails() -> Result<(), String> {
     let (owned, wt) = owned_wt()?;
+    let (plan_dir, _) = owned_wt()?;
+    fs::write(
+        plan_dir.path.as_path().join("plan.yaml"),
+        "tasks:\n  - id: T-CHILD\n    depends_on:\n      - T-PARENT\n",
+    )
+    .map_err(|e| e.to_string())?;
 
     let mut steps = green_stage3_prefix_for(&wt, true);
     steps.extend([
@@ -1440,16 +1470,23 @@ fn cleans_up_temp_ref_when_dag_chart_dependency_remove_fails() -> Result<(), Str
         ok_step("git", &["status", "--porcelain", "--untracked-files=normal"], ""),
         fail_step(
             "dag-chart",
-            &["--file", "plan.yaml", "dependency", "remove", "T-CHILD", "T-PARENT"],
+            &["--file", "plan.yaml", "dependency", "remove", "--", "T-CHILD", "T-PARENT"],
             "missing edge",
         ),
-        delete_probe_step(),
+    ]);
+    steps.extend(collapse_preflight_steps(false));
+    steps.extend([
+        ok_step(
+            "git",
+            &["update-ref", "--no-deref", "refs/heads/dkubb/add/child", SHA_BRANCH, SHA_NEW_1],
+            "",
+        ),
         wt_remove_step(&wt),
     ]);
     let mut runner_dag_fail = MockRunner::new(steps);
     assert!(
         run_with_runner(
-            Path::new("/repo"),
+            plan_dir.path.as_path(),
             &args_vec(&[
                 "dkubb/add/child",
                 "--onto",
@@ -1805,6 +1842,7 @@ fn err_step(program: &'static str, args: &[&str], msg: &str) -> MockStep {
         program,
         args: args.iter().map(|s| (*s).to_owned()).collect(),
         result: Err(msg.to_owned()),
+        write_file: None,
     }
 }
 

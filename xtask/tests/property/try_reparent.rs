@@ -1,13 +1,14 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::fs;
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use proptest::prelude::*;
 use serde_json::json;
 
 use super::{
-    LatestDispatchAttempt, OwnedTempDir, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
+    LatestDispatchAttempt, OwnedTempDir, TaskEdge, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef,
     evaluate_what_if_check_runs, format_outcome, parse_args, resolve_dag_chart_bin, run,
     run_and_print, run_with_runner,
 };
@@ -18,6 +19,7 @@ use crate::merge_pr::{CommandOutput, CommandRunner};
 
 enum ScriptedReply {
     Output(CommandOutput),
+    OutputWrite(CommandOutput, PathBuf, String),
     Error(String),
 }
 
@@ -37,6 +39,10 @@ impl CommandRunner for ScriptedRunner {
         self.calls.push((program.to_owned(), args.iter().map(|s| (*s).to_owned()).collect()));
         match self.responses.pop_front() {
             Some(ScriptedReply::Output(out)) => Ok(out),
+            Some(ScriptedReply::OutputWrite(out, path, body)) => {
+                fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+                Ok(out)
+            }
             Some(ScriptedReply::Error(err)) => Err(err),
             None => Err(format!("unexpected command `{program} {}`", args.join(" "))),
         }
@@ -329,10 +335,11 @@ proptest! {
                 dependency_removed: None,
             };
             prop_assert!(format_outcome(&o1).contains("verified `"));
+            let edge = TaskEdge::try_new(t_id, d_id).map_err(TestCaseError::fail)?;
             let o2 = super::TryReparentOutcome {
                 collapsed: true,
                 rti_commits_verified: 1,
-                dependency_removed: Some((t_id, d_id)),
+                dependency_removed: Some(edge),
                 ..o1
             };
             let s2 = format_outcome(&o2);
@@ -623,6 +630,11 @@ proptest! {
 
         let mut col_edge_args = col_args;
         col_edge_args.extend(["--task=T-C".to_owned(), "--dep=T-P".to_owned()]);
+        let plan_dir = OwnedTempDir::create_exclusive_in(&std::env::temp_dir())
+            .map_err(TestCaseError::fail)?;
+        let plan_path = plan_dir.path.as_path().join("plan.yaml");
+        fs::write(&plan_path, "tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n")
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
         let mut sce_ok = collapse_preflight(true);
         sce_ok.extend(stage2_prefix());
         sce_ok.extend([
@@ -631,10 +643,22 @@ proptest! {
             ok_out(&rules_json), ok_out(&wd_ok), ok_out(&ci_passed),
         ]);
         sce_ok.extend(collapse_preflight(true));
-        sce_ok.extend([ok_out(""), ok_out(""), ok_out(""), ok_out(""), ok_out("")]);
-        prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(sce_ok)).is_ok());
+        sce_ok.extend([
+            ok_out(""),
+            ok_out(""),
+            ScriptedReply::OutputWrite(
+                CommandOutput { status_code: Some(0), stdout: String::new(), stderr: String::new() },
+                plan_path.clone(),
+                "tasks:\n  - id: T-C\n    depends_on: []\n".to_owned(),
+            ),
+            ok_out(""),
+            ok_out(""),
+        ]);
+        prop_assert!(run_with_runner(plan_dir.path.as_path(), &col_edge_args, wt, "dc", &mut ScriptedRunner::new(sce_ok)).is_ok());
 
         for fail_idx in 0..5 {
+            fs::write(&plan_path, "tasks:\n  - id: T-C\n    depends_on:\n      - T-P\n")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let mut s = collapse_preflight(true);
             s.extend(stage2_prefix());
             let mut tail = vec![
@@ -656,9 +680,14 @@ proptest! {
             } else {
                 fail_out("collapse step fail")
             };
-            tail.extend([ok_out(""), ok_out("")]);
+            if fail_idx == 4 {
+                tail.extend(collapse_preflight(false));
+                tail.extend([ok_out(""), ok_out("")]);
+            } else {
+                tail.extend([ok_out(""), ok_out("")]);
+            }
             s.extend(tail);
-            prop_assert!(run_with_runner(repo, &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s)).is_err());
+            prop_assert!(run_with_runner(plan_dir.path.as_path(), &col_edge_args, wt, "dc", &mut ScriptedRunner::new(s)).is_err());
         }
         let mut s_bad_s3 = collapse_preflight(true);
         s_bad_s3.extend(stage2_prefix());

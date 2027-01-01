@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
+use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::domain::{
     AttemptInclusion, AttemptProgress, BisectProbeOutcome, BisectWindow, CheckRunOutcomeClass,
@@ -55,6 +56,48 @@ const USAGE_HINT: &str = "usage: cargo xtask try-reparent <BRANCH> --onto <GRAND
 
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Validated distinct `plan.yaml` dependency edge `(task_id -> dep_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskEdge {
+    task_id: TaskId,
+    dep_id: TaskId,
+}
+
+impl TaskEdge {
+    fn try_new(task_id: TaskId, dep_id: TaskId) -> Result<Self, String> {
+        if task_id.as_str().starts_with('-') {
+            return Err(format!("`--task` ID `{task_id}` must not start with `-`"));
+        }
+        if dep_id.as_str().starts_with('-') {
+            return Err(format!("`--dep` ID `{dep_id}` must not start with `-`"));
+        }
+        if task_id == dep_id {
+            return Err(format!("`--task` and `--dep` must differ (both are `{task_id}`)"));
+        }
+        Ok(Self { task_id, dep_id })
+    }
+
+    pub(crate) const fn task_id(&self) -> &TaskId {
+        &self.task_id
+    }
+
+    pub(crate) const fn dep_id(&self) -> &TaskId {
+        &self.dep_id
+    }
+
+    pub(crate) fn dependency_remove_args(&self) -> [&str; 7] {
+        [
+            "--file",
+            "plan.yaml",
+            "dependency",
+            "remove",
+            "--",
+            self.task_id.as_str(),
+            self.dep_id.as_str(),
+        ]
+    }
+}
+
 /// Parsed CLI arguments for `cargo xtask try-reparent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TryReparentArgs {
@@ -62,7 +105,7 @@ pub(crate) struct TryReparentArgs {
     pub(crate) grandparent: GitBranchName,
     pub(crate) parent: Option<GitBranchName>,
     pub(crate) remote: GitRemoteName,
-    pub(crate) task_edge: Option<(TaskId, TaskId)>,
+    pub(crate) task_edge: Option<TaskEdge>,
     pub(crate) push_what_if: bool,
     pub(crate) collapse: bool,
     pub(crate) bisect_parent_prefix: bool,
@@ -83,7 +126,7 @@ pub(crate) struct TryReparentOutcome {
     pub(crate) what_if_ci: WhatIfCiState,
     pub(crate) rti_commits_verified: usize,
     pub(crate) collapsed: bool,
-    pub(crate) dependency_removed: Option<(TaskId, TaskId)>,
+    pub(crate) dependency_removed: Option<TaskEdge>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -845,10 +888,7 @@ fn build_validated_args(
                 .map_err(|err| format!("invalid `--task` ID `{t}`: {err}"))?;
             let dep = TaskId::try_new(d.to_owned())
                 .map_err(|err| format!("invalid `--dep` ID `{d}`: {err}"))?;
-            if task == dep {
-                return Err(format!("`--task` and `--dep` must differ (both are `{task}`)"));
-            }
-            Some((task, dep))
+            Some(TaskEdge::try_new(task, dep)?)
         }
         _ => {
             return Err(format!("`--task` and `--dep` must be provided together ({USAGE_HINT})"));
@@ -2017,21 +2057,28 @@ fn finish_after_local_stage2(
         ));
     }
 
-    let dependency_removed = if let Some((task_id, dep_id)) = &args.task_edge {
-        let _clean = verify_clean_working_tree(guard.runner(), repo_root)?;
-        if let Err(err) =
-            remove_plan_dependency(guard.runner(), repo_root, dag_chart_bin, task_id, dep_id)
-        {
-            drop(delete_remote_temp_ref(
+    let dependency_removed = if let Some(edge) = &args.task_edge {
+        let post_result = verify_clean_working_tree(guard.runner(), repo_root)
+            .map_err(|err| {
+                let snap = read_plan_snapshot(&repo_root.join("plan.yaml"));
+                let plan_outcome = classify_plan_edit_outcome(&snap, &snap, edge);
+                (err, plan_outcome)
+            })
+            .and_then(|clean| {
+                remove_plan_dependency(guard.runner(), repo_root, dag_chart_bin, edge, &clean)
+            });
+        if let Err((err, plan_outcome)) = post_result {
+            return Err(rollback_promoted_branch_cas(
                 guard.runner(),
                 repo_root,
-                verified,
-                &temp_ref,
+                &args.branch,
+                original_branch_head,
                 promotable.head(),
+                &err,
+                plan_outcome,
             ));
-            return Err(err);
         }
-        Some((task_id.clone(), dep_id.clone()))
+        Some(edge.clone())
     } else {
         None
     };
@@ -2876,6 +2923,141 @@ fn find_active_worktree_for_branch(
     Ok(None)
 }
 
+/// Observed semantic state of `plan.yaml` after a post-promotion dependency step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanEditOutcome {
+    /// Verified that `plan.yaml` parses validly and still retains the target edge.
+    Retained,
+    /// Verified that `plan.yaml` validly transitioned from containing the edge to omitting it.
+    Applied,
+    /// Could not verify either clean removal or retained presence of the target edge.
+    Unverified,
+}
+
+fn read_plan_snapshot(path: &Path) -> Result<Option<Vec<u8>>, io::ErrorKind> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.kind()),
+    }
+}
+
+fn parse_normalized_plan_id(raw: &str, kind: &str) -> Result<TaskId, String> {
+    let trimmed = raw.trim_ascii();
+    TaskId::try_new(trimmed.to_owned())
+        .map_err(|err| format!("invalid {kind} `{raw}` in plan.yaml: {err}"))
+}
+
+pub(crate) fn count_plan_yaml_edge_matches(bytes: &[u8], edge: &TaskEdge) -> Result<usize, String> {
+    let text = std::str::from_utf8(bytes).map_err(|err| format!("non-UTF-8 plan.yaml: {err}"))?;
+    let docs =
+        YamlLoader::load_from_str(text).map_err(|err| format!("invalid plan.yaml: {err}"))?;
+    let [Yaml::Hash(root)] = docs.as_slice() else {
+        return Err("plan.yaml must contain a single YAML mapping".to_owned());
+    };
+    let Some(Yaml::Array(tasks)) = root.get(&Yaml::String("tasks".to_owned())) else {
+        return Err("plan.yaml is missing a `tasks` sequence".to_owned());
+    };
+    let mut found_matches: Option<usize> = None;
+    for entry in tasks {
+        let Yaml::Hash(map) = entry else {
+            return Err("plan.yaml `tasks` entry must be a mapping".to_owned());
+        };
+        let Some(Yaml::String(raw_id)) = map.get(&Yaml::String("id".to_owned())) else {
+            return Err("plan.yaml task entry is missing string `id`".to_owned());
+        };
+        let task_id = parse_normalized_plan_id(raw_id, "task id")?;
+        if task_id == *edge.task_id() {
+            if found_matches.is_some() {
+                return Err(format!("duplicate task `{task_id}` in plan.yaml"));
+            }
+            let match_count = match map.get(&Yaml::String("depends_on".to_owned())) {
+                None => 0,
+                Some(Yaml::Array(deps)) => {
+                    let mut count = 0usize;
+                    for dep in deps {
+                        let Yaml::String(raw_dep) = dep else {
+                            return Err(format!(
+                                "non-string dependency under `{task_id}` in plan.yaml"
+                            ));
+                        };
+                        let dep_id = parse_normalized_plan_id(raw_dep, "dependency id")?;
+                        if dep_id == *edge.dep_id() {
+                            count += 1;
+                        }
+                    }
+                    count
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "invalid `depends_on` field under `{task_id}` in plan.yaml"
+                    ));
+                }
+            };
+            found_matches = Some(match_count);
+        }
+    }
+    found_matches.ok_or_else(|| format!("task `{}` not found in plan.yaml", edge.task_id()))
+}
+
+pub(crate) fn classify_plan_edit_outcome(
+    before: &Result<Option<Vec<u8>>, io::ErrorKind>,
+    after: &Result<Option<Vec<u8>>, io::ErrorKind>,
+    edge: &TaskEdge,
+) -> PlanEditOutcome {
+    match (before, after) {
+        (Ok(Some(b)), Ok(Some(a))) if b == a => {
+            if count_plan_yaml_edge_matches(b, edge) == Ok(1) {
+                PlanEditOutcome::Retained
+            } else {
+                PlanEditOutcome::Unverified
+            }
+        }
+        (Ok(Some(b)), Ok(Some(a)))
+            if count_plan_yaml_edge_matches(b, edge) == Ok(1)
+                && count_plan_yaml_edge_matches(a, edge) == Ok(0) =>
+        {
+            PlanEditOutcome::Applied
+        }
+        _ => PlanEditOutcome::Unverified,
+    }
+}
+
+/// Closed outcome of attempting reverse-CAS branch rollback after a post-promotion failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchRollbackOutcome {
+    Restored,
+    NotRestored,
+}
+
+/// Truthful recovery summary rendered from the closed product `(BranchRollbackOutcome, PlanEditOutcome)`.
+#[must_use]
+pub(crate) const fn rollback_state_summary(
+    branch_outcome: BranchRollbackOutcome,
+    plan_outcome: PlanEditOutcome,
+) -> &'static str {
+    match (branch_outcome, plan_outcome) {
+        (BranchRollbackOutcome::Restored, PlanEditOutcome::Retained) => {
+            "leaving the original branch and dependency intact"
+        }
+        (BranchRollbackOutcome::Restored, PlanEditOutcome::Applied) => {
+            "however `plan.yaml` changed before failure. Inspect `plan.yaml` to reconcile the dependency"
+        }
+        (BranchRollbackOutcome::Restored, PlanEditOutcome::Unverified) => {
+            "however `plan.yaml` state could not be verified. Inspect `plan.yaml` before retrying"
+        }
+        (BranchRollbackOutcome::NotRestored, PlanEditOutcome::Retained) => {
+            "branch rollback did not complete and the current branch tip is unconfirmed while `plan.yaml` still retains the dependency. Reconcile manually"
+        }
+        (BranchRollbackOutcome::NotRestored, PlanEditOutcome::Applied) => {
+            "branch rollback did not complete and the current branch tip is unconfirmed while `plan.yaml` changed. Reconcile both manually"
+        }
+        (BranchRollbackOutcome::NotRestored, PlanEditOutcome::Unverified) => {
+            "branch rollback did not complete and both the current branch tip and `plan.yaml` state are unconfirmed. Reconcile both manually"
+        }
+    }
+}
+
 fn promote_branch_cas(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
@@ -2883,9 +3065,8 @@ fn promote_branch_cas(
     preflight: &CollapsePreflight,
     candidate: &PromotableCandidate,
 ) -> Result<(), CollapseFailure> {
-    drop(
-        run_checked(
-            runner,
+    let out = runner
+        .run(
             "git",
             &[
                 "update-ref",
@@ -2896,25 +3077,161 @@ fn promote_branch_cas(
             ],
             repo_root,
         )
-        .map_err(CollapseFailure::BranchMoved)?,
-    );
+        .map_err(|err| {
+            CollapseFailure::Infrastructure(format!(
+                "failed to spawn `git update-ref` for `{}`: {err}",
+                preflight.direct_ref().as_str()
+            ))
+        })?;
+    if !out.success() {
+        return Err(CollapseFailure::BranchMoved(format!(
+            "failed to promote `{}` from `{original_branch_head}` to `{}`: {}",
+            preflight.direct_ref().as_str(),
+            candidate.head(),
+            out.stderr.trim()
+        )));
+    }
     Ok(())
 }
 
-fn remove_plan_dependency(
+fn rollback_promoted_branch_cas(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
-    dag_chart_bin: &str,
-    task_id: &TaskId,
-    dep_id: &TaskId,
-) -> Result<(), String> {
-    drop(run_checked(
+    branch: &GitBranchName,
+    original_branch_head: &FullGitSha,
+    reparented_head: &FullGitSha,
+    cause: &str,
+    plan_outcome: PlanEditOutcome,
+) -> String {
+    let direct_ref = match verify_not_symbolic_branch_ref(runner, repo_root, branch).and_then(
+        |direct| verify_branch_not_checked_out(runner, repo_root, branch).map(|()| direct),
+    ) {
+        Ok(direct) => direct,
+        Err(guard_err) => {
+            let suffix = rollback_state_summary(BranchRollbackOutcome::NotRestored, plan_outcome);
+            return format!(
+                "{cause}. Refused to roll back `refs/heads/{branch}` from `{reparented_head}` to `{original_branch_head}`: {guard_err} ({suffix})"
+            );
+        }
+    };
+    match run_checked(
         runner,
-        dag_chart_bin,
-        &["--file", "plan.yaml", "dependency", "remove", task_id.as_str(), dep_id.as_str()],
+        "git",
+        &[
+            "update-ref",
+            "--no-deref",
+            direct_ref.as_str(),
+            original_branch_head.as_str(),
+            reparented_head.as_str(),
+        ],
         repo_root,
-    )?);
-    Ok(())
+    ) {
+        Ok(_) => {
+            let suffix = rollback_state_summary(BranchRollbackOutcome::Restored, plan_outcome);
+            format!(
+                "{cause}. Rolled back `{}` to `{original_branch_head}` ({suffix})",
+                direct_ref.as_str()
+            )
+        }
+        Err(rollback_err) => {
+            let suffix = rollback_state_summary(BranchRollbackOutcome::NotRestored, plan_outcome);
+            format!(
+                "{cause}. Failed to roll back `{}` from `{reparented_head}` to `{original_branch_head}`: {rollback_err} ({suffix})",
+                direct_ref.as_str()
+            )
+        }
+    }
+}
+
+fn remove_plan_dependency(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    dag_chart_bin: &str,
+    edge: &TaskEdge,
+    _clean: &CleanWorkingTree,
+) -> Result<(), (String, PlanEditOutcome)> {
+    let plan_path = repo_root.join("plan.yaml");
+    let before = read_plan_snapshot(&plan_path);
+    match &before {
+        Ok(Some(bytes)) => match count_plan_yaml_edge_matches(bytes, edge) {
+            Ok(1) => {}
+            Ok(0) => {
+                return Err((
+                    format!(
+                        "refusing to invoke `{dag_chart_bin}` because `{}` does not contain edge `{} -> {}`",
+                        plan_path.display(),
+                        edge.task_id(),
+                        edge.dep_id()
+                    ),
+                    PlanEditOutcome::Unverified,
+                ));
+            }
+            Ok(count) => {
+                return Err((
+                    format!(
+                        "refusing to invoke `{dag_chart_bin}` because `{}` contains {count} ambiguous matching entries for edge `{} -> {}`",
+                        plan_path.display(),
+                        edge.task_id(),
+                        edge.dep_id()
+                    ),
+                    PlanEditOutcome::Unverified,
+                ));
+            }
+            Err(err) => {
+                return Err((
+                    format!(
+                        "refusing to invoke `{dag_chart_bin}` because `{}` could not be validated: {err}",
+                        plan_path.display()
+                    ),
+                    PlanEditOutcome::Unverified,
+                ));
+            }
+        },
+        Ok(None) => {
+            return Err((
+                format!(
+                    "refusing to invoke `{dag_chart_bin}` because `{}` does not exist",
+                    plan_path.display()
+                ),
+                PlanEditOutcome::Unverified,
+            ));
+        }
+        Err(kind) => {
+            return Err((
+                format!(
+                    "refusing to invoke `{dag_chart_bin}` because `{}` could not be read ({kind:?})",
+                    plan_path.display()
+                ),
+                PlanEditOutcome::Unverified,
+            ));
+        }
+    }
+    let args = edge.dependency_remove_args();
+    let cmd_res = run_checked(runner, dag_chart_bin, &args, repo_root);
+    let after = read_plan_snapshot(&plan_path);
+    let outcome = classify_plan_edit_outcome(&before, &after, edge);
+    match (cmd_res, outcome) {
+        (Ok(_), PlanEditOutcome::Applied) => Ok(()),
+        (Ok(_), PlanEditOutcome::Retained) => Err((
+            format!(
+                "`{dag_chart_bin}` exited 0 without removing `{} -> {}` from `{}`",
+                edge.task_id(),
+                edge.dep_id(),
+                plan_path.display()
+            ),
+            PlanEditOutcome::Retained,
+        )),
+        (Ok(_), PlanEditOutcome::Unverified) => Err((
+            format!(
+                "`{dag_chart_bin}` exited 0 but `{}` could not be verified after removing `{} -> {}`",
+                plan_path.display(),
+                edge.task_id(),
+                edge.dep_id()
+            ),
+            PlanEditOutcome::Unverified,
+        )),
+        (Err(err), _) => Err((err, outcome)),
+    }
 }
 
 fn delete_remote_temp_ref(
@@ -2967,7 +3284,7 @@ pub(crate) fn format_outcome(outcome: &TryReparentOutcome) -> String {
         )
     };
     let dep_note = match &outcome.dependency_removed {
-        Some((task, dep)) => format!("; removed plan.yaml edge `{task} -> {dep}`"),
+        Some(edge) => format!(", removed plan.yaml edge `{} -> {}`", edge.task_id(), edge.dep_id()),
         None => String::new(),
     };
     format!("try-reparent: {action}{dep_note}\n")
