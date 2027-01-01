@@ -5,8 +5,7 @@
 Keep every pull request description brief, reviewable, and specific to the
 branch.
 
-Use conventional commit syntax for pull request titles:
-`type(scope): imperative summary`.
+- **Title:** Use conventional commit syntax (`type(scope): imperative summary`).
 
 ## Commit Messages
 
