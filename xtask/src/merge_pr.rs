@@ -1732,6 +1732,34 @@ pub(crate) fn parse_pre_push_ls_remote(
     Ok(ObservedPrePushRefs { base, pr_head, pr_branch })
 }
 
+fn parse_commit_check_runs(
+    label: &str,
+    check_runs_json: &str,
+) -> Result<Vec<RawCommitCheckRuns>, String> {
+    parse_paginated_json_pages(check_runs_json, &format!("GitHub check-runs JSON for {label}"))
+}
+
+fn check_run_row_count(label: &str, pages: &[RawCommitCheckRuns]) -> Result<(), String> {
+    if let Some(expected) = pages.iter().filter_map(|page| page.total_count).max() {
+        let seen_ids: BTreeSet<u64> =
+            pages.iter().flat_map(|page| &page.check_runs).filter_map(|run| run.id).collect();
+        if seen_ids.len() < expected {
+            return Err(format!(
+                "paginated GitHub check-runs response for {label} is incomplete: observed {} distinct check-run IDs, expected at least {expected}",
+                seen_ids.len(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_commit_statuses(
+    label: &str,
+    status_json: &str,
+) -> Result<Vec<RawCommitCombinedStatus>, String> {
+    parse_paginated_json_pages(status_json, &format!("GitHub combined status JSON for {label}"))
+}
+
 /// Validate all recorded checks on an ancestor commit. The feature head of an
 /// integration merge must also satisfy the target branch's required checks.
 pub(crate) fn validate_ancestor_commit_checks(
@@ -1740,27 +1768,13 @@ pub(crate) fn validate_ancestor_commit_checks(
     status_json: &str,
     feature_required_checks: Option<&BTreeSet<String>>,
 ) -> Result<AncestorCheckOutcome, String> {
-    let run_pages: Vec<RawCommitCheckRuns> = parse_paginated_json_pages(
-        check_runs_json,
-        &format!("GitHub check-runs JSON for ancestor `{commit}`"),
-    )?;
-    let status_pages: Vec<RawCommitCombinedStatus> = parse_paginated_json_pages(
-        status_json,
-        &format!("GitHub combined status JSON for ancestor `{commit}`"),
-    )?;
+    let label = format!("ancestor `{commit}`");
+    let run_pages = parse_commit_check_runs(&label, check_runs_json)?;
+    let status_pages = parse_commit_statuses(&label, status_json)?;
 
-    let expected_total_runs = run_pages.iter().filter_map(|page| page.total_count).max();
+    check_run_row_count(&label, &run_pages)?;
     let check_runs: Vec<RawCommitCheckRun> =
         run_pages.into_iter().flat_map(|page| page.check_runs).collect();
-    if let Some(expected) = expected_total_runs {
-        let seen_ids: BTreeSet<u64> = check_runs.iter().filter_map(|run| run.id).collect();
-        if seen_ids.len() < expected {
-            return Err(format!(
-                "paginated GitHub check-runs response for ancestor `{commit}` is incomplete: observed {} distinct check-run IDs, expected at least {expected}",
-                seen_ids.len(),
-            ));
-        }
-    }
     let expected_total_statuses = status_pages.iter().filter_map(|page| page.total_count).max();
     let aggregate_states: Vec<String> =
         status_pages.iter().filter_map(|page| page.state.clone()).collect();
@@ -1971,6 +1985,29 @@ pub(crate) fn verify_minimal_dag_merge_topology(
     Ok(feature_head)
 }
 
+fn read_commit_checks(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    repo: &str,
+    commit: &FullGitSha,
+) -> Result<(String, String), String> {
+    let check_runs = format!("repos/{repo}/commits/{commit}/check-runs?per_page=100");
+    let statuses = format!("repos/{repo}/commits/{commit}/status?per_page=100");
+    let runs = run_checked(
+        runner,
+        "gh",
+        &["api", "--paginate", "--hostname", "github.com", &check_runs],
+        cwd,
+    )?;
+    let statuses = run_checked(
+        runner,
+        "gh",
+        &["api", "--paginate", "--hostname", "github.com", &statuses],
+        cwd,
+    )?;
+    Ok((runs, statuses))
+}
+
 fn verify_ancestor_builds_passing(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
@@ -1996,21 +2033,8 @@ fn verify_ancestor_builds_passing(
 
     let mut summary = AncestorVerificationSummary::default();
     for ancestor in ancestors {
-        let check_runs_endpoint =
-            format!("repos/{repo_nwo}/commits/{ancestor}/check-runs?per_page=100");
-        let check_runs_json = run_checked(
-            runner,
-            "gh",
-            &["api", "--paginate", "--hostname", "github.com", &check_runs_endpoint],
-            repo_root,
-        )?;
-        let status_endpoint = format!("repos/{repo_nwo}/commits/{ancestor}/status?per_page=100");
-        let status_json = run_checked(
-            runner,
-            "gh",
-            &["api", "--paginate", "--hostname", "github.com", &status_endpoint],
-            repo_root,
-        )?;
+        let (check_runs_json, status_json) =
+            read_commit_checks(runner, repo_root, repo_nwo, ancestor)?;
         let required_checks = feature_head_checks
             .filter(|(feature_head, _)| *feature_head == ancestor)
             .map(|(_, required_checks)| required_checks);
