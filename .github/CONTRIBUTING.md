@@ -20,7 +20,8 @@ Follow the
 [git-review skill](https://github.com/dkubb/skills/blob/main/skills/git-review/SKILL.md)
 and
 [atomic-changes skill](https://github.com/dkubb/skills/blob/main/skills/atomic-changes/SKILL.md)
-when writing commit messages.
+for commits intended for publication (`[WIP]` checkpoints remain allowed on
+unshared task branches per [`AGENTS.md`](../AGENTS.md)).
 
 - Explain why the change exists and what it does in prose. Include how it works
     only when the implementation is novel or technically important, without
