@@ -4,13 +4,17 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::domain::{FullGitSha, GitBranchName, ReparentTargetKind, TaskId, WhatIfCiState};
+use crate::domain::{
+    AttemptProgress, FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId,
+    WhatIfCiState,
+};
 use crate::merge_pr::{CommandOutput, CommandRunner};
 
 use super::{
-    CollapsePlan, LatestDispatchAttempt, OutcomeStage, OwnedTempDir, SOURCE_COMMIT_LOG_FORMAT,
-    TryReparentMode, VerifiedProgress, WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs,
-    format_outcome, parse_args, run_and_print, run_with_runner,
+    CollapsePlan, CompleteCheckRuns, LatestDispatchAttempt, OutcomeStage, OwnedTempDir,
+    SOURCE_COMMIT_LOG_FORMAT, TaskEdge, TryReparentArgs, TryReparentMode, VerifiedProgress,
+    WhatIfCheckVerdict, WhatIfRef, evaluate_what_if_check_runs, format_outcome, parse_args,
+    run_and_print, run_with_runner,
 };
 
 const TS_TARGET: u64 = 1_700_000_000;
@@ -561,8 +565,28 @@ fn green_stage3_prefix(wt_str: &str) -> Vec<MockStep> {
     green_stage3_prefix_for(wt_str, false)
 }
 
+fn test_sha(raw: &str) -> Result<FullGitSha, String> {
+    FullGitSha::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn attempt_for(suite_ids: &[u64], progress: AttemptProgress) -> LatestDispatchAttempt {
+    let mut nz_ids: BTreeSet<NonZeroU64> =
+        suite_ids.iter().copied().filter_map(NonZeroU64::new).collect();
+    let Some(latest) = nz_ids.pop_last() else {
+        return LatestDispatchAttempt::absent();
+    };
+    let verified_progress = match progress {
+        AttemptProgress::NoDispatch | AttemptProgress::InProgress => VerifiedProgress::InProgress,
+        AttemptProgress::CompletedSuccess => VerifiedProgress::Succeeded,
+        AttemptProgress::CompletedFailed => VerifiedProgress::Failed {
+            detail: "latest workflow_dispatch attempt finished with `cancelled`".to_owned(),
+        },
+    };
+    LatestDispatchAttempt::verified(latest, verified_progress, nz_ids)
+}
+
 #[test]
-fn parses_valid_and_invalid_cli_arguments() {
+fn parses_valid_and_invalid_cli_arguments() -> Result<(), String> {
     let parsed = parse_args(&args_vec(&[
         "dkubb/add/child",
         "--onto",
@@ -574,23 +598,25 @@ fn parses_valid_and_invalid_cli_arguments() {
         "--dep=T-PARENT",
         "--collapse",
         "--bisect-parent-prefix",
-    ]));
-    assert!(parsed.is_ok());
-    if let Ok(cfg) = parsed {
-        assert_eq!(cfg.branch.as_str(), "dkubb/add/child");
-        assert_eq!(cfg.grandparent.as_str(), "main");
-        assert_eq!(cfg.parent.as_ref().map(GitBranchName::as_str), Some("dkubb/add/parent"));
-        assert_eq!(cfg.remote.as_str(), "upstream");
-        assert!(cfg.bisect_parent_prefix);
-        let TryReparentMode::Collapse { task_edge } = &cfg.mode else {
-            panic!("expected Collapse mode");
-        };
-        assert_eq!(
-            task_edge.as_ref().map(|e| (e.task_id().as_str(), e.dep_id().as_str())),
-            Some(("T-CHILD", "T-PARENT"))
-        );
-        assert!(TaskId::try_new("T-CHILD".to_owned()).is_ok());
-    }
+    ]))?;
+    let expected_edge = TaskEdge::try_new(
+        TaskId::try_new("T-CHILD".to_owned()).map_err(|e| e.to_string())?,
+        TaskId::try_new("T-PARENT".to_owned()).map_err(|e| e.to_string())?,
+    )?;
+    assert_eq!(
+        parsed,
+        TryReparentArgs {
+            branch: GitBranchName::try_new("dkubb/add/child".to_owned())
+                .map_err(|e| e.to_string())?,
+            grandparent: GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?,
+            parent: Some(
+                GitBranchName::try_new("dkubb/add/parent".to_owned()).map_err(|e| e.to_string())?,
+            ),
+            remote: GitRemoteName::try_new("upstream".to_owned()).map_err(|e| e.to_string())?,
+            mode: TryReparentMode::Collapse { task_edge: Some(expected_edge.clone()) },
+            bisect_parent_prefix: true,
+        }
+    );
 
     let alt_forms = parse_args(&args_vec(&[
         "dkubb/add/child",
@@ -604,138 +630,190 @@ fn parses_valid_and_invalid_cli_arguments() {
         "T-PARENT",
         "--push-what-if",
         "--collapse",
-    ]));
-    assert!(alt_forms.is_ok());
-
-    let bad_cases = [
-        args_vec(&[]),
-        args_vec(&["dkubb/add/child"]),
-        args_vec(&["--onto", "main"]),
-        args_vec(&["--bad-flag"]),
-        args_vec(&["dkubb/add/child", "--onto"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--parent"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--remote"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--task"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--dep"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--onto", "dev"]),
-        args_vec(&["dkubb/add/child", "second-branch", "--onto", "main"]),
-        args_vec(&["bad branch", "--onto", "main"]),
-        args_vec(&["dkubb/add/child", "--onto", "bad branch"]),
-        args_vec(&["main", "--onto", "main"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "bad branch"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "main"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/child"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--remote", "-bad"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--task", "T-CHILD"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--dep", "T-PARENT"]),
-        args_vec(&["dkubb/add/child", "--onto", "main", "--task", "T-CHILD", "--dep", "T-PARENT"]),
-        args_vec(&[
-            "dkubb/add/child",
-            "--onto",
-            "main",
-            "--collapse",
-            "--task",
-            "bad id",
-            "--dep",
-            "T-PARENT",
-        ]),
-        args_vec(&[
-            "dkubb/add/child",
-            "--onto",
-            "main",
-            "--collapse",
-            "--task",
-            "T-CHILD",
-            "--dep",
-            "bad id",
-        ]),
-        args_vec(&[
-            "dkubb/add/child",
-            "--onto",
-            "main",
-            "--collapse",
-            "--task",
-            "T-SAME",
-            "--dep",
-            "T-SAME",
-        ]),
-    ];
-    for case in bad_cases {
-        assert!(parse_args(&case).is_err(), "expected error for args: {case:?}");
-    }
+    ]))?;
+    assert_eq!(alt_forms.mode, TryReparentMode::Collapse { task_edge: Some(expected_edge) });
+    Ok(())
 }
 
 #[test]
-fn derives_what_if_refs_and_evaluates_check_runs() {
-    let normal = GitBranchName::try_new("dkubb/add/Feature_One.v2".to_owned());
-    assert!(normal.is_ok());
-    if let Ok(branch) = normal {
-        let derived = WhatIfRef::for_branch(&branch);
-        assert!(derived.as_str().starts_with("dkubb/try/reparent-dkubb-add-feature-one-v2-"));
-        assert!(derived.as_str().len() <= 256);
+fn rejects_invalid_cli_arguments_with_exact_diagnostics() -> Result<(), String> {
+    let bad_cases: &[(&[&str], &str)] = &[
+        (&[], "missing `<BRANCH>`"),
+        (&["dkubb/add/child"], "missing `--onto <GRANDPARENT>`"),
+        (&["--onto", "main"], "missing `<BRANCH>`"),
+        (&["--bad-flag"], "unsupported try-reparent argument"),
+        (&["dkubb/add/child", "--onto"], "`--onto` requires a value"),
+        (&["dkubb/add/child", "--onto", "main", "--parent"], "`--parent` requires a value"),
+        (&["dkubb/add/child", "--onto", "main", "--remote"], "`--remote` requires a value"),
+        (&["dkubb/add/child", "--onto", "main", "--task"], "`--task` requires a value"),
+        (&["dkubb/add/child", "--onto", "main", "--dep"], "`--dep` requires a value"),
+        (&["dkubb/add/child", "--onto", "main", "--onto", "dev"], "duplicate `--onto`"),
+        (&["dkubb/add/child", "second-branch", "--onto", "main"], "duplicate `<BRANCH>`"),
+        (&["bad branch", "--onto", "main"], "invalid `<BRANCH>`"),
+        (&["dkubb/add/child", "--onto", "bad branch"], "invalid `--onto`"),
+        (&["main", "--onto", "main"], "must differ"),
+        (&["dkubb/add/child", "--onto", "main", "--parent", "bad branch"], "invalid `--parent`"),
+        (&["dkubb/add/child", "--onto", "main", "--parent", "main"], "must differ from both"),
+        (
+            &["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/child"],
+            "must differ from both",
+        ),
+        (&["dkubb/add/child", "--onto", "main", "--remote", "-bad"], "invalid `--remote`"),
+        (&["dkubb/add/child", "--onto", "main", "--task", "T-CHILD"], "must be provided together"),
+        (&["dkubb/add/child", "--onto", "main", "--dep", "T-PARENT"], "must be provided together"),
+        (
+            &["dkubb/add/child", "--onto", "main", "--task", "T-CHILD", "--dep", "T-PARENT"],
+            "require `--collapse`",
+        ),
+        (
+            &[
+                "dkubb/add/child",
+                "--onto",
+                "main",
+                "--collapse",
+                "--task",
+                "bad id",
+                "--dep",
+                "T-PARENT",
+            ],
+            "invalid `--task`",
+        ),
+        (
+            &[
+                "dkubb/add/child",
+                "--onto",
+                "main",
+                "--collapse",
+                "--task",
+                "T-CHILD",
+                "--dep",
+                "bad id",
+            ],
+            "invalid `--dep`",
+        ),
+        (
+            &[
+                "dkubb/add/child",
+                "--onto",
+                "main",
+                "--collapse",
+                "--task",
+                "T-SAME",
+                "--dep",
+                "T-SAME",
+            ],
+            "must differ",
+        ),
+    ];
+    for (case, expect_err) in bad_cases {
+        let err = parse_args(&args_vec(case))
+            .err()
+            .ok_or_else(|| format!("expected error for args: {case:?}"))?;
+        assert!(err.contains(expect_err), "case={case:?}, err={err}, expect={expect_err}");
     }
+    Ok(())
+}
 
-    let punctuation_only = GitBranchName::try_new("___".to_owned());
-    assert!(punctuation_only.is_ok());
-    if let Ok(branch) = punctuation_only {
-        let derived = WhatIfRef::for_branch(&branch);
-        assert!(derived.as_str().starts_with("dkubb/try/reparent-branch-"));
-    }
+#[test]
+fn derives_what_if_refs_and_evaluates_check_runs() -> Result<(), String> {
+    let derive_str = |raw: &str| -> Result<String, String> {
+        let br = GitBranchName::try_new(raw.to_owned()).map_err(|e| e.to_string())?;
+        let what_if = WhatIfRef::for_branch(&br);
+        assert!(GitBranchName::try_new(what_if.as_str().to_owned()).is_ok());
+        assert!(what_if.as_str().len() <= 256);
+        Ok(what_if.as_str().to_owned())
+    };
+    let child_add = derive_str("dkubb/add/child")?;
+    let child_fix = derive_str("dkubb/fix/child")?;
+    assert_eq!(child_add, "dkubb/try/reparent-dkubb-add-child-4992f5ba72b0ac3a");
+    assert_ne!(child_add, child_fix);
+    assert!(child_fix.starts_with("dkubb/try/reparent-dkubb-fix-child-"));
+    // Distinct punctuation variants must never collide.
+    assert_ne!(derive_str("a/b")?, derive_str("a-b")?);
+    assert_ne!(derive_str("a/b")?, derive_str("a_b")?);
 
-    let trailing_sep = GitBranchName::try_new("dkubb/add/slug__".to_owned());
-    assert!(trailing_sep.is_ok());
-    if let Ok(branch) = trailing_sep {
-        let derived = WhatIfRef::for_branch(&branch);
-        assert!(derived.as_str().starts_with("dkubb/try/reparent-dkubb-add-slug-"));
-    }
+    let normal = derive_str("dkubb/add/Feature_One.v2")?;
+    assert!(normal.starts_with("dkubb/try/reparent-dkubb-add-feature-one-v2-"));
+    let punctuation_only = derive_str("___")?;
+    assert!(punctuation_only.starts_with("dkubb/try/reparent-branch-"));
+    let leading_sep = derive_str("_a")?;
+    assert!(leading_sep.starts_with("dkubb/try/reparent-a-"));
+    let repeated_sep = derive_str("a__b")?;
+    assert!(repeated_sep.starts_with("dkubb/try/reparent-a-b-"));
+    let trailing_sep = derive_str("dkubb/add/slug__")?;
+    assert!(trailing_sep.starts_with("dkubb/try/reparent-dkubb-add-slug-"));
 
-    // Distinct branch paths sharing a basename produce distinct probe refs.
-    if let (Ok(a), Ok(b)) = (
-        GitBranchName::try_new("dkubb/add/child".to_owned()),
-        GitBranchName::try_new("dkubb/fix/child".to_owned()),
-    ) {
-        assert_ne!(WhatIfRef::for_branch(&a), WhatIfRef::for_branch(&b));
-    }
-
-    // Overlong branch names (up to 256 bytes) are bounded to <= 256 bytes with hash suffix.
-    let overlong = GitBranchName::try_new("a".repeat(250));
-    assert!(overlong.is_ok());
-    if let Ok(branch) = overlong {
-        let derived = WhatIfRef::for_branch(&branch);
-        assert!(derived.as_str().len() <= 256);
-        assert!(GitBranchName::try_new(derived.as_str().to_owned()).is_ok());
-    }
+    // Long branches (221..=256 bytes, including separator at truncation boundary) stay bounded <= 256 bytes.
+    let long_221 = derive_str(&"a".repeat(221))?;
+    let long_256 = derive_str(&format!("{}-{}", "a".repeat(219), "b".repeat(36)))?;
+    assert_eq!(long_221.len(), 256);
+    assert!(long_256.len() <= 256);
+    assert_ne!(long_221, long_256);
+    Ok(())
 }
 
 #[test]
 fn evaluates_what_if_check_runs_with_verified_workflow_dispatch_suites() -> Result<(), String> {
-    let head = FullGitSha::try_new(SHA_NEW_1.to_owned()).map_err(|e| e.to_string())?;
+    let head = test_sha(SHA_NEW_1)?;
     let required = BTreeSet::from(["CI Gate".to_owned(), "Coverage Gate".to_owned()]);
-    let absent = LatestDispatchAttempt::absent();
-    let ok_attempt = verified_attempt(9001, VerifiedProgress::Succeeded);
-    let in_prog_attempt = verified_attempt(9001, VerifiedProgress::InProgress);
-    let fail_attempt =
-        verified_attempt(9001, VerifiedProgress::Failed { detail: "failed".to_owned() });
+    let empty_attempt = LatestDispatchAttempt::absent();
+    let wd_attempt = attempt_for(&[9001], AttemptProgress::CompletedSuccess);
     assert_eq!(
-        evaluate_what_if_check_runs(CHECKS_EMPTY_JSON, &head, &required, &absent),
+        evaluate_what_if_check_runs(CHECKS_EMPTY_JSON, &head, &required, &empty_attempt),
         Ok(WhatIfCheckVerdict::Empty)
     );
+    // Without a verified workflow_dispatch attempt, unrelated suites always yield Empty.
+    for unrelated in
+        [CHECKS_GREEN_JSON, CHECKS_PENDING_JSON, CHECKS_MISSING_ONE_JSON, CHECKS_FAILED_JSON]
+    {
+        assert_eq!(
+            evaluate_what_if_check_runs(unrelated, &head, &required, &empty_attempt),
+            Ok(WhatIfCheckVerdict::Empty)
+        );
+    }
     assert_eq!(
-        evaluate_what_if_check_runs(CHECKS_GREEN_JSON, &head, &required, &ok_attempt),
+        evaluate_what_if_check_runs(CHECKS_GREEN_JSON, &head, &required, &wd_attempt),
         Ok(WhatIfCheckVerdict::Passed)
     );
     assert_eq!(
-        evaluate_what_if_check_runs(CHECKS_PENDING_JSON, &head, &required, &in_prog_attempt),
+        evaluate_what_if_check_runs(CHECKS_PENDING_JSON, &head, &required, &wd_attempt),
         Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate (in_progress)".to_owned()]))
     );
     assert_eq!(
-        evaluate_what_if_check_runs(CHECKS_MISSING_ONE_JSON, &head, &required, &ok_attempt),
+        evaluate_what_if_check_runs(
+            CHECKS_PENDING_JSON,
+            &head,
+            &required,
+            &attempt_for(&[9001], AttemptProgress::InProgress),
+        ),
+        Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate (in_progress)".to_owned()]))
+    );
+    assert_eq!(
+        evaluate_what_if_check_runs(CHECKS_MISSING_ONE_JSON, &head, &required, &wd_attempt),
         Ok(WhatIfCheckVerdict::Pending(vec!["Coverage Gate".to_owned()]))
     );
     assert!(matches!(
-        evaluate_what_if_check_runs(CHECKS_FAILED_JSON, &head, &required, &fail_attempt),
+        evaluate_what_if_check_runs(CHECKS_FAILED_JSON, &head, &required, &wd_attempt),
         Ok(WhatIfCheckVerdict::Failed(_))
     ));
+    assert!(matches!(
+        evaluate_what_if_check_runs(
+            CHECKS_FAILED_JSON,
+            &head,
+            &required,
+            &attempt_for(&[9001], AttemptProgress::CompletedFailed),
+        ),
+        Ok(WhatIfCheckVerdict::Failed(reason)) if reason.contains("CI Gate")
+    ));
+    Ok(())
+}
+
+#[test]
+fn evaluates_full_workflow_dispatch_and_paginated_multi_attempt_suites() -> Result<(), String> {
+    let head = test_sha(SHA_NEW_1)?;
+    let required = BTreeSet::from(["CI Gate".to_owned(), "Coverage Gate".to_owned()]);
+    let wd_attempt = attempt_for(&[9001], AttemptProgress::CompletedSuccess);
+    // Complete green workflow_dispatch check set bound to verified check_suite.id 9001.
     let full_workflow_dispatch_req = BTreeSet::from([
         "CI Gate (fmt, check, clippy, test, docs, doc-build, verify, commit-msg, verus)".to_owned(),
         "Supply-Chain Gate (cargo-deny)".to_owned(),
@@ -754,10 +832,11 @@ fn evaluates_what_if_check_runs_with_verified_workflow_dispatch_suites() -> Resu
             ]}"#,
             &head,
             &full_workflow_dispatch_req,
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Passed)
     );
+    // Regression: Merge Conflict Gate SKIPPED alone right after dispatch returns Pending(missing).
     assert_eq!(
         evaluate_what_if_check_runs(
             r#"{"total_count":1,"check_runs":[
@@ -765,9 +844,89 @@ fn evaluates_what_if_check_runs_with_verified_workflow_dispatch_suites() -> Resu
             ]}"#,
             &head,
             &required,
-            &ok_attempt,
+            &wd_attempt,
         ),
         Ok(WhatIfCheckVerdict::Pending(vec!["CI Gate".to_owned(), "Coverage Gate".to_owned()]))
+    );
+    // Paginated completeness + attempt scoping: superseded failed attempt 9001 never poisons green 9002,
+    // and incomplete latest attempt 9002 is always Pending even with empty check runs or failed 9001!
+    let multi_page = r#"{"total_count":3,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"failure","check_suite":{"id":9001}},{"id":2,"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":9002}}]}
+{"total_count":3,"check_runs":[{"id":3,"name":"Coverage Gate","status":"completed","conclusion":"success","check_suite":{"id":9002}}]}"#;
+    assert_eq!(
+        evaluate_what_if_check_runs(
+            multi_page,
+            &head,
+            &required,
+            &attempt_for(&[9001, 9002], AttemptProgress::CompletedSuccess)
+        ),
+        Ok(WhatIfCheckVerdict::Passed)
+    );
+    assert_eq!(
+        evaluate_what_if_check_runs(
+            CHECKS_EMPTY_JSON,
+            &head,
+            &required,
+            &attempt_for(&[9001, 9002], AttemptProgress::InProgress),
+        ),
+        Ok(WhatIfCheckVerdict::Pending(vec![
+            "awaiting latest workflow_dispatch attempt completion".to_owned(),
+        ]))
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_cancelled_or_empty_latest_attempt_even_with_unrelated_green_suite() -> Result<(), String>
+{
+    let head = test_sha(SHA_NEW_1)?;
+    let required = BTreeSet::from(["CI Gate".to_owned(), "Coverage Gate".to_owned()]);
+    let unrelated_green = r#"{"total_count":3,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"id":2,"name":"Coverage Gate","status":"completed","conclusion":"success","check_suite":{"id":7777}},{"id":3,"name":"Zero Suite","status":"completed","conclusion":"success","check_suite":{"id":0}}]}"#;
+    assert_eq!(
+        evaluate_what_if_check_runs(
+            unrelated_green,
+            &head,
+            &required,
+            &attempt_for(&[9002], AttemptProgress::CompletedFailed),
+        ),
+        Ok(WhatIfCheckVerdict::Failed(
+            "latest workflow_dispatch attempt finished with `cancelled`".to_owned()
+        ))
+    );
+    assert_eq!(
+        evaluate_what_if_check_runs(
+            unrelated_green,
+            &head,
+            &required,
+            &attempt_for(&[9002], AttemptProgress::CompletedSuccess),
+        ),
+        Ok(WhatIfCheckVerdict::Pending(vec![
+            "awaiting latest workflow_dispatch attempt completion".to_owned(),
+        ]))
+    );
+    assert!(CompleteCheckRuns::parse(r#"{"check_runs":[]}"#, &head).is_err());
+    assert!(
+        CompleteCheckRuns::parse(
+            r#"{"total_count":35,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}"#,
+            &head,
+        )
+        .is_err()
+    );
+    // Overlapping pages: total returned rows == total_count (2) via duplicate IDs, but distinct IDs == 1 < 2!
+    let overlap_checks = concat!(
+        r#"{"total_count":2,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}"#,
+        "\n",
+        r#"{"total_count":2,"check_runs":[{"id":1,"name":"CI Gate","status":"completed","conclusion":"success"}]}"#,
+    );
+    assert!(
+        CompleteCheckRuns::parse(overlap_checks, &head)
+            .is_err_and(|e| e.contains("observed 1 distinct check-run IDs, expected at least 2"))
+    );
+    let overlap_wd = format!(
+        r#"[{{"total_count":2,"workflow_runs":[{{"id":11,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}},{{"total_count":2,"workflow_runs":[{{"id":11,"run_number":1,"run_attempt":1,"event":"workflow_dispatch","head_sha":"{SHA_NEW_1}","status":"completed","conclusion":"success","check_suite_id":9001}}]}}]"#
+    );
+    assert!(
+        LatestDispatchAttempt::parse(&overlap_wd, &head)
+            .is_err_and(|e| e.contains("observed 1 distinct workflow-run IDs, expected at least 2"))
     );
     Ok(())
 }
