@@ -45,7 +45,7 @@ nix = { version = "0.32.0", default-features = false, features = ["fs", "poll"] 
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # nix does not expose waitid on macOS. Use rustix to check for exit without reaping the child.
-rustix = { version = "1.1.6", default-features = false, features = ["process"] }
+rustix = { version = "1.1.7", default-features = false, features = ["process"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["term"] }
