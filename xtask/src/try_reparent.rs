@@ -98,6 +98,63 @@ impl TaskEdge {
     }
 }
 
+/// Collision-resistant bounded remote probe ref `dkubb/try/reparent-<slug>-<16-hex-hash>`.
+///
+/// Bounding the sanitized slug to [`MAX_WHAT_IF_SLUG_BYTES`] before appending the hash
+/// guarantees every valid [`GitBranchName`] (up to 256 bytes) produces a valid ref <= 256 bytes,
+/// and typing the ref prevents user branches from being passed to probe push or delete helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WhatIfRef(String);
+
+impl WhatIfRef {
+    #[must_use]
+    pub(crate) fn for_branch(branch: &GitBranchName) -> Self {
+        let mut slug = String::new();
+        for byte in branch.as_str().bytes() {
+            if byte.is_ascii_alphanumeric() {
+                slug.push(char::from(byte.to_ascii_lowercase()));
+            } else if !slug.is_empty() && !slug.ends_with('-') {
+                slug.push('-');
+            }
+        }
+        slug.truncate(MAX_WHAT_IF_SLUG_BYTES);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+        if slug.is_empty() {
+            slug.push_str("branch");
+        }
+        let hash = fnv1a_64(branch.as_str().as_bytes());
+        Self(format!("{TEMP_REF_PREFIX}{slug}-{hash:016x}"))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn full_ref(&self) -> String {
+        format!("refs/heads/{}", self.0)
+    }
+
+    pub(crate) fn push_refspec(&self, sha: &FullGitSha) -> String {
+        format!("{sha}:{}", self.full_ref())
+    }
+
+    pub(crate) fn delete_refspec(&self) -> String {
+        format!(":{}", self.full_ref())
+    }
+
+    pub(crate) fn lease_arg(&self, expected_sha: &FullGitSha) -> String {
+        format!("--force-with-lease={}:{expected_sha}", self.full_ref())
+    }
+}
+
+impl std::fmt::Display for WhatIfRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Parsed CLI arguments for `cargo xtask try-reparent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TryReparentArgs {
@@ -480,6 +537,53 @@ pub(crate) enum WhatIfCheckVerdict {
     Pending(Vec<String>),
     Passed,
     Failed(String),
+}
+
+/// Proof-carrying fully qualified Git ref (`refs/heads/...` or `refs/remotes/...`).
+///
+/// Prevents ambiguous abbreviated ref names from being passed to `git rev-parse`.
+struct QualifiedGitRef(String);
+
+impl QualifiedGitRef {
+    fn local_head(branch: &GitBranchName) -> Self {
+        Self(format!("refs/heads/{branch}"))
+    }
+
+    fn remote_tracking(remote: &GitRemoteName, branch: &GitBranchName) -> Self {
+        Self(format!("refs/remotes/{remote}/{branch}"))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Proof-carrying canonical parent branch tip selected by [`resolve_parent_tip`].
+///
+/// Only constructible after reconciling local and remote parent tips via
+/// [`ParentTipRelation`], and required as the sole parent input to [`verify_parent_is_ancestor`].
+struct ResolvedParentTip(FullGitSha);
+
+impl ResolvedParentTip {
+    fn into_sha(self) -> FullGitSha {
+        self.0
+    }
+}
+
+/// Proof-carrying `(parent_head, branch_head)` pair verified via `git merge-base --is-ancestor`.
+struct VerifiedParentAncestry {
+    parent_head: FullGitSha,
+    branch_head: FullGitSha,
+}
+
+impl VerifiedParentAncestry {
+    const fn parent_head(&self) -> &FullGitSha {
+        &self.parent_head
+    }
+
+    const fn branch_head(&self) -> &FullGitSha {
+        &self.branch_head
+    }
 }
 
 /// Proof-carrying grandparent base target (`GrandparentHead` or `ForkPoint`).
@@ -920,63 +1024,6 @@ fn validate_distinct_parent(
     Ok(())
 }
 
-/// Collision-resistant bounded remote probe ref `dkubb/try/reparent-<slug>-<16-hex-hash>`.
-///
-/// Bounding the sanitized slug to [`MAX_WHAT_IF_SLUG_BYTES`] before appending the hash
-/// guarantees every valid [`GitBranchName`] (up to 256 bytes) produces a valid ref <= 256 bytes,
-/// and typing the ref prevents user branches from being passed to probe push or delete helpers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WhatIfRef(String);
-
-impl WhatIfRef {
-    #[must_use]
-    pub(crate) fn for_branch(branch: &GitBranchName) -> Self {
-        let mut slug = String::new();
-        for byte in branch.as_str().bytes() {
-            if byte.is_ascii_alphanumeric() {
-                slug.push(char::from(byte.to_ascii_lowercase()));
-            } else if !slug.is_empty() && !slug.ends_with('-') {
-                slug.push('-');
-            }
-        }
-        slug.truncate(MAX_WHAT_IF_SLUG_BYTES);
-        while slug.ends_with('-') {
-            slug.pop();
-        }
-        if slug.is_empty() {
-            slug.push_str("branch");
-        }
-        let hash = fnv1a_64(branch.as_str().as_bytes());
-        Self(format!("{TEMP_REF_PREFIX}{slug}-{hash:016x}"))
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub(crate) fn full_ref(&self) -> String {
-        format!("refs/heads/{}", self.0)
-    }
-
-    pub(crate) fn push_refspec(&self, sha: &FullGitSha) -> String {
-        format!("{sha}:{}", self.full_ref())
-    }
-
-    pub(crate) fn delete_refspec(&self) -> String {
-        format!(":{}", self.full_ref())
-    }
-
-    pub(crate) fn lease_arg(&self, expected_sha: &FullGitSha) -> String {
-        format!("--force-with-lease={}:{expected_sha}", self.full_ref())
-    }
-}
-
-impl std::fmt::Display for WhatIfRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in bytes {
@@ -1170,53 +1217,6 @@ impl VerifiedGitHubRemote {
         args: &[&str],
     ) -> Result<String, String> {
         run_checked_with_verified_remote(runner, repo_root, &self.verified_url, args)
-    }
-}
-
-/// Proof-carrying fully qualified Git ref (`refs/heads/...` or `refs/remotes/...`).
-///
-/// Prevents ambiguous abbreviated ref names from being passed to `git rev-parse`.
-struct QualifiedGitRef(String);
-
-impl QualifiedGitRef {
-    fn local_head(branch: &GitBranchName) -> Self {
-        Self(format!("refs/heads/{branch}"))
-    }
-
-    fn remote_tracking(remote: &GitRemoteName, branch: &GitBranchName) -> Self {
-        Self(format!("refs/remotes/{remote}/{branch}"))
-    }
-
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Proof-carrying canonical parent branch tip selected by [`resolve_parent_tip`].
-///
-/// Only constructible after reconciling local and remote parent tips via
-/// [`ParentTipRelation`], and required as the sole parent input to [`verify_parent_is_ancestor`].
-struct ResolvedParentTip(FullGitSha);
-
-impl ResolvedParentTip {
-    fn into_sha(self) -> FullGitSha {
-        self.0
-    }
-}
-
-/// Proof-carrying `(parent_head, branch_head)` pair verified via `git merge-base --is-ancestor`.
-struct VerifiedParentAncestry {
-    parent_head: FullGitSha,
-    branch_head: FullGitSha,
-}
-
-impl VerifiedParentAncestry {
-    const fn parent_head(&self) -> &FullGitSha {
-        &self.parent_head
-    }
-
-    const fn branch_head(&self) -> &FullGitSha {
-        &self.branch_head
     }
 }
 
