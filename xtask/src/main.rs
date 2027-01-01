@@ -13,7 +13,6 @@ mod dst_cov;
 mod dst_mutants;
 mod gate;
 mod hygiene;
-#[cfg_attr(not(test), expect(dead_code, reason = "merge-pr --show-line uses the rules next"))]
 mod merge_line;
 mod merge_pr;
 mod preferences;
@@ -454,6 +453,7 @@ fn print_usage() {
             );
         } else if variant == TaskCommand::MergePr {
             eprintln!("  merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]");
+            eprintln!("  merge-pr --show-line [--base <BRANCH>] [--remote <REMOTE>]");
         } else if variant == TaskCommand::CiFailFast {
             eprintln!(
                 "  ci-fail-fast --run-id <ID> --sha <SHA> [--repo <OWNER/REPO>] [--workflow <FILE>] [--dry-run]"

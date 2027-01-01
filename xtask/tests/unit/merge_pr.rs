@@ -3333,5 +3333,7 @@ fn assert_prepare_tree_and_commit_errors<'a>(
 mod feature_head_ci;
 #[path = "merge_pr/moved_pr_head.rs"]
 mod moved_pr_head;
+#[path = "merge_pr/show_line.rs"]
+mod show_line;
 #[path = "merge_pr/topology_and_prepare.rs"]
 mod topology_and_prepare;

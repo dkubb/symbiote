@@ -255,6 +255,8 @@ organized into tiered verification commands:
     - `cargo xtask rti` — run diff-scoped isolated coverage and mutation checks.
     - `cargo xtask merge-pr` — fail-closed verify PR CI, ancestry, and topology
         before fast-forwarding the base branch.
+    - `cargo xtask merge-pr --show-line` — report the merge line, build states,
+        and proposed next steps, which `merge-pr` can still refuse.
     - `cargo xtask try-reparent` — speculatively test reparenting a stacked
         branch onto a grandparent base.
     - `cargo xtask wt-gc` — report linked worktrees, duplicate `target/`

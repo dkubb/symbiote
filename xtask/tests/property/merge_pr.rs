@@ -1720,3 +1720,526 @@ proptest! {
         }
     }
 }
+
+use super::line_fixture;
+
+fn line_report(script: &mut line_fixture::LineScript) -> Result<String, String> {
+    let base = GitBranchName::try_new("main".to_owned()).map_err(|err| err.to_string())?;
+    super::show_merge_line(
+        &mut crate::merge_pr::test_runner::TestRunner(script),
+        Path::new("."),
+        &base,
+        &super::parse_remote(None)?,
+    )
+}
+
+fn line_sha(value: u32) -> String {
+    format!("{value:040x}")
+}
+
+const LINE_FAILURE: &str = r#"{"total_count":1,"check_runs":[{"id":1,"name":"optional","status":"completed","conclusion":"failure"}]}"#;
+
+proptest! {
+    #[test]
+    fn show_line_stacks_generated_prs_on_the_last_kept_commit(
+        first in 1..1000u32, count in 4..10u32, rotate in 0..100usize, reverse in any::<bool>(), queue_case in 0..5u8,
+    ) {
+        use line_fixture::{GREEN, LineScript, NO_STATUS, OBJECTS, RULES, output, pull};
+
+        let base = line_sha(1000);
+        let heads: Vec<_> = (0..count).map(|offset| line_sha(offset + 1100)).collect();
+        let features: Vec<_> = (0..count).map(|offset| line_sha(offset + 1200)).collect();
+        let mut order: Vec<_> = (0..heads.len()).collect();
+        order.rotate_left(rotate % heads.len());
+        if reverse {
+            order.reverse();
+        }
+        let numbers: Vec<_> = (first..first + count).collect();
+        let rows: Vec<_> = order.iter().map(|&idx| pull(numbers[idx], &heads[idx], false)).collect();
+        let mut script = LineScript::new();
+        script.scan(&base, &rows, RULES);
+        let shas: Vec<_> = std::iter::once(base.as_str()).chain(heads.iter().map(String::as_str)).collect();
+        script.fetch(&shas, 0);
+        for idx in order {
+            let head = &heads[idx];
+            if idx < 2 {
+                let parent = if idx == 0 { &base } else if matches!(queue_case, 1 | 4) { &heads[0] } else { &heads[2] };
+                script.inspect(&base, head, &format!("{parent} {}\0Merge feature-{} onto main\0{}\0T-APP\n",
+                    features[idx], numbers[idx], idx + 1));
+                script.contains(&base, &features[idx], 1);
+                script.checks(
+                    &features[idx], GREEN, r#"{"state":"pending","total_count":0,"statuses":[]}"#,
+                );
+                let build = match (idx, queue_case) {
+                    (0, 3) => r#"{"check_runs":[]}"#,
+                    (1, 1) => LINE_FAILURE,
+                    (1, 4) => r#"{"check_runs":[{"name":"CI Gate","status":"completed","conclusion":"cancelled"}]}"#,
+                    _ => GREEN,
+                };
+                script.checks(head, build, r#"{"state":"success","statuses":[]}"#);
+            } else {
+                script.inspect(&base, head, "\0Feature\0\0");
+                script.checks(head, GREEN, NO_STATUS);
+            }
+        }
+        script.base(&base);
+        script.objects(OBJECTS);
+        let mut target = heads[0].clone();
+        let mut expected = vec![if queue_case == 3 {
+            format!("Wait on PR #{first}.")
+        } else {
+            format!("Fast-forward main to {target} from PR #{first}.")
+        }];
+        let mut predecessor = first;
+        for idx in 1..count {
+            let number = first + idx;
+            let feature = if idx == 1 { &features[1] } else { &heads[idx as usize] };
+            let tree = line_sha(1300 + idx);
+            let commit = line_sha(1400 + idx);
+            if idx == 1 && queue_case == 1 {
+                expected.push(format!("Take PR #{number} out of line because its build failed."));
+            } else if idx == 1 && queue_case == 4 {
+                expected.push(format!("Take PR #{number} out of line because its build was cancelled or skipped."));
+            } else if idx == 1 && queue_case == 2 {
+                script.tree(&target, feature, output(1, &format!("{tree}\0file\0\0")));
+                expected.push(format!("Take PR #{number} out of line because it does not merge cleanly."));
+            } else if idx == 2 {
+                // Git names no file when it cannot tell where a directory moved.
+                let file = if reverse { "file" } else { "" };
+                script.tree(&target, feature, output(1, &format!("{tree}\0{file}\0\0")));
+                expected.push(format!("PR #{number} cannot join the line because it does not merge cleanly."));
+            } else {
+                script.tree(&target, feature, output(0, &format!("{tree}\0")));
+                script.commit(&target, feature, &tree, output(0, &commit));
+                let action = if idx == 1 { "Restack" } else { "Join" };
+                expected.push(format!("{action} PR #{number} on PR #{predecessor}."));
+                predecessor = number;
+                target = commit;
+            }
+        }
+        let report = line_report(&mut script).map_err(TestCaseError::fail)?;
+        prop_assert!(report.contains("\nCannot join yet\n  No other ready PRs.\n\nNext steps\n"));
+        let (_, steps) = report.split_once("\nNext steps\n").ok_or_else(|| TestCaseError::fail("missing steps"))?;
+        prop_assert_eq!(steps.lines().map(str::trim).collect::<Vec<_>>(), expected);
+        prop_assert!(script.scratch.is_some());
+        prop_assert!(script.finished());
+    }
+
+    #[test]
+    fn show_line_filters_generated_rows_and_retries_inconsistent_reads(
+        first in 1..1000u32, retries in 0..=3usize, race in 0..4u8,
+    ) {
+        use line_fixture::{GREEN, LineScript, NO_STATUS, RULES, pull};
+        use serde_json::json;
+
+        let base = line_sha(1000);
+        let changed = line_sha(1001);
+        let head = line_sha(1002);
+        let mut script = LineScript::new();
+        for _ in 0..retries {
+            match race {
+                0 => {
+                    script.scan(&base, &[], RULES);
+                    script.base(&changed);
+                }
+                1 => {
+                    script.scan(&base, &[pull(first, &head, false)], RULES);
+                    script.fetch(&[&base, &head], 128);
+                }
+                _ => {
+                    script.scan(&base, &[pull(first, &head, false)], RULES);
+                    script.fetch(&[&base, &head], 0);
+                    script.inspect(&base, &head, "\0Feature\0\0");
+                    if race == 2 {
+                        script.checks(&head, r#"{"total_count":1,"check_runs":[]}"#, NO_STATUS);
+                    } else {
+                        script.checks(&head, GREEN, r#"{"state":"pending","total_count":1,"statuses":[]}"#);
+                    }
+                }
+            }
+        }
+        if retries == 3 {
+            let error = line_report(&mut script).err().ok_or_else(|| TestCaseError::fail("expected exhausted retries"))?;
+            prop_assert!(error.contains("after 3 attempts"));
+            prop_assert!(script.finished());
+            return Ok(());
+        }
+
+        let feature = line_sha(1003);
+        let draft = line_sha(1004);
+        let other = line_sha(1005);
+        let landed = line_sha(1006);
+        let mut fork = pull(first, "ignored fork", false);
+        fork["head"]["repo"]["full_name"] = json!("fork/repo");
+        let mut closed = pull(first + 1, &other, false);
+        closed["state"] = json!("closed");
+        let mut retargeted = pull(first + 2, &other, false);
+        retargeted["base"]["ref"] = json!("release");
+        script.scan(&base, &[fork, pull(first, &head, true), pull(first, "ignored duplicate", false),
+            closed, retargeted, pull(first + 3, &draft, false), pull(first + 4, &landed, true)], RULES);
+        script.fetch(&[&base, &head, &other, &draft, &landed], 0);
+        script.inspect(&base, &head, &format!("{base} {feature}\0Merge feature-{first} onto main\x001\0T-APP\n"));
+        script.contains(&base, &feature, 1);
+        script.checks(&feature, GREEN, NO_STATUS);
+        script.checks(&head, GREEN, NO_STATUS);
+        for _ in 0..2 {
+            script.inspect(&base, &other, "\0Feature\0\0");
+        }
+        let draft_number = first + 3;
+        script.inspect(&base, &draft, &format!("{base} {feature}\0Merge feature-{draft_number} onto main\x002\0T-APP"));
+        script.contains(&base, &feature, 1);
+        script.checks(&feature, LINE_FAILURE, NO_STATUS);
+        script.checks(&draft, GREEN, NO_STATUS);
+        if race.is_multiple_of(2) {
+            script.contains(&base, &landed, 0);
+        } else {
+            let number = first + 4;
+            script.inspect(&base, &landed, &format!("{base} {feature}\0Merge feature-{number} onto main\x003\0T-APP"));
+            script.contains(&base, &feature, 0);
+        }
+        script.base(&base);
+        let result = line_report(&mut script).map_err(TestCaseError::fail)?;
+        let not_ready = format!("Take PR #{first} out of line because it is not ready.");
+        let feature_failed = format!("Take PR #{} out of line because its feature build failed, was cancelled or was skipped.", first + 3);
+        prop_assert!(result.contains(&not_ready));
+        prop_assert!(result.contains(&feature_failed));
+        prop_assert!(script.finished());
+    }
+}
+
+proptest! {
+    #[test]
+    fn show_line_rejects_untrustworthy_build_data_and_failed_trials(
+        first in 1..1000u32, problem in 0..17u8,
+    ) {
+        use line_fixture::{GREEN, LineScript, NO_STATUS, OBJECTS, RULES, output, pull};
+
+        let base = line_sha(1000);
+        let head = line_sha(1001);
+        let tree = line_sha(1002);
+        let mut script = LineScript::new();
+        if problem == 13 {
+            script.scan(&base, &[], RULES);
+            script.base(&base);
+            let mut args = vec!["--show-line".to_owned()];
+            if first.is_multiple_of(2) {
+                args.push("--base=main".to_owned());
+            }
+            run_and_print(Path::new("."), &args, &mut script).map_err(TestCaseError::fail)?;
+            prop_assert!(script.finished());
+            return Ok(());
+        }
+        script.scan(&base, &[pull(first, &head, false)], if problem == 0 { "[]" } else { RULES });
+        if problem > 0 {
+            script.fetch(&[&base, &head], 0);
+            script.contains(&base, &head, if problem == 2 { 128 } else { 1 });
+            if problem != 2 {
+                script.head(&head, if problem == 1 { "bad git output" } else { "\0Feature\0\0" });
+            }
+        }
+        if problem > 2 {
+            let runs = if problem == 3 { r#"{"total_count":1,"check_runs":[]}"# } else { GREEN };
+            let status = match problem {
+                4 => r#"{"total_count":1,"statuses":[]}"#,
+                15 => r#"{"state":"pending","total_count":1,"statuses":[{"context":"optional","state":"success"}]}"#,
+                16 => r#"{"state":"success","total_count":1,"statuses":[{"context":"optional","state":"success"}]}"#,
+                _ => NO_STATUS,
+            };
+            script.checks(&head, runs, status);
+            if matches!(problem, 3 | 4) { script.scan(&base, &[], "[]"); }
+        }
+        if problem > 4 {
+            script.base(&base);
+        }
+        if problem > 4 && problem != 15 {
+            script.objects(match problem {
+                5 => "relative",
+                6 => "/tmp/first\n/tmp/second",
+                _ => OBJECTS,
+            });
+        }
+        if problem == 14 {
+            script.common_history(&base, &head, 1);
+        } else if problem > 6 && problem != 15 {
+            script.tree(&base, &head, match problem {
+                7 => output(128, ""),
+                8 => output(1, "invalid conflict"),
+                9 => output(0, "invalid tree"),
+                _ => output(0, &format!("{tree}\0")),
+            });
+        }
+        if matches!(problem, 10..=12 | 16) {
+            script.commit(&base, &head, &tree, match problem { 10 => output(128, ""), 11 => output(0, "invalid commit"), _ => output(0, &tree) });
+        }
+        if matches!(problem, 12 | 14..=16) {
+            let text = line_report(&mut script).map_err(TestCaseError::fail)?;
+            let expected = match problem {
+                14 => format!("PR #{first} cannot join the line because it does not merge cleanly."),
+                15 => format!("Cannot join yet\n  PR #{first} — feature {head} (running)\n\nNext steps\n  No steps."),
+                _ => format!("Join PR #{first} on main."),
+            };
+            prop_assert!(text.contains(&expected));
+        } else {
+            prop_assert!(line_report(&mut script).is_err());
+        }
+        prop_assert!(script.finished());
+    }
+
+    #[test]
+    fn show_line_classifies_generated_check_and_status_snapshots(
+        (status, conclusion, run_state) in prop::sample::select(vec![
+            ("completed", "success", crate::merge_line::BuildState::Passed),
+            ("completed", "failure", crate::merge_line::BuildState::Failed),
+            ("completed", "cancelled", crate::merge_line::BuildState::Cancelled),
+            ("completed", "skipped", crate::merge_line::BuildState::Cancelled),
+            ("completed", "neutral", crate::merge_line::BuildState::Failed),
+            ("completed", "", crate::merge_line::BuildState::Missing),
+            ("queued", "", crate::merge_line::BuildState::Running),
+            ("future", "", crate::merge_line::BuildState::Missing),
+        ]),
+        context_state in prop::sample::select(vec!["success", "failure", "error", "pending", "expected", "unknown"]),
+        reverse in any::<bool>(),
+        optional in any::<bool>(),
+    ) {
+        use crate::merge_line::BuildState;
+        use serde_json::json;
+        use super::LineCommit;
+
+        let run_name = if optional { " optional " } else { " check " };
+        let context_name = if optional { " check " } else { " other " };
+        let required = BTreeSet::from(["check".to_owned()]);
+        let mut rows = [
+            json!({"id":1,"name":run_name,"status":status,"conclusion":conclusion}),
+            json!({"id":2,"name":"Fail-Fast Cancel (CI Gate)","status":"completed","conclusion":"skipped"}),
+        ];
+        if reverse {
+            rows.reverse();
+        }
+        let context = json!({"context":context_name,"state":context_state});
+        let status_state = match context_state {
+            "success" => BuildState::Passed,
+            "failure" | "error" => BuildState::Failed,
+            "pending" => BuildState::Running,
+            _ => BuildState::Missing,
+        };
+        let has_required = if optional { status_state == BuildState::Passed } else { run_state == BuildState::Passed };
+        let coverage_state = if has_required { BuildState::Passed } else { BuildState::Missing };
+        let expected = run_state.max(status_state).max(coverage_state);
+        let runs: Vec<_> = serde_json::from_value(json!(rows)).map_err(|err| TestCaseError::fail(err.to_string()))?;
+        for kind in [LineCommit::FeatureHead, LineCommit::Merge] {
+            let statuses: Vec<_> = serde_json::from_value(json!([context])).map_err(|err| TestCaseError::fail(err.to_string()))?;
+            prop_assert_eq!(super::summarize_line_build(&required, &runs, &statuses, kind), expected);
+        }
+    }
+
+    #[test]
+    fn passed_line_builds_are_accepted_by_merge_pr(
+        number in 1..1000u32,
+        name in prop::sample::select(vec!["optional", "Merge Conflict Gate", "Fail-Fast Cancel (CI Gate)"]),
+        status in prop::sample::select(vec!["completed", "completed", "completed", "queued", "future"]),
+        conclusion in prop::sample::select(vec!["success", "failure", "skipped", "cancelled", "neutral", ""]),
+        context_state in prop::sample::select(vec!["success", "pending", "failure", "error", "unknown"]),
+        with_later_pass in any::<bool>(),
+        required_extra in any::<bool>(),
+        reverse in any::<bool>(),
+    ) {
+        use crate::merge_line::BuildState;
+        use serde_json::json;
+        use super::LineCommit;
+
+        let sha = line_sha(number);
+        let commit = parse_fetched_sha(&sha, "test head").map_err(TestCaseError::fail)?;
+        let base = GitBranchName::try_new("main".to_owned()).map_err(|err| TestCaseError::fail(err.to_string()))?;
+        let mut required = BTreeSet::from(["ci".to_owned()]);
+        if required_extra {
+            required.insert(name.to_owned());
+        }
+
+        let green = json!({"id":1,"name":"ci","status":"completed","conclusion":"success"});
+        let mut extra_runs = vec![green.clone(), json!({"id":2,"name":name,"status":status,"conclusion":conclusion})];
+        if with_later_pass {
+            extra_runs.push(json!({"id":3,"name":name,"status":"completed","conclusion":"success"}));
+        }
+        if reverse {
+            extra_runs.reverse();
+        }
+        let extra_status = json!({"context":name,"state":context_state});
+        // Vary the check runs and status contexts separately so one rejection
+        // cannot hide a regression in how the other is classified.
+        for (rows, contexts) in [(extra_runs, vec![]), (vec![green], vec![extra_status])] {
+            let runs_json = json!({"check_runs":rows});
+            let statuses_json = json!({"statuses":contexts});
+            let runs: super::RawCommitCheckRuns = serde_json::from_value(runs_json.clone()).map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let statuses: super::RawCommitCombinedStatus = serde_json::from_value(statuses_json.clone()).map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let rollup: Vec<_> = runs.check_runs.iter().map(|run| StatusCheck::CheckRun {
+                name: run.name.clone(),
+                status: run.status.to_ascii_uppercase(),
+                conclusion: run.conclusion.as_deref().unwrap_or_default().to_ascii_uppercase(),
+            }).chain(statuses.statuses.iter().map(|status| StatusCheck::StatusContext {
+                context: status.context.clone(),
+                state: status.state.to_ascii_uppercase(),
+            })).collect();
+            let snapshot = PullRequestSnapshot {
+                number: PullRequestNumber::from_u32(number).ok_or_else(|| TestCaseError::fail("zero PR number"))?,
+                url: format!("https://github.com/org/repo/pull/{number}"),
+                state: PrState::Open,
+                is_draft: false,
+                is_cross_repository: false,
+                base_ref_name: base.clone(),
+                head_ref_name: GitBranchName::try_new("feature".to_owned()).map_err(|err| TestCaseError::fail(err.to_string()))?,
+                head_ref_oid: commit.clone(),
+                mergeable: PrMergeableState::Mergeable,
+                merge_state_status: PrMergeStateStatus::Clean,
+                review_decision: Some(PrReviewDecision::Approved),
+                status_checks: rollup,
+            };
+
+            let merge = super::summarize_line_build(
+                &required, &runs.check_runs, &statuses.statuses, LineCommit::Merge,
+            );
+            let feature = super::summarize_line_build(
+                &required, &runs.check_runs, &statuses.statuses, LineCommit::FeatureHead,
+            );
+            if merge == BuildState::Passed {
+                let readiness = evaluate_pr_readiness(&snapshot, Some(&base), &required);
+                prop_assert!(readiness.is_ok(), "{readiness:?} for {runs_json} and {statuses_json}");
+            }
+            if feature == BuildState::Passed {
+                let readiness = validate_ancestor_commit_checks(&commit, &runs_json.to_string(), &statuses_json.to_string(), Some(&required));
+                prop_assert_eq!(readiness, Ok(AncestorCheckOutcome::Green), "for {} and {}", runs_json, statuses_json);
+            }
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn prepared_heads_require_a_canonical_subject_and_valid_task_trailers(
+        raw in 1..1000u32, trailer_count in 1..6u8, issue in 0..11u8,
+    ) {
+        let first = line_sha(raw);
+        let feature = line_sha(raw + 1000);
+        let head = parse_fetched_sha(&line_sha(raw + 2000), "test head").map_err(TestCaseError::fail)?;
+        let subject = match issue {
+            1 => "Merge feature onto ",
+            2 => "Merge feature onto main.",
+            3 => "Merge feature onto main release",
+            _ => "Merge feature onto main",
+        };
+        let tasks = match issue {
+            4 => String::new(),
+            5 => "T-APP\ninvalid task".to_owned(),
+            10 => "T-APP\n\n".to_owned(),
+            _ => (0..trailer_count).map(|task| format!("T-TASK-{task}")).collect::<Vec<_>>().join("\n"),
+        };
+        let place = match issue {
+            6 => "+7",
+            7 => "0",
+            8 => "7",
+            9 => "7\n\n",
+            _ => "",
+        };
+        let metadata = format!("{first} {feature}\0{subject}\0{place}\0{tasks}");
+        let (observed, queued) = super::parse_line_head(&metadata, &head, "feature", "main").map_err(TestCaseError::fail)?;
+        prop_assert_eq!(queued.map(|entry| entry.place.as_u32()), (issue == 8).then_some(7));
+        prop_assert_eq!(observed.as_str(), if matches!(issue, 0 | 8) { &feature } else { head.as_str() });
+    }
+}
+
+proptest! {
+    #[test]
+    fn show_line_propagates_read_errors_at_any_stage(
+        number in 1..1000u32, fault in 0..line_fixture::FAULTS.len(),
+    ) {
+        let mut script = line_fixture::broken_scan(fault, number);
+        let args = ["--show-line".to_owned()];
+        let outcome = run_and_print(Path::new("."), &args, &mut script);
+        let (label, _, _) = line_fixture::FAULTS[fault];
+        prop_assert!(outcome.is_err(), "{label} should fail");
+        let error = outcome.err().unwrap_or_default();
+        prop_assert!(!error.contains("after 3 attempts"), "{label} was tried again: {error}");
+        prop_assert!(!label.ends_with("JSON") || error.contains("failed to parse"), "{label}: {error}");
+        prop_assert!(script.finished(), "{label} left commands or scratch objects");
+    }
+
+    #[test]
+    fn show_line_rejects_generated_invalid_arguments(
+        bad in prop::sample::select(vec!["--dry-run", "--base", "--remote=-bad", "12"]),
+    ) {
+        let mut script = line_fixture::LineScript::default();
+        let args = ["--show-line", bad].map(str::to_owned);
+        prop_assert!(run_and_print(Path::new("."), &args, &mut script).is_err());
+        prop_assert!(script.finished());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn show_line_propagates_scratch_filesystem_errors(
+        number in 1..1000u32, fault in 0..line_fixture::SCRATCH_ERRORS.len(),
+    ) {
+        let error = line_fixture::scratch_error(fault, number).map_err(TestCaseError::fail)?;
+        let expected = line_fixture::SCRATCH_ERRORS[fault];
+        prop_assert!(error.contains(expected), "{error}");
+    }
+}
+
+proptest! {
+    #[test]
+    fn each_result_of_a_check_run_has_one_state(
+        row in prop::sample::select(line_fixture::RUN_STATES.to_vec()), feature_head in any::<bool>(),
+    ) {
+        let (status, conclusion, expected) = row;
+        let kind = if feature_head { super::LineCommit::FeatureHead } else { super::LineCommit::Merge };
+        prop_assert_eq!(line_fixture::optional_run_state(status, conclusion, kind), Ok(expected));
+    }
+}
+
+proptest! {
+    #[test]
+    fn checks_without_a_name_never_pass(
+        name in "[ \t]{0,3}", as_status in any::<bool>(), feature_head in any::<bool>(),
+    ) {
+        use serde_json::json;
+        use crate::merge_line::BuildState;
+
+        let required = BTreeSet::from(["ci".to_owned()]);
+        let green = json!({"name":"ci","status":"completed","conclusion":"success"});
+        let nameless = json!({"name":name,"status":"completed","conclusion":"success"});
+        let (runs, statuses) = if as_status {
+            (json!([green]), json!([{"context":name,"state":"success"}]))
+        } else {
+            (json!([green, nameless]), json!([]))
+        };
+        let runs: Vec<_> = serde_json::from_value(runs).map_err(|err| TestCaseError::fail(err.to_string()))?;
+        let statuses: Vec<_> = serde_json::from_value(statuses).map_err(|err| TestCaseError::fail(err.to_string()))?;
+        let kind = if feature_head { super::LineCommit::FeatureHead } else { super::LineCommit::Merge };
+        prop_assert_eq!(super::summarize_line_build(&required, &runs, &statuses, kind), BuildState::Missing);
+    }
+
+    #[test]
+    fn show_line_names_ready_prs_that_cannot_join_yet(
+        number in 1..1000u32,
+        (status, conclusion, build) in prop::sample::select(vec![
+            ("in_progress", "", "running"),
+            ("completed", "failure", "failed"),
+            ("completed", "cancelled", "cancelled or skipped"),
+            ("completed", "future", "no complete result"),
+        ]),
+    ) {
+        use line_fixture::{LineScript, NO_STATUS, RULES, pull};
+
+        let base = line_sha(1000);
+        let head = line_sha(number);
+        let runs = serde_json::json!({"check_runs":[{"name":"CI Gate","status":status,"conclusion":conclusion}]});
+        let mut script = LineScript::new();
+        script.scan(&base, &[pull(number, &head, false)], RULES);
+        script.fetch(&[&base, &head], 0);
+        script.inspect(&base, &head, "\0Feature\0\0");
+        script.checks(&head, &runs.to_string(), NO_STATUS);
+        script.base(&base);
+        let text = line_report(&mut script).map_err(TestCaseError::fail)?;
+        let expected = format!("\nCannot join yet\n  PR #{number} — feature {head} ({build})\n");
+        prop_assert!(text.contains(&expected), "{text}");
+        prop_assert!(script.finished());
+    }
+}

@@ -5,7 +5,7 @@
 //! the exact PR head commit SHA onto the target base branch without rewriting
 //! commits or triggering duplicate CI builds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
@@ -20,9 +20,13 @@ use serde::de::DeserializeOwned;
 use crate::domain::{
     AncestorCheckRunDecision, CheckRunOutcomeClass, CheckRunRole, FullGitSha, GateKind,
     GitBranchName, GitRemoteName, HeadCheckRunDecision, HeadCheckScope, PrMergeStateStatus,
-    PrMergeableState, PrReviewDecision, PrState, PullRequestNumber, RepoSlug, TaskId,
+    PrMergeableState, PrReviewDecision, PrState, PullRequestNumber, QueuePlace, RepoSlug, TaskId,
     classify_check_run_outcome, classify_check_run_role, decide_ancestor_check_run,
     decide_head_check_run,
+};
+use crate::merge_line::{
+    BuildState, LineObservation, LineParent, LinePull, LineStep, QueuedMerge, TakeOutReason,
+    next_steps,
 };
 use crate::runner::NullStdinCommand;
 
@@ -30,7 +34,7 @@ const DEFAULT_REMOTE: &str = "origin";
 
 const PR_VIEW_JSON_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
 
-const USAGE_HINT: &str = "usage: cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run] | cargo xtask merge-pr --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]";
+const USAGE_HINT: &str = "usage: cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run] | cargo xtask merge-pr --show-line [--base <BRANCH>] [--remote <REMOTE>] | cargo xtask merge-pr --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]";
 
 // Anchored GitHub remote URL parser for HTTPS, HTTP, SSH (including GitHub's
 // documented `ssh.github.com:443` endpoint), and SCP-style URLs. Userinfo
@@ -341,7 +345,8 @@ struct RawCommitStatus {
     state: String,
 }
 
-/// Entrypoint for `cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]`.
+/// Entrypoint for `cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]`
+/// or `cargo xtask merge-pr --show-line [--base <BRANCH>] [--remote <REMOTE>]`.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     let mut runner = SystemCommandRunner::new(GateKind::NetworkHelper);
     run_and_print(repo_root, extra_args, &mut runner)
@@ -352,6 +357,11 @@ pub(crate) fn run_and_print(
     extra_args: &[String],
     runner: &mut impl CommandRunner,
 ) -> Result<(), String> {
+    if extra_args.first().map(String::as_str) == Some("--show-line") {
+        let (base, remote) = parse_show_line_args(&extra_args[1..])?;
+        print!("{}", show_merge_line(runner, repo_root, &base, &remote)?);
+        return Ok(());
+    }
     if extra_args.first().map(String::as_str) == Some("--prepare") {
         let req = parse_prepare_args(&extra_args[1..])?;
         let outcome = prepare_integration_candidate(runner, repo_root, &req)?;
@@ -404,6 +414,665 @@ pub(crate) fn run_and_print(
     let outcome = run_with_runner(repo_root, extra_args, runner)?;
     print!("{}", format_outcome(&outcome));
     Ok(())
+}
+
+fn parse_show_line_args(args: &[String]) -> Result<(GitBranchName, GitRemoteName), String> {
+    let mut base = None;
+    let mut remote = None;
+    let mut remaining = args;
+    while let Some(arg) = remaining.first() {
+        let consumed =
+            parse_base_or_remote(arg, remaining, &mut base, &mut remote)?.ok_or_else(|| {
+                format!("unknown `merge-pr --show-line` option `{arg}` ({USAGE_HINT})")
+            })?;
+        remaining = &remaining[consumed..];
+    }
+    let remote = parse_remote(remote)?;
+    base.map_or_else(|| parse_base_branch("main"), Ok).map(|base| (base, remote))
+}
+
+#[derive(Deserialize)]
+struct RawLinePull {
+    number: u32,
+    state: String,
+    draft: bool,
+    head: RawLineRef,
+    base: RawLineRef,
+}
+
+#[derive(Deserialize)]
+struct RawLineRef {
+    #[serde(rename = "ref")]
+    branch: String,
+    sha: String,
+    repo: Option<RawLineRepo>,
+}
+
+#[derive(Deserialize)]
+struct RawLineRepo {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct RawBranchHead {
+    commit: RawBranchCommit,
+}
+
+#[derive(Deserialize)]
+struct RawBranchCommit {
+    sha: String,
+}
+
+enum LineReadError {
+    Retry(String),
+    Fatal(String),
+}
+
+impl From<String> for LineReadError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+fn show_merge_line(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    base: &GitBranchName,
+    remote: &GitRemoteName,
+) -> Result<String, String> {
+    reject_shallow_repository(runner, cwd)?;
+    let remote_urls =
+        run_checked(runner, "git", &["remote", "get-url", "--all", remote.as_str()], cwd)?;
+    let url = parse_single_remote_url(&remote_urls, remote, "fetch")?;
+    let repo = parse_github_repo_slug_from_url(&url)?;
+    let mut reason = String::new();
+    for _ in 0..3 {
+        match observe_merge_line(runner, cwd, base, &url, &repo) {
+            Ok(observation) => {
+                let steps = trial_line_steps(
+                    runner,
+                    cwd,
+                    &observation,
+                    &std::env::temp_dir(),
+                    Path::new("/dev/urandom"),
+                )?;
+                return Ok(format_merge_line(base, &observation, &steps));
+            }
+            Err(LineReadError::Retry(message)) => reason = message,
+            Err(LineReadError::Fatal(message)) => return Err(message),
+        }
+    }
+    Err(format!("could not read a stable merge line for `{base}` after 3 attempts: {reason}"))
+}
+
+fn read_line_base(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    base: &GitBranchName,
+    repo: &str,
+) -> Result<FullGitSha, String> {
+    let endpoint = format!("repos/{repo}/branches/{}", encode_branch_path_segment(base));
+    let branch: RawBranchHead = serde_json::from_str(&run_checked(
+        runner,
+        "gh",
+        &["api", "--hostname", "github.com", &endpoint],
+        cwd,
+    )?)
+    .map_err(|err| format!("failed to parse GitHub base branch JSON: {err}"))?;
+    parse_fetched_sha(&branch.commit.sha, base.as_str())
+}
+
+fn observe_merge_line(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    base: &GitBranchName,
+    url: &str,
+    repo: &str,
+) -> Result<LineObservation, LineReadError> {
+    let base_sha = read_line_base(runner, cwd, base, repo)?;
+    let encoded_base = encode_branch_path_segment(base);
+    let pulls_endpoint = format!("repos/{repo}/pulls?state=open&base={encoded_base}&per_page=100");
+    let pulls_json = run_checked(
+        runner,
+        "gh",
+        &["api", "--paginate", "--hostname", "github.com", &pulls_endpoint],
+        cwd,
+    )?;
+    let pages: Vec<Vec<RawLinePull>> =
+        parse_paginated_json_pages(&pulls_json, "GitHub pull requests")?;
+    let mut seen = BTreeSet::new();
+    let mut pulls = Vec::new();
+    for pull in pages.into_iter().flatten() {
+        let base_repo = pull.base.repo.as_ref().map_or("<missing>", |repo| repo.full_name.as_str());
+        if !base_repo.eq_ignore_ascii_case(repo) {
+            return Err(format!(
+                "PR #{} base repository `{base_repo}` does not match remote repository `{repo}`",
+                pull.number
+            )
+            .into());
+        }
+        if pull.head.repo.as_ref().is_some_and(|head| head.full_name.eq_ignore_ascii_case(repo))
+            && seen.insert(pull.number)
+        {
+            pulls.push(pull);
+        }
+    }
+
+    let required = read_required_checks(runner, cwd, repo, base)?;
+    if required.is_empty() {
+        return Err(format!("no required status checks in branch rules for `{base}`").into());
+    }
+    let heads = pulls
+        .iter()
+        .map(|pull| parse_fetched_sha(&pull.head.sha, "pull request head"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !heads.is_empty() {
+        fetch_line_commits(runner, cwd, url, &base_sha, &heads).map_err(|err| {
+            LineReadError::Retry(format!("could not fetch the observed base and PR heads: {err}"))
+        })?;
+    }
+
+    let mut observed = Vec::with_capacity(pulls.len());
+    for (pull, head) in pulls.into_iter().zip(heads) {
+        if is_git_ancestor(runner, cwd, &head, &base_sha)? {
+            continue;
+        }
+        let (feature_head, queued_head) =
+            read_line_head(runner, cwd, head, &pull.head.branch, base, &base_sha)?;
+        let ready = line_pull_is_ready(&pull, base);
+        if !ready && queued_head.is_none() {
+            continue;
+        }
+        let number = PullRequestNumber::from_u32(pull.number)
+            .ok_or_else(|| format!("invalid GitHub pull request number `{}`", pull.number))?;
+        let feature_build =
+            read_line_build(runner, cwd, repo, &feature_head, &required, LineCommit::FeatureHead)?;
+        let queued = if let Some(QueuedHead { place, first_parent, merge }) = queued_head {
+            let build = read_line_build(runner, cwd, repo, &merge, &required, LineCommit::Merge)?;
+            Some(QueuedMerge { place, first_parent, merge, build })
+        } else {
+            None
+        };
+        observed.push(LinePull { number, feature_head, feature_build, ready, queued });
+    }
+    let refreshed = read_line_base(runner, cwd, base, repo)?;
+    if refreshed != base_sha {
+        return Err(LineReadError::Retry(format!(
+            "`{base}` moved from `{base_sha}` to `{refreshed}` while reading the line"
+        )));
+    }
+    Ok(LineObservation { base: base_sha, pulls: observed })
+}
+
+fn line_pull_is_ready(pull: &RawLinePull, base: &GitBranchName) -> bool {
+    pull.state == "open" && !pull.draft && pull.base.branch == base.as_str()
+}
+
+fn fetch_line_commits(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    url: &str,
+    base: &FullGitSha,
+    heads: &[FullGitSha],
+) -> Result<(), String> {
+    let shas: BTreeSet<_> = std::iter::once(base).chain(heads).map(FullGitSha::as_str).collect();
+    let mut args = vec![
+        "fetch",
+        "--no-tags",
+        "--no-prune",
+        "--no-prune-tags",
+        "--no-auto-maintenance",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--no-write-commit-graph",
+        "--refmap=",
+        VERIFIED_REMOTE_SLOT,
+    ];
+    args.extend(shas);
+    drop(run_checked_with_verified_remote(runner, cwd, url, &args)?);
+    Ok(())
+}
+
+/// The merge commit of a PR in line, before its build is read.
+#[derive(Debug)]
+struct QueuedHead {
+    place: QueuePlace,
+    first_parent: FullGitSha,
+    merge: FullGitSha,
+}
+
+/// The trailer names the place of a PR in line. The subject must be
+/// `Merge <branch> onto <base>`, and each `Task` trailer must be valid.
+const LINE_HEAD_FORMAT: &str = "--format=%P%x00%s%x00%(trailers:key=Queue-Place,valueonly,unfold)%x00%(trailers:key=Task,valueonly,unfold,separator=%x0a)";
+
+fn read_line_head(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    head: FullGitSha,
+    branch: &str,
+    base: &GitBranchName,
+    base_sha: &FullGitSha,
+) -> Result<(FullGitSha, Option<QueuedHead>), String> {
+    let raw = run_checked(
+        runner,
+        "git",
+        &[
+            "--no-replace-objects",
+            "show",
+            "-s",
+            "--no-show-signature",
+            LINE_HEAD_FORMAT,
+            head.as_str(),
+        ],
+        cwd,
+    )?;
+    let (feature, queued) = parse_line_head(&raw, &head, branch, base.as_str())?;
+    if feature != head && is_git_ancestor(runner, cwd, &feature, base_sha)? {
+        Ok((head, None))
+    } else {
+        Ok((feature, queued))
+    }
+}
+
+fn parse_line_head(
+    raw: &str,
+    head: &FullGitSha,
+    branch: &str,
+    base: &str,
+) -> Result<(FullGitSha, Option<QueuedHead>), String> {
+    let fields: Vec<_> = raw.split('\0').collect();
+    let [parents, subject, place, task] = fields.as_slice() else {
+        return Err(format!("invalid `git show` output for PR head `{head}`"));
+    };
+    let parents: Vec<_> = parents
+        .split_ascii_whitespace()
+        .map(|parent| parse_fetched_sha(parent, "PR head parent"))
+        .collect::<Result<_, _>>()?;
+    let [first_parent, feature] = parents.as_slice() else {
+        return Ok((head.clone(), None));
+    };
+    // Strip the format's final newline, preserving empty trailer values.
+    let tasks = task.strip_suffix('\n').unwrap_or(task);
+    if *subject != format!("Merge {branch} onto {base}")
+        || !tasks.split('\n').all(|task| TaskId::try_new(task.to_owned()).is_ok())
+    {
+        return Ok((head.clone(), None));
+    }
+    if place.is_empty() {
+        return Ok((feature.clone(), None));
+    }
+    let raw_place = place.strip_suffix('\n').unwrap_or(place);
+    if !raw_place.bytes().all(|ch| ch.is_ascii_digit()) {
+        return Ok((head.clone(), None));
+    }
+    let Some(place) = raw_place.parse::<u32>().ok().and_then(QueuePlace::from_u32) else {
+        return Ok((head.clone(), None));
+    };
+    Ok((
+        feature.clone(),
+        Some(QueuedHead { place, first_parent: first_parent.clone(), merge: head.clone() }),
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum LineCommit {
+    Merge,
+    FeatureHead,
+}
+
+fn read_line_build(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    repo: &str,
+    sha: &FullGitSha,
+    required: &BTreeSet<String>,
+    kind: LineCommit,
+) -> Result<BuildState, LineReadError> {
+    let (runs, statuses) = read_commit_checks(runner, cwd, repo, sha)?;
+    let label = format!("merge-line commit `{sha}`");
+    let run_pages = parse_commit_check_runs(&label, &runs)?;
+    check_run_row_count(&label, &run_pages).map_err(LineReadError::Retry)?;
+    let runs: Vec<_> = run_pages.into_iter().flat_map(|page| page.check_runs).collect();
+    let pages = parse_commit_statuses(&label, &statuses)?;
+    check_status_row_count(&label, &pages).map_err(LineReadError::Retry)?;
+    let aggregate = combined_status_states(&pages).map(commit_status_state).max();
+    let statuses: Vec<_> = pages.into_iter().flat_map(|page| page.statuses).collect();
+    let build = summarize_line_build(required, &runs, &statuses, kind);
+    Ok(aggregate.map_or(build, |state| state.max(build)))
+}
+
+fn rejected_line_check_state(
+    outcome: CheckRunOutcomeClass,
+    status: &str,
+    conclusion: &str,
+) -> BuildState {
+    match outcome {
+        CheckRunOutcomeClass::CompletedSuccess => BuildState::Missing,
+        CheckRunOutcomeClass::CompletedCancelled | CheckRunOutcomeClass::CompletedSkipped => {
+            BuildState::Cancelled
+        }
+        CheckRunOutcomeClass::OtherNonPassing => match status.to_ascii_lowercase().as_str() {
+            "queued" | "in_progress" | "requested" | "waiting" | "pending" => BuildState::Running,
+            "completed" => match conclusion.to_ascii_lowercase().as_str() {
+                "failure" | "timed_out" | "action_required" | "startup_failure" | "stale"
+                | "neutral" => BuildState::Failed,
+                _ => BuildState::Missing,
+            },
+            _ => BuildState::Missing,
+        },
+    }
+}
+
+fn commit_status_state(state: &str) -> BuildState {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "success" => BuildState::Passed,
+        "failure" | "error" => BuildState::Failed,
+        "pending" => BuildState::Running,
+        _ => BuildState::Missing,
+    }
+}
+
+fn summarize_line_build(
+    required: &BTreeSet<String>,
+    runs: &[RawCommitCheckRun],
+    statuses: &[RawCommitStatus],
+    kind: LineCommit,
+) -> BuildState {
+    let classified_runs = runs.iter().map(|run| {
+        let name = run.name.trim();
+        let status = run.status.trim();
+        let conclusion = run.conclusion.as_deref().map_or("", str::trim);
+        let outcome = classify_check_run_outcome(status, conclusion);
+        let role = classify_check_run_role(name);
+        (name, status, conclusion, outcome, role)
+    });
+    let mut passing_runs = BTreeSet::new();
+    for (name, _, _, outcome, role) in classified_runs.clone() {
+        if outcome == CheckRunOutcomeClass::CompletedSuccess && role != CheckRunRole::FailFastHelper
+        {
+            passing_runs.insert(name);
+        }
+    }
+
+    let mut build = BuildState::Passed;
+    for (name, status, conclusion, outcome, role) in classified_runs {
+        let rejected = match kind {
+            LineCommit::Merge => {
+                decide_head_check_run(
+                    outcome,
+                    role,
+                    HeadCheckScope::PullRequestHead,
+                    required.contains(name),
+                    passing_runs.contains(name),
+                ) == HeadCheckRunDecision::Reject
+            }
+            LineCommit::FeatureHead => {
+                decide_ancestor_check_run(outcome, role) == AncestorCheckRunDecision::Reject
+            }
+        };
+        if rejected {
+            build = build.max(rejected_line_check_state(outcome, status, conclusion));
+        }
+        // merge-pr refuses a check without a name.
+        if name.is_empty() {
+            build = build.max(BuildState::Missing);
+        }
+    }
+    let mut passing = passing_runs;
+    for status in statuses {
+        let state = commit_status_state(&status.state);
+        let context = status.context.trim();
+        if state == BuildState::Passed
+            && classify_check_run_role(context) != CheckRunRole::FailFastHelper
+        {
+            passing.insert(context);
+        }
+        build = build.max(state);
+        if context.is_empty() {
+            build = build.max(BuildState::Missing);
+        }
+    }
+    if passing.is_empty() || required.iter().any(|name| !passing.contains(name.as_str())) {
+        build = build.max(BuildState::Missing);
+    }
+    build
+}
+
+fn trial_line_steps(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    observation: &LineObservation,
+    scratch_parent: &Path,
+    entropy: &Path,
+) -> Result<Vec<LineStep>, String> {
+    let pulls: BTreeMap<_, _> = observation.pulls.iter().map(|pull| (pull.number, pull)).collect();
+    let mut scratch: Option<String> = None;
+    let mut commits: BTreeMap<_, _> = observation
+        .pulls
+        .iter()
+        .filter_map(|pull| pull.queued.as_ref().map(|queued| (pull.number, queued.merge.clone())))
+        .collect();
+    let result = next_steps(observation, &mut |kept, number| {
+        // A kept PR either reused its queued commit or succeeded in an earlier trial.
+        let target = kept.last().map_or(&observation.base, |parent| &commits[parent]);
+        let feature = &pulls[&number].feature_head;
+        let object_dir = if let Some(path) = &scratch {
+            path
+        } else {
+            let path = scratch.insert(create_line_scratch(scratch_parent, entropy)?);
+            init_line_scratch(runner, cwd, Path::new(path))?;
+            path
+        };
+        let Some(commit) = trial_merge(runner, cwd, target, feature, object_dir)? else {
+            return Ok::<_, String>(false);
+        };
+        commits.insert(number, commit);
+        Ok(true)
+    });
+    if let Some(scratch) = scratch {
+        finish_line_trial(Path::new(&scratch), result)
+    } else {
+        result
+    }
+}
+
+fn finish_line_trial(
+    scratch: &Path,
+    result: Result<Vec<LineStep>, String>,
+) -> Result<Vec<LineStep>, String> {
+    let removed = fs::remove_dir_all(scratch)
+        .map_err(|err| format!("remove merge-tree scratch directory: {err}"));
+    let steps = result?;
+    removed?;
+    Ok(steps)
+}
+
+fn create_line_scratch(parent: &Path, entropy: &Path) -> Result<String, String> {
+    let nonce = format_nonce_hex(read_os_nonce_from(entropy)?);
+    let scratch = parent.join(format!("symbiote-merge-line-{nonce}"));
+    let path = scratch.to_str().ok_or("merge-tree scratch directory must be UTF-8")?;
+    fs::create_dir(path).map_err(|err| format!("create merge-tree scratch directory: {err}"))?;
+    Ok(path.to_owned())
+}
+
+fn init_line_scratch(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    scratch: &Path,
+) -> Result<(), String> {
+    // Git writes the trial objects here and reads the original objects via alternates.
+    let raw_objects = run_checked(
+        runner,
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+        cwd,
+    )?;
+    let objects = raw_objects.trim_end_matches('\n');
+    if !Path::new(objects).is_absolute() || objects.contains('\n') {
+        return Err("invalid Git object directory for merge-tree".to_owned());
+    }
+    fs::create_dir_all(scratch.join("info")).map_err(|err| err.to_string())?;
+    fs::write(scratch.join("info/alternates"), format!("{objects}\n"))
+        .map_err(|err| err.to_string())
+}
+
+fn parse_merge_tree_sha(stdout: &str) -> Result<FullGitSha, String> {
+    parse_fetched_sha(stdout.split('\0').next().unwrap_or(""), "merge-tree result")
+}
+
+fn trial_merge(
+    runner: &mut impl CommandRunner,
+    cwd: &Path,
+    target: &FullGitSha,
+    feature: &FullGitSha,
+    object_dir: &str,
+) -> Result<Option<FullGitSha>, String> {
+    let env = [("GIT_OBJECT_DIRECTORY", object_dir)];
+    let ancestry = ["--no-replace-objects", "merge-base", target.as_str(), feature.as_str()];
+    let output = runner.run_with_env("git", &ancestry, cwd, &env)?;
+    if output.status_code == Some(1) {
+        return Ok(None);
+    }
+    drop(check_command_output("git", &ancestry, output)?);
+    let args = [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "-z",
+        target.as_str(),
+        feature.as_str(),
+    ];
+    let output = runner.run_with_env("git", &args, cwd, &env)?;
+    if output.status_code == Some(1) {
+        // Git can report a conflict of renamed directories without naming a file.
+        drop(parse_merge_tree_sha(&output.stdout)?);
+        return Ok(None);
+    }
+    let stdout = check_command_output("git", &args, output)?;
+    let tree = parse_merge_tree_sha(&stdout)?;
+    let args = [
+        "commit-tree",
+        tree.as_str(),
+        "-p",
+        target.as_str(),
+        "-p",
+        feature.as_str(),
+        "-m",
+        "Test merge for merge-pr --show-line",
+    ];
+    let env = [
+        ("GIT_OBJECT_DIRECTORY", object_dir),
+        ("GIT_AUTHOR_NAME", "Symbiote"),
+        ("GIT_AUTHOR_EMAIL", "symbiote@localhost"),
+        ("GIT_COMMITTER_NAME", "Symbiote"),
+        ("GIT_COMMITTER_EMAIL", "symbiote@localhost"),
+    ];
+    let output = runner.run_with_env("git", &args, cwd, &env)?;
+    let stdout = check_command_output("git", &args, output)?;
+    Ok(Some(parse_fetched_sha(&stdout, "merge-line trial commit")?))
+}
+
+fn format_merge_line(
+    base: &GitBranchName,
+    observation: &LineObservation,
+    steps: &[LineStep],
+) -> String {
+    let mut report = format!("Base {base} at {}\n\nIn line\n", observation.base);
+    let mut queued: Vec<_> = observation
+        .pulls
+        .iter()
+        .filter_map(|pull| pull.queued.as_ref().map(|queued| (pull, queued)))
+        .collect();
+    queued.sort_by_key(|(pull, queued)| (queued.place, pull.number));
+    for (pull, queued) in &queued {
+        let _ = writeln!(
+            report,
+            "  {}. PR #{} — feature {} ({}), merge {} ({})",
+            queued.place,
+            pull.number,
+            pull.feature_head,
+            build_text(pull.feature_build),
+            queued.merge,
+            build_text(queued.build),
+        );
+    }
+    if queued.is_empty() {
+        report.push_str("  No PRs in line.\n");
+    }
+    report.push_str("\nCould join\n");
+    let mut ready: Vec<_> = observation.pulls.iter().filter(|pull| pull.can_join()).collect();
+    ready.sort_unstable();
+    for pull in &ready {
+        let _ = writeln!(report, "  PR #{} — feature {} passed", pull.number, pull.feature_head);
+    }
+    if ready.is_empty() {
+        report.push_str("  No ready PRs with a passed feature build.\n");
+    }
+    report.push_str("\nCannot join yet\n");
+    let mut early: Vec<_> =
+        observation.pulls.iter().filter(|pull| pull.queued.is_none() && !pull.can_join()).collect();
+    early.sort_unstable();
+    for pull in &early {
+        let build = build_text(pull.feature_build);
+        let _ = writeln!(report, "  PR #{} — feature {} ({build})", pull.number, pull.feature_head);
+    }
+    if early.is_empty() {
+        report.push_str("  No other ready PRs.\n");
+    }
+    report.push_str("\nNext steps\n");
+    for step in steps {
+        let _ = writeln!(report, "  {}", format_line_step(base, step));
+    }
+    if steps.is_empty() {
+        report.push_str("  No steps.\n");
+    }
+    report
+}
+
+const fn build_text(build: BuildState) -> &'static str {
+    match build {
+        BuildState::Passed => "passed",
+        BuildState::Missing => "no complete result",
+        BuildState::Cancelled => "cancelled or skipped",
+        BuildState::Running => "running",
+        BuildState::Failed => "failed",
+    }
+}
+
+fn format_line_step(base: &GitBranchName, step: &LineStep) -> String {
+    let parent = |on| match on {
+        LineParent::Base => base.to_string(),
+        LineParent::After(pull) => format!("PR #{pull}"),
+    };
+    match step {
+        LineStep::FastForward(green) => {
+            format!("Fast-forward {base} to {} from PR #{}.", green.merge(), green.number())
+        }
+        LineStep::Restack { pull, on } => format!("Restack PR #{pull} on {}.", parent(*on)),
+        LineStep::Join { pull, on } => format!("Join PR #{pull} on {}.", parent(*on)),
+        LineStep::TakeOut { pull, reason: TakeOutReason::Failed } => {
+            format!("Take PR #{pull} out of line because its build failed.")
+        }
+        LineStep::TakeOut { pull, reason: TakeOutReason::Cancelled } => {
+            format!("Take PR #{pull} out of line because its build was cancelled or skipped.")
+        }
+        LineStep::TakeOut { pull, reason: TakeOutReason::Conflict } => {
+            format!("Take PR #{pull} out of line because it does not merge cleanly.")
+        }
+        LineStep::TakeOut { pull, reason: TakeOutReason::NotReady } => {
+            format!("Take PR #{pull} out of line because it is not ready.")
+        }
+        LineStep::TakeOut { pull, reason: TakeOutReason::FeatureBuild } => {
+            format!(
+                "Take PR #{pull} out of line because its feature build failed, was cancelled or was skipped."
+            )
+        }
+        LineStep::Blocked { pull } => {
+            format!("PR #{pull} cannot join the line because it does not merge cleanly.")
+        }
+        LineStep::Wait { pull } => format!("Wait on PR #{pull}."),
+    }
 }
 
 /// Parse CLI arguments for `cargo xtask merge-pr --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]`.
@@ -1760,6 +2429,32 @@ fn parse_commit_statuses(
     parse_paginated_json_pages(status_json, &format!("GitHub combined status JSON for {label}"))
 }
 
+fn check_status_row_count(label: &str, pages: &[RawCommitCombinedStatus]) -> Result<(), String> {
+    if let Some(expected) = pages.iter().filter_map(|page| page.total_count).max() {
+        let contexts: BTreeSet<_> = pages
+            .iter()
+            .flat_map(|page| &page.statuses)
+            .map(|status| status.context.trim())
+            .collect();
+        if contexts.len() < expected {
+            return Err(format!(
+                "paginated GitHub combined status response for {label} is incomplete: observed {} distinct status contexts, expected at least {expected}",
+                contexts.len(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn combined_status_states(pages: &[RawCommitCombinedStatus]) -> impl Iterator<Item = &str> {
+    let has_statuses = pages.iter().any(|page| !page.statuses.is_empty());
+    pages.iter().filter_map(move |page| {
+        let state = page.state.as_deref()?.trim();
+        // GitHub reports pending even when no commit statuses have been posted.
+        (has_statuses || !state.eq_ignore_ascii_case("pending")).then_some(state)
+    })
+}
+
 /// Validate all recorded checks on an ancestor commit. The feature head of an
 /// integration merge must also satisfy the target branch's required checks.
 pub(crate) fn validate_ancestor_commit_checks(
@@ -2670,6 +3365,10 @@ pub(crate) fn prepare_integration_candidate(
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/merge_pr/line_fixture.rs"]
+mod line_fixture;
 
 #[cfg(test)]
 #[path = "../tests/unit/merge_pr/test_runner.rs"]

@@ -3239,7 +3239,6 @@ verin::verus! {
         /// Construct a [`QueuePlace`] from a raw non-zero `u32`.
         #[inline]
         #[must_use]
-        #[cfg_attr(not(test), expect(dead_code, reason = "merge-pr --show-line reads places next"))]
         pub fn from_u32(raw: u32) -> (out: Option<Self>)
             ensures
                 (raw >= 1) <==> out is Some,

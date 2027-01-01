@@ -926,3 +926,94 @@ fn real_git_prepare_validates_candidate_tree_manifest_and_cli_rejects_stacked_me
     assert!(prep_err.contains("target-base merge"), "got: {prep_err}");
     Ok(())
 }
+
+#[test]
+fn reads_canonical_line_heads_and_trials_real_merges_without_writing_repo_objects()
+-> Result<(), String> {
+    use crate::merge_line::{BuildState, LineObservation, LineParent, LinePull, LineStep};
+    use crate::merge_pr::{read_line_head, trial_line_steps};
+
+    let root = TempDir::new("show-line")?;
+    let repo = root.path();
+    drop(git(repo, &["init", "-b", "main"])?);
+    let base = commit_file(repo, "common", "root\n", "Initial", 1_798_675_200)?;
+    let first = commit_file(repo, "first", "first\n", "First branch", 1_798_675_201)?;
+    drop(git(repo, &["checkout", "--detach", base.as_str()])?);
+    let feature = commit_file(repo, "feature", "feature\n", "Feature branch", 1_798_675_202)?;
+    drop(git(repo, &["checkout", "--detach", base.as_str()])?);
+    let conflicting = commit_file(repo, "first", "other\n", "Other first", 1_798_675_203)?;
+    let tree = git(repo, &["rev-parse", "main^{tree}"])?;
+    let make_merge = |second: &FullGitSha, message: &str| -> Result<FullGitSha, String> {
+        let sha = git(
+            repo,
+            &["commit-tree", &tree, "-p", first.as_str(), "-p", second.as_str(), "-m", message],
+        )?;
+        FullGitSha::try_new(sha).map_err(|err| err.to_string())
+    };
+    let branch = GitBranchName::try_new("main".to_owned()).map_err(|err| err.to_string())?;
+    let mut runner = IsolatedGitRunner;
+    for (second, message, recognized, place) in [
+        (
+            &feature,
+            "Merge feature onto main\n\nQueue-Place: 07\nTask: T-APP\nTask: T-OTHER",
+            true,
+            Some(7),
+        ),
+        (&feature, "Merge feature onto main\n\nTask: T-APP", true, None),
+        (&feature, "Merge feature onto other\n\nQueue-Place: 7\nTask: T-APP", false, None),
+        (&feature, "Merge feature onto main\n\nQueue-Place: +7\nTask: T-APP", false, None),
+        (&feature, "Merge feature onto main\n\nQueue-Place: 0\nTask: T-APP", false, None),
+        (
+            &feature,
+            "Merge feature onto main\n\nQueue-Place: 7\nQueue-Place:\nTask: T-APP",
+            false,
+            None,
+        ),
+        (&feature, "Merge feature onto main\n\nQueue-Place: 7\nTask: invalid task", false, None),
+        (&feature, "Merge feature onto main\n\nQueue-Place: 7\nTask: T-APP\nTask:", false, None),
+        (&base, "Merge feature onto main\n\nQueue-Place: 7\nTask: T-APP", false, None),
+    ] {
+        let head = make_merge(second, message)?;
+        let (observed, queued) =
+            read_line_head(&mut runner, repo, head.clone(), "feature", &branch, &base)?;
+        assert_eq!(&observed, if recognized { second } else { &head }, "{message}");
+        assert_eq!(queued.as_ref().map(|entry| entry.place.as_u32()), place);
+    }
+
+    let unrelated =
+        FullGitSha::try_new(git(repo, &["commit-tree", &tree, "-m", "Unrelated root"])?)
+            .map_err(|err| err.to_string())?;
+    let before = git(repo, &["cat-file", "--batch-all-objects", "--batch-check"])?;
+    let before_counts = git(repo, &["count-objects", "-v"])?;
+    let numbers = [1, 2, 3, 4].map(crate::domain::PullRequestNumber::from_u32);
+    let [Some(one), Some(two), Some(disconnected), Some(conflict)] = numbers else {
+        return Err("invalid PR numbers".into());
+    };
+    let pulls = [(one, first), (two, feature), (disconnected, unrelated), (conflict, conflicting)]
+        .map(|(number, feature_head)| LinePull {
+            number,
+            feature_head,
+            feature_build: BuildState::Passed,
+            ready: true,
+            queued: None,
+        });
+    let steps = trial_line_steps(
+        &mut runner,
+        repo,
+        &LineObservation { base, pulls: pulls.into() },
+        repo,
+        Path::new("/dev/urandom"),
+    )?;
+    assert_eq!(
+        steps,
+        [
+            LineStep::Join { pull: one, on: LineParent::Base },
+            LineStep::Join { pull: two, on: LineParent::After(one) },
+            LineStep::Blocked { pull: disconnected },
+            LineStep::Blocked { pull: conflict },
+        ]
+    );
+    assert_eq!(git(repo, &["cat-file", "--batch-all-objects", "--batch-check"])?, before);
+    assert_eq!(git(repo, &["count-objects", "-v"])?, before_counts);
+    Ok(())
+}
