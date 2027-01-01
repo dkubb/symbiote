@@ -71,3 +71,6 @@ locations, inputs, and consequences needed to act on each finding.
     - `__suggestion:__` marks a judged blocking correction.
     - `__suggestion: (nitpick)__`, `__comment:__`, and `__question:__` mark
         nonblocking improvements, observations, and questions.
+- **Review summaries:** Keep review summaries uniform and free of clutter:
+    - Use uniform `Round N` headers (`Round 1`, `Round 2`, and so on) across
+        review passes on a pull request.
