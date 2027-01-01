@@ -184,6 +184,88 @@ mod command_arg {
             }
         }
     }
+
+    mod from_prompt {
+        use core::str::FromStr;
+
+        use symbiote_adapter_cli::{CommandArg, PromptText};
+
+        #[test]
+        fn converts_validated_prompt_text_preserving_exact_bytes() {
+            let prompt = PromptText::from_str("Execute step 1\nline 2").expect("prompt");
+            let arg = CommandArg::from_prompt(&prompt);
+            assert_eq!(arg.as_str(), prompt.as_str());
+            assert!(!arg.as_str().contains('\0'));
+        }
+    }
+
+    mod concat_slice {
+        use symbiote_adapter_cli::CommandArg;
+
+        #[test]
+        fn concatenates_empty_and_multi_part_validated_slices_in_order() {
+            assert_eq!(CommandArg::concat_slice(&[]).as_str(), "");
+            let parts = [
+                static_command_arg!("--print"),
+                static_command_arg!("="),
+                CommandArg::try_new("hello-é".to_owned()).expect("arg"),
+            ];
+            let combined = CommandArg::concat_slice(&parts);
+            assert_eq!(combined.as_str(), "--print=hello-é");
+            assert!(!combined.as_str().contains('\0'));
+        }
+    }
+
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                #[test]
+                fn marks_command_arg_schema_inline() {
+                    assert!(CommandArg::inline_schema());
+                }
+            }
+
+            mod schema_name {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                #[test]
+                fn reports_canonical_schema_name() {
+                    assert_eq!(CommandArg::schema_name().as_ref(), "CommandArg");
+                }
+            }
+
+            mod schema_id {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                #[test]
+                fn reports_canonical_schema_id() {
+                    assert_eq!(
+                        CommandArg::schema_id().as_ref(),
+                        "symbiote_adapter_cli::CommandArg"
+                    );
+                }
+            }
+
+            #[test]
+            fn emits_nul_excluding_string_schema() {
+                let schema = schemars::schema_for!(symbiote_adapter_cli::CommandArg);
+                let obj = schema.as_object();
+                assert_eq!(
+                    obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                    Some("string")
+                );
+                assert_eq!(
+                    obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                    Some("^[^\\u0000]*$")
+                );
+            }
+        }
+    }
 }
 
 mod command_args {
@@ -370,23 +452,174 @@ mod command_args {
         }
     }
 
+    mod as_slice {
+        use symbiote_adapter_cli::CommandArgs;
+
+        #[test]
+        fn borrows_exact_ordered_validated_slice() {
+            let empty = CommandArgs::empty();
+            assert_eq!(empty.as_slice(), <&[&str]>::default());
+            let args = CommandArgs::from_validated_array([
+                static_command_arg!("--sandbox"),
+                static_command_arg!("read-only"),
+            ]);
+            assert_eq!(args.as_slice(), ["--sandbox", "read-only"]);
+        }
+    }
+
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                #[test]
+                fn marks_command_args_schema_inline() {
+                    assert!(CommandArgs::inline_schema());
+                }
+            }
+
+            mod schema_name {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                #[test]
+                fn reports_canonical_schema_name() {
+                    assert_eq!(CommandArgs::schema_name().as_ref(), "CommandArgs");
+                }
+            }
+
+            mod schema_id {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                #[test]
+                fn reports_canonical_schema_id() {
+                    assert_eq!(
+                        CommandArgs::schema_id().as_ref(),
+                        "symbiote_adapter_cli::CommandArgs"
+                    );
+                }
+            }
+
+            #[test]
+            fn emits_bounded_array_schema_with_nul_excluding_items() {
+                let schema = schemars::schema_for!(symbiote_adapter_cli::CommandArgs);
+                let obj = schema.as_object();
+                assert_eq!(
+                    obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                    Some("array")
+                );
+                assert_eq!(
+                    obj.and_then(|m| m.get("maxItems")).and_then(serde_json::Value::as_u64),
+                    Some(symbiote_adapter_cli::MAX_COMMAND_ARGS as u64)
+                );
+                let items = obj.and_then(|m| m.get("items")).and_then(serde_json::Value::as_object);
+                assert_eq!(
+                    items.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                    Some("string")
+                );
+                assert_eq!(
+                    items.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                    Some("^[^\\u0000]*$")
+                );
+            }
+        }
+    }
+
     mod serde {
         mod deserialize {
             use symbiote_adapter_cli::CommandArgs;
 
             #[test]
-            fn round_trips_valid_args_and_rejects_nul_bytes() {
+            fn round_trips_valid_args_and_rejects_nul_bytes_at_first_middle_and_final_positions() {
                 let valid = CommandArgs::try_new(vec!["--sandbox".to_owned()]);
                 let encoded = valid.as_ref().ok().and_then(|a| serde_json::to_string(a).ok());
                 assert_eq!(
                     encoded.as_deref().and_then(|s| serde_json::from_str::<CommandArgs>(s).ok()),
                     valid.ok()
                 );
-                let nul_err = serde_json::from_str::<CommandArgs>(r#"["--ok","secret\u0000arg"]"#)
-                    .expect_err("NUL byte in JSON must fail closed");
-                assert!(nul_err.to_string().contains("command argument 2"), "{nul_err}");
-                assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
+
+                for (payload, expected_pos) in [
+                    (r#"["pref-a\u0000suff-a","--tail-1","--tail-2"]"#, "command argument 1"),
+                    (r#"["--head","pref-b\u0000suff-b","--tail"]"#, "command argument 2"),
+                    (r#"["--head","--mid","pref-c\u0000suff-c"]"#, "command argument 3"),
+                ] {
+                    let nul_err = serde_json::from_str::<CommandArgs>(payload)
+                        .expect_err("NUL byte in JSON must fail closed");
+                    let msg = nul_err.to_string();
+                    assert!(msg.contains(expected_pos), "{msg}");
+                    assert!(!msg.contains("pref-"), "{msg}");
+                    assert!(!msg.contains("suff-"), "{msg}");
+                }
                 assert!(serde_json::from_str::<CommandArgs>("123").is_err());
+            }
+        }
+    }
+}
+
+mod program_name {
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                #[test]
+                fn marks_program_name_schema_inline() {
+                    assert!(ProgramName::inline_schema());
+                }
+            }
+
+            mod schema_name {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                #[test]
+                fn reports_canonical_schema_name() {
+                    assert_eq!(ProgramName::schema_name().as_ref(), "ProgramName");
+                }
+            }
+
+            mod schema_id {
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                #[test]
+                fn reports_canonical_schema_id() {
+                    assert_eq!(
+                        ProgramName::schema_id().as_ref(),
+                        "symbiote_adapter_cli::ProgramName"
+                    );
+                }
+            }
+
+            #[test]
+            fn emits_bounded_string_schema_excluding_nul_and_controls() {
+                let prog_schema = schemars::schema_for!(symbiote_adapter_cli::ProgramName);
+                let prog_obj = prog_schema.as_object();
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                    Some("string")
+                );
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("minLength")).and_then(serde_json::Value::as_u64),
+                    Some(1)
+                );
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("maxLength")).and_then(serde_json::Value::as_u64),
+                    Some(256)
+                );
+                assert_eq!(
+                    prog_obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                    Some(concat!(
+                        "^[\\u0009\\u000a\\u000c\\u000d ]*",
+                        "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
+                        "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
+                        "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
+                        "[\\u0009\\u000a\\u000c\\u000d ]*$",
+                    ))
+                );
             }
         }
     }

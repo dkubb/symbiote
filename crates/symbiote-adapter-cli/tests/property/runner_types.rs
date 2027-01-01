@@ -219,6 +219,106 @@ mod command_arg {
         }
     }
 
+    mod from_prompt {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{CommandArg, PromptText};
+
+        proptest! {
+            #[test]
+            fn preserves_exact_validated_prompt_bytes(raw in "[^\\x00]{1,64}") {
+                let prompt = PromptText::try_new(raw.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let arg = CommandArg::from_prompt(&prompt);
+                prop_assert_eq!(arg.as_str(), raw.as_str());
+                prop_assert!(!arg.as_str().contains('\0'));
+            }
+        }
+    }
+
+    mod concat_slice {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::CommandArg;
+
+        proptest! {
+            #[test]
+            fn concatenates_arbitrary_validated_parts_in_order(
+                raws in prop::collection::vec("[a-zA-Z0-9é=_-]{0,12}", 0..6),
+            ) {
+                let mut parts = Vec::with_capacity(raws.len());
+                for raw in &raws {
+                    let arg = CommandArg::try_new(raw.clone())
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    parts.push(arg);
+                }
+                let expected: String = raws.concat();
+                let combined = CommandArg::concat_slice(&parts);
+                prop_assert_eq!(combined.as_str(), expected.as_str());
+                prop_assert!(!combined.as_str().contains('\0'));
+            }
+        }
+    }
+
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                proptest! {
+                    #[test]
+                    fn marks_command_arg_schema_inline(_seed in 0u8..=4u8) {
+                        prop_assert!(CommandArg::inline_schema());
+                    }
+                }
+            }
+
+            mod schema_name {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                proptest! {
+                    #[test]
+                    fn reports_canonical_schema_name(_seed in 0u8..=4u8) {
+                        let name = CommandArg::schema_name();
+                        prop_assert_eq!(name.as_ref(), "CommandArg");
+                    }
+                }
+            }
+
+            mod schema_id {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArg;
+
+                proptest! {
+                    #[test]
+                    fn reports_canonical_schema_id(_seed in 0u8..=4u8) {
+                        let id = CommandArg::schema_id();
+                        prop_assert_eq!(id.as_ref(), "symbiote_adapter_cli::CommandArg");
+                    }
+                }
+            }
+
+            proptest::proptest! {
+                #[test]
+                fn emits_exact_nul_excluding_string_schema(_seed in 0u8..=4u8) {
+                    let schema = schemars::schema_for!(symbiote_adapter_cli::CommandArg);
+                    let obj = schema.as_object();
+                    proptest::prop_assert_eq!(
+                        obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                        Some("string")
+                    );
+                    proptest::prop_assert_eq!(
+                        obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                        Some("^[^\\u0000]*$")
+                    );
+                }
+            }
+        }
+    }
+
     mod into_inner {
         use proptest::prelude::*;
         use symbiote_adapter_cli::CommandArg;
@@ -263,10 +363,42 @@ mod command_arg {
                 }
             }
         }
+
+        mod symbiote_provider_contract {
+            mod prompt_text {
+                use proptest::prelude::*;
+                use symbiote_adapter_cli::{CommandArg, PromptText};
+
+                proptest! {
+                    #[test]
+                    fn converts_validated_prompt_text_without_nul(raw in "[^\\x00]{1,64}") {
+                        let prompt = PromptText::try_new(raw.clone())
+                            .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                        let arg = CommandArg::from(&prompt);
+                        prop_assert_eq!(arg.as_str(), raw.as_str());
+                        prop_assert!(!arg.as_str().contains('\0'));
+                    }
+                }
+            }
+        }
     }
 }
 
 mod command_args {
+    mod default {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::CommandArgs;
+
+        proptest! {
+            #[test]
+            fn yields_empty_validated_args(_seed in 0u8..=4u8) {
+                let args = CommandArgs::default();
+                prop_assert!(args.is_empty());
+                prop_assert_eq!(args, CommandArgs::empty());
+            }
+        }
+    }
+
     mod try_new {
         use proptest::prelude::*;
         use symbiote_adapter_cli::{CommandArgs, MAX_COMMAND_ARGS};
@@ -282,6 +414,30 @@ mod command_args {
                 prop_assert!(valid.is_ok());
                 if let Ok(args) = &valid {
                     prop_assert_eq!(args.as_slice(), before.as_slice());
+                    if let Some(first) = args.as_slice().first() {
+                        let expected = before[0].as_str();
+                        let borrowed_str: &str = core::borrow::Borrow::borrow(first);
+                        let as_ref_str: &str = first.as_ref();
+                        let as_ref_os: &std::ffi::OsStr = first.as_ref();
+                        let as_ref_path: &std::path::Path = first.as_ref();
+                        prop_assert_eq!(borrowed_str, expected);
+                        prop_assert_eq!(as_ref_str, expected);
+                        prop_assert_eq!(as_ref_os, std::ffi::OsStr::new(expected));
+                        prop_assert_eq!(as_ref_path, std::path::Path::new(expected));
+                        prop_assert_eq!(first.to_string(), expected);
+                        prop_assert_eq!(first, expected);
+                        prop_assert!(<symbiote_adapter_cli::CommandArg as PartialEq<str>>::eq(
+                            first, expected
+                        ));
+                        prop_assert!(<symbiote_adapter_cli::CommandArg as PartialEq<String>>::eq(
+                            first,
+                            &before[0],
+                        ));
+                        prop_assert_eq!(
+                            serde_json::to_string(first).ok(),
+                            serde_json::to_string(&before[0]).ok()
+                        );
+                    }
                 }
 
                 let mut args = before;
@@ -436,6 +592,93 @@ mod command_args {
         }
     }
 
+    mod as_slice {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::CommandArgs;
+
+        proptest! {
+            #[test]
+            fn borrows_exact_ordered_validated_slice(
+                raws in prop::collection::vec("[a-z0-9_-]{1,12}", 0..8),
+            ) {
+                let args = CommandArgs::try_new(raws.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(args.as_slice(), raws.as_slice());
+            }
+        }
+    }
+
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                proptest! {
+                    #[test]
+                    fn marks_command_args_schema_inline(_seed in 0u8..=4u8) {
+                        prop_assert!(CommandArgs::inline_schema());
+                    }
+                }
+            }
+
+            mod schema_name {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                proptest! {
+                    #[test]
+                    fn reports_canonical_schema_name(_seed in 0u8..=4u8) {
+                        let name = CommandArgs::schema_name();
+                        prop_assert_eq!(name.as_ref(), "CommandArgs");
+                    }
+                }
+            }
+
+            mod schema_id {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::CommandArgs;
+
+                proptest! {
+                    #[test]
+                    fn reports_canonical_schema_id(_seed in 0u8..=4u8) {
+                        let id = CommandArgs::schema_id();
+                        prop_assert_eq!(id.as_ref(), "symbiote_adapter_cli::CommandArgs");
+                    }
+                }
+            }
+
+            proptest::proptest! {
+                #[test]
+                fn emits_exact_bounded_nul_excluding_array_schema(_seed in 0u8..=4u8) {
+                    let schema = schemars::schema_for!(symbiote_adapter_cli::CommandArgs);
+                    let obj = schema.as_object();
+                    proptest::prop_assert_eq!(
+                        obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                        Some("array")
+                    );
+                    proptest::prop_assert_eq!(
+                        obj.and_then(|m| m.get("maxItems")).and_then(serde_json::Value::as_u64),
+                        Some(symbiote_adapter_cli::MAX_COMMAND_ARGS as u64)
+                    );
+                    let items =
+                        obj.and_then(|m| m.get("items")).and_then(serde_json::Value::as_object);
+                    proptest::prop_assert_eq!(
+                        items.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                        Some("string")
+                    );
+                    proptest::prop_assert_eq!(
+                        items.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
+                        Some("^[^\\u0000]*$")
+                    );
+                }
+            }
+        }
+    }
+
     mod serde {
         mod deserialize {
             use proptest::prelude::*;
@@ -443,37 +686,121 @@ mod command_args {
 
             proptest! {
                 #[test]
-                fn round_trips_valid_args_and_rejects_nul_bytes(
+                fn round_trips_valid_args_and_rejects_nul_at_first_middle_or_final_position(
                     before in prop::collection::vec("[a-z0-9_-]{1,8}", 0..4),
-                    prefix in "[a-z0-9_-]{0,8}",
-                    suffix in "[a-z0-9_-]{0,8}",
+                    after in prop::collection::vec("[a-z0-9_-]{1,8}", 0..4),
+                    prefix in "[a-z0-9_-]{1,8}",
+                    suffix in "[a-z0-9_-]{1,8}",
                 ) {
-                    let ok_json = serde_json::to_string(&before).ok();
-                    let decoded = ok_json
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<CommandArgs>(raw).ok());
-                    prop_assert!(decoded.is_some());
-                    if let Some(args) = decoded.as_ref() {
-                        prop_assert_eq!(args.as_slice(), before.as_slice());
-                    }
+                    let mut all_valid = before.clone();
+                    all_valid.extend(after.iter().cloned());
+                    let ok_json = serde_json::to_string(&all_valid)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    let decoded = serde_json::from_str::<CommandArgs>(&ok_json)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    prop_assert_eq!(decoded.as_slice(), all_valid.as_slice());
 
+                    let prefix_canary = format!("pref-{prefix}-guard");
+                    let suffix_canary = format!("suff-{suffix}-guard");
+                    let bad_index = before.len() + 1;
                     let mut bad_args = before;
-                    let bad_index = bad_args.len() + 1;
-                    bad_args.push(format!("sekrit-{prefix}\0{suffix}"));
-                    let bad_json = serde_json::to_string(&bad_args).ok();
-                    let bad_err = bad_json
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<CommandArgs>(raw).err());
-                    prop_assert!(bad_err.is_some());
-                    if let Some(err) = bad_err {
-                        let msg = err.to_string();
-                        prop_assert!(
-                            msg.contains(&format!("command argument {bad_index}")),
-                            "{msg}"
-                        );
-                        prop_assert!(!msg.contains("sekrit"), "{msg}");
-                    }
+                    bad_args.push(format!("{prefix_canary}\0{suffix_canary}"));
+                    bad_args.extend(after);
+                    let bad_json = serde_json::to_string(&bad_args)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    let bad_err = serde_json::from_str::<CommandArgs>(&bad_json);
+                    let Err(err) = bad_err else {
+                        return Err(TestCaseError::fail("expected NUL deserialization rejection"));
+                    };
+                    let msg = err.to_string();
+                    let expected_pos = format!("command argument {bad_index}");
+                    prop_assert!(msg.contains(&expected_pos), "{msg}");
+                    prop_assert!(!msg.contains(&prefix_canary), "{msg}");
+                    prop_assert!(!msg.contains(&suffix_canary), "{msg}");
                     prop_assert!(serde_json::from_str::<CommandArgs>("123").is_err());
+                }
+            }
+        }
+    }
+}
+
+mod program_name {
+    mod schemars {
+        mod json_schema {
+            mod inline_schema {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                proptest! {
+                    #[test]
+                    fn marks_program_name_schema_inline(_seed in 0u8..=4u8) {
+                        prop_assert!(ProgramName::inline_schema());
+                    }
+                }
+            }
+
+            mod schema_name {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                proptest! {
+                    #[test]
+                    fn reports_canonical_schema_name(_seed in 0u8..=4u8) {
+                        let prog_name = ProgramName::schema_name();
+                        prop_assert_eq!(prog_name.as_ref(), "ProgramName");
+                    }
+                }
+            }
+
+            mod schema_id {
+                use proptest::prelude::*;
+                use schemars::JsonSchema as _;
+                use symbiote_adapter_cli::ProgramName;
+
+                proptest! {
+                    #[test]
+                    fn reports_canonical_schema_id(_seed in 0u8..=4u8) {
+                        let prog_id = ProgramName::schema_id();
+                        prop_assert_eq!(prog_id.as_ref(), "symbiote_adapter_cli::ProgramName");
+                    }
+                }
+            }
+
+            proptest::proptest! {
+                #[test]
+                fn emits_exact_bounded_nul_and_control_excluding_schema(_seed in 0u8..=4u8) {
+                    let prog_schema = schemars::schema_for!(symbiote_adapter_cli::ProgramName);
+                    let prog_obj = prog_schema.as_object();
+                    proptest::prop_assert_eq!(
+                        prog_obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
+                        Some("string")
+                    );
+                    proptest::prop_assert_eq!(
+                        prog_obj
+                            .and_then(|m| m.get("minLength"))
+                            .and_then(serde_json::Value::as_u64),
+                        Some(1)
+                    );
+                    proptest::prop_assert_eq!(
+                        prog_obj
+                            .and_then(|m| m.get("maxLength"))
+                            .and_then(serde_json::Value::as_u64),
+                        Some(256)
+                    );
+                    proptest::prop_assert_eq!(
+                        prog_obj
+                            .and_then(|m| m.get("pattern"))
+                            .and_then(serde_json::Value::as_str),
+                        Some(concat!(
+                            "^[\\u0009\\u000a\\u000c\\u000d ]*",
+                            "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",
+                            "(?:[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd]*",
+                            "[^\\u0000-\\u0020\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufffd])?",
+                            "[\\u0009\\u000a\\u000c\\u000d ]*$",
+                        ))
+                    );
                 }
             }
         }

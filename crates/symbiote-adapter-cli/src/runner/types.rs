@@ -516,8 +516,16 @@ impl<'de> serde::Deserialize<'de> for ProgramName {
 }
 
 impl schemars::JsonSchema for ProgramName {
+    fn inline_schema() -> bool {
+        true
+    }
+
     fn schema_name() -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed("ProgramName")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("symbiote_adapter_cli::ProgramName")
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -791,10 +799,77 @@ verin::verus! {
         #[must_use]
         pub(crate) fn from_built_in_option(option: crate::provider::BuiltInOption) -> (out: Self)
             ensures
+                out@ == option.spec_wire_bytes(),
                 spec_cli_bytes_nul_free(out@),
         {
             let raw = option.wire_str();
             Self { inner: raw.to_owned() }
+        }
+
+        /// Spec UTF-8 byte concatenation of a sequence of validated [`CommandArg`] parts.
+        pub open spec fn spec_concat_bytes(parts: Seq<CommandArg>) -> Seq<u8>
+            decreases parts.len(),
+        {
+            if parts.len() == 0 {
+                Seq::empty()
+            } else {
+                Self::spec_concat_bytes(parts.drop_last()) + parts.last()@
+            }
+        }
+
+        proof fn lemma_cli_bytes_nul_free_concat(a: Seq<u8>, b: Seq<u8>)
+            requires
+                spec_cli_bytes_nul_free(a),
+                spec_cli_bytes_nul_free(b),
+            ensures
+                spec_cli_bytes_nul_free(a + b),
+        {
+            assert forall|i: int| 0 <= i < (a + b).len() implies (#[trigger] (a + b)[i]) != 0u8 by {
+                if i < a.len() {
+                    assert((a + b)[i] == a[i]);
+                } else {
+                    assert((a + b)[i] == b[i - a.len()]);
+                }
+            };
+        }
+
+        /// Concatenate a slice of validated NUL-free [`CommandArg`] parts inside Verus,
+        /// proving the result carries the exact concatenated UTF-8 bytes without NUL bytes.
+        #[must_use]
+        pub fn concat_slice(parts: &[CommandArg]) -> (out: Self)
+            ensures
+                out@ == Self::spec_concat_bytes(parts@),
+                spec_cli_bytes_nul_free(out@),
+        {
+            let mut combined = String::new();
+            let mut i: usize = 0;
+            while i < parts.len()
+                invariant
+                    0 <= i <= parts@.len(),
+                    vstd::utf8::encode_utf8(combined@)
+                        == Self::spec_concat_bytes(parts@.take(i as int)),
+                    spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(combined@)),
+                decreases parts@.len() - i,
+            {
+                let part_str = parts[i].as_str();
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_chars = combined@;
+                combined.push_str(part_str);
+                proof {
+                    vstd::utf8::encode_utf8_concat(prev_chars, part_str@);
+                    Self::lemma_cli_bytes_nul_free_concat(
+                        vstd::utf8::encode_utf8(prev_chars),
+                        vstd::utf8::encode_utf8(part_str@),
+                    );
+                    assert(parts@.take((i + 1) as int).drop_last() =~= parts@.take(i as int));
+                    assert(parts@.take((i + 1) as int).last() == parts@[i as int]);
+                }
+                i += 1;
+            }
+            proof {
+                assert(parts@.take(parts@.len() as int) =~= parts@);
+            }
+            Self { inner: combined }
         }
 
         /// Borrow the underlying NUL-free argument string.
@@ -903,6 +978,27 @@ impl serde::Serialize for CommandArg {
     #[inline]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
+    }
+}
+
+impl schemars::JsonSchema for CommandArg {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CommandArg")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("symbiote_adapter_cli::CommandArg")
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^[^\\u0000]*$"
+        })
     }
 }
 
@@ -1059,14 +1155,13 @@ impl CommandArg {
     }
 
     /// Concatenate a fixed-size sequence of validated NUL-free [`CommandArg`] parts.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "owned fixed-array ergonomics delegate to Verus-verified concat_slice"
+    )]
     #[must_use]
     pub fn concat<const N: usize>(parts: [Self; N]) -> Self {
-        let total_len = parts.iter().map(|part| part.inner.len()).sum();
-        let mut combined = String::with_capacity(total_len);
-        for part in parts {
-            combined.push_str(&part.inner);
-        }
-        Self { inner: combined }
+        Self::concat_slice(&parts)
     }
 
     /// Iterate over the validated non-NUL characters of this argument.
@@ -1165,8 +1260,95 @@ verin::verus! {
             Self { items }
         }
 
+        /// Spec byte-sequence projection of a validated [`CommandArg`] sequence.
+        pub open spec fn spec_arg_bytes(args: Seq<CommandArg>) -> Seq<Seq<u8>> {
+            args.map_values(|arg: CommandArg| arg@)
+        }
+
+        /// Spec canonical ordered byte sequence assembled by [`Self::from_verified_provider_parts`]:
+        /// `prefix + schema_flag? + model? + [prompt] + extra`.
+        pub(crate) open spec fn spec_provider_parts_bytes(
+            prefix: Seq<CommandArg>,
+            schema_flag: Option<(crate::provider::BuiltInOption, CommandArg)>,
+            model: Option<CommandArg>,
+            prompt: CommandArg,
+            extra: Seq<CommandArg>,
+        ) -> Seq<Seq<u8>> {
+            let schema_seq = match schema_flag {
+                Some((flag, schema)) => vstd::prelude::seq![flag.spec_wire_bytes(), schema@],
+                None => Seq::empty(),
+            };
+            let model_seq = match model {
+                Some(model_arg) => vstd::prelude::seq![
+                    crate::provider::BuiltInOption::Model.spec_wire_bytes(),
+                    model_arg@,
+                ],
+                None => Seq::empty(),
+            };
+            Self::spec_arg_bytes(prefix)
+                + schema_seq
+                + model_seq
+                + vstd::prelude::seq![prompt@]
+                + Self::spec_arg_bytes(extra)
+        }
+
+        fn append_cloned_args(
+            mut items: Vec<CommandArg>,
+            src: &[CommandArg],
+        ) -> (out: Vec<CommandArg>)
+            ensures
+                out@.len() == items@.len() + src@.len(),
+                Self::spec_arg_bytes(out@)
+                    == Self::spec_arg_bytes(items@) + Self::spec_arg_bytes(src@),
+        {
+            #[cfg(verus_keep_ghost)]
+            let ghost base = items@;
+            let mut idx: usize = 0;
+            while idx < src.len()
+                invariant
+                    0 <= idx <= src@.len(),
+                    items@.len() == base.len() + idx,
+                    Self::spec_arg_bytes(items@)
+                        == Self::spec_arg_bytes(base)
+                            + Self::spec_arg_bytes(src@.take(idx as int)),
+                decreases src@.len() - idx,
+            {
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_items = items@;
+                let cloned = CommandArg { inner: src[idx].as_str().to_owned() };
+                items.push(cloned);
+                proof {
+                    let target = Self::spec_arg_bytes(base)
+                        + Self::spec_arg_bytes(src@.take((idx + 1) as int));
+                    assert(items@.len() == target.len());
+                    assert forall|k: int| 0 <= k < target.len() implies
+                        Self::spec_arg_bytes(items@)[k] == (#[trigger] target[k]) by {
+                        if k < prev_items.len() {
+                            assert(items@[k] == prev_items[k]);
+                            if k < base.len() {
+                                assert(Self::spec_arg_bytes(prev_items)[k] == base[k]@);
+                            } else {
+                                let offset = k - base.len();
+                                assert(Self::spec_arg_bytes(prev_items)[k]
+                                    == src@.take(idx as int)[offset]@);
+                            }
+                        } else {
+                            assert(items@[k]@ == src@[idx as int]@);
+                        }
+                    };
+                    assert(Self::spec_arg_bytes(items@) =~= target);
+                }
+                idx += 1;
+            }
+            proof {
+                assert(src@.take(src@.len() as int) =~= src@);
+            }
+            items
+        }
+
         /// Assemble provider CLI arguments inside Verus while preserving every
-        /// [`CommandArg`] NUL-freedom invariant and the [`MAX_COMMAND_ARGS`] bound.
+        /// [`CommandArg`] NUL-freedom invariant, the exact argument order, and
+        /// the [`MAX_COMMAND_ARGS`] bound.
         #[expect(
             clippy::single_match,
             reason = "explicit match avoids invalid if-let mutations under Verus mutation testing"
@@ -1182,18 +1364,34 @@ verin::verus! {
                 prefix@.len() + 5 + extra@.len() <= MAX_COMMAND_ARGS,
             ensures
                 out@.len() <= MAX_COMMAND_ARGS,
+                Self::spec_arg_bytes(out@)
+                    == Self::spec_provider_parts_bytes(
+                        prefix@,
+                        schema_flag,
+                        model,
+                        prompt,
+                        extra@,
+                    ),
         {
-            let mut items: Vec<CommandArg> = Vec::new();
-            let mut i: usize = 0;
-            while i < prefix.len()
-                invariant
-                    0 <= i <= prefix@.len(),
-                    items@.len() == i,
-                    prefix@.len() + 5 + extra@.len() <= MAX_COMMAND_ARGS,
-                decreases prefix@.len() - i,
-            {
-                items.push(CommandArg { inner: prefix[i].as_str().to_owned() });
-                i += 1;
+            #[cfg(verus_keep_ghost)]
+            let ghost schema_seq = match &schema_flag {
+                Some((flag, schema)) => vstd::prelude::seq![flag.spec_wire_bytes(), schema@],
+                None => Seq::empty(),
+            };
+            #[cfg(verus_keep_ghost)]
+            let ghost model_seq = match &model {
+                Some(model_arg) => vstd::prelude::seq![
+                    crate::provider::BuiltInOption::Model.spec_wire_bytes(),
+                    model_arg@,
+                ],
+                None => Seq::empty(),
+            };
+            #[cfg(verus_keep_ghost)]
+            let ghost prompt_bytes = prompt@;
+
+            let mut items: Vec<CommandArg> = Self::append_cloned_args(Vec::new(), prefix);
+            proof {
+                assert(Self::spec_arg_bytes(items@) =~= Self::spec_arg_bytes(prefix@));
             }
             match schema_flag {
                 Some((flag, schema)) => {
@@ -1201,6 +1399,14 @@ verin::verus! {
                     items.push(schema);
                 }
                 None => {}
+            }
+            #[cfg(verus_keep_ghost)]
+            let ghost after_schema = items@;
+            proof {
+                assert(
+                    Self::spec_arg_bytes(after_schema)
+                        =~= Self::spec_arg_bytes(prefix@) + schema_seq
+                );
             }
             match model {
                 Some(model_arg) => {
@@ -1212,16 +1418,29 @@ verin::verus! {
                 None => {}
             }
             items.push(prompt);
-            let mut j: usize = 0;
-            while j < extra.len()
-                invariant
-                    0 <= j <= extra@.len(),
-                    items@.len() <= prefix@.len() + 5 + j,
-                    prefix@.len() + 5 + extra@.len() <= MAX_COMMAND_ARGS,
-                decreases extra@.len() - j,
-            {
-                items.push(CommandArg { inner: extra[j].as_str().to_owned() });
-                j += 1;
+            #[cfg(verus_keep_ghost)]
+            let ghost before_extra = items@;
+            proof {
+                assert(
+                    Self::spec_arg_bytes(before_extra)
+                        =~= Self::spec_arg_bytes(prefix@)
+                            + schema_seq
+                            + model_seq
+                            + vstd::prelude::seq![prompt_bytes]
+                );
+            }
+            let items = Self::append_cloned_args(items, extra);
+            proof {
+                assert(
+                    Self::spec_arg_bytes(items@)
+                        =~= Self::spec_provider_parts_bytes(
+                            prefix@,
+                            schema_flag,
+                            model,
+                            prompt,
+                            extra@,
+                        )
+                );
             }
             Self { items }
         }
@@ -1360,12 +1579,25 @@ impl<'de> serde::Deserialize<'de> for CommandArgs {
 }
 
 impl schemars::JsonSchema for CommandArgs {
+    fn inline_schema() -> bool {
+        true
+    }
+
     fn schema_name() -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed("CommandArgs")
     }
 
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("symbiote_adapter_cli::CommandArgs")
+    }
+
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        ValidCommandArgs::json_schema(generator)
+        let item_schema = CommandArg::json_schema(generator);
+        schemars::json_schema!({
+            "type": "array",
+            "items": item_schema,
+            "maxItems": MAX_COMMAND_ARGS
+        })
     }
 }
 

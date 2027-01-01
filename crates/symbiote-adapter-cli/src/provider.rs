@@ -104,11 +104,28 @@ impl BuiltInOption {
 
 verin::verus! {
     impl BuiltInOption {
+        /// Spec UTF-8 wire bytes for each reserved [`BuiltInOption`] flag.
+        pub(crate) open spec fn spec_wire_bytes(self) -> vstd::prelude::Seq<u8> {
+            match self {
+                Self::Sandbox => vstd::utf8::encode_utf8("--sandbox"@),
+                Self::Mode => vstd::utf8::encode_utf8("--mode"@),
+                Self::Model => vstd::utf8::encode_utf8("--model"@),
+                Self::Print => vstd::utf8::encode_utf8("--print"@),
+                Self::OutputFormat => vstd::utf8::encode_utf8("--output-format"@),
+                Self::Json => vstd::utf8::encode_utf8("--json"@),
+                Self::Color => vstd::utf8::encode_utf8("--color"@),
+                Self::JsonSchema => vstd::utf8::encode_utf8("--json-schema"@),
+                Self::OutputSchema => vstd::utf8::encode_utf8("--output-schema"@),
+                Self::Ephemeral => vstd::utf8::encode_utf8("--ephemeral"@),
+            }
+        }
+
         /// Return the canonical NUL-free CLI flag string verified inside Verus
         /// and compile-time locked to [`BuiltInOption::as_str`].
         #[must_use]
         pub(crate) const fn wire_str(self) -> (out: &'static str)
             ensures
+                vstd::utf8::encode_utf8(out@) == self.spec_wire_bytes(),
                 crate::runner::types::spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
         {
             match self {
