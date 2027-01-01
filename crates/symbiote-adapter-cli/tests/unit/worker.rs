@@ -3513,7 +3513,7 @@ pub(super) mod concurrent_cli_worker_port {
                     .windows(2)
                     .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()));
                 if let Some(raw_path) = schema_path {
-                    let path = std::path::PathBuf::from(raw_path);
+                    let path = std::path::PathBuf::from(raw_path.as_str());
                     if let Ok(text) = std::fs::read_to_string(&path)
                         && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
                         && let Ok(mut guard) = self.observed_schema.lock()
@@ -3596,7 +3596,7 @@ pub(super) mod concurrent_cli_worker_port {
                     .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()))
                     && let Ok(mut guard) = self.observed_path.lock()
                 {
-                    *guard = Some(std::path::PathBuf::from(raw));
+                    *guard = Some(std::path::PathBuf::from(raw.as_str()));
                 }
                 Ok(HoldingHandle { ready: Arc::clone(&self.ready) })
             }
@@ -7716,8 +7716,11 @@ pub(super) mod concurrent_cli_worker_port {
             assert_eq!(sent.program.as_str(), name);
             let model = sent.args.windows(2).find(|pair| pair[0] == "--model").map(|pair| &pair[1]);
             assert_eq!(recorded.prompt(), prompt.as_bytes());
-            assert_eq!(recorded.model().map(|name| name.as_str().to_owned()).as_ref(), model);
-            assert_eq!(model.map(String::as_str), Some("m-1"));
+            assert_eq!(
+                recorded.model().map(symbiote_provider_contract::ModelName::as_str),
+                model.map(crate::runner::CommandArg::as_str)
+            );
+            assert_eq!(model.map(crate::runner::CommandArg::as_str), Some("m-1"));
             assert_eq!(recorded.instructions(), Some(instructions.as_str().as_bytes()));
             assert!(prompt.contains(instructions.as_str()));
         }
@@ -7746,7 +7749,8 @@ pub(super) mod concurrent_cli_worker_port {
                 _cancelled: Option<&std::sync::atomic::AtomicBool>,
             ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
                 let schema = spec.args.windows(2).find(|pair| pair[0] == "--output-schema");
-                *self.schema.lock().expect("lock") = schema.map(|pair| pair[1].clone().into());
+                *self.schema.lock().expect("lock") =
+                    schema.map(|pair| std::path::PathBuf::from(pair[1].as_str()));
                 let handle = GatedUnconfirmedHandle(Arc::clone(&self.gate));
                 Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
                     ProcessError::IoFailed("pipe".to_owned()),

@@ -418,8 +418,10 @@ impl ProcessRunner for PreemptRunner {
             .pop_front()
             .unwrap_or_else(|| ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
         if spec.program.as_str() == "git"
-            && spec.args.as_slice().get(2).map(String::as_str) == Some("worktree")
-            && spec.args.as_slice().get(3).map(String::as_str) == Some("add")
+            && spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str)
+                == Some("worktree")
+            && spec.args.as_slice().get(3).map(symbiote_adapter_cli::CommandArg::as_str)
+                == Some("add")
             && let Some(wt_path) = spec.args.as_slice().get(5)
         {
             drop(fs::create_dir_all(wt_path));
@@ -682,8 +684,10 @@ impl ProcessRunner for RecordingPreemptRunner {
             .pop_front()
             .unwrap_or_else(|| ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
         if spec.program.as_str() == "git"
-            && spec.args.as_slice().get(2).map(String::as_str) == Some("worktree")
-            && spec.args.as_slice().get(3).map(String::as_str) == Some("add")
+            && spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str)
+                == Some("worktree")
+            && spec.args.as_slice().get(3).map(symbiote_adapter_cli::CommandArg::as_str)
+                == Some("add")
             && let Some(wt_path) = spec.args.as_slice().get(5)
         {
             drop(fs::create_dir_all(wt_path));
@@ -934,7 +938,8 @@ fn watch_07_periodic_dst_cov_plateau_and_dst_mutants_surviving_mutant_emit_obser
             .cargo_specs
             .iter()
             .find(|(spec, _)| {
-                spec.args.as_slice().get(1).map(String::as_str) == Some("dst-mutants")
+                spec.args.as_slice().get(1).map(symbiote_adapter_cli::CommandArg::as_str)
+                    == Some("dst-mutants")
             })
             .map(|(spec, _)| spec.args.as_slice())?;
         assert_eq!(mutants_args, &["xtask", "dst-mutants", "--base", &format!("{OID_S1}~1")]);
@@ -1092,7 +1097,7 @@ impl TwoCycles {
             .filter_map(|(spec, _)| {
                 let args = spec.args.as_slice();
                 let flag = args.iter().position(|arg| arg == "--start-seed")?;
-                args.get(flag + 1).map(String::as_str)
+                args.get(flag + 1).map(symbiote_adapter_cli::CommandArg::as_str)
             })
             .collect()
     }
@@ -1569,7 +1574,7 @@ fn watch_11_harness_failures_preserve_seed_cursor_and_bound_retries_until_newer_
             .filter_map(|(spec, _)| {
                 let args = spec.args.as_slice();
                 let flag = args.iter().position(|arg| arg == "--start-seed")?;
-                args.get(flag + 1).map(String::as_str)
+                args.get(flag + 1).map(symbiote_adapter_cli::CommandArg::as_str)
             })
             .collect();
         // 3 retried sweeps on S1 (all at 0) + 1 passing sweep on S2 (at 0)
@@ -1820,7 +1825,8 @@ impl BoundedScratchAuditRunner {
 impl ProcessRunner for BoundedScratchAuditRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         if self.fail_rev_parse_after_cargo_call.is_some_and(|n| self.cargo_specs.len() >= n)
-            && spec.args.as_slice().get(2).map(String::as_str) == Some("rev-parse")
+            && spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str)
+                == Some("rev-parse")
         {
             return Ok(ProcessOutput::new(
                 ProcessExit::Exited(ExitCode::new(128)),
@@ -1837,7 +1843,8 @@ impl ProcessRunner for BoundedScratchAuditRunner {
         timeout: CliTimeoutSecs,
     ) -> Result<ProcessOutput, ProcessError> {
         if self.fail_rev_parse_after_cargo_call.is_some_and(|n| self.cargo_specs.len() >= n)
-            && spec.args.as_slice().get(2).map(String::as_str) == Some("rev-parse")
+            && spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str)
+                == Some("rev-parse")
         {
             return Ok(ProcessOutput::new(
                 ProcessExit::Exited(ExitCode::new(128)),
@@ -1935,13 +1942,9 @@ fn watch_12_continuous_cycles_reuse_commit_build_switch_to_seed_tracks_only_and_
         assert_ne!(build_of(2), build_of(3));
         assert_eq!(build_of(3), build_of(4));
 
-        assert!(
-            !runner.cargo_specs[1].0.args.as_slice().contains(&"--seed-tracks-only".to_owned())
-        );
-        assert!(runner.cargo_specs[2].0.args.as_slice().contains(&"--seed-tracks-only".to_owned()));
-        assert!(
-            !runner.cargo_specs[4].0.args.as_slice().contains(&"--seed-tracks-only".to_owned())
-        );
+        assert!(!runner.cargo_specs[1].0.args.as_slice().iter().any(|a| a == "--seed-tracks-only"));
+        assert!(runner.cargo_specs[2].0.args.as_slice().iter().any(|a| a == "--seed-tracks-only"));
+        assert!(!runner.cargo_specs[4].0.args.as_slice().iter().any(|a| a == "--seed-tracks-only"));
         assert_ne!(report.last_completed_commit.as_ref(), Some(&oid_s1));
         assert_eq!(runner.count_active_dirs(), (0, 0));
 
@@ -1962,7 +1965,7 @@ fn watch_12_continuous_cycles_reuse_commit_build_switch_to_seed_tracks_only_and_
             execute_watch_with_ports(&opts, &mut err_runner, &clock, &temp_id, &drain, &interrupt);
         assert!(err_res.is_err());
         assert!(
-            err_runner.cargo_specs[0].0.args.as_slice().contains(&"--seed-tracks-only".to_owned()),
+            err_runner.cargo_specs[0].0.args.as_slice().iter().any(|a| a == "--seed-tracks-only"),
             "restarted listener on S2 must keep --seed-tracks-only after S2's first completed window"
         );
         assert_eq!(err_runner.count_active_dirs(), (0, 0));
@@ -2461,7 +2464,13 @@ fn verify_only_watch_skips_periodic_probes_without_seed_windows() {
     let passes = runner
         .cargo_specs
         .iter()
-        .map(|(spec, _)| spec.args.as_slice().iter().map(String::as_str).collect::<Vec<_>>())
+        .map(|(spec, _)| {
+            spec.args
+                .as_slice()
+                .iter()
+                .map(symbiote_adapter_cli::CommandArg::as_str)
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         passes,

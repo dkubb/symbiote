@@ -1112,32 +1112,151 @@ macro_rules! static_command_arg {
     }};
 }
 
-fn reject_embedded_nul(args: &[String]) -> Result<(), CommandArgsError> {
-    for (index, arg) in args.iter().enumerate() {
-        if arg.as_bytes().contains(&0) {
-            return Err(CommandArgsError(format!(
-                "command argument {} contains a NUL byte",
-                index + 1,
-            )));
-        }
+fn validate_command_args(args: Vec<String>) -> Result<Vec<CommandArg>, CommandArgsError> {
+    let mut validated = Vec::with_capacity(args.len());
+    for (index, raw) in args.into_iter().enumerate() {
+        let arg = CommandArg::try_new_verified(raw).ok_or_else(|| {
+            CommandArgsError(format!("command argument {} contains a NUL byte", index + 1))
+        })?;
+        validated.push(arg);
     }
-    Ok(())
+    Ok(validated)
 }
 
-/// Bounded sequence of command-line arguments (`0..=128` entries).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct CommandArgs {
-    items: Vec<String>,
+verin::verus! {
+    /// Bounded sequence of validated NUL-free command-line arguments (`0..=128` entries).
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct CommandArgs {
+        items: Vec<CommandArg>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for CommandArgs {
+        type V = Seq<CommandArg>;
+
+        closed spec fn view(&self) -> Seq<CommandArg> {
+            self.items@
+        }
+    }
+
+    impl CommandArgs {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_COMMAND_ARGS
+        }
+
+        /// Construct an empty [`CommandArgs`] list.
+        #[inline]
+        #[must_use]
+        pub const fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Construct [`CommandArgs`] from a bounded sequence of validated [`CommandArg`] entries.
+        fn from_bounded_vec(items: Vec<CommandArg>) -> (out: Self)
+            requires
+                items@.len() <= MAX_COMMAND_ARGS,
+            ensures
+                out@ == items@,
+        {
+            Self { items }
+        }
+
+        /// Assemble provider CLI arguments inside Verus while preserving every
+        /// [`CommandArg`] NUL-freedom invariant and the [`MAX_COMMAND_ARGS`] bound.
+        #[expect(
+            clippy::single_match,
+            reason = "explicit match avoids invalid if-let mutations under Verus mutation testing"
+        )]
+        fn from_verified_provider_parts(
+            prefix: &[CommandArg],
+            schema_flag: Option<(crate::provider::BuiltInOption, CommandArg)>,
+            model: Option<CommandArg>,
+            prompt: CommandArg,
+            extra: &[CommandArg],
+        ) -> (out: Self)
+            requires
+                prefix@.len() + 5 + extra@.len() <= MAX_COMMAND_ARGS,
+            ensures
+                out@.len() <= MAX_COMMAND_ARGS,
+        {
+            let mut items: Vec<CommandArg> = Vec::new();
+            let mut i: usize = 0;
+            while i < prefix.len()
+                invariant
+                    0 <= i <= prefix@.len(),
+                    items@.len() == i,
+                    prefix@.len() + 5 + extra@.len() <= MAX_COMMAND_ARGS,
+                decreases prefix@.len() - i,
+            {
+                items.push(CommandArg { inner: prefix[i].as_str().to_owned() });
+                i += 1;
+            }
+            match schema_flag {
+                Some((flag, schema)) => {
+                    items.push(CommandArg::from_built_in_option(flag));
+                    items.push(schema);
+                }
+                None => {}
+            }
+            match model {
+                Some(model_arg) => {
+                    items.push(CommandArg::from_built_in_option(
+                        crate::provider::BuiltInOption::Model,
+                    ));
+                    items.push(model_arg);
+                }
+                None => {}
+            }
+            items.push(prompt);
+            let mut j: usize = 0;
+            while j < extra.len()
+                invariant
+                    0 <= j <= extra@.len(),
+                    items@.len() <= prefix@.len() + 5 + j,
+                    prefix@.len() + 5 + extra@.len() <= MAX_COMMAND_ARGS,
+                decreases extra@.len() - j,
+            {
+                items.push(CommandArg { inner: extra[j].as_str().to_owned() });
+                j += 1;
+            }
+            Self { items }
+        }
+
+        /// Borrow the underlying validated [`CommandArg`] slice.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[CommandArg])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_COMMAND_ARGS,
+        {
+            proof {
+                use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+    }
+}
+
+impl Clone for CommandArgs {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+impl Default for CommandArgs {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl CommandArgs {
-    /// Construct an empty [`CommandArgs`] list.
-    #[inline]
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self { items: Vec::new() }
-    }
-
     /// Validate `args` against [`MAX_COMMAND_ARGS`] and NUL-byte freedom and
     /// construct [`CommandArgs`].
     ///
@@ -1146,11 +1265,11 @@ impl CommandArgs {
     /// Returns [`CommandArgsError`] if `args.len() > MAX_COMMAND_ARGS` or if
     /// any argument contains a NUL (`\0`) byte, without echoing argument contents.
     pub fn try_new(args: Vec<String>) -> Result<Self, CommandArgsError> {
-        let items = ValidCommandArgs::try_new(args)
+        let bounded = ValidCommandArgs::try_new(args)
             .map_err(|err| CommandArgsError(err.to_string()))?
             .into_inner();
-        reject_embedded_nul(&items)?;
-        Ok(Self { items })
+        let validated = validate_command_args(bounded)?;
+        Ok(Self::from_bounded_vec(validated))
     }
 
     /// Validate that every element in the compile-time-bounded array is free of
@@ -1164,8 +1283,8 @@ impl CommandArgs {
         const {
             assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
         }
-        reject_embedded_nul(&args)?;
-        Ok(Self { items: args.into_iter().collect() })
+        let validated = validate_command_args(args.into_iter().collect())?;
+        Ok(Self::from_bounded_vec(validated))
     }
 
     /// Construct [`CommandArgs`] infallibly from a fixed-size array of
@@ -1176,75 +1295,48 @@ impl CommandArgs {
         const {
             assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
         }
-        Self { items: args.into_iter().map(CommandArg::into_inner).collect() }
+        Self::from_bounded_vec(args.into_iter().collect())
     }
 
-    /// Construct [`CommandArgs`] from fixed provider prefix flags, an optional
-    /// schema flag pair, an optional validated model, the argument that gives the prompt, and
-    /// bounded [`crate::provider::ExtraCliArgs`].
+    /// Construct [`CommandArgs`] infallibly from validated NUL-free provider prefix
+    /// flags, an optional schema flag pair, an optional validated model, the
+    /// validated prompt argument, and bounded [`crate::provider::ExtraCliArgs`].
     ///
     /// The extra arguments come last. An option among them that takes a value can then take
     /// nothing that Symbiote passes.
     ///
     /// The maximum argument count is verified at compile time against [`MAX_COMMAND_ARGS`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CommandArgsError`] if any assembled argument contains an embedded
-    /// NUL (`\0`) byte, without echoing argument contents.
+    #[must_use]
     pub(crate) fn from_provider_parts<const PREFIX: usize>(
-        prefix: [&'static str; PREFIX],
-        schema_flag: Option<(crate::provider::BuiltInOption, String)>,
+        prefix: &[CommandArg; PREFIX],
+        schema_flag: Option<(crate::provider::BuiltInOption, CommandArg)>,
         model: Option<&symbiote_provider_contract::ModelName>,
-        prompt: String,
+        prompt: CommandArg,
         extra: &crate::provider::ExtraCliArgs,
-    ) -> Result<Self, CommandArgsError> {
+    ) -> Self {
         const {
             assert!(
-                PREFIX + 4 + crate::provider::MAX_EXTRA_CLI_ARGS < MAX_COMMAND_ARGS,
+                PREFIX + 5 + crate::provider::MAX_EXTRA_CLI_ARGS <= MAX_COMMAND_ARGS,
                 "provider command arguments must fit within MAX_COMMAND_ARGS"
             );
         }
-        Self::from_provider_parts_slice(&prefix, schema_flag, model, prompt, extra)
-    }
-
-    fn from_provider_parts_slice(
-        prefix: &[&'static str],
-        schema_flag: Option<(crate::provider::BuiltInOption, String)>,
-        model: Option<&symbiote_provider_contract::ModelName>,
-        prompt: String,
-        extra: &crate::provider::ExtraCliArgs,
-    ) -> Result<Self, CommandArgsError> {
-        let mut items = Vec::with_capacity(prefix.len() + 4 + extra.len() + 1);
-        items.extend(prefix.iter().copied().map(str::to_owned));
-        if let Some((flag, schema)) = schema_flag {
-            items.push(flag.as_str().to_owned());
-            items.push(schema);
-        }
-        if let Some(model_name) = model {
-            items.push(crate::provider::BuiltInOption::Model.as_str().to_owned());
-            items.push(model_name.as_str().to_owned());
-        }
-        items.push(prompt);
-        items.extend(extra.iter().map(|arg| arg.as_str().to_owned()));
-        reject_embedded_nul(&items)?;
-        Ok(Self { items })
-    }
-
-    /// Borrow the underlying argument slice.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[String] {
-        &self.items
+        let extra_args: Vec<CommandArg> = extra.iter().map(CommandArg::from_domain).collect();
+        Self::from_verified_provider_parts(
+            prefix,
+            schema_flag,
+            model.map(CommandArg::from_domain),
+            prompt,
+            &extra_args,
+        )
     }
 }
 
 impl Deref for CommandArgs {
-    type Target = [String];
+    type Target = [CommandArg];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.items
+        self.as_slice()
     }
 }
 

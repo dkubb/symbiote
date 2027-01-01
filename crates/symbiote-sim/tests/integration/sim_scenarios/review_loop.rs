@@ -601,7 +601,8 @@ impl ProcessRunner for Repository<'_> {
                 )),
             };
         }
-        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let words: Vec<&str> =
+            spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
         let answer = if spec.program.as_str() == "git" { self.answer(&words) } else { None };
         if self.moves_after == Some(self.commands) {
             let next = a_commit(self.rng, self.commits.len() + 1);

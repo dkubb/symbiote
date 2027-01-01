@@ -170,7 +170,8 @@ struct Repo {
 
 impl ProcessRunner for Repo {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let words: Vec<&str> =
+            spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
         let out = match words[..] {
             ["-C", _, "rev-parse", "--git-common-dir"] if self.is_relative => ".git\n".to_owned(),
             ["-C", _, "rev-parse", "--git-common-dir"] => {

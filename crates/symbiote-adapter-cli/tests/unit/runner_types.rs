@@ -167,20 +167,57 @@ mod command_arg {
                 assert_eq!(CommandArg::from(u64::MAX).as_str(), u64::MAX.to_string());
             }
         }
+
+        mod symbiote_provider_contract {
+            mod prompt_text {
+                use core::str::FromStr;
+
+                use symbiote_adapter_cli::{CommandArg, PromptText};
+
+                #[test]
+                fn converts_validated_prompt_text_infallibly() {
+                    let prompt = PromptText::from_str("hello\nworld").expect("prompt");
+                    let arg = CommandArg::from(&prompt);
+                    assert_eq!(arg.as_str(), "hello\nworld");
+                    assert!(!arg.as_str().contains('\0'));
+                }
+            }
+        }
     }
 }
 
 mod command_args {
     mod try_new {
-        use symbiote_adapter_cli::{CommandArgs, MAX_COMMAND_ARGS};
+        use symbiote_adapter_cli::{CommandArg, CommandArgs, MAX_COMMAND_ARGS};
 
         #[test]
         fn validates_bounds_and_rejects_nul_bytes_without_leaking_text() {
             let valid = CommandArgs::try_new(vec!["--sandbox".to_owned(), "value".to_owned()]);
             assert_eq!(
-                valid.as_ref().map(CommandArgs::as_slice),
-                Ok(&["--sandbox".to_owned(), "value".to_owned()][..])
+                valid.as_ref().map(|a| a
+                    .as_slice()
+                    .iter()
+                    .map(CommandArg::as_str)
+                    .collect::<Vec<_>>()),
+                Ok(vec!["--sandbox", "value"])
             );
+            if let Ok(args) = &valid {
+                let first = &args[0];
+                let borrowed_str: &str = core::borrow::Borrow::borrow(first);
+                let as_ref_str: &str = first.as_ref();
+                let as_ref_os: &std::ffi::OsStr = first.as_ref();
+                let as_ref_path: &std::path::Path = first.as_ref();
+                assert_eq!(borrowed_str, "--sandbox");
+                assert_eq!(as_ref_str, "--sandbox");
+                assert_eq!(as_ref_os, std::ffi::OsStr::new("--sandbox"));
+                assert_eq!(as_ref_path, std::path::Path::new("--sandbox"));
+                assert_eq!(first.to_string(), "--sandbox");
+                assert_eq!(first, "--sandbox");
+                assert_eq!(*first, *"--sandbox");
+                let expected_owned = String::from("--sandbox");
+                assert_eq!(*first, expected_owned);
+                assert_eq!(serde_json::to_string(first).ok().as_deref(), Some("\"--sandbox\""));
+            }
             let nul_err = CommandArgs::try_new(vec!["--ok".to_owned(), "secret\0arg".to_owned()])
                 .expect_err("NUL byte must fail closed");
             assert!(nul_err.to_string().contains("command argument 2"), "{nul_err}");
@@ -198,14 +235,18 @@ mod command_args {
     }
 
     mod from_array {
-        use symbiote_adapter_cli::CommandArgs;
+        use symbiote_adapter_cli::{CommandArg, CommandArgs};
 
         #[test]
         fn builds_bounded_args_and_rejects_nul_bytes_without_leaking_text() {
             let args = CommandArgs::from_array(["-q".to_owned(), "-sS".to_owned()]);
             assert_eq!(
-                args.as_ref().map(CommandArgs::as_slice),
-                Ok(&["-q".to_owned(), "-sS".to_owned()][..])
+                args.as_ref().map(|a| a
+                    .as_slice()
+                    .iter()
+                    .map(CommandArg::as_str)
+                    .collect::<Vec<_>>()),
+                Ok(vec!["-q", "-sS"])
             );
             let nul_err = CommandArgs::from_array(["--ok".to_owned(), "secret\0arg".to_owned()])
                 .expect_err("NUL byte must fail closed");
@@ -260,8 +301,7 @@ mod command_args {
             codex.model = Some(ModelName::from_str("gpt-5").expect("model"));
             codex.extra_args = extra;
             let codex_spec =
-                build_command_spec_with_output_schema(&codex, &prompt, Some(&schema_path))
-                    .expect("codex spec");
+                build_command_spec_with_output_schema(&codex, &prompt, Some(&schema_path));
             assert_eq!(
                 codex_spec.args.as_slice(),
                 &[
@@ -282,8 +322,7 @@ mod command_args {
             );
 
             let agy_spec =
-                build_command_spec_with_output_schema(&CliProviderConfig::agy(), &prompt, None)
-                    .expect("agy spec");
+                build_command_spec_with_output_schema(&CliProviderConfig::agy(), &prompt, None);
             let expected_schema = provider_response_json_schema().to_string();
             assert_eq!(
                 agy_spec.args.as_slice(),
@@ -300,8 +339,7 @@ mod command_args {
             );
 
             let codex_min =
-                build_command_spec_with_output_schema(&CliProviderConfig::codex(), &prompt, None)
-                    .expect("codex minimal spec");
+                build_command_spec_with_output_schema(&CliProviderConfig::codex(), &prompt, None);
             assert_eq!(
                 codex_min.args.as_slice(),
                 &[
@@ -324,9 +362,9 @@ mod command_args {
                 assert_eq!(decoded, spec.args);
             }
 
-            // Embedded NUL in PromptText fails closed at construction without echoing contents.
+            // Embedded NUL is rejected at PromptText construction before reaching provider specs.
             let nul_err = PromptText::try_new("secret\0prompt".to_owned())
-                .expect_err("PromptText with NUL must fail closed");
+                .expect_err("embedded NUL in PromptText must fail closed");
             assert!(nul_err.to_string().contains("NUL byte"), "{nul_err}");
             assert!(!nul_err.to_string().contains("secret"), "{nul_err}");
         }

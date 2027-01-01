@@ -369,7 +369,8 @@ impl Workshop {
 
 impl ProcessRunner for Workshop {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let words: Vec<&str> =
+            spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
         Ok(match (spec.program.as_str(), words.as_slice()) {
             ("git", ["-C", _, rest @ ..]) => self.git(rest),
             ("dag-chart", words) => self.dag_chart(words),
@@ -393,7 +394,8 @@ impl ProcessRunner for Workshop {
         let Some((_, commit, _)) = found.filter(|_| dir.is_dir()) else {
             return Err(ProcessFailure::Terminal(ProcessError::NoScriptedResponse));
         };
-        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let words: Vec<&str> =
+            spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
         let is_autofix = words.iter().any(|word| ["--fix", "--update-all"].contains(word));
         if is_autofix {
             self.autofix_specs.push(spec.clone());
@@ -944,8 +946,12 @@ fn draft_clippy_fix_turns_off_other_warnings_and_forces_only_target_lint() {
     drop(fs::remove_dir_all(&dir));
     assert!(told.is_ok(), "scoped clippy draft must succeed: {told:?}");
     assert_eq!(tools.autofix_specs.len(), 1);
-    let args: Vec<&str> =
-        tools.autofix_specs[0].args.as_slice().iter().map(String::as_str).collect();
+    let args: Vec<&str> = tools.autofix_specs[0]
+        .args
+        .as_slice()
+        .iter()
+        .map(symbiote_adapter_cli::CommandArg::as_str)
+        .collect();
     assert_eq!(
         args,
         [
@@ -988,8 +994,12 @@ fn draft_ast_grep_rule_with_fix_runs_scan_update_all() {
         assert_eq!(tools.detector_specs.len(), 2);
         assert_eq!(tools.autofix_specs.len(), 1);
         let detector_staged = tools.detector_specs[0].args.as_slice()[2].as_str();
-        let args: Vec<&str> =
-            tools.autofix_specs[0].args.as_slice().iter().map(String::as_str).collect();
+        let args: Vec<&str> = tools.autofix_specs[0]
+            .args
+            .as_slice()
+            .iter()
+            .map(symbiote_adapter_cli::CommandArg::as_str)
+            .collect();
         assert_eq!(args, ["scan", "--rule", detector_staged, "--update-all", "."]);
         assert!(detector_staged.contains(BACKTEST_RULE_STAGE_PREFIX));
         assert!(

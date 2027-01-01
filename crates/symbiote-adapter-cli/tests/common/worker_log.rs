@@ -61,7 +61,7 @@ pub fn worker(
 /// Give the runner the supplied streams for one Codex invocation.
 pub fn with_pipes(control: Pipes) -> (StdProcessRunner<SystemClock, Pipes>, CommandSpec) {
     let prompt = PromptText::try_new("work".to_owned()).expect("short prompt");
-    let spec = build_command_spec(&CliProviderConfig::codex(), &prompt).expect("valid spec");
+    let spec = build_command_spec(&CliProviderConfig::codex(), &prompt);
     (StdProcessRunner::with_clock_and_control(SystemClock::new(), control), spec)
 }
 
@@ -359,7 +359,7 @@ pub fn run_with_noise(
     let clock = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
     let mut runner = StdProcessRunner::with_clock_and_control(clock, pipes);
     let prompt = PromptText::try_new("work".to_owned()).expect("short prompt");
-    let spec = build_command_spec(&CliProviderConfig::codex(), &prompt).expect("valid spec");
+    let spec = build_command_spec(&CliProviderConfig::codex(), &prompt);
     let mut child = runner.spawn(&spec)?;
     for chunk in log.chunks(width) {
         assert!(out.send_bytes(chunk.to_vec()));

@@ -254,8 +254,10 @@ fn stop_status(handle: &mut ThreadedProcessHandle) -> ProcessStopStatus {
 }
 
 fn spec() -> Option<CommandSpec> {
-    build_command_spec(&CliProviderConfig::agy(), &PromptText::try_new("goal".to_owned()).ok()?)
-        .ok()
+    Some(build_command_spec(
+        &CliProviderConfig::agy(),
+        &PromptText::try_new("goal".to_owned()).ok()?,
+    ))
 }
 
 #[test]

@@ -622,8 +622,8 @@ mod curl_http_transport {
                         assert_eq!(specs.len(), 1);
                         let spec = &specs[0];
                         assert_eq!(spec.program.as_str(), "curl");
-                        assert!(spec.args.contains(&"-K".to_owned()));
-                        assert!(spec.args.contains(&"-".to_owned()));
+                        assert!(spec.args.iter().any(|arg| arg == "-K"));
+                        assert!(spec.args.iter().any(|arg| arg == "-"));
                         let max_time_idx = spec.args.iter().position(|arg| arg == "--max-time");
                         assert!(max_time_idx.is_some());
                         if let Some(idx) = max_time_idx {
@@ -2142,7 +2142,7 @@ mod threaded_http_transport_spawner {
             );
             assert!(partial_res.is_ok());
             if let Ok((spec, timeout, process_budget_ms)) = partial_res {
-                assert!(spec.args.contains(&"0.700".to_owned()));
+                assert!(spec.args.iter().any(|arg| arg == "0.700"));
                 assert_eq!(timeout, symbiote_adapter_cli::CliTimeoutSecs::const_new::<1>());
                 assert_eq!(process_budget_ms, 700);
             }
@@ -2292,7 +2292,7 @@ mod threaded_http_transport_spawner {
         ) -> Result<Option<ProcessOutput>, symbiote_adapter_cli::ProcessFailure> {
             self.calls += 1;
             self.last_budget_ms = budget_ms;
-            self.last_args = spec.args.iter().cloned().collect();
+            self.last_args = spec.args.iter().map(|arg| arg.as_str().to_owned()).collect();
             Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "{\"ok\":true}\n200", "")))
         }
     }
@@ -2319,7 +2319,7 @@ mod threaded_http_transport_spawner {
         ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
             self.calls += 1;
             self.last_budget_ms = budget_ms;
-            self.last_args = spec.args.iter().cloned().collect();
+            self.last_args = spec.args.iter().map(|arg| arg.as_str().to_owned()).collect();
             Ok(CurlCeilingSpyHandle)
         }
     }

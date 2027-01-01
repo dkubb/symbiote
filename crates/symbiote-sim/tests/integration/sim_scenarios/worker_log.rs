@@ -177,8 +177,7 @@ fn run(seed: u64, log: &Log) -> Result<ProcessOutput, ProcessError> {
     let pipes = Pipes { stdout: Some(stdout), stderr: Some(stderr) };
     let mut runner = StdProcessRunner::with_clock_and_control(Arc::new(SimClock::new()), pipes);
     let prompt = "work".parse().map_err(|_| ProcessError::NoScriptedResponse)?;
-    let spec = build_command_spec(&CliProviderConfig::codex(), &prompt)
-        .map_err(|_| ProcessError::NoScriptedResponse)?;
+    let spec = build_command_spec(&CliProviderConfig::codex(), &prompt);
     let mut child = runner.spawn(&spec)?;
     let mut rng = SimRng::from_u64(seed);
     let mut remaining = log.stdout.as_bytes();

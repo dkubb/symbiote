@@ -246,13 +246,7 @@ pub(super) fn prepare_cli_job(
         config,
         &prompt,
         schema_file.as_ref().map(CodexSchemaTempFile::arg),
-    )
-    .map_err(|err| {
-        CliFailureDiagnostic::from_kind(
-            CliFailureKind::ValidationRejected,
-            make_summary_detail(&err.to_string()),
-        )
-    })?;
+    );
     if let Some(dir) = working_dir {
         spec.working_dir = Some(dir);
     }

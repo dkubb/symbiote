@@ -714,7 +714,8 @@ impl RealGitInspectingRunner {
 impl ProcessRunner for RealGitInspectingRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         if spec.program.as_str() == "dag-chart" {
-            self.dag_chart_calls.push(spec.args.as_slice().to_vec());
+            self.dag_chart_calls
+                .push(spec.args.as_slice().iter().map(|a| a.as_str().to_owned()).collect());
             return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "queued\n", ""));
         }
         self.git_runner.run(spec)
@@ -726,8 +727,10 @@ impl ProcessRunner for RealGitInspectingRunner {
         timeout: CliTimeoutSecs,
     ) -> Result<ProcessOutput, ProcessError> {
         if spec.program.as_str() == "dag-chart" {
-            self.dag_chart_calls.push(spec.args.as_slice().to_vec());
-            let args: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+            self.dag_chart_calls
+                .push(spec.args.as_slice().iter().map(|a| a.as_str().to_owned()).collect());
+            let args: Vec<&str> =
+                spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
             let valid = matches!(
                 args.as_slice(),
                 ["--file", _, "add", "--title", _, "--description", _, _]
@@ -786,7 +789,8 @@ impl ProcessRunner for RealGitInspectingRunner {
             .as_ref()
             .and_then(|wd| fs::read_to_string(Path::new(wd.as_str()).join("src/lib.rs")).ok())
             .unwrap_or_default();
-        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let words: Vec<&str> =
+            spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
         let has_bug = src.contains(".unwrap()");
         match (spec.program.as_str(), words.as_slice()) {
             ("cargo", ["clippy", ..]) => {

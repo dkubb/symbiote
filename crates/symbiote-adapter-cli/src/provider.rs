@@ -18,9 +18,10 @@ use crate::env_policy::{
     SharedBuildCacheMode,
 };
 use crate::runner::{
-    CliTimeoutSecs, CommandArgs, CommandArgsError, CommandSpec, CommandStdin, LivenessPolicy,
+    CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin, LivenessPolicy,
     LivenessTimeoutSecs, ProgramName, WorkingDir,
 };
+use crate::static_command_arg;
 
 /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
 pub const MAX_EXTRA_CLI_ARGS: usize = 64;
@@ -713,16 +714,8 @@ pub enum CliGatewayError {
 ///
 /// [`CliProviderConfig::extra_args`] come last, so an extra option that takes a value can't take
 /// one of Symbiote's own arguments.
-///
-/// # Errors
-///
-/// Returns [`CommandArgsError`] if any resulting process argument contains an
-/// embedded NUL (`\0`) byte (for example, an `agy` `--print=` prompt containing
-/// a raw NUL byte), without echoing prompt contents.
-pub fn build_command_spec(
-    config: &CliProviderConfig,
-    prompt: &PromptText,
-) -> Result<CommandSpec, CommandArgsError> {
+#[must_use]
+pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
     build_command_spec_with_output_schema(config, prompt, None)
 }
 
@@ -734,34 +727,38 @@ pub fn build_command_spec(
 /// `codex` (such as [`crate::CliWorkerPort`] and
 /// [`crate::ConcurrentCliWorkerPort`]) manage the RAII temporary schema file
 /// lifecycle around child execution and pass its validated path here.
-///
-/// # Errors
-///
-/// Returns [`CommandArgsError`] if any resulting process argument contains an
-/// embedded NUL (`\0`) byte, without echoing prompt contents.
+#[must_use]
 pub fn build_command_spec_with_output_schema(
     config: &CliProviderConfig,
     prompt: &PromptText,
     output_schema_path: Option<&OutputSchemaPath>,
-) -> Result<CommandSpec, CommandArgsError> {
+) -> CommandSpec {
     let (args, stdin) = match config.provider {
         CliProviderKind::Agy => {
             let mode_arg = match config.execution_mode {
-                CliExecutionMode::ReadOnly => "plan",
-                CliExecutionMode::WorkspaceWrite => "auto",
+                CliExecutionMode::ReadOnly => static_command_arg!("plan"),
+                CliExecutionMode::WorkspaceWrite => static_command_arg!("auto"),
             };
+            let print_prompt = CommandArg::concat([
+                CommandArg::from(BuiltInOption::Print),
+                static_command_arg!("="),
+                CommandArg::from(prompt),
+            ]);
             (
                 CommandArgs::from_provider_parts(
-                    [
-                        BuiltInOption::Sandbox.as_str(),
-                        BuiltInOption::OutputFormat.as_str(),
-                        "json",
-                        BuiltInOption::Mode.as_str(),
+                    &[
+                        CommandArg::from(BuiltInOption::Sandbox),
+                        CommandArg::from(BuiltInOption::OutputFormat),
+                        static_command_arg!("json"),
+                        CommandArg::from(BuiltInOption::Mode),
                         mode_arg,
                     ],
-                    Some((BuiltInOption::JsonSchema, provider_response_json_schema().to_string())),
+                    Some((
+                        BuiltInOption::JsonSchema,
+                        CommandArg::from_json(&provider_response_json_schema()),
+                    )),
                     config.model.as_ref(),
-                    format!("{}={}", BuiltInOption::Print.as_str(), prompt.as_str()),
+                    print_prompt,
                     &config.extra_args,
                 ),
                 CommandStdin::empty(),
@@ -769,25 +766,25 @@ pub fn build_command_spec_with_output_schema(
         }
         CliProviderKind::Codex => {
             let sandbox_arg = match config.execution_mode {
-                CliExecutionMode::ReadOnly => "read-only",
-                CliExecutionMode::WorkspaceWrite => "workspace-write",
+                CliExecutionMode::ReadOnly => static_command_arg!("read-only"),
+                CliExecutionMode::WorkspaceWrite => static_command_arg!("workspace-write"),
             };
             let schema_flag = output_schema_path
-                .map(|path| (BuiltInOption::OutputSchema, path.as_str().to_owned()));
+                .map(|path| (BuiltInOption::OutputSchema, CommandArg::from(path)));
             (
                 CommandArgs::from_provider_parts(
-                    [
-                        "exec",
-                        BuiltInOption::Json.as_str(),
-                        BuiltInOption::Ephemeral.as_str(),
-                        BuiltInOption::Sandbox.as_str(),
+                    &[
+                        static_command_arg!("exec"),
+                        CommandArg::from(BuiltInOption::Json),
+                        CommandArg::from(BuiltInOption::Ephemeral),
+                        CommandArg::from(BuiltInOption::Sandbox),
                         sandbox_arg,
-                        BuiltInOption::Color.as_str(),
-                        "never",
+                        CommandArg::from(BuiltInOption::Color),
+                        static_command_arg!("never"),
                     ],
                     schema_flag,
                     config.model.as_ref(),
-                    "-".to_owned(),
+                    static_command_arg!("-"),
                     &config.extra_args,
                 ),
                 CommandStdin::from(prompt),
@@ -795,13 +792,12 @@ pub fn build_command_spec_with_output_schema(
         }
     };
 
-    let args = args?;
-    Ok(CommandSpec {
+    CommandSpec {
         program: config.program.clone(),
         args,
         stdin,
         working_dir: config.working_dir.clone(),
-    })
+    }
 }
 
 /// Extract the final assistant text payload from provider-specific CLI `stdout`.

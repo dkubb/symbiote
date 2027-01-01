@@ -120,7 +120,10 @@ impl ProcessSpawner for ScriptedGateAndProvider<'_> {
                 ProcessOutput::new(ProcessExit::SUCCESS, answer.to_string(), String::new());
             Ok(ReadyHandle(Some(Ok(output))))
         } else {
-            self.gate_invocations.push((prog.to_owned(), spec.args.as_slice().to_vec()));
+            self.gate_invocations.push((
+                prog.to_owned(),
+                spec.args.as_slice().iter().map(|a| a.as_str().to_owned()).collect(),
+            ));
             let res = self.gate_results.pop_front().ok_or(ProcessError::NoScriptedResponse)?;
             Ok(ReadyHandle(Some(res)))
         }

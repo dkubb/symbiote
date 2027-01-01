@@ -548,8 +548,8 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
 
         let spec = &transport.runner().recorded()[0];
         assert_eq!(spec.program.as_str(), "curl");
-        assert!(spec.args.contains(&"-K".to_owned()));
-        assert!(spec.args.contains(&"-".to_owned()));
+        assert!(spec.args.iter().any(|arg| arg == "-K"));
+        assert!(spec.args.iter().any(|arg| arg == "-"));
         assert!(!spec.args.iter().any(|arg| arg.contains("sk-scenario-secret")));
         assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
         assert!(spec.stdin.contains("header = \"Authorization: Bearer sk-scenario-secret\""));
@@ -2153,8 +2153,8 @@ fn allm_17_gemini_api_key_redacted_isolated_in_curl_stdin_and_rejected_on_plaint
 
         let spec = &transport.runner().recorded()[0];
         assert_eq!(spec.program.as_str(), "curl");
-        assert!(spec.args.contains(&"-K".to_owned()));
-        assert!(spec.args.contains(&"-".to_owned()));
+        assert!(spec.args.iter().any(|arg| arg == "-K"));
+        assert!(spec.args.iter().any(|arg| arg == "-"));
         assert!(!spec.args.iter().any(|arg| arg.contains("AIza-scenario-secret-key")));
         assert!(!spec.args.iter().any(|arg| arg.contains("x-goog-api-key")));
         assert!(spec.stdin.contains("header = \"x-goog-api-key: AIza-scenario-secret-key\""));

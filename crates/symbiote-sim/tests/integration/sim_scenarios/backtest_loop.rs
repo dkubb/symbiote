@@ -527,7 +527,8 @@ impl Workshop<'_> {
 
 impl ProcessRunner for Workshop<'_> {
     fn run(&mut self, spec: &CommandSpec) -> Ran {
-        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let words: Vec<&str> =
+            spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
         match (spec.program.as_str(), words.as_slice()) {
             ("git", ["-C", place, rest @ ..]) => self.git(place, rest),
             ("dag-chart", rest) => self.dag_chart(rest),
@@ -559,7 +560,8 @@ impl ProcessRunner for Workshop<'_> {
             SharedBuildCacheMode::Disabled | SharedBuildCacheMode::Sccache => false,
         };
         self.must(has_own_target, "backtest_target_directory");
-        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let words: Vec<&str> =
+            spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
         let place = spec.working_dir.as_ref().map(|dir| PathBuf::from(dir.as_str()));
         let commit = place.and_then(|place| self.worktrees.get(&place).cloned());
         let Some(commit) = commit else {

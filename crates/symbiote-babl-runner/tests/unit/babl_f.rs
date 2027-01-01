@@ -2831,7 +2831,11 @@ mod execute_babl_f_with_ports_and_interrupt {
                 flag.store(true, Ordering::Release);
             }
             if spec.args.as_slice().get(2..).is_some_and(|rest| {
-                rest.iter().map(String::as_str).eq(["rev-parse", "--verify", "HEAD"])
+                rest.iter().map(symbiote_adapter_cli::CommandArg::as_str).eq([
+                    "rev-parse",
+                    "--verify",
+                    "HEAD",
+                ])
             }) {
                 return Ok(ProcessOutput::new(
                     ProcessExit::SUCCESS,
@@ -3608,7 +3612,7 @@ mod execute_babl_f_with_ports_and_interrupt {
             );
             assert!(runner_late_branch.recorded.iter().any(|spec| {
                 spec.args.as_slice().get(2..).is_some_and(|rest| {
-                    rest.iter().map(String::as_str).eq([
+                    rest.iter().map(symbiote_adapter_cli::CommandArg::as_str).eq([
                         "update-ref",
                         "--no-deref",
                         "-d",
@@ -3791,7 +3795,7 @@ mod execute_babl_f_with_ports_and_interrupt {
 
     impl ProcessRunner for RealGitDraftRaceRunner {
         fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-            let sub = spec.args.as_slice().get(2).map(String::as_str);
+            let sub = spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str);
             if matches!(self.race, RealGitDraftRace::PreExistingBeforeBranch)
                 && sub == Some("branch")
             {
@@ -4073,7 +4077,7 @@ mod execute_babl_f_with_ports_and_interrupt {
             assert!(matches!(io_res, Err(RunnerError::Io { .. })));
             assert!(r_io.recorded.iter().any(|spec| {
                 spec.args.as_slice().get(2..).is_some_and(|rest| {
-                    rest.iter().map(String::as_str).eq([
+                    rest.iter().map(symbiote_adapter_cli::CommandArg::as_str).eq([
                         "update-ref",
                         "--no-deref",
                         "-d",

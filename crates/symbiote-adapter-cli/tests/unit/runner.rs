@@ -150,7 +150,14 @@ mod command_args {
         assert_eq!(CommandArgs::default(), empty);
 
         let valid = CommandArgs::try_new(vec!["--sandbox".to_owned()]);
-        assert_eq!(valid.as_ref().map(CommandArgs::as_slice), Ok(&["--sandbox".to_owned()][..]));
+        assert_eq!(
+            valid.as_ref().map(|a| a
+                .as_slice()
+                .iter()
+                .map(crate::CommandArg::as_str)
+                .collect::<Vec<_>>()),
+            Ok(vec!["--sandbox"])
+        );
         let too_many = CommandArgs::try_new(vec!["x".to_owned(); MAX_COMMAND_ARGS + 1]);
         assert!(too_many.as_ref().is_err_and(|e| !e.to_string().is_empty()));
         if let Err(err) = too_many {
@@ -173,8 +180,12 @@ mod command_args {
         fn builds_bounded_args_from_compile_time_array() {
             let args = CommandArgs::from_array(["-q".to_owned(), "-sS".to_owned()]);
             assert_eq!(
-                args.as_ref().map(CommandArgs::as_slice),
-                Ok(&["-q".to_owned(), "-sS".to_owned()][..])
+                args.as_ref().map(|a| a
+                    .as_slice()
+                    .iter()
+                    .map(crate::CommandArg::as_str)
+                    .collect::<Vec<_>>()),
+                Ok(vec!["-q", "-sS"])
             );
             assert!(CommandArgs::from_array(["-q".to_owned(), "bad\0arg".to_owned()]).is_err());
         }

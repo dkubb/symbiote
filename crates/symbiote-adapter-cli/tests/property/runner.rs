@@ -4469,7 +4469,10 @@ mod command_args {
             #[test]
             fn preserves_exact_elements_in_order(a in "[a-z0-9_-]{1,16}", b in "[a-z0-9_-]{1,16}") {
                 let args = CommandArgs::from_array([a.clone(), b.clone()]);
-                prop_assert_eq!(args.as_ref().map(CommandArgs::as_slice), Ok(&[a, b][..]));
+                prop_assert!(args.is_ok());
+                if let Ok(args) = args {
+                    prop_assert_eq!(args.as_slice(), &[a, b][..]);
+                }
             }
         }
     }
@@ -5050,7 +5053,7 @@ mod batch_c2_runner_leaf_contracts {
                 let args_res = CommandArgs::from_array(["--flag".to_owned()]);
                 prop_assert!(args_res.is_ok(), "{args_res:?}");
                 if let Ok(args) = args_res {
-                    let aslice: &[String] = &args;
+                    let aslice: &[crate::runner::CommandArg] = &args;
                     prop_assert_eq!(aslice.len(), 1);
                     prop_assert!(CommandArgs::empty().is_empty());
                     let aj = serde_json::to_string(&args).ok();
@@ -5082,24 +5085,23 @@ mod batch_c2_runner_leaf_contracts {
                     .and_then(|a| crate::provider::ExtraCliArgs::try_new(vec![a]).ok())
                     .unwrap_or_else(crate::provider::ExtraCliArgs::empty);
                 let prov_full = CommandArgs::from_provider_parts(
-                    ["--flag"],
-                    Some((crate::provider::BuiltInOption::OutputSchema, "s.json".to_owned())),
+                    &[crate::static_command_arg!("--flag")],
+                    Some((
+                        crate::provider::BuiltInOption::OutputSchema,
+                        crate::static_command_arg!("s.json"),
+                    )),
                     model.as_ref(),
-                    prompt.as_str().to_owned(),
+                    crate::runner::CommandArg::from(&prompt),
                     &extra_non_empty,
                 );
                 let prov_min = CommandArgs::from_provider_parts(
-                    ["--flag"],
+                    &[crate::static_command_arg!("--flag")],
                     None,
                     None,
-                    prompt.as_str().to_owned(),
+                    crate::runner::CommandArg::from(&prompt),
                     &crate::provider::ExtraCliArgs::empty(),
                 );
-                prop_assert!(prov_full.is_ok(), "{prov_full:?}");
-                prop_assert!(prov_min.is_ok(), "{prov_min:?}");
-                if let (Ok(prov_full), Ok(prov_min)) = (prov_full, prov_min) {
-                    prop_assert!(prov_full.len() > prov_min.len());
-                }
+                prop_assert!(prov_full.len() > prov_min.len());
                 let sref: &str = &cs_owned;
                 prop_assert_eq!(sref, prompt.as_str());
                 let cdbg = format!("{cs_owned:?}");

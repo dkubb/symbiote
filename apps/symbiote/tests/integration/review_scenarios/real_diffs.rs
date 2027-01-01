@@ -49,7 +49,7 @@ struct Repo {
 impl ProcessRunner for Repo {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         let mut words = vec!["-C".to_owned(), self.dir.join("repo").to_string_lossy().into_owned()];
-        words.extend(spec.args.as_slice().iter().cloned());
+        words.extend(spec.args.as_slice().iter().map(|a| a.as_str().to_owned()));
         let args = CommandArgs::try_new(words).map_err(|_err| ProcessError::NoScriptedResponse)?;
         let mut told = self.git.run(&CommandSpec { args, ..spec.clone() });
         self.git_calls += 1;

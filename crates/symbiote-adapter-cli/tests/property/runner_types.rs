@@ -279,7 +279,10 @@ mod command_args {
                 suffix in "[a-z0-9_-]{0,8}",
             ) {
                 let valid = CommandArgs::try_new(before.clone());
-                prop_assert_eq!(valid.as_ref().map(CommandArgs::as_slice), Ok(before.as_slice()));
+                prop_assert!(valid.is_ok());
+                if let Ok(args) = &valid {
+                    prop_assert_eq!(args.as_slice(), before.as_slice());
+                }
 
                 let mut args = before;
                 let bad_index = args.len() + 1;
@@ -309,7 +312,10 @@ mod command_args {
                 b in "[a-z0-9_-]{1,16}",
             ) {
                 let args = CommandArgs::from_array([a.clone(), b.clone()]);
-                prop_assert_eq!(args.as_ref().map(CommandArgs::as_slice), Ok(&[a.clone(), b.clone()][..]));
+                prop_assert!(args.is_ok());
+                if let Ok(args) = &args {
+                    prop_assert_eq!(args.as_slice(), &[a.clone(), b.clone()][..]);
+                }
 
                 let bad = CommandArgs::from_array([a, format!("sekrit-{b}\0tail")]);
                 prop_assert!(bad.is_err());
@@ -391,35 +397,32 @@ mod command_args {
                     cfg.extra_args = extra;
 
                     let spec = build_command_spec_with_output_schema(&cfg, &prompt, schema.as_ref());
-                    prop_assert!(spec.is_ok());
-                    if let Ok(spec) = spec {
-                        let mut expected = vec![
-                            "exec".to_owned(),
-                            "--json".to_owned(),
-                            "--ephemeral".to_owned(),
-                            "--sandbox".to_owned(),
-                            "read-only".to_owned(),
-                            "--color".to_owned(),
-                            "never".to_owned(),
-                        ];
-                        if let Some(path) = schema.as_ref() {
-                            expected.push("--output-schema".to_owned());
-                            expected.push(path.as_str().to_owned());
-                        }
-                        if let Some(model) = cfg.model.as_ref() {
-                            expected.push("--model".to_owned());
-                            expected.push(model.as_str().to_owned());
-                        }
-                        expected.push("-".to_owned());
-                        expected.extend(cfg.extra_args.iter().map(|a| a.as_str().to_owned()));
-                        prop_assert_eq!(spec.args.as_slice(), expected.as_slice());
-
-                        let encoded = serde_json::to_string(&spec.args).ok();
-                        let decoded = encoded
-                            .as_deref()
-                            .and_then(|raw| serde_json::from_str::<CommandArgs>(raw).ok());
-                        prop_assert_eq!(decoded, Some(spec.args));
+                    let mut expected = vec![
+                        "exec".to_owned(),
+                        "--json".to_owned(),
+                        "--ephemeral".to_owned(),
+                        "--sandbox".to_owned(),
+                        "read-only".to_owned(),
+                        "--color".to_owned(),
+                        "never".to_owned(),
+                    ];
+                    if let Some(path) = schema.as_ref() {
+                        expected.push("--output-schema".to_owned());
+                        expected.push(path.as_str().to_owned());
                     }
+                    if let Some(model) = cfg.model.as_ref() {
+                        expected.push("--model".to_owned());
+                        expected.push(model.as_str().to_owned());
+                    }
+                    expected.push("-".to_owned());
+                    expected.extend(cfg.extra_args.iter().map(|a| a.as_str().to_owned()));
+                    prop_assert_eq!(spec.args.as_slice(), expected.as_slice());
+
+                    let encoded = serde_json::to_string(&spec.args).ok();
+                    let decoded = encoded
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<CommandArgs>(raw).ok());
+                    prop_assert_eq!(decoded, Some(spec.args));
 
                     let nul_err = PromptText::try_new(format!("sekrit-{prompt_raw}\0tail"));
                     prop_assert!(nul_err.is_err());
@@ -449,10 +452,10 @@ mod command_args {
                     let decoded = ok_json
                         .as_deref()
                         .and_then(|raw| serde_json::from_str::<CommandArgs>(raw).ok());
-                    prop_assert_eq!(
-                        decoded.as_ref().map(CommandArgs::as_slice),
-                        Some(before.as_slice())
-                    );
+                    prop_assert!(decoded.is_some());
+                    if let Some(args) = decoded.as_ref() {
+                        prop_assert_eq!(args.as_slice(), before.as_slice());
+                    }
 
                     let mut bad_args = before;
                     let bad_index = bad_args.len() + 1;

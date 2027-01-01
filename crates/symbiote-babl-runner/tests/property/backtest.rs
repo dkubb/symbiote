@@ -750,7 +750,7 @@ proptest! {
                             let had_mutation_cmd = er.recorded.iter().any(|spec| {
                                 spec.program.as_str() == "git"
                                     && matches!(
-                                        spec.args.as_slice().get(2).map(String::as_str),
+                                        spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str),
                                         Some("add" | "commit" | "checkout" | "branch")
                                     )
                             });
@@ -1019,7 +1019,7 @@ proptest! {
                     impl ProcessRunner for PropPlacedRunner {
                         fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                             let args: Vec<&str> =
-                                spec.args.as_slice().iter().map(String::as_str).collect();
+                                spec.args.as_slice().iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
                             match args.as_slice() {
                                 ["-C", _, "worktree", "add", "--detach", path, _] => {
                                     self.added.push((*path).to_owned());
@@ -2948,9 +2948,11 @@ mod execute_draft_branch_burndown {
                     .iter()
                     .find(|spec| {
                         spec.program.as_str() == "git"
-                            && spec.args.as_slice().get(2).map(String::as_str) == Some("status")
+                            && spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str) == Some("status")
                     })
-                    .map(|spec| spec.args.as_slice()[2..].to_vec());
+                    .map(|spec| {
+                        spec.args.as_slice()[2..].iter().map(|a| a.as_str().to_owned()).collect()
+                    });
                 prop_assert_eq!(
                     status_args,
                     Some(vec![
@@ -3178,7 +3180,7 @@ mod execute_draft_branch_burndown {
                     let had_mutation_cmd = r_mal.recorded.iter().any(|spec| {
                         spec.program.as_str() == "git"
                             && matches!(
-                                spec.args.as_slice().get(2).map(String::as_str),
+                                spec.args.as_slice().get(2).map(symbiote_adapter_cli::CommandArg::as_str),
                                 Some("add" | "commit" | "checkout" | "branch")
                             )
                     });
