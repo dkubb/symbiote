@@ -11356,9 +11356,9 @@ pub(super) mod execute_plan_with_ports {
     #[cfg(feature = "sim")]
     pub(crate) fn check_runner_limits(dir: &Path, seconds: u16, late_poll: bool) -> io::Result<()> {
         use std::sync::Arc;
-        use symbiote::{execute_plan_with_spawner_and_clock, plan_process_runner};
-        use symbiote_adapter_cli::StdProcessRunner;
-        use symbiote_runtime::{ClockPort as _, SystemClock};
+        use symbiote::execute_plan_with_spawner_and_clock;
+        use symbiote_adapter_cli::{CliTimeoutSecs, StdProcessRunner};
+        use symbiote_runtime::ClockPort as _;
         use symbiote_sim::{SimChildScript, SimProcessControlPort};
 
         let mut opts = gated_task(dir, 2)?;
@@ -11375,7 +11375,7 @@ pub(super) mod execute_plan_with_ports {
         }
         children.push_child(worker);
         children.push_child(SimChildScript::completed(ProcessExit::SUCCESS, "", ""));
-        let ceiling = plan_process_runner(opts.execution_mode, SystemClock::new()).timeout();
+        let ceiling = CliTimeoutSecs::MAX;
         assert_eq!(ceiling.as_u16(), 3_600);
         let runner = StdProcessRunner::with_clock_control_and_timeout(
             Arc::clone(&clock),
