@@ -43,4 +43,34 @@ mod cli_failure_diagnostic {
             );
         }
     }
+
+    mod from_command_spec_error {
+        use symbiote_adapter_cli::{
+            CliCommandSpecError, CliFailureClass, CliFailureDiagnostic, CliProviderKind,
+        };
+        use symbiote_kernel::FailureKind;
+
+        #[test]
+        fn maps_argv_prompt_and_schema_bounds_to_accurate_diagnostics() {
+            let prompt_err = CliCommandSpecError::ArgvPromptTooLarge {
+                provider: CliProviderKind::Agy,
+                actual: 131_064,
+                max: 131_063,
+            };
+            let prompt_diag = CliFailureDiagnostic::from_command_spec_error(prompt_err);
+            assert_eq!(prompt_diag.class(), CliFailureClass::PromptTooLarge);
+            assert_eq!(prompt_diag.reason(), FailureKind::ValidationRejected);
+            assert!(prompt_diag.summary().contains("131064"));
+            assert!(prompt_diag.summary().contains("131063"));
+
+            let schema_err = CliCommandSpecError::JsonSchemaArgTooLarge {
+                provider: CliProviderKind::Agy,
+                actual: 140_000,
+            };
+            let schema_diag = CliFailureDiagnostic::from_command_spec_error(schema_err);
+            assert_eq!(schema_diag.class(), CliFailureClass::ValidationRejected);
+            assert_eq!(schema_diag.reason(), FailureKind::ValidationRejected);
+            assert!(schema_diag.summary().contains("140000"));
+        }
+    }
 }

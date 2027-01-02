@@ -838,7 +838,8 @@ mod command_args {
                     cfg.model = model_raw.and_then(|m| ModelName::try_new(m).ok());
                     cfg.extra_args = extra;
 
-                    let spec = build_command_spec_with_output_schema(&cfg, &prompt, schema.as_ref());
+                    let spec = build_command_spec_with_output_schema(&cfg, &prompt, schema.as_ref())
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
                     let mut expected = vec![
                         "exec".to_owned(),
                         "--json".to_owned(),

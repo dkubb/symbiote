@@ -2,11 +2,11 @@ use proptest::prelude::*;
 use symbiote_provider_contract::{ModelName, PromptText, provider_response_json_schema};
 
 use super::{
-    BuiltInOption, CliArg, CliExecutionMode, CliProviderConfig, CliProviderKind, ExtraCliArgs,
-    MAX_EXTRA_CLI_ARGS, OutputSchemaPath, build_command_spec,
-    build_command_spec_with_output_schema, extract_cli_assistant_text,
+    BuiltInOption, CliArg, CliCommandSpecError, CliExecutionMode, CliProviderConfig,
+    CliProviderKind, ExtraCliArgs, MAX_EXTRA_CLI_ARGS, OutputSchemaPath, build_agy_args,
+    build_command_spec, build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
-use crate::runner::CommandArg;
+use crate::runner::{CommandArg, MAX_AGY_PRINT_PROMPT_BYTES, MAX_COMMAND_ARG_BYTES};
 
 mod built_in_option {
     use super::*;
@@ -161,7 +161,8 @@ mod build_command_spec {
                 let mut agy_cfg = CliProviderConfig::agy().with_execution_mode(mode);
                 agy_cfg.model.clone_from(&model);
                 let expected_schema = provider_response_json_schema().to_string();
-                let agy_spec = build_command_spec(&agy_cfg, &prompt);
+                let agy_spec = build_command_spec(&agy_cfg, &prompt)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 prop_assert_eq!(agy_spec.program.as_str(), "agy");
                 prop_assert_eq!(agy_spec.stdin.as_str(), "");
                 prop_assert_eq!(
@@ -189,7 +190,8 @@ mod build_command_spec {
 
                 let mut codex_cfg = CliProviderConfig::codex().with_execution_mode(mode);
                 codex_cfg.model = model;
-                let codex_spec = build_command_spec(&codex_cfg, &prompt);
+                let codex_spec = build_command_spec(&codex_cfg, &prompt)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 prop_assert_eq!(codex_spec.program.as_str(), "codex");
                 prop_assert_eq!(codex_spec.stdin.as_str(), prompt_raw.as_str());
                 prop_assert!(!codex_spec.args.iter().any(|arg| arg == "--json-schema"));
@@ -220,6 +222,77 @@ mod build_command_spec {
                     prop_assert!(!msg.contains("sekrit"), "{msg}");
                 }
             }
+        }
+        #[test]
+        fn enforces_exact_agy_argv_boundary_while_preserving_codex_stdin(
+            len_offset in 0usize..=9,
+            mode_idx in 0usize..2,
+        ) {
+            let prompt_len = MAX_AGY_PRINT_PROMPT_BYTES + len_offset;
+            let prompt = PromptText::try_new("a".repeat(prompt_len))
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let mode = CliExecutionMode::members()[mode_idx];
+            let agy_cfg = CliProviderConfig::agy().with_execution_mode(mode);
+            let codex_cfg = CliProviderConfig::codex().with_execution_mode(mode);
+
+            let agy_res = build_command_spec(&agy_cfg, &prompt);
+            if prompt_len <= MAX_AGY_PRINT_PROMPT_BYTES {
+                let spec = agy_res.map_err(|err| TestCaseError::fail(err.to_string()))?;
+                prop_assert_eq!(spec.args.last().map(|a| a.as_str().len()), Some(MAX_COMMAND_ARG_BYTES));
+            } else {
+                prop_assert_eq!(
+                    agy_res,
+                    Err(CliCommandSpecError::ArgvPromptTooLarge {
+                        provider: CliProviderKind::Agy,
+                        actual: prompt_len,
+                        max: MAX_AGY_PRINT_PROMPT_BYTES,
+                    })
+                );
+            }
+
+            let codex_spec = build_command_spec(&codex_cfg, &prompt)
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            prop_assert_eq!(codex_spec.stdin.as_str().len(), prompt_len);
+
+            // Pinned multibyte UTF-8 boundary with identical char count (65_532 chars):
+            // 65_531 * 'é' + 'a' (131_063 bytes) accepted vs 65_532 * 'é' (131_064 bytes) rejected.
+            let mut utf8_fit_raw = "é".repeat(65_531);
+            utf8_fit_raw.push('a');
+            prop_assert_eq!(utf8_fit_raw.chars().count(), 65_532);
+            prop_assert_eq!(utf8_fit_raw.len(), MAX_AGY_PRINT_PROMPT_BYTES);
+            let utf8_fit = PromptText::try_new(utf8_fit_raw)
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let utf8_spec = build_command_spec(&agy_cfg, &utf8_fit)
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            prop_assert_eq!(
+                utf8_spec.args.last().map(|a| a.as_str().len()),
+                Some(MAX_COMMAND_ARG_BYTES)
+            );
+            let utf8_over_raw = "é".repeat(65_532);
+            prop_assert_eq!(utf8_over_raw.chars().count(), 65_532);
+            prop_assert_eq!(utf8_over_raw.len(), MAX_AGY_PRINT_PROMPT_BYTES + 1);
+            let utf8_over = PromptText::try_new(utf8_over_raw)
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            prop_assert_eq!(
+                build_command_spec(&agy_cfg, &utf8_over),
+                Err(CliCommandSpecError::ArgvPromptTooLarge {
+                    provider: CliProviderKind::Agy,
+                    actual: MAX_AGY_PRINT_PROMPT_BYTES + 1,
+                    max: MAX_AGY_PRINT_PROMPT_BYTES,
+                })
+            );
+
+            let huge_schema =
+                serde_json::Value::String("s".repeat(MAX_COMMAND_ARG_BYTES + 1 + len_offset));
+            let small = PromptText::try_new("ok".to_owned())
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            prop_assert_eq!(
+                build_agy_args(&agy_cfg, &small, &huge_schema),
+                Err(CliCommandSpecError::JsonSchemaArgTooLarge {
+                    provider: CliProviderKind::Agy,
+                    actual: huge_schema.to_string().len(),
+                })
+            );
         }
     }
 }
@@ -296,7 +369,8 @@ mod build_command_spec_with_output_schema {
             agy_cfg.working_dir.clone_from(&working_dir);
             agy_cfg.extra_args = extra.clone();
             let agy_spec =
-                build_command_spec_with_output_schema(&agy_cfg, &prompt, schema_path.as_ref());
+                build_command_spec_with_output_schema(&agy_cfg, &prompt, schema_path.as_ref())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
             let mut expected_agy = vec![
                 "--sandbox".to_owned(),
                 "--output-format".to_owned(),
@@ -330,7 +404,8 @@ mod build_command_spec_with_output_schema {
             codex_cfg.working_dir.clone_from(&working_dir);
             codex_cfg.extra_args = extra.clone();
             let codex_spec =
-                build_command_spec_with_output_schema(&codex_cfg, &prompt, schema_path.as_ref());
+                build_command_spec_with_output_schema(&codex_cfg, &prompt, schema_path.as_ref())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
             let mut expected_codex = vec![
                 "exec".to_owned(),
                 "--json".to_owned(),
@@ -442,6 +517,22 @@ mod cli_provider_kind {
                 let policy = kind.default_env_policy();
                 prop_assert_eq!(policy.clone(), expected);
                 prop_assert!(!policy.allows_any_secret());
+            }
+        }
+    }
+
+    mod max_prompt_bytes {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_provider_specific_prompt_ceiling(idx in 0usize..2) {
+                let kind = CliProviderKind::members()[idx];
+                let expected = match kind {
+                    CliProviderKind::Agy => MAX_AGY_PRINT_PROMPT_BYTES,
+                    CliProviderKind::Codex => symbiote_provider_contract::MAX_PROMPT_BYTES,
+                };
+                prop_assert_eq!(kind.max_prompt_bytes(), expected);
             }
         }
     }

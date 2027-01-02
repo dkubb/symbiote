@@ -1088,6 +1088,72 @@ verin::verus! {
             Ok(Self { inner: raw.to_owned() })
         }
 
+        /// Build the `agy` `--print=<prompt>` [`CommandArg`] inside Verus, failing closed
+        /// when `prompt` exceeds [`MAX_AGY_PRINT_PROMPT_BYTES`] (`131_063`) so the
+        /// encoded argv string plus its trailing NUL byte fits within Linux
+        /// [`LINUX_MAX_ARG_STRLEN`] (`131_072`).
+        pub(crate) fn try_agy_print_prompt(
+            prompt: &symbiote_provider_contract::PromptText,
+        ) -> (out: Result<Self, usize>)
+            ensures
+                match out {
+                    Ok(arg) => {
+                        prompt@.len() <= MAX_AGY_PRINT_PROMPT_BYTES
+                            && arg@ == crate::provider::BuiltInOption::Print.spec_wire_bytes()
+                                + vstd::utf8::encode_utf8("="@)
+                                + prompt@
+                            && arg@.len() == 8 + prompt@.len()
+                            && arg@.len() <= MAX_COMMAND_ARG_BYTES
+                            && arg@.len() + 1 <= LINUX_MAX_ARG_STRLEN
+                            && spec_cli_bytes_nul_free(arg@)
+                    }
+                    Err(actual) => {
+                        actual == prompt@.len()
+                            && actual > MAX_AGY_PRINT_PROMPT_BYTES
+                            && 8 + actual + 1 > LINUX_MAX_ARG_STRLEN
+                    }
+                },
+        {
+            let prompt_str = prompt.as_str();
+            if prompt_str.len() > MAX_AGY_PRINT_PROMPT_BYTES {
+                proof {
+                    lemma_agy_print_prompt_budget_exact(prompt@.len() as int);
+                }
+                return Err(prompt_str.len());
+            }
+            let flag = crate::provider::BuiltInOption::Print.wire_str();
+            let mut combined = String::new();
+            combined.push_str(flag);
+            #[cfg(verus_keep_ghost)]
+            let ghost after_flag = combined@;
+            combined.push('=');
+            #[cfg(verus_keep_ghost)]
+            let ghost after_eq = combined@;
+            combined.push_str(prompt_str);
+            proof {
+                reveal_strlit("--print");
+                reveal_strlit("=");
+                lemma_cli_ascii_encode_utf8_len("--print"@);
+                lemma_cli_ascii_encode_utf8_len("="@);
+                assert(vstd::prelude::seq!['='] =~= "="@);
+                assert(after_eq =~= after_flag + "="@);
+                assert(vstd::utf8::encode_utf8(after_flag)
+                    =~= crate::provider::BuiltInOption::Print.spec_wire_bytes());
+                vstd::utf8::encode_utf8_concat(after_flag, "="@);
+                vstd::utf8::encode_utf8_concat(after_eq, prompt_str@);
+                Self::lemma_cli_bytes_nul_free_concat(
+                    vstd::utf8::encode_utf8(after_flag),
+                    vstd::utf8::encode_utf8("="@),
+                );
+                Self::lemma_cli_bytes_nul_free_concat(
+                    vstd::utf8::encode_utf8(after_eq),
+                    vstd::utf8::encode_utf8(prompt_str@),
+                );
+                lemma_agy_print_prompt_budget_exact(prompt@.len() as int);
+            }
+            Ok(Self { inner: combined })
+        }
+
         /// Append one validated non-NUL [`CommandChar`] inside Verus if the resulting
         /// UTF-8 byte length stays within [`MAX_COMMAND_ARG_BYTES`], returning
         /// `Err((self, actual))` with the original value unchanged on overflow.

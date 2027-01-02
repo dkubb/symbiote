@@ -442,7 +442,7 @@ fn acli_05_pre_execution_cancel_avoids_spawning_subprocess() {
 fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
     let checked = PromptText::from_str("--help should not run").ok().map(|prompt| {
         let expected_schema = provider_response_json_schema().to_string();
-        let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt);
+        let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt).expect("agy spec");
         assert_eq!(agy_spec.program.as_str(), "agy");
         assert_eq!(
             &agy_spec.args.as_slice()[..7],
@@ -465,7 +465,8 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
         let agy_write = build_command_spec(
             &CliProviderConfig::agy().with_execution_mode(CliExecutionMode::WorkspaceWrite),
             &prompt,
-        );
+        )
+        .expect("agy write spec");
         assert_eq!(
             &agy_write.args.as_slice()[..7],
             &[
@@ -480,7 +481,8 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
         );
         assert_eq!(agy_write.stdin.as_str(), "");
 
-        let codex_spec = build_command_spec(&CliProviderConfig::codex(), &prompt);
+        let codex_spec =
+            build_command_spec(&CliProviderConfig::codex(), &prompt).expect("codex spec");
         assert_eq!(codex_spec.program.as_str(), "codex");
         assert_eq!(
             &codex_spec.args.as_slice()[..7],
@@ -492,7 +494,8 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
         let codex_write = build_command_spec(
             &CliProviderConfig::codex().with_execution_mode(CliExecutionMode::WorkspaceWrite),
             &prompt,
-        );
+        )
+        .expect("codex write spec");
         assert_eq!(
             &codex_write.args.as_slice()[..7],
             &["exec", "--json", "--ephemeral", "--sandbox", "workspace-write", "--color", "never"]
@@ -509,31 +512,48 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
 /// Bound to `spec/features/adapter-cli.feature` (`@ACLI-06`).
 #[test]
 fn acli_06_agy_argv_prompt_enforces_linux_max_arg_strlen_in_utf8_bytes() {
-    // Characterization of pre-fix behavior: 131_064-byte ASCII and multibyte UTF-8
-    // prompts currently emit a 131_072-byte --print= arg (131_073 bytes with NUL,
-    // exceeding Linux MAX_ARG_STRLEN), while codex delivers 131_072 bytes on stdin.
+    // Linux MAX_ARG_STRLEN boundary: 131_063 accepted for agy, 131_064 rejected fail-closed,
+    // while 131_072 remains accepted on stdin for codex.
     let agy_max = PromptText::try_new("a".repeat(131_063)).expect("131063-byte prompt");
     let agy_over = PromptText::try_new("a".repeat(131_064)).expect("131064-byte prompt");
     let codex_max = PromptText::try_new("a".repeat(131_072)).expect("131072-byte prompt");
-    let agy_max_spec = build_command_spec(&CliProviderConfig::agy(), &agy_max);
+    let agy_max_spec = build_command_spec(&CliProviderConfig::agy(), &agy_max)
+        .expect("131063-byte agy prompt must fit Linux MAX_ARG_STRLEN");
     assert_eq!(agy_max_spec.args.last().map(|arg| arg.as_str().len()), Some(131_071));
-    let agy_over_spec = build_command_spec(&CliProviderConfig::agy(), &agy_over);
-    assert_eq!(agy_over_spec.args.last().map(|arg| arg.as_str().len()), Some(131_072));
-    let codex_max_spec = build_command_spec(&CliProviderConfig::codex(), &codex_max);
+    assert_eq!(
+        build_command_spec(&CliProviderConfig::agy(), &agy_over),
+        Err(symbiote_adapter_cli::CliCommandSpecError::ArgvPromptTooLarge {
+            provider: CliProviderKind::Agy,
+            actual: 131_064,
+            max: 131_063,
+        })
+    );
+    let codex_max_spec = build_command_spec(&CliProviderConfig::codex(), &codex_max)
+        .expect("131072-byte codex prompt must fit stdin");
     assert_eq!(codex_max_spec.stdin.as_str().len(), 131_072);
 
+    // Pinned multibyte UTF-8 exact boundary with identical char count (65_532 chars):
+    // 65_531 * 'é' (2B) + 'a' (1B) = 131_063 bytes accepted,
+    // 65_532 * 'é' (2B) = 131_064 bytes rejected.
     let mut utf8_exact_raw = "é".repeat(65_531);
     utf8_exact_raw.push('a');
     assert_eq!((utf8_exact_raw.chars().count(), utf8_exact_raw.len()), (65_532, 131_063));
     let utf8_exact = PromptText::try_new(utf8_exact_raw).expect("utf8 131063-byte prompt");
-    let utf8_exact_spec = build_command_spec(&CliProviderConfig::agy(), &utf8_exact);
+    let utf8_exact_spec = build_command_spec(&CliProviderConfig::agy(), &utf8_exact)
+        .expect("utf8 131063-byte agy prompt must fit");
     assert_eq!(utf8_exact_spec.args.last().map(|arg| arg.as_str().len()), Some(131_071));
 
     let utf8_over_raw = "é".repeat(65_532);
     assert_eq!((utf8_over_raw.chars().count(), utf8_over_raw.len()), (65_532, 131_064));
     let utf8_over = PromptText::try_new(utf8_over_raw).expect("utf8 131064-byte prompt");
-    let utf8_over_spec = build_command_spec(&CliProviderConfig::agy(), &utf8_over);
-    assert_eq!(utf8_over_spec.args.last().map(|arg| arg.as_str().len()), Some(131_072));
+    assert_eq!(
+        build_command_spec(&CliProviderConfig::agy(), &utf8_over),
+        Err(symbiote_adapter_cli::CliCommandSpecError::ArgvPromptTooLarge {
+            provider: CliProviderKind::Agy,
+            actual: 131_064,
+            max: 131_063,
+        })
+    );
 }
 
 /// Bound to `spec/features/adapter-cli.feature` (`@ACLI-07`).
@@ -4023,7 +4043,7 @@ fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
         let args = extra.iter().map(|arg| arg.parse::<CliArg>().expect("arg")).collect();
         if let Ok(list) = ExtraCliArgs::try_new(args) {
             config.extra_args = list;
-            let spec = build_command_spec(&config, &prompt);
+            let spec = build_command_spec(&config, &prompt).expect("spec");
             passed_on.push(
                 spec.args
                     .iter()

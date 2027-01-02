@@ -89,9 +89,9 @@ pub use crate::orphans::{
     FailedTries, LastStop, Orphan, OrphanDrainStep, OrphanPool, adopt_orphan, observe_orphans,
 };
 pub use crate::provider::{
-    CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
-    ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, OutputSchemaPath, build_command_spec,
-    build_command_spec_with_output_schema, extract_cli_assistant_text,
+    CliArg, CliCommandSpecError, CliExecutionMode, CliGatewayError, CliProviderConfig,
+    CliProviderKind, ExtraCliArgs, ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, OutputSchemaPath,
+    build_command_spec, build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 pub use crate::routing::{
     CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,

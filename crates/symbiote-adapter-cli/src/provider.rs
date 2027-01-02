@@ -18,8 +18,9 @@ use crate::env_policy::{
     SharedBuildCacheMode,
 };
 use crate::runner::{
-    CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin, LivenessPolicy,
-    LivenessTimeoutSecs, ProgramName, WorkingDir,
+    CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin, LINUX_MAX_ARG_STRLEN,
+    LivenessPolicy, LivenessTimeoutSecs, MAX_AGY_PRINT_PROMPT_BYTES, MAX_COMMAND_ARG_BYTES,
+    ProgramName, WorkingDir,
 };
 use crate::static_command_arg;
 
@@ -555,6 +556,32 @@ pub enum CliProviderKind {
     Codex,
 }
 
+verin::verus! {
+    impl CliProviderKind {
+        /// Return the maximum [`PromptText`] UTF-8 byte length accepted by this local
+        /// CLI provider.
+        ///
+        /// `agy` delivers prompts via `--print=<prompt>` on argv and enforces
+        /// [`MAX_AGY_PRINT_PROMPT_BYTES`] (`131_063`) so the encoded argument plus
+        /// trailing NUL byte fits within Linux [`LINUX_MAX_ARG_STRLEN`] (`131_072`).
+        /// `codex` delivers prompts on `stdin` and preserves the full
+        /// [`symbiote_provider_contract::MAX_PROMPT_BYTES`] (`131_072`).
+        #[inline]
+        #[must_use]
+        pub const fn max_prompt_bytes(self) -> (out: usize)
+            ensures
+                self == Self::Agy ==> out == MAX_AGY_PRINT_PROMPT_BYTES,
+                self == Self::Codex ==> out == symbiote_provider_contract::MAX_PROMPT_BYTES,
+                out <= symbiote_provider_contract::MAX_PROMPT_BYTES,
+        {
+            match self {
+                Self::Agy => MAX_AGY_PRINT_PROMPT_BYTES,
+                Self::Codex => symbiote_provider_contract::MAX_PROMPT_BYTES,
+            }
+        }
+    }
+}
+
 impl CliProviderKind {
     /// Return the default [`ProgramName`] resolved from `PATH`.
     #[inline]
@@ -816,6 +843,72 @@ pub enum CliGatewayError {
     MissingAssistantText,
 }
 
+/// Typed fail-closed error returned when building a provider [`CommandSpec`]
+/// would violate an OS command-line argument boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum CliCommandSpecError {
+    /// The provider delivers prompts via argv and the encoded prompt argument plus
+    /// trailing NUL byte would exceed Linux [`LINUX_MAX_ARG_STRLEN`] (`131_072`).
+    #[error(
+        "provider `{provider}` argv prompt length {actual} bytes exceeds maximum {max} bytes (encoded argv with NUL would exceed {LINUX_MAX_ARG_STRLEN} bytes)"
+    )]
+    ArgvPromptTooLarge {
+        /// Target provider whose argv prompt bound was exceeded.
+        provider: CliProviderKind,
+        /// Observed `PromptText` UTF-8 byte length.
+        actual: usize,
+        /// Maximum permitted `PromptText` UTF-8 byte length for this provider.
+        max: usize,
+    },
+    /// The provider's inline JSON Schema argument exceeded [`MAX_COMMAND_ARG_BYTES`].
+    #[error(
+        "provider `{provider}` inline JSON schema length {actual} bytes exceeds maximum {MAX_COMMAND_ARG_BYTES} bytes"
+    )]
+    JsonSchemaArgTooLarge {
+        /// Target provider whose inline schema argument bound was exceeded.
+        provider: CliProviderKind,
+        /// Observed compact JSON schema UTF-8 byte length.
+        actual: usize,
+    },
+}
+
+fn build_agy_args(
+    config: &CliProviderConfig,
+    prompt: &PromptText,
+    json_schema: &Value,
+) -> Result<CommandArgs, CliCommandSpecError> {
+    let mode_arg = match config.execution_mode {
+        CliExecutionMode::ReadOnly => static_command_arg!("plan"),
+        CliExecutionMode::WorkspaceWrite => static_command_arg!("auto"),
+    };
+    let print_prompt = CommandArg::try_agy_print_prompt(prompt).map_err(|actual| {
+        CliCommandSpecError::ArgvPromptTooLarge {
+            provider: CliProviderKind::Agy,
+            actual,
+            max: MAX_AGY_PRINT_PROMPT_BYTES,
+        }
+    })?;
+    let schema_arg = CommandArg::try_from_json(json_schema).map_err(|_| {
+        CliCommandSpecError::JsonSchemaArgTooLarge {
+            provider: CliProviderKind::Agy,
+            actual: json_schema.to_string().len(),
+        }
+    })?;
+    Ok(CommandArgs::from_provider_parts(
+        &[
+            CommandArg::from(BuiltInOption::Sandbox),
+            CommandArg::from(BuiltInOption::OutputFormat),
+            static_command_arg!("json"),
+            CommandArg::from(BuiltInOption::Mode),
+            mode_arg,
+        ],
+        Some((BuiltInOption::JsonSchema, schema_arg)),
+        config.model.as_ref(),
+        print_prompt,
+        &config.extra_args,
+    ))
+}
+
 /// Build the exact non-interactive [`CommandSpec`] for `config` and `prompt`.
 ///
 /// Pure and deterministic: omits any filesystem-backed `--output-schema` file
@@ -837,9 +930,52 @@ pub enum CliGatewayError {
 ///
 /// [`CliProviderConfig::extra_args`] come last, so an extra option that takes a value can't take
 /// one of Symbiote's own arguments.
-#[must_use]
-pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
+///
+/// # Errors
+///
+/// Returns [`CliCommandSpecError::ArgvPromptTooLarge`] when [`CliProviderKind::Agy`]
+/// receives a `prompt` exceeding [`MAX_AGY_PRINT_PROMPT_BYTES`] (`131_063`) so the
+/// encoded `--print=<prompt>` argument plus trailing NUL never exceeds Linux
+/// [`LINUX_MAX_ARG_STRLEN`] (`131_072`).
+pub fn build_command_spec(
+    config: &CliProviderConfig,
+    prompt: &PromptText,
+) -> Result<CommandSpec, CliCommandSpecError> {
     build_command_spec_with_output_schema(config, prompt, None)
+}
+
+pub(crate) fn build_codex_command_spec(
+    config: &CliProviderConfig,
+    prompt: &PromptText,
+    output_schema_path: Option<&OutputSchemaPath>,
+) -> CommandSpec {
+    let sandbox_arg = match config.execution_mode {
+        CliExecutionMode::ReadOnly => static_command_arg!("read-only"),
+        CliExecutionMode::WorkspaceWrite => static_command_arg!("workspace-write"),
+    };
+    let schema_flag =
+        output_schema_path.map(|path| (BuiltInOption::OutputSchema, CommandArg::from(path)));
+    let args = CommandArgs::from_provider_parts(
+        &[
+            static_command_arg!("exec"),
+            CommandArg::from(BuiltInOption::Json),
+            CommandArg::from(BuiltInOption::Ephemeral),
+            CommandArg::from(BuiltInOption::Sandbox),
+            sandbox_arg,
+            CommandArg::from(BuiltInOption::Color),
+            static_command_arg!("never"),
+        ],
+        schema_flag,
+        config.model.as_ref(),
+        static_command_arg!("-"),
+        &config.extra_args,
+    );
+    CommandSpec {
+        program: config.program.clone(),
+        args,
+        stdin: CommandStdin::from(prompt),
+        working_dir: config.working_dir.clone(),
+    }
 }
 
 /// Build the exact non-interactive [`CommandSpec`] for `config` and `prompt`,
@@ -850,76 +986,27 @@ pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> Co
 /// `codex` (such as [`crate::CliWorkerPort`] and
 /// [`crate::ConcurrentCliWorkerPort`]) manage the RAII temporary schema file
 /// lifecycle around child execution and pass its validated path here.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`CliCommandSpecError::ArgvPromptTooLarge`] when [`CliProviderKind::Agy`]
+/// receives a `prompt` exceeding [`MAX_AGY_PRINT_PROMPT_BYTES`] (`131_063`).
 pub fn build_command_spec_with_output_schema(
     config: &CliProviderConfig,
     prompt: &PromptText,
     output_schema_path: Option<&OutputSchemaPath>,
-) -> CommandSpec {
-    let (args, stdin) = match config.provider {
+) -> Result<CommandSpec, CliCommandSpecError> {
+    match config.provider {
         CliProviderKind::Agy => {
-            let mode_arg = match config.execution_mode {
-                CliExecutionMode::ReadOnly => static_command_arg!("plan"),
-                CliExecutionMode::WorkspaceWrite => static_command_arg!("auto"),
-            };
-            let print_prompt = CommandArg::concat([
-                CommandArg::from(BuiltInOption::Print),
-                static_command_arg!("="),
-                CommandArg::from(prompt),
-            ]);
-            (
-                CommandArgs::from_provider_parts(
-                    &[
-                        CommandArg::from(BuiltInOption::Sandbox),
-                        CommandArg::from(BuiltInOption::OutputFormat),
-                        static_command_arg!("json"),
-                        CommandArg::from(BuiltInOption::Mode),
-                        mode_arg,
-                    ],
-                    Some((
-                        BuiltInOption::JsonSchema,
-                        CommandArg::from_json(&provider_response_json_schema()),
-                    )),
-                    config.model.as_ref(),
-                    print_prompt,
-                    &config.extra_args,
-                ),
-                CommandStdin::empty(),
-            )
+            let args = build_agy_args(config, prompt, &provider_response_json_schema())?;
+            Ok(CommandSpec {
+                program: config.program.clone(),
+                args,
+                stdin: CommandStdin::empty(),
+                working_dir: config.working_dir.clone(),
+            })
         }
-        CliProviderKind::Codex => {
-            let sandbox_arg = match config.execution_mode {
-                CliExecutionMode::ReadOnly => static_command_arg!("read-only"),
-                CliExecutionMode::WorkspaceWrite => static_command_arg!("workspace-write"),
-            };
-            let schema_flag = output_schema_path
-                .map(|path| (BuiltInOption::OutputSchema, CommandArg::from(path)));
-            (
-                CommandArgs::from_provider_parts(
-                    &[
-                        static_command_arg!("exec"),
-                        CommandArg::from(BuiltInOption::Json),
-                        CommandArg::from(BuiltInOption::Ephemeral),
-                        CommandArg::from(BuiltInOption::Sandbox),
-                        sandbox_arg,
-                        CommandArg::from(BuiltInOption::Color),
-                        static_command_arg!("never"),
-                    ],
-                    schema_flag,
-                    config.model.as_ref(),
-                    static_command_arg!("-"),
-                    &config.extra_args,
-                ),
-                CommandStdin::from(prompt),
-            )
-        }
-    };
-
-    CommandSpec {
-        program: config.program.clone(),
-        args,
-        stdin,
-        working_dir: config.working_dir.clone(),
+        CliProviderKind::Codex => Ok(build_codex_command_spec(config, prompt, output_schema_path)),
     }
 }
 

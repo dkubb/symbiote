@@ -55,4 +55,41 @@ mod cli_failure_diagnostic {
             }
         }
     }
+
+    mod from_command_spec_error {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{
+            CliCommandSpecError, CliFailureClass, CliFailureDiagnostic, CliProviderKind,
+        };
+        use symbiote_kernel::FailureKind;
+
+        proptest! {
+            #[test]
+            fn maps_every_command_spec_error_variant_cleanly(
+                actual_prompt in 131_064usize..=131_072,
+                actual_schema in 131_072usize..=200_000,
+            ) {
+                let prompt_diag = CliFailureDiagnostic::from_command_spec_error(
+                    CliCommandSpecError::ArgvPromptTooLarge {
+                        provider: CliProviderKind::Agy,
+                        actual: actual_prompt,
+                        max: 131_063,
+                    },
+                );
+                prop_assert_eq!(prompt_diag.class(), CliFailureClass::PromptTooLarge);
+                prop_assert_eq!(prompt_diag.reason(), FailureKind::ValidationRejected);
+                prop_assert!(prompt_diag.summary().contains(&actual_prompt.to_string()));
+
+                let schema_diag = CliFailureDiagnostic::from_command_spec_error(
+                    CliCommandSpecError::JsonSchemaArgTooLarge {
+                        provider: CliProviderKind::Agy,
+                        actual: actual_schema,
+                    },
+                );
+                prop_assert_eq!(schema_diag.class(), CliFailureClass::ValidationRejected);
+                prop_assert_eq!(schema_diag.reason(), FailureKind::ValidationRejected);
+                prop_assert!(schema_diag.summary().contains(&actual_schema.to_string()));
+            }
+        }
+    }
 }

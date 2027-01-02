@@ -8,6 +8,7 @@ use symbiote_provider_contract::PromptText;
 
 #[cfg(doc)]
 use super::{CliWorkerPort, ConcurrentCliWorkerPort};
+use crate::provider::CliCommandSpecError;
 #[cfg(doc)]
 use crate::routing::{TaskRoute, UnroutedJobPolicy};
 use crate::runner::{FailedProcessExit, ProcessError, ProcessExit};
@@ -361,6 +362,21 @@ impl CliFailureDiagnostic {
                         "rendered instruction payload contained a NUL byte at byte offset {byte_offset}"
                     )),
                 )
+            }
+        }
+    }
+
+    /// Map a [`CliCommandSpecError`] exhaustively to a structured
+    /// [`CliFailureDiagnostic`] without echoing prompt or schema contents.
+    #[must_use]
+    pub fn from_command_spec_error(err: CliCommandSpecError) -> Self {
+        let detail = make_summary_detail(&err.to_string());
+        match err {
+            CliCommandSpecError::ArgvPromptTooLarge { .. } => {
+                Self::from_kind(CliFailureKind::PromptTooLarge, detail)
+            }
+            CliCommandSpecError::JsonSchemaArgTooLarge { .. } => {
+                Self::from_kind(CliFailureKind::ValidationRejected, detail)
             }
         }
     }

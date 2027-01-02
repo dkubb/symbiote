@@ -246,7 +246,8 @@ pub(super) fn prepare_cli_job(
         config,
         &prompt,
         schema_file.as_ref().map(CodexSchemaTempFile::arg),
-    );
+    )
+    .map_err(CliFailureDiagnostic::from_command_spec_error)?;
     if let Some(dir) = working_dir {
         spec.working_dir = Some(dir);
     }

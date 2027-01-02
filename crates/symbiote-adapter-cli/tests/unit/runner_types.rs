@@ -586,7 +586,8 @@ mod command_args {
             codex.model = Some(ModelName::from_str("gpt-5").expect("model"));
             codex.extra_args = extra;
             let codex_spec =
-                build_command_spec_with_output_schema(&codex, &prompt, Some(&schema_path));
+                build_command_spec_with_output_schema(&codex, &prompt, Some(&schema_path))
+                    .expect("codex spec");
             assert_eq!(
                 codex_spec.args.as_slice(),
                 &[
@@ -607,7 +608,8 @@ mod command_args {
             );
 
             let agy_spec =
-                build_command_spec_with_output_schema(&CliProviderConfig::agy(), &prompt, None);
+                build_command_spec_with_output_schema(&CliProviderConfig::agy(), &prompt, None)
+                    .expect("agy spec");
             let expected_schema = provider_response_json_schema().to_string();
             assert_eq!(
                 agy_spec.args.as_slice(),
@@ -624,7 +626,8 @@ mod command_args {
             );
 
             let codex_min =
-                build_command_spec_with_output_schema(&CliProviderConfig::codex(), &prompt, None);
+                build_command_spec_with_output_schema(&CliProviderConfig::codex(), &prompt, None)
+                    .expect("codex min spec");
             assert_eq!(
                 codex_min.args.as_slice(),
                 &[
