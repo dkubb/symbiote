@@ -6053,6 +6053,54 @@ fn allocates_exclusive_owned_temp_dir_and_reconciles_parent_tips() -> Result<(),
     Ok(())
 }
 
+/// What Git 2.55 writes to stderr with `LC_ALL=de_DE.UTF-8` and `GIT_GRAFT_FILE` set, next to
+/// any answer of `merge-base --is-ancestor`.
+const GERMAN_GRAFT_ADVICE: &str = concat!(
+    "Hinweis: Die Unterstützung für <GIT_DIR>/info/grafts ist veraltet\n",
+    "Hinweis: und wird in einer zukünftigen Git-Version entfernt.\n",
+);
+
+/// Characterizes `T-BUG-TRY-REPARENT-NEEDS-ENGLISH-GIT`: `README.md` promises a replay that
+/// does not depend on the locale, but translated advice turns the answer "no" into an error.
+#[test]
+fn translated_git_advice_ends_the_ancestry_check_with_an_error() -> Result<(), String> {
+    let (owned, _) = owned_wt()?;
+    let args = args_vec(&["dkubb/add/child", "--onto", "main", "--parent", "dkubb/add/parent"]);
+    let mut runner = MockRunner::new(vec![
+        remote_url_step("origin"),
+        fetch_branch_step("origin", "main"),
+        ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/main"], SHA_GP),
+        ok_step(
+            "git",
+            &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/parent"],
+            SHA_PARENT,
+        ),
+        ls_remote_exists_step("origin", "dkubb/add/parent", SHA_P1),
+        fetch_branch_step("origin", "dkubb/add/parent"),
+        ok_step("git", &["rev-parse", "--verify", "refs/remotes/origin/dkubb/add/parent"], SHA_P1),
+        mock_step(
+            "git",
+            &["merge-base", "--is-ancestor", SHA_PARENT, SHA_P1],
+            None,
+            1,
+            "",
+            GERMAN_GRAFT_ADVICE,
+        ),
+    ]);
+
+    let result = run_with_runner(Path::new("/repo"), &args, &owned, "dag-chart", &mut runner);
+
+    assert_eq!(
+        result.err(),
+        Some(format!(
+            "failed to check ancestry `{SHA_PARENT}..{SHA_P1}`: {}",
+            GERMAN_GRAFT_ADVICE.trim()
+        ))
+    );
+    runner.assert_drained();
+    Ok(())
+}
+
 #[test]
 fn handles_detached_head_and_malformed_bisect_start_files() -> Result<(), String> {
     let (owned, _) = owned_wt()?;
