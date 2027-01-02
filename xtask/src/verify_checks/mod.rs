@@ -13,6 +13,7 @@ mod import_resolver;
 mod json_schema;
 mod plan_ports;
 mod plan_provenance;
+mod plan_tasks;
 mod port_parity;
 mod provenance;
 mod skills;

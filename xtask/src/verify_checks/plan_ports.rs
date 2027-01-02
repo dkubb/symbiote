@@ -4,12 +4,9 @@
 //! `symbiote-petri` ceiling (`MAX_OUTPUT_PLACES` / `MAX_INPUT_PORTS`).
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
-use yaml_rust2::{Yaml, YamlLoader};
-
-use crate::domain::TaskId;
+use super::plan_tasks::{PlanTasks, read_plan_tasks};
 
 /// Soft warning threshold for `plan.yaml` first-task (root) or end-task (leaf)
 /// counts so contributors archive completed tasks into `docs/plan-archive.yaml`
@@ -37,12 +34,8 @@ pub(super) struct PlanPortCounts {
 /// warn on stderr whenever either count reaches the 48-task soft threshold.
 pub(crate) fn check_plan_yaml_port_budget(repo_root: &Path) -> Result<(), String> {
     let plan_path = repo_root.join("plan.yaml");
-    if !plan_path.is_file() {
-        return Err(format!("missing plan manifest `{}`", plan_path.display()));
-    }
-    let content = fs::read_to_string(&plan_path)
-        .map_err(|err| format!("failed to read `{}`: {err}", plan_path.display()))?;
-    let warnings = evaluate_plan_port_budget(&plan_path, &content)?;
+    let tasks = read_plan_tasks(&plan_path)?;
+    let warnings = evaluate_plan_port_budget(&plan_path, &tasks)?;
     for warning in warnings {
         eprintln!("verify: warning: {warning}");
     }
@@ -51,9 +44,9 @@ pub(crate) fn check_plan_yaml_port_budget(repo_root: &Path) -> Result<(), String
 
 pub(super) fn evaluate_plan_port_budget(
     plan_path: &Path,
-    content: &str,
+    tasks: &PlanTasks,
 ) -> Result<Vec<String>, String> {
-    let counts = count_plan_yaml_ports(plan_path, content)?;
+    let counts = count_plan_yaml_ports(tasks);
     let source = plan_path.display();
     if counts.roots > PLAN_PORT_HARD_LIMIT {
         return Err(format!(
@@ -83,60 +76,12 @@ pub(super) fn evaluate_plan_port_budget(
     Ok(warnings)
 }
 
-pub(super) fn count_plan_yaml_ports(
-    plan_path: &Path,
-    content: &str,
-) -> Result<PlanPortCounts, String> {
-    let docs = YamlLoader::load_from_str(content)
-        .map_err(|err| format!("failed to parse YAML in `{}`: {err}", plan_path.display()))?;
-    let Some(root) = docs.first().and_then(Yaml::as_hash) else {
-        return Err(format!("expected top-level YAML mapping in `{}`", plan_path.display()));
-    };
-    let tasks_key = Yaml::String("tasks".to_owned());
-    let Some(tasks) = root.get(&tasks_key).and_then(Yaml::as_vec) else {
-        return Err(format!("missing `tasks:` sequence in `{}`", plan_path.display()));
-    };
-
-    let id_key = Yaml::String("id".to_owned());
-    let depends_on_key = Yaml::String("depends_on".to_owned());
-    let source = plan_path.display();
-    let mut task_ids: BTreeSet<TaskId> = BTreeSet::new();
-    let mut dependent_targets: BTreeSet<String> = BTreeSet::new();
-    let mut roots = 0usize;
-
-    for (idx, item) in tasks.iter().enumerate() {
-        let Some(map) = item.as_hash() else {
-            return Err(format!("task entry #{idx} in `{source}` is not a YAML mapping"));
-        };
-        let Some(Yaml::String(raw_id)) = map.get(&id_key) else {
-            return Err(format!("task entry #{idx} in `{source}` is missing string `id`"));
-        };
-        let id = TaskId::try_new(raw_id.clone()).map_err(|err| {
-            format!("task entry #{idx} in `{source}` has invalid or empty `id` `{raw_id}`: {err}")
-        })?;
-        if !task_ids.insert(id.clone()) {
-            return Err(format!("duplicate task `id` `{id}` in `{source}`"));
-        }
-
-        let mut dep_count = 0usize;
-        if let Some(Yaml::Array(deps)) = map.get(&depends_on_key) {
-            for dep in deps {
-                let Yaml::String(dep_id) = dep else {
-                    return Err(format!(
-                        "task `{id}` in `{source}` has non-string `depends_on` entry"
-                    ));
-                };
-                dep_count += 1;
-                dependent_targets.insert(dep_id.clone());
-            }
-        }
-        if dep_count == 0 {
-            roots += 1;
-        }
-    }
-
-    let leaves = task_ids.iter().filter(|id| !dependent_targets.contains(id.as_str())).count();
-    Ok(PlanPortCounts { roots, leaves })
+pub(super) fn count_plan_yaml_ports(tasks: &PlanTasks) -> PlanPortCounts {
+    let tasks = tasks.as_slice();
+    let prerequisites: BTreeSet<_> = tasks.iter().flat_map(|task| &task.depends_on).collect();
+    let roots = tasks.iter().filter(|task| task.depends_on.is_empty()).count();
+    let leaves = tasks.len() - prerequisites.len();
+    PlanPortCounts { roots, leaves }
 }
 
 #[cfg(test)]
