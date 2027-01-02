@@ -227,6 +227,17 @@ fn detector_kind_methods_and_footprint_bounds_hold() -> Result<(), String> {
     Ok(())
 }
 
+/// `T-BUG-INVALID-DRAFT-BRANCH-IS-SAFE`: Git refuses a name with a part that
+/// starts with a dot or ends in `.lock`, but the check calls it safe.
+#[test]
+fn classify_draft_branch_name_accepts_names_that_git_refuses() {
+    for refused_by_git in ["draft/.fix", ".fix", "draft/fix.lock", "draft.lock/fix"] {
+        assert_eq!(classify_draft_branch_name(refused_by_git), DraftBranchSafety::SafeDraft);
+    }
+    assert_eq!(classify_draft_branch_name("draft/fix"), DraftBranchSafety::SafeDraft);
+    assert_eq!(classify_draft_branch_name("draft/fix."), DraftBranchSafety::InvalidRef);
+}
+
 #[test]
 fn classify_draft_branch_name_blocks_protected_and_invalid_refs() {
     for protected in [
