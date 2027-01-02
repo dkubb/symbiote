@@ -7,7 +7,7 @@ mod render_task_instructions {
     use serde_json::json;
     use symbiote::{
         AppError, CliCommand, ExecutionMode, PlanPath, build_plan_router,
-        execute_plan_with_spawner, parse_cli_args,
+        execute_plan_with_spawner_and_clock, parse_cli_args,
     };
     use symbiote_adapter_cli::{
         CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner, SpawnedProcess,
@@ -16,6 +16,7 @@ mod render_task_instructions {
     use symbiote_plan::{
         PlanFilter, PlanTask, TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus, TaskTitle,
     };
+    use symbiote_runtime::ManualClock;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -192,7 +193,14 @@ mod render_task_instructions {
             if let Ok(CliCommand::RunPlan(options)) = cmd {
                 let mut prompts = Vec::new();
                 let spawner = GateCaptureSpawner { prompts: &mut prompts, gate_calls: 0 };
-                let run_res = execute_plan_with_spawner(&options, spawner, |_| {}, |_| {});
+                let clock = ManualClock::new();
+                let run_res = execute_plan_with_spawner_and_clock(
+                    &options,
+                    spawner,
+                    &clock,
+                    |_| {},
+                    |_| {},
+                );
                 prop_assert!(run_res.is_ok());
                 prop_assert_eq!(prompts.len(), 2);
                 prop_assert!(prompts[0].contains("Attempt: 1 of 2. Reporting outcome 1"));
