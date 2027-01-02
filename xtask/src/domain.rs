@@ -5101,20 +5101,27 @@ pub enum PrTitleVerb {
     Verify,
 }
 
-/// Verus-verified bounded single-line printable PR title summary text (`1..=120` bytes).
+/// Verus-verified bounded single-line printable PR title description following
+/// the opening [`PrTitleVerb`] (`1..=120` bytes).
 #[verin::domain(normalize(trim_ascii), bytes(1..=120), printable_line, error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PrTitleSummaryText(String);
+pub struct PrTitleSummaryRest(String);
 
-/// Validated conventional PR title imperative summary (`1..=120` single-line printable bytes)
-/// whose opening token is a closed Verus-verified [`PrTitleVerb`] followed by a single space
-/// and a non-empty description without a trailing period.
+/// Maximum total UTF-8 byte length of a conventional PR title summary (`<verb> <rest>`).
+pub const MAX_PR_TITLE_SUMMARY_BYTES: usize = 120;
+
+/// Validated conventional PR title imperative summary (`<= 120` single-line
+/// printable bytes) composed directly from a closed Verus-verified
+/// [`PrTitleVerb`] and bounded [`PrTitleSummaryRest`] without a trailing period.
+///
+/// Storing `verb` and `rest` as separate validated fields makes any mismatch
+/// between the recorded opening verb and the rendered summary unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrTitleSummary {
     /// Closed lowercase imperative opening verb.
     verb: PrTitleVerb,
-    /// Full bounded printable summary text (`<verb> <rest>`).
-    text: PrTitleSummaryText,
+    /// Bounded single-line printable description following `<verb> `.
+    rest: PrTitleSummaryRest,
 }
 
 impl PrTitleSummary {
@@ -5122,52 +5129,57 @@ impl PrTitleSummary {
     ///
     /// # Errors
     ///
-    /// Returns an error if `raw` violates the `1..=120` printable-line bound,
-    /// ends with a trailing period, omits the space-separated description after
-    /// the verb, or starts with a token outside [`PrTitleVerb`].
+    /// Returns an error if `raw` exceeds `120` bytes, violates single-line
+    /// printable rules, ends with a trailing period, omits the space-separated
+    /// description after the verb, uses extra whitespace after the verb, or
+    /// starts with a token outside [`PrTitleVerb`].
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let text = PrTitleSummaryText::try_new(raw.to_owned())
-            .map_err(|err| format!("invalid PR title summary `{raw}`: {err}"))?;
-        let summary = text.as_str();
-        if summary.ends_with('.') {
-            return Err(format!("invalid PR title summary `{summary}`: omit any trailing period"));
-        }
-        let Some((raw_verb, rest)) = summary.split_once(' ') else {
+        let trimmed = raw.trim_ascii();
+        if trimmed.is_empty() || trimmed.len() > MAX_PR_TITLE_SUMMARY_BYTES {
             return Err(format!(
-                "invalid PR title summary `{summary}`: expected `<imperative-verb> <description>`"
+                "invalid PR title summary `{raw}`: length must be 1..={MAX_PR_TITLE_SUMMARY_BYTES} bytes"
+            ));
+        }
+        let Some((raw_verb, raw_rest)) = trimmed.split_once(' ') else {
+            return Err(format!(
+                "invalid PR title summary `{trimmed}`: expected `<imperative-verb> <description>`"
             ));
         };
         let verb = PrTitleVerb::parse(raw_verb).map_err(|_| {
             format!(
-                "invalid PR title summary `{summary}`: opening token `{raw_verb}` is not a recognized lowercase imperative verb (for example `add`, `change`, `fix`, `remove`, `replace`, `update`, `harden`, or `document`)"
+                "invalid PR title summary `{trimmed}`: opening token `{raw_verb}` is not a recognized lowercase imperative verb (for example `add`, `change`, `fix`, `remove`, `replace`, `update`, `harden`, or `document`)"
             )
         })?;
-        if rest.starts_with(char::is_whitespace) {
+        if raw_rest.starts_with(char::is_whitespace) {
             return Err(format!(
-                "invalid PR title summary `{summary}`: use a single space after opening verb `{}`",
+                "invalid PR title summary `{trimmed}`: use a single space after opening verb `{}`",
                 verb.as_str()
             ));
         }
-        Ok(Self { verb, text })
+        let rest = PrTitleSummaryRest::try_new(raw_rest.to_owned())
+            .map_err(|err| format!("invalid PR title summary `{trimmed}`: {err}"))?;
+        if rest.as_str().ends_with('.') {
+            return Err(format!("invalid PR title summary `{trimmed}`: omit any trailing period"));
+        }
+        Ok(Self { verb, rest })
     }
 
     /// Return the parsed closed imperative opening verb.
-    #[cfg(test)]
     #[must_use]
     pub const fn verb(&self) -> PrTitleVerb {
         self.verb
     }
 
-    /// Return the validated summary text.
+    /// Return the validated description following the opening verb.
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.text.as_str()
+    pub const fn rest(&self) -> &PrTitleSummaryRest {
+        &self.rest
     }
 }
 
 impl fmt::Display for PrTitleSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        write!(f, "{} {}", self.verb().as_str(), self.rest().as_str())
     }
 }
 
@@ -5414,7 +5426,8 @@ impl PrSectionContent {
     /// or contains NUL or disallowed control characters.
     pub fn parse_multiline(raw: &str) -> Result<Self, String> {
         let normalized = raw.replace("\r\n", "\n");
-        let bounded = BoundedPrSectionText::try_new(normalized)
+        let trimmed = normalized.trim();
+        let bounded = BoundedPrSectionText::try_new(trimmed.to_owned())
             .map_err(|err| format!("invalid PR section text: {err}"))?;
         check_pr_section_control_chars(bounded.as_str())
             .map_err(|err| format!("invalid PR section text: {err}"))?;

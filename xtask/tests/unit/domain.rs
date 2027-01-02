@@ -1249,7 +1249,7 @@ fn pr_title_and_repo_branch_domains_enforce_strict_syntax() -> Result<(), String
     assert_eq!(title.scope().as_str(), "xtask/pr");
     assert_eq!(title.verb(), PrTitleVerb::Add);
     assert_eq!(title.summary().verb(), PrTitleVerb::Add);
-    assert_eq!(title.summary().as_str(), "add pr create and edit");
+    assert_eq!(title.summary().rest().as_str(), "pr create and edit");
     assert_eq!(title.summary().to_string(), "add pr create and edit");
     assert_eq!(title.to_string(), "feat(xtask/pr): add pr create and edit");
     for bad in [
@@ -1266,6 +1266,8 @@ fn pr_title_and_repo_branch_domains_enforce_strict_syntax() -> Result<(), String
         "feat(xtask): Add uppercase start",
         "feat(xtask): add trailing period.",
         "feat(xtask): add",
+        "feat(xtask): add \u{00a0}",
+        "feat(xtask): add \x07bell",
         "feat(xtask): add  double space after verb",
         "feat(xtask): ",
     ] {
@@ -1594,6 +1596,7 @@ fn pr_domain_parity_host_qualification_imperative_title_and_body_cap_hold() -> R
     }
     let section = super::PrSectionContent::parse_multiline("Intent line.")?;
     assert_eq!(section.to_string(), "Intent line.");
+    assert!(super::PrSectionContent::parse_multiline("\u{00a0}\u{2003}").is_err());
     let max_body = super::PrBodyText::try_new("a".repeat(65_536))?;
     assert_eq!(max_body.to_string().len(), 65_536);
     assert!(super::PrBodyText::try_new("a".repeat(65_537)).is_err());

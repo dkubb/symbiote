@@ -708,7 +708,13 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
         ("gh", GH_BASE_CHECK_RUNS, ok_out(PASSING_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(PASSING_STATUS_JSON)),
         ("gh", &pr_view_args, ok_out(&pr_json)),
-        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
+        (
+            "gh",
+            GH_REVIEW_THREADS_PR12,
+            ok_out(
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"R1","isResolved":true},{"id":"R2","isResolved":true}]}}}}}"#,
+            ),
+        ),
         (
             "git",
             GIT_LS_REMOTE_PR12,
@@ -742,6 +748,7 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
     assert!(outcome.local_branch_fast_forwarded);
     assert_eq!(outcome.passed_checks, 3);
     assert_eq!(outcome.required_checks, 3);
+    assert_eq!(outcome.resolved_review_threads, 2);
     assert_eq!(
         outcome.ancestor_summary,
         AncestorVerificationSummary { checked: 1, green: 1, no_passing_gate: 0, zero_check: 0 }
@@ -3617,6 +3624,44 @@ fn run_with_runner_blocks_initial_and_pre_push_unresolved_review_threads() -> Re
         .ok_or("pre-push unresolved thread must block")?;
     refresh_block.assert_drained();
     assert!(refresh_err.contains("unresolved GitHub review thread"));
+
+    // Temp-ref cleanup failures surface both after a successful fetch and alongside a fetch error.
+    let mut cleanup_on_ok = MockRunner::new(vec![
+        ("git", GIT_FETCH_MAIN, ok_out("")),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, err_out(1, "", "ref lock failed")),
+    ]);
+    let cleanup_ok_err = super::fetch_verified_ref_sha(
+        &mut cleanup_on_ok,
+        cwd,
+        REMOTE_URL,
+        "refs/heads/main",
+        "origin/main",
+    )
+    .err()
+    .ok_or("cleanup failure on ok fetch must fail")?;
+    cleanup_on_ok.assert_drained();
+    assert!(cleanup_ok_err.contains("failed to delete temporary fetch ref"));
+
+    let mut both_fail_runner = MockRunner::new(vec![
+        ("git", GIT_FETCH_MAIN, err_out(1, "", "network lost")),
+        ("git", GIT_DELETE_TEMP_FETCH, err_out(1, "", "ref lock failed")),
+    ]);
+    let cleanup_both_err = super::fetch_verified_ref_sha(
+        &mut both_fail_runner,
+        cwd,
+        REMOTE_URL,
+        "refs/heads/main",
+        "origin/main",
+    )
+    .err()
+    .ok_or("cleanup failure alongside fetch failure must preserve both errors")?;
+    both_fail_runner.assert_drained();
+    assert!(
+        cleanup_both_err.contains("network lost")
+            && cleanup_both_err.contains("failed to delete temporary fetch ref"),
+        "got: {cleanup_both_err}"
+    );
     Ok(())
 }
 

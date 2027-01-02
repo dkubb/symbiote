@@ -2368,6 +2368,35 @@ proptest! {
             )
             .is_err()
         );
+        let mut del_fail_ok = ScriptedRunner::from_results(vec![
+            ok_out(""),
+            ok_out("1111111111111111111111111111111111111111"),
+            exit_out(1, "", "delete failed"),
+        ]);
+        prop_assert!(
+            super::fetch_verified_ref_sha(
+                &mut del_fail_ok,
+                cwd,
+                "https://github.com/org/repo.git",
+                "refs/heads/main",
+                "origin/main",
+            )
+            .is_err()
+        );
+        let mut del_fail_both = ScriptedRunner::from_results(vec![
+            exit_out(1, "", "fetch failed"),
+            exit_out(1, "", "delete failed"),
+        ]);
+        prop_assert!(
+            super::fetch_verified_ref_sha(
+                &mut del_fail_both,
+                cwd,
+                "https://github.com/org/repo.git",
+                "refs/heads/main",
+                "origin/main",
+            )
+            .is_err()
+        );
         let other_pr = PullRequestNumber::from_u32(pr.saturating_add(1))
             .ok_or_else(|| TestCaseError::fail("other pr"))?;
         let mut w_runner = ScriptedRunner::from_results(vec![ok_out(

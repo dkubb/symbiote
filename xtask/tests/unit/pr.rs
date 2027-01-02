@@ -100,12 +100,16 @@ fn normalize_mock_arg(arg: &str) -> String {
 }
 
 struct MockRunner {
-    steps: VecDeque<(String, Vec<String>, CommandOutput)>,
+    steps: VecDeque<(String, Vec<String>, Result<CommandOutput, String>)>,
 }
 
 impl MockRunner {
     fn new(steps: Vec<(&str, &[&str], CommandOutput)>) -> Self {
-        Self { steps: steps.into_iter().map(|(p, a, o)| (p.to_owned(), s(a), o)).collect() }
+        Self { steps: steps.into_iter().map(|(p, a, o)| (p.to_owned(), s(a), Ok(o))).collect() }
+    }
+
+    fn push_spawn_err(&mut self, program: &str, args: &[&str], err: &str) {
+        self.steps.push_back((program.to_owned(), s(args), Err(err.to_owned())));
     }
 
     fn assert_drained(&self) {
@@ -116,12 +120,18 @@ impl MockRunner {
 impl CommandRunner for MockRunner {
     fn run(&mut self, program: &str, args: &[&str], _cwd: &Path) -> Result<CommandOutput, String> {
         let norm: Vec<String> = args.iter().map(|arg| normalize_mock_arg(arg)).collect();
-        let Some((exp_prog, exp_args, out)) = self.steps.pop_front() else {
-            return Err(format!("unexpected command `{program} {}`", norm.join(" ")));
+        let next = self.steps.pop_front();
+        assert!(
+            next.is_some(),
+            "unexpected command `{program} {}` after mock queue exhausted",
+            norm.join(" ")
+        );
+        let Some((exp_prog, exp_args, result)) = next else {
+            return Err("mock queue exhausted".to_owned());
         };
         assert_eq!(program, exp_prog, "unexpected program");
         assert_eq!(norm, exp_args, "unexpected args for `{program}`");
-        Ok(out)
+        result
     }
 
     fn run_with_timeout(
@@ -268,6 +278,8 @@ fn template_parser_substitutes_slots_and_blocks_heading_spoofing() -> Result<(),
 
     for bad_template in [
         "stray --> outside\n<!-- x -->",
+        "## Intent\ntext <!-- unclosed",
+        "<pre>raw html</pre>\n## Intent\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
         "```md\n## Intent\n```\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
         "## Intent<!-- inline opener -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
         "## Intent\n<!-- unclosed",
@@ -302,9 +314,13 @@ fn hygiene_validator_rejects_comments_shorthand_and_third_person_owner() -> Resu
     for (text, expected) in [
         ("Keep <!-- todo --> out.", PrHygieneViolationKind::HtmlComment),
         ("Follow Choice 1 here.", PrHygieneViolationKind::SessionShorthand),
+        ("Follow Choice         1 here.", PrHygieneViolationKind::SessionShorthand),
         ("Implement option 2 cleanly.", PrHygieneViolationKind::SessionShorthand),
         ("Ship Option B now.", PrHygieneViolationKind::SessionShorthand),
+        ("Pick option B now.", PrHygieneViolationKind::SessionShorthand),
+        ("Pick choice A now.", PrHygieneViolationKind::SessionShorthand),
         ("Update as discussed earlier.", PrHygieneViolationKind::SessionShorthand),
+        ("Update as\ndiscussed earlier.", PrHygieneViolationKind::SessionShorthand),
         ("Adjust per our chat.", PrHygieneViolationKind::SessionShorthand),
         ("Built in this session.", PrHygieneViolationKind::SessionShorthand),
         ("Reviewed by Dan before merge.", PrHygieneViolationKind::ThirdPersonOwner),
@@ -317,6 +333,7 @@ fn hygiene_validator_rejects_comments_shorthand_and_third_person_owner() -> Resu
         assert!(validate_pr_text_hygiene("PR body", text).is_err());
     }
     assert!(parse_validated_pr_title("feat(xtask): add Option B").is_err());
+    assert!(parse_validated_pr_title("feat(xtask): add option B").is_err());
     Ok(())
 }
 
@@ -915,24 +932,25 @@ fn run_create_with_propagates_repo_and_fetch_errors() -> Result<(), String> {
         ("git", FETCH_MAIN, err_out("fetch base err")),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
     ]);
-    assert!(
-        run_create_with(
-            tmp.path(),
-            &s(&[
-                "--title",
-                "feat(x): add pr",
-                "--intent",
-                "A.",
-                "--design",
-                "B.",
-                "--head",
-                "dkubb/add/x"
-            ]),
-            &mut fetch_base_err,
-            &mut ok_commits,
-        )
-        .is_err()
-    );
+    let fetch_base_msg = run_create_with(
+        tmp.path(),
+        &s(&[
+            "--title",
+            "feat(x): add pr",
+            "--intent",
+            "A.",
+            "--design",
+            "B.",
+            "--head",
+            "dkubb/add/x",
+        ]),
+        &mut fetch_base_err,
+        &mut ok_commits,
+    )
+    .err()
+    .ok_or("fetch base err must fail")?;
+    fetch_base_err.assert_drained();
+    assert!(fetch_base_msg.contains("fetch base err"), "got: {fetch_base_msg}");
     let mut fetch_head_err = MockRunner::new(vec![
         ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
@@ -943,24 +961,25 @@ fn run_create_with_propagates_repo_and_fetch_errors() -> Result<(), String> {
         ("git", FETCH_HEAD_X, err_out("fetch head err")),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
     ]);
-    assert!(
-        run_create_with(
-            tmp.path(),
-            &s(&[
-                "--title",
-                "feat(x): add pr",
-                "--intent",
-                "A.",
-                "--design",
-                "B.",
-                "--head",
-                "dkubb/add/x"
-            ]),
-            &mut fetch_head_err,
-            &mut ok_commits,
-        )
-        .is_err()
-    );
+    let fetch_head_msg = run_create_with(
+        tmp.path(),
+        &s(&[
+            "--title",
+            "feat(x): add pr",
+            "--intent",
+            "A.",
+            "--design",
+            "B.",
+            "--head",
+            "dkubb/add/x",
+        ]),
+        &mut fetch_head_err,
+        &mut ok_commits,
+    )
+    .err()
+    .ok_or("fetch head err must fail")?;
+    fetch_head_err.assert_drained();
+    assert!(fetch_head_msg.contains("fetch head err"), "got: {fetch_head_msg}");
     Ok(())
 }
 
@@ -1179,6 +1198,26 @@ fn run_create_with_warns_when_gh_pr_create_fails_after_launch() -> Result<(), St
             ok_out(HEAD_SHA),
         ),
     ]);
+    spawn_err.push_spawn_err(
+        "gh",
+        &[
+            "pr",
+            "create",
+            "--repo",
+            "github.com/dkubb/symbiote",
+            "--base",
+            "main",
+            "--head",
+            "dkubb/add/x",
+            "--title",
+            "feat(x): add pr",
+            "--body",
+            "## Intent\n\nA.\n\n## Design\n\nB.",
+            "--assignee",
+            "@me",
+        ],
+        "gh spawn failed",
+    );
     let spawn_msg = run_create_with(
         tmp.path(),
         &s(&[
@@ -1850,37 +1889,45 @@ fn pr_edge_cases_cover_ambiguous_template_unknown_kv_and_invalid_repo_slug() -> 
     let head_sha = FullGitSha::try_new(HEAD_SHA.to_owned()).map_err(|err| err.to_string())?;
     assert!(crate::commit_msg::validate_candidate_range(tmp.path(), &base_sha, &head_sha).is_err());
 
-    // Invalid JSON, invalid repo slug, and Enterprise same-slug host mismatch fail closed.
-    for bad_repo in ["not-json", REPO_VIEW_BAD_SLUG, REPO_VIEW_GHE] {
+    // Invalid JSON, invalid repo slug, and Enterprise same-slug host mismatch fail closed
+    // without issuing any follow-up commands.
+    for (bad_repo, expected_needle) in [
+        ("not-json", "failed to parse `gh repo view` JSON"),
+        (REPO_VIEW_BAD_SLUG, "invalid GitHub repository slug"),
+        (REPO_VIEW_GHE, "expected canonical GitHub repository `https://github.com/dkubb/symbiote`"),
+    ] {
         let mut bad_create = MockRunner::new(vec![("gh", REPO_VIEW_ARGS, ok_out(bad_repo))]);
-        assert!(
-            run_create_with(
-                tmp.path(),
-                &s(&[
-                    "--title",
-                    "feat(x): add pr",
-                    "--intent",
-                    "A.",
-                    "--design",
-                    "B.",
-                    "--head",
-                    "dkubb/add/x",
-                ]),
-                &mut bad_create,
-                &mut ok_commits,
-            )
-            .is_err()
-        );
+        let create_err = run_create_with(
+            tmp.path(),
+            &s(&[
+                "--title",
+                "feat(x): add pr",
+                "--intent",
+                "A.",
+                "--design",
+                "B.",
+                "--head",
+                "dkubb/add/x",
+            ]),
+            &mut bad_create,
+            &mut ok_commits,
+        )
+        .err()
+        .ok_or_else(|| format!("expected create error for `{bad_repo}`"))?;
+        bad_create.assert_drained();
+        assert!(create_err.contains(expected_needle), "got: {create_err}");
+
         let mut bad_edit = MockRunner::new(vec![("gh", REPO_VIEW_ARGS, ok_out(bad_repo))]);
-        assert!(
-            run_edit_with(
-                tmp.path(),
-                &s(&["317", "--assignee", "@me", "--dry-run"]),
-                &mut bad_edit,
-                &mut ok_commits,
-            )
-            .is_err()
-        );
+        let edit_err = run_edit_with(
+            tmp.path(),
+            &s(&["317", "--assignee", "@me", "--dry-run"]),
+            &mut bad_edit,
+            &mut ok_commits,
+        )
+        .err()
+        .ok_or_else(|| format!("expected edit error for `{bad_repo}`"))?;
+        bad_edit.assert_drained();
+        assert!(edit_err.contains(expected_needle), "got: {edit_err}");
     }
     Ok(())
 }
@@ -1889,7 +1936,7 @@ fn pr_edge_cases_cover_ambiguous_template_unknown_kv_and_invalid_repo_slug() -> 
 fn template_and_rendered_body_enforce_commonmark_fences_and_canonical_headings()
 -> Result<(), String> {
     let intent = PrSectionContent::parse_multiline(
-        "Preserve fenced code:\n\n````rust\n````rust\nfn a() {}\n\nfn b() {}\n````\n\n`short` backticks.\n```inline``` on one line.\n\n    ```indented-not-fence\n\n### Subsection",
+        "Preserve fenced code and list fences:\n\n````rust\n````rust\nfn a() {}\n\nfn b() {}\n````\n\n- ~~~\n  line 1\n\n  line 2\n  ~~~\n\n`short` backticks.\n```inline``` on one line.\n\n### Subsection",
     )?;
     let design = PrSectionContent::parse_multiline("Keep pure parsing typed.")?;
     let rendered = render_pr_body_from_template(
@@ -1897,6 +1944,7 @@ fn template_and_rendered_body_enforce_commonmark_fences_and_canonical_headings()
         &PrBodySections::new(intent, design.clone(), None, None),
     )?;
     assert!(rendered.as_str().contains("````rust\n````rust\nfn a() {}\n\nfn b() {}\n````"));
+    assert!(rendered.as_str().contains("- ~~~\n  line 1\n\n  line 2\n  ~~~"));
     assert!(rendered.as_str().contains("### Subsection"));
 
     // Four-backtick outer fence containing a 3-backtick inner line and all four slots MUST fail.
@@ -1906,37 +1954,80 @@ fn template_and_rendered_body_enforce_commonmark_fences_and_canonical_headings()
     // Unclosed code fence in template MUST fail.
     assert!(ParsedPrTemplate::parse(&format!("{REAL_TEMPLATE}\n```rust\nfn unclosed()")).is_err());
 
-    // Unclosed code fence in user Intent swallows Design and MUST fail closed.
-    let unclosed_intent = PrSectionContent::parse_multiline("Start:\n```rust\nfn open() {}")?;
+    // Template with an extra top-level heading fails whole-document heading verification on render.
+    let extra_tpl = format!("## Extra\n\n{REAL_TEMPLATE}");
+    let ok_intent = PrSectionContent::parse_multiline("Clean intent.")?;
     assert!(
         render_pr_body_from_template(
-            REAL_TEMPLATE,
-            &PrBodySections::new(unclosed_intent, design.clone(), None, None),
+            &extra_tpl,
+            &PrBodySections::new(ok_intent.clone(), design.clone(), None, None),
         )
         .is_err()
     );
 
-    // Opener in Intent + closer in Design swallows `## Design` and MUST fail closed.
-    let opener_intent = PrSectionContent::parse_multiline("Start:\n```rust\nfn open() {}")?;
-    let closer_design = PrSectionContent::parse_multiline("```\nRest of design.")?;
-    assert!(
-        render_pr_body_from_template(
-            REAL_TEMPLATE,
-            &PrBodySections::new(opener_intent, closer_design, None, None),
-        )
-        .is_err()
-    );
-
-    // Spoofed top-level `# ` / `## ` headings inside a section MUST fail closed.
-    for spoof in ["Normal.\n\n## Extra", "Normal.\n\n# Top", "Normal.\n\n##", "Normal.\n\n#"] {
-        let spoof_intent = PrSectionContent::parse_multiline(spoof)?;
+    // Unclosed code fence, unclosed `<pre>`, or cross-section fence injection MUST fail closed.
+    for (i_txt, d_txt) in [
+        ("Start:\n```rust\nfn open() {}", "Clean design."),
+        ("Start:\n<pre>\nraw html", "Clean design."),
+        ("Normal.\n\n## Design\n\n~~~", "Design text.\n~~~"),
+        ("Start:\n```rust\nfn open() {}", "```\nRest of design."),
+    ] {
+        let i_sec = PrSectionContent::parse_multiline(i_txt)?;
+        let d_sec = PrSectionContent::parse_multiline(d_txt)?;
         assert!(
             render_pr_body_from_template(
                 REAL_TEMPLATE,
-                &PrBodySections::new(spoof_intent, design.clone(), None, None),
+                &PrBodySections::new(i_sec, d_sec, None, None),
+            )
+            .is_err(),
+            "expected failure for intent `{i_txt}` + design `{d_txt}`"
+        );
+    }
+
+    // Spoofed ATX, tab-separated, or Setext top-level headings in any section MUST fail closed.
+    for spoof in [
+        "Normal.\n\n## Extra",
+        "Normal.\n\n##\tExtra",
+        "Normal.\n\nDesign\n------",
+        "Normal.\n\nTitle\n=====",
+        "Normal.\n\n# Top",
+        "Normal.\n\n##",
+        "Normal.\n\n#",
+    ] {
+        let spoof_sec = PrSectionContent::parse_multiline(spoof)?;
+        assert!(
+            render_pr_body_from_template(
+                REAL_TEMPLATE,
+                &PrBodySections::new(spoof_sec.clone(), design.clone(), None, None),
             )
             .is_err(),
             "expected heading rejection for `{spoof}`"
+        );
+        assert!(
+            render_pr_body_from_template(
+                REAL_TEMPLATE,
+                &PrBodySections::new(ok_intent.clone(), spoof_sec.clone(), None, None),
+            )
+            .is_err()
+        );
+        assert!(
+            render_pr_body_from_template(
+                REAL_TEMPLATE,
+                &PrBodySections::new(
+                    ok_intent.clone(),
+                    design.clone(),
+                    Some(spoof_sec.clone()),
+                    None
+                ),
+            )
+            .is_err()
+        );
+        assert!(
+            render_pr_body_from_template(
+                REAL_TEMPLATE,
+                &PrBodySections::new(ok_intent.clone(), design.clone(), None, Some(spoof_sec)),
+            )
+            .is_err()
         );
     }
     Ok(())

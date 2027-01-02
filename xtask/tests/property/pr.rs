@@ -167,7 +167,7 @@ proptest! {
         insert_pos in 0usize..=6,
     ) {
         let intent = PrSectionContent::parse_multiline(&format!(
-            "Ship {} command.\n\n````rust\n````rust\nfn a() {{}}\n\nfn b() {{}}\n````\n\n`short` ticks.\n```inline``` span.\n\n    ```not-fence\n\n### Details",
+            "Ship {} command.\n\n````rust\n````rust\nfn a() {{}}\n\nfn b() {{}}\n````\n\n- ~~~\n  line 1\n\n  line 2\n  ~~~\n\n`short` ticks.\n```inline``` span.\n\n### Details",
             verb.as_str()
         ))
         .map_err(TestCaseError::fail)?;
@@ -189,39 +189,75 @@ proptest! {
         let has_preserved_blank =
             body.as_str().contains("````rust\n````rust\nfn a() {}\n\nfn b() {}\n````");
         prop_assert!(has_preserved_blank);
+        let has_list_fence = body.as_str().contains("- ~~~\n  line 1\n\n  line 2\n  ~~~");
+        prop_assert!(has_list_fence);
         prop_assert_eq!(body.as_str().contains("## Dependencies"), include_deps);
         prop_assert_eq!(body.as_str().contains("## Acceptance"), include_acc);
 
         // CommonMark 4-backtick outer fence containing a 3-backtick inner line & all slots MUST fail,
-        // and unclosed user/template fences or spoofed top-level headings MUST fail closed.
+        // and unclosed user/template fences, raw HTML `<pre>`, Setext/tab headings, or cross-section
+        // fence injection MUST fail closed.
         let four_tick_trap = format!("````md\n```\n{REAL_TEMPLATE}\n````\n");
         prop_assert!(ParsedPrTemplate::parse(&four_tick_trap).is_err());
         let unclosed_tpl = format!("{REAL_TEMPLATE}\n```rust\nfn open()");
         prop_assert!(ParsedPrTemplate::parse(&unclosed_tpl).is_err());
-        let unclosed_i = PrSectionContent::parse_multiline("Start:\n```rust\nfn open() {}")
-            .map_err(TestCaseError::fail)?;
+        let extra_tpl = format!("## Extra\n\n{REAL_TEMPLATE}");
+        let ok_i = PrSectionContent::parse_multiline("Clean intent.").map_err(TestCaseError::fail)?;
         prop_assert!(
             render_pr_body_from_template(
-                REAL_TEMPLATE,
-                &PrBodySections::new(unclosed_i.clone(), design.clone(), None, None),
+                &extra_tpl,
+                &PrBodySections::new(ok_i.clone(), design.clone(), None, None),
             )
             .is_err()
         );
-        let closer_d = PrSectionContent::parse_multiline("```\nRest.")
-            .map_err(TestCaseError::fail)?;
-        prop_assert!(
-            render_pr_body_from_template(
-                REAL_TEMPLATE,
-                &PrBodySections::new(unclosed_i, closer_d, None, None),
-            )
-            .is_err()
-        );
-        for spoof in ["Text.\n\n## Extra", "Text.\n\n# Top", "Text.\n\n##", "Text.\n\n#"] {
-            let spoof_i = PrSectionContent::parse_multiline(spoof).map_err(TestCaseError::fail)?;
+        for (i_txt, d_txt) in [
+            ("Start:\n```rust\nfn open() {}", "Clean design."),
+            ("Start:\n<pre>\nraw", "Clean design."),
+            ("Normal.\n\n## Design\n\n~~~", "Design.\n~~~"),
+            ("Start:\n```rust\nfn open() {}", "```\nRest."),
+        ] {
+            let ui = PrSectionContent::parse_multiline(i_txt).map_err(TestCaseError::fail)?;
+            let ud = PrSectionContent::parse_multiline(d_txt).map_err(TestCaseError::fail)?;
             prop_assert!(
                 render_pr_body_from_template(
                     REAL_TEMPLATE,
-                    &PrBodySections::new(spoof_i, design.clone(), None, None),
+                    &PrBodySections::new(ui, ud, None, None),
+                )
+                .is_err()
+            );
+        }
+        for spoof in [
+            "Text.\n\n## Extra",
+            "Text.\n\n##\tExtra",
+            "Text.\n\nDesign\n------",
+            "Text.\n\n# Top",
+        ] {
+            let spoof_s = PrSectionContent::parse_multiline(spoof).map_err(TestCaseError::fail)?;
+            prop_assert!(
+                render_pr_body_from_template(
+                    REAL_TEMPLATE,
+                    &PrBodySections::new(spoof_s.clone(), design.clone(), None, None),
+                )
+                .is_err()
+            );
+            prop_assert!(
+                render_pr_body_from_template(
+                    REAL_TEMPLATE,
+                    &PrBodySections::new(ok_i.clone(), spoof_s.clone(), None, None),
+                )
+                .is_err()
+            );
+            prop_assert!(
+                render_pr_body_from_template(
+                    REAL_TEMPLATE,
+                    &PrBodySections::new(ok_i.clone(), design.clone(), Some(spoof_s.clone()), None),
+                )
+                .is_err()
+            );
+            prop_assert!(
+                render_pr_body_from_template(
+                    REAL_TEMPLATE,
+                    &PrBodySections::new(ok_i.clone(), design.clone(), None, Some(spoof_s)),
                 )
                 .is_err()
             );
@@ -264,6 +300,8 @@ proptest! {
         );
         for bad in [
             "stray --> outside\n<!-- a -->",
+            "## Intent\ntext <!-- unclosed",
+            "<pre>raw</pre>\n## Intent\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
             "## Intent<!-- inline -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
             "## Intent\n<!-- unclosed",
             "## Intent\n<!-- a <!-- b -->",
@@ -286,9 +324,10 @@ proptest! {
         prop_assert_eq!(find_pr_hygiene_violation("flowchart LR\n  A --> B"), None);
         for (txt, kind) in [
             ("<!-- x -->", PrHygieneViolationKind::HtmlComment),
-            ("Choice 1", PrHygieneViolationKind::SessionShorthand),
-            ("Option B", PrHygieneViolationKind::SessionShorthand),
-            ("as discussed", PrHygieneViolationKind::SessionShorthand),
+            ("Choice         1", PrHygieneViolationKind::SessionShorthand),
+            ("option B", PrHygieneViolationKind::SessionShorthand),
+            ("choice A", PrHygieneViolationKind::SessionShorthand),
+            ("as\ndiscussed", PrHygieneViolationKind::SessionShorthand),
             ("Dan Kubb", PrHygieneViolationKind::ThirdPersonOwner),
         ] {
             prop_assert_eq!(find_pr_hygiene_violation(txt).map(|(k, _)| k), Some(kind));

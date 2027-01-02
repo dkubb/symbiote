@@ -1666,7 +1666,6 @@ pub(crate) fn run_with_runner(
 
     let initial_review_threads =
         verify_zero_unresolved_review_threads(runner, repo_root, &repo_slug, args.pr_number)?;
-    let resolved_review_threads = initial_review_threads.total_count();
 
     let (old_base_sha, fetched_head_sha, feature_head) =
         fetch_and_verify_fast_forward_shas(runner, repo_root, &args, &snapshot, &verified_url)?;
@@ -1680,8 +1679,8 @@ pub(crate) fn run_with_runner(
         feature_head.as_ref().map(|sha| (sha, &required_checks)),
     )?;
 
-    let (local_branch_fast_forwarded, cleanup_report) = if args.dry_run {
-        (false, PostMergeCleanupReport::default())
+    let (resolved_review_threads, local_branch_fast_forwarded, cleanup_report) = if args.dry_run {
+        (initial_review_threads.total_count(), false, PostMergeCleanupReport::default())
     } else {
         execute_verified_live_push_and_sync(
             runner,
@@ -1731,7 +1730,7 @@ fn execute_verified_live_push_and_sync(
     fetched_head_sha: &FullGitSha,
     required_checks: &BTreeSet<String>,
     initial_passing_checks: &BTreeSet<String>,
-) -> Result<(bool, PostMergeCleanupReport), String> {
+) -> Result<(usize, bool, PostMergeCleanupReport), String> {
     let review_threads = refresh_pr_readiness_before_push(
         runner,
         repo_root,
@@ -1742,6 +1741,7 @@ fn execute_verified_live_push_and_sync(
         required_checks,
         initial_passing_checks,
     )?;
+    let resolved_review_threads = review_threads.total_count();
     let verified_refs = pre_push_gate::verify_remote_refs_before_push(
         runner,
         repo_root,
@@ -1773,7 +1773,7 @@ fn execute_verified_live_push_and_sync(
         snapshot.is_cross_repository,
         fetched_head_sha,
     );
-    Ok((synced, cleanup))
+    Ok((resolved_review_threads, synced, cleanup))
 }
 
 #[expect(
@@ -2101,8 +2101,17 @@ fn fetch_verified_ref_sha_from(
         }
         Err(err) => Err(err),
     };
-    drop(runner.run("git", &["update-ref", "-d", &temp_ref], repo_root));
-    parse_fetched_sha(&raw_sha?, label)
+    let cleanup_res = run_checked(runner, "git", &["update-ref", "-d", &temp_ref], repo_root);
+    match (raw_sha.and_then(|sha| parse_fetched_sha(&sha, label)), cleanup_res) {
+        (Ok(sha), Ok(_)) => Ok(sha),
+        (Ok(_), Err(cleanup_err)) => {
+            Err(format!("failed to delete temporary fetch ref `{temp_ref}`: {cleanup_err}"))
+        }
+        (Err(fetch_err), Ok(_)) => Err(fetch_err),
+        (Err(fetch_err), Err(cleanup_err)) => Err(format!(
+            "{fetch_err} (also failed to delete temporary fetch ref `{temp_ref}`: {cleanup_err})"
+        )),
+    }
 }
 
 /// Fetch one refspec via the verified remote URL into an invocation-private

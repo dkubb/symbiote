@@ -68,48 +68,50 @@ static GITHUB_PR_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 // Intentionally unanchored prose scanner for numeric session-leak shorthand
-// such as `Choice 1` or `Option 2`.
+// such as `Choice 1` or `Option 2` on whitespace-collapsed text.
 static SESSION_NUMBER_SHORTHAND_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"(?i)\b(?:choice|option)[ \t]{1,8}[0-9]{1,3}\b")
+    Regex::new(r"(?i)\b(?:choice|option) [0-9]{1,3}\b")
         .expect("SESSION_NUMBER_SHORTHAND_RE must compile")
 });
 
-// Intentionally unanchored prose scanner for capitalized lettered shorthand
-// such as `Choice A` or `Option B` (case-sensitive to avoid false positives on
-// natural English such as `an option a caller passes`).
+// Intentionally unanchored prose scanner for lettered shorthand such as
+// `Choice A`, `choice A`, `Option B`, or `option B` (keyword case-insensitive,
+// uppercase letter preserved to avoid false positives on natural English such
+// as `an option a caller passes`).
 static SESSION_LETTER_SHORTHAND_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"\b(?:Choice|Option)[ \t]{1,8}[A-Z]\b")
+    Regex::new(r"\b(?:[Cc][Hh][Oo][Ii][Cc][Ee]|[Oo][Pp][Tt][Ii][Oo][Nn]) [A-Z]\b")
         .expect("SESSION_LETTER_SHORTHAND_RE must compile")
 });
 
 // Intentionally unanchored prose scanner for ephemeral chat references such as
-// `as discussed`, `per our chat`, or `in this session`.
+// `as discussed`, `per our chat`, or `in this session` on whitespace-collapsed text.
 static SESSION_PHRASE_SHORTHAND_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
     Regex::new(
-        r"(?i)\b(?:as[ \t]{1,8}discussed|per[ \t]{1,8}our[ \t]{1,8}(?:discussion|chat|conversation)|in[ \t]{1,8}(?:this|our)[ \t]{1,8}(?:session|chat|conversation))\b",
+        r"(?i)\b(?:as discussed|per our (?:discussion|chat|conversation)|in (?:this|our) (?:session|chat|conversation))\b",
     )
     .expect("SESSION_PHRASE_SHORTHAND_RE must compile")
 });
 
-// Intentionally unanchored prose scanner for third-person owner references.
+// Intentionally unanchored prose scanner for third-person owner references on
+// whitespace-collapsed text.
 static THIRD_PERSON_OWNER_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"\bDan(?:['\u{2019}]s|[ \t]{1,8}Kubb)?\b|(?i)\bthe[ \t]{1,8}(?:repo|repository)[ \t]{1,8}owner\b")
+    Regex::new(r"\bDan(?:['\u{2019}]s| Kubb)?\b|(?i)\bthe (?:repo|repository) owner\b")
         .expect("THIRD_PERSON_OWNER_RE must compile")
 });
 
@@ -382,25 +384,33 @@ pub(crate) type CommitRangeValidator<'a> =
 pub(crate) type MergeSubcommandHandler<'a> =
     &'a mut dyn FnMut(&Path, &[String]) -> Result<(), String>;
 
-/// Sealed template parser, CommonMark fence tracker, renderer, and final
-/// rendered-body witness.
+/// Sealed template parser, CommonMark block validator (`pulldown-cmark`),
+/// renderer, and final rendered-body witness.
 ///
 /// Keeping [`ParsedPrTemplate`] and [`ValidatedPrBody`] inside a private module
 /// ensures no code outside this module can construct either witness without
-/// passing independent template parsing, balanced fence tracking, canonical
-/// top-level heading verification, size bounds, and hygiene checks.
+/// passing CommonMark template parsing, independent per-section CommonMark
+/// validation, whole-document canonical heading verification, size bounds, and
+/// hygiene checks.
 mod pr_template {
-    use std::fmt::Write as _;
+    use std::ops::Range;
+
+    use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
     use crate::domain::{PrBodySections, PrBodyText};
 
     use super::validate_pr_text_hygiene;
 
+    /// Sentinel level-two heading appended during CommonMark parse checks so any
+    /// unclosed code fence, list-indented fence, or raw HTML block (`<pre>`,
+    /// `<script>`, `<style>`, `<!--`) swallows the sentinel and fails closed.
+    const SENTINEL_HEADING: &str = "SYMBIOTE-COMMONMARK-SENTINEL-9F4A2C";
+
     /// Sealed rendered pull request body guaranteed to be produced from a parsed
     /// `.github/pull_request_template.md`, bounded to GitHub's 65,536-byte body
-    /// limit via [`PrBodyText`], with balanced code fences, exact canonical
-    /// top-level headings, zero remaining HTML comments, and zero session-leak
-    /// shorthand.
+    /// limit via [`PrBodyText`], with independently balanced CommonMark
+    /// sections, exact canonical top-level headings, zero remaining HTML
+    /// comments, and zero session-leak shorthand.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct ValidatedPrBody(PrBodyText);
 
@@ -416,8 +426,9 @@ mod pr_template {
     /// five literal slices around the four canonical placeholder slots in fixed
     /// order (`Intent`, `Design`, `Dependencies`, `Acceptance`).
     ///
-    /// Parsing the template independently before substituting user section text
-    /// ensures user text can never spoof missing template headings or comments.
+    /// Parsing the template with CommonMark before substituting user section
+    /// text ensures user text can never spoof missing template headings or
+    /// comments.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct ParsedPrTemplate {
         before_intent: String,
@@ -435,67 +446,8 @@ mod pr_template {
         Acceptance,
     }
 
-    /// CommonMark fenced code block opener (`ch` is `` b'`' `` or `b'~'`, `len >= 3`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct FenceOpener {
-        ch: u8,
-        len: usize,
-    }
-
-    fn strip_up_to_three_spaces(line: &str) -> &str {
-        let mut spaces = 0usize;
-        for byte in line.bytes() {
-            if byte == b' ' && spaces < 3 {
-                spaces += 1;
-            } else {
-                break;
-            }
-        }
-        &line[spaces..]
-    }
-
-    fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
-        let rest = strip_up_to_three_spaces(line);
-        let first = *rest.as_bytes().first()?;
-        if first != b'`' && first != b'~' {
-            return None;
-        }
-        let run_len = rest.bytes().take_while(|&b| b == first).count();
-        if run_len < 3 {
-            return None;
-        }
-        Some((first, run_len, &rest[run_len..]))
-    }
-
-    /// Advance CommonMark fenced code block state for `line`.
-    /// Returns `true` when `line` opens or closes the active fence.
-    fn update_fence_state(open_fence: &mut Option<FenceOpener>, line: &str) -> bool {
-        let Some((ch, len, after)) = parse_fence_run(line) else {
-            return false;
-        };
-        if let Some(open) = *open_fence {
-            if ch == open.ch && len >= open.len && after.trim().is_empty() {
-                *open_fence = None;
-                true
-            } else {
-                false
-            }
-        } else {
-            // CommonMark prohibits backticks in backtick fence info strings.
-            if ch == b'`' && after.contains('`') {
-                return false;
-            }
-            *open_fence = Some(FenceOpener { ch, len });
-            true
-        }
-    }
-
-    fn last_non_empty_line(text: &str) -> Option<&str> {
-        text.lines().rev().map(str::trim).find(|line| !line.is_empty())
-    }
-
     fn classify_template_comment(
-        preceding_template: &str,
+        last_h2_heading: Option<&str>,
         comment_body: &str,
     ) -> Option<TemplateSlot> {
         let has_dependencies_heading =
@@ -508,188 +460,207 @@ mod pr_template {
         if has_acceptance_heading && !has_dependencies_heading {
             return Some(TemplateSlot::Acceptance);
         }
-        match last_non_empty_line(preceding_template) {
-            Some("## Intent") => Some(TemplateSlot::Intent),
-            Some("## Design") => Some(TemplateSlot::Design),
+        match last_h2_heading {
+            Some("Intent") => Some(TemplateSlot::Intent),
+            Some("Design") => Some(TemplateSlot::Design),
             _ => None,
         }
     }
 
-    fn validate_comment_fragment(fragment: &str) -> Result<(), String> {
-        if fragment.contains("<!--") {
+    fn parse_standalone_comment_body(raw_html: &str) -> Result<&str, String> {
+        let trimmed = raw_html.trim();
+        let Some(after_open) = trimmed.strip_prefix("<!--") else {
+            return Err("malformed PR template: unexpected raw HTML block".to_owned());
+        };
+        let Some(inner) = after_open.strip_suffix("-->") else {
+            return Err("malformed PR template: unclosed HTML comment `<!--`".to_owned());
+        };
+        if inner.contains("<!--") {
             return Err("malformed PR template: nested `<!--` inside HTML comment".to_owned());
         }
-        if fragment.contains("-->") {
+        if inner.contains("-->") {
             return Err(
                 "malformed PR template: unexpected closing `-->` inside HTML comment".to_owned()
             );
         }
-        Ok(())
+        Ok(inner)
     }
 
-    fn classify_template_comment_checked(
-        preceding_non_fence: &str,
-        comment_body: &str,
-    ) -> Result<TemplateSlot, String> {
-        classify_template_comment(preceding_non_fence, comment_body).ok_or_else(|| {
-            "malformed PR template: unrecognized HTML comment placeholder".to_owned()
-        })
-    }
+    fn validate_user_section_markdown(label: &str, text: &str) -> Result<(), String> {
+        let with_sentinel = format!("{text}\n\n## {SENTINEL_HEADING}\n");
+        let text_len = text.len();
+        let mut in_sentinel = false;
+        let mut sentinel_buf = String::new();
 
-    fn normalize_rendered_markdown(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let mut pending_blank = false;
-        let mut open_fence: Option<FenceOpener> = None;
-
-        for line in raw.lines() {
-            let was_in_fence = open_fence.is_some();
-            let fence_changed = update_fence_state(&mut open_fence, line);
-            if was_in_fence && !fence_changed {
-                out.push('\n');
-                out.push_str(line);
-                continue;
-            }
-
-            let trimmed_end = line.trim_end();
-            if trimmed_end.is_empty() {
-                if !out.is_empty() {
-                    pending_blank = true;
-                }
-            } else {
-                if !out.is_empty() {
-                    out.push('\n');
-                    if pending_blank {
-                        out.push('\n');
+        for (event, range) in Parser::new_ext(&with_sentinel, Options::empty()).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Heading {
+                    level: HeadingLevel::H1 | HeadingLevel::H2, ..
+                }) => {
+                    if range.start >= text_len {
+                        in_sentinel = true;
+                    } else {
+                        return Err(format!(
+                            "invalid `{label}` section: top-level `#` or `##` headings are reserved for template sections (use `###` for subsections)"
+                        ));
                     }
                 }
-                out.push_str(trimmed_end);
-                pending_blank = false;
-            }
-        }
-        out
-    }
-
-    fn verify_rendered_structure(rendered: &str, sections: &PrBodySections) -> Result<(), String> {
-        let mut expected_headings = vec!["## Intent", "## Design"];
-        if sections.dependencies().is_some() {
-            expected_headings.push("## Dependencies");
-        }
-        if sections.acceptance().is_some() {
-            expected_headings.push("## Acceptance");
-        }
-
-        let mut open_fence: Option<FenceOpener> = None;
-        let mut observed_headings: Vec<&str> = Vec::new();
-        for line in rendered.lines() {
-            let was_in_fence = open_fence.is_some();
-            let fence_changed = update_fence_state(&mut open_fence, line);
-            if was_in_fence || fence_changed {
-                continue;
-            }
-            let stripped = strip_up_to_three_spaces(line);
-            if stripped.starts_with("# ")
-                || stripped == "#"
-                || stripped.starts_with("## ")
-                || stripped == "##"
-            {
-                observed_headings.push(stripped.trim_end());
+                Event::Text(chunk) if in_sentinel => sentinel_buf.push_str(&chunk),
+                Event::End(TagEnd::Heading(HeadingLevel::H2)) => {
+                    in_sentinel = false;
+                }
+                _ => {}
             }
         }
 
-        if open_fence.is_some() {
-            return Err("rendered PR body contains an unclosed fenced code block".to_owned());
-        }
-        if observed_headings != expected_headings {
+        if sentinel_buf.trim() != SENTINEL_HEADING {
             return Err(format!(
-                "rendered PR body top-level headings `{}` do not match expected canonical headings `{}`",
-                observed_headings.join(", "),
-                expected_headings.join(", "),
+                "invalid `{label}` section: unclosed Markdown code fence or raw HTML block swallows subsequent template sections"
             ));
         }
         Ok(())
     }
 
+    fn verify_rendered_headings(rendered: &str, sections: &PrBodySections) -> Result<(), String> {
+        let mut expected: Vec<(HeadingLevel, &str)> =
+            vec![(HeadingLevel::H2, "Intent"), (HeadingLevel::H2, "Design")];
+        if sections.dependencies().is_some() {
+            expected.push((HeadingLevel::H2, "Dependencies"));
+        }
+        if sections.acceptance().is_some() {
+            expected.push((HeadingLevel::H2, "Acceptance"));
+        }
+
+        let mut observed: Vec<(HeadingLevel, String)> = Vec::new();
+        let mut in_top_heading = false;
+        let mut heading_buf = String::new();
+        for event in Parser::new_ext(rendered, Options::empty()) {
+            match event {
+                Event::Start(Tag::Heading {
+                    level: HeadingLevel::H1 | HeadingLevel::H2, ..
+                }) => {
+                    in_top_heading = true;
+                    heading_buf.clear();
+                }
+                Event::Text(chunk) | Event::Code(chunk) if in_top_heading => {
+                    heading_buf.push_str(&chunk);
+                }
+                Event::End(TagEnd::Heading(level @ (HeadingLevel::H1 | HeadingLevel::H2))) => {
+                    in_top_heading = false;
+                    observed.push((level, heading_buf.trim().to_owned()));
+                }
+                _ => {}
+            }
+        }
+
+        let observed_pairs: Vec<(HeadingLevel, &str)> =
+            observed.iter().map(|(lvl, text)| (*lvl, text.as_str())).collect();
+        if observed_pairs != expected {
+            let observed_names: Vec<&str> = observed_pairs.iter().map(|(_, s)| *s).collect();
+            let expected_names: Vec<&str> = expected.iter().map(|(_, s)| *s).collect();
+            return Err(format!(
+                "rendered PR body top-level headings `{}` do not match expected canonical headings `{}`",
+                observed_names.join(", "),
+                expected_names.join(", "),
+            ));
+        }
+        Ok(())
+    }
+
+    fn push_trimmed_segment(parts: &mut Vec<String>, segment: &str) {
+        let trimmed = segment.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+
+    fn extract_template_placeholders(
+        normalized: &str,
+    ) -> Result<Vec<(Range<usize>, TemplateSlot)>, String> {
+        let norm_len = normalized.len();
+        let with_sentinel = format!("{normalized}\n\n## {SENTINEL_HEADING}\n");
+
+        let mut placeholders: Vec<(Range<usize>, TemplateSlot)> = Vec::with_capacity(4);
+        let mut in_code_block = false;
+        let mut in_h2 = false;
+        let mut h2_is_sentinel = false;
+        let mut h2_buf = String::new();
+        let mut last_h2: Option<String> = None;
+        let mut sentinel_text = String::new();
+        let mut non_code_text = String::new();
+
+        for (event, range) in Parser::new_ext(&with_sentinel, Options::empty()).into_offset_iter() {
+            match event {
+                Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+                Event::End(TagEnd::CodeBlock) => in_code_block = false,
+                Event::Start(Tag::Heading { level: HeadingLevel::H2, .. }) => {
+                    in_h2 = true;
+                    h2_is_sentinel = range.start >= norm_len;
+                    h2_buf.clear();
+                }
+                Event::End(TagEnd::Heading(HeadingLevel::H2)) => {
+                    in_h2 = false;
+                    let heading_text = h2_buf.trim().to_owned();
+                    if h2_is_sentinel {
+                        sentinel_text = heading_text;
+                    } else {
+                        last_h2 = Some(heading_text);
+                    }
+                }
+                Event::Start(Tag::HtmlBlock) => {
+                    let block_range = range.start..range.end.min(norm_len);
+                    let raw_html = &normalized[block_range.clone()];
+                    let comment_body = parse_standalone_comment_body(raw_html)?;
+                    let slot = classify_template_comment(last_h2.as_deref(), comment_body)
+                        .ok_or_else(|| {
+                            "malformed PR template: unrecognized HTML comment placeholder"
+                                .to_owned()
+                        })?;
+                    placeholders.push((block_range, slot));
+                }
+                Event::InlineHtml(_) => {
+                    return Err(
+                        "malformed PR template: HTML comment must appear as a standalone block"
+                            .to_owned(),
+                    );
+                }
+                Event::Text(chunk) | Event::Code(chunk) => {
+                    if in_h2 {
+                        h2_buf.push_str(&chunk);
+                    }
+                    if !in_code_block {
+                        non_code_text.push_str(&chunk);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if non_code_text.contains("<!--") || non_code_text.contains("-->") {
+            return Err(
+                "malformed PR template: unexpected HTML comment delimiter outside standalone comment block"
+                    .to_owned(),
+            );
+        }
+
+        if sentinel_text != SENTINEL_HEADING {
+            return Err(
+                "malformed PR template: unclosed fenced code block or raw HTML block".to_owned()
+            );
+        }
+        Ok(placeholders)
+    }
+
     impl ParsedPrTemplate {
         /// Parse a raw `.github/pull_request_template.md` string into a verified
-        /// four-slot layout, tracking CommonMark fenced code blocks and failing
-        /// closed on inline comment openers, unclosed fences, or missing,
-        /// duplicate, out-of-order, nested, unclosed, or unrecognized HTML comments.
+        /// four-slot layout using `pulldown-cmark`, ignoring fenced/indented
+        /// code blocks and failing closed on inline HTML comments, unclosed
+        /// fences or HTML blocks, or missing, duplicate, out-of-order, nested,
+        /// unclosed, or unrecognized HTML comments.
         pub(crate) fn parse(template: &str) -> Result<Self, String> {
             let normalized = template.replace("\r\n", "\n");
-            let mut segments: Vec<String> = Vec::with_capacity(5);
-            let mut slots: Vec<TemplateSlot> = Vec::with_capacity(4);
-            let mut current_segment = String::new();
-            let mut preceding_non_fence = String::new();
-            let mut open_fence: Option<FenceOpener> = None;
-            let mut active_comment: Option<String> = None;
-
-            for line in normalized.lines() {
-                let trimmed = line.trim();
-                if let Some(comment_buf) = active_comment.as_mut() {
-                    if let Some(before_close) = trimmed.strip_suffix("-->") {
-                        validate_comment_fragment(before_close)?;
-                        comment_buf.push('\n');
-                        comment_buf.push_str(before_close);
-                        slots.push(classify_template_comment_checked(
-                            &preceding_non_fence,
-                            comment_buf,
-                        )?);
-                        active_comment = None;
-                    } else {
-                        validate_comment_fragment(line)?;
-                        comment_buf.push('\n');
-                        comment_buf.push_str(line);
-                    }
-                    continue;
-                }
-
-                let was_in_fence = open_fence.is_some();
-                let fence_changed = update_fence_state(&mut open_fence, line);
-                if was_in_fence || fence_changed {
-                    current_segment.push_str(line);
-                    current_segment.push('\n');
-                    continue;
-                }
-
-                if let Some(after_open) = trimmed.strip_prefix("<!--") {
-                    if let Some(comment_body) = after_open.strip_suffix("-->") {
-                        validate_comment_fragment(comment_body)?;
-                        slots.push(classify_template_comment_checked(
-                            &preceding_non_fence,
-                            comment_body,
-                        )?);
-                        segments.push(std::mem::take(&mut current_segment));
-                    } else {
-                        validate_comment_fragment(after_open)?;
-                        segments.push(std::mem::take(&mut current_segment));
-                        active_comment = Some(after_open.to_owned());
-                    }
-                } else if line.contains("<!--") {
-                    return Err(
-                        "malformed PR template: HTML comment opener `<!--` must appear on its own line"
-                            .to_owned(),
-                    );
-                } else if line.contains("-->") {
-                    return Err(
-                        "malformed PR template: unexpected closing `-->` outside HTML comment"
-                            .to_owned(),
-                    );
-                } else {
-                    current_segment.push_str(line);
-                    current_segment.push('\n');
-                    preceding_non_fence.push_str(line);
-                    preceding_non_fence.push('\n');
-                }
-            }
-
-            if open_fence.is_some() {
-                return Err("malformed PR template: unclosed fenced code block".to_owned());
-            }
-            if active_comment.is_some() {
-                return Err("malformed PR template: unclosed HTML comment `<!--`".to_owned());
-            }
-            segments.push(current_segment);
-
+            let placeholders = extract_template_placeholders(&normalized)?;
+            let slots: Vec<TemplateSlot> = placeholders.iter().map(|(_, slot)| *slot).collect();
             if slots.as_slice()
                 != [
                     TemplateSlot::Intent,
@@ -704,41 +675,53 @@ mod pr_template {
                 );
             }
 
+            let r0 = &placeholders[0].0;
+            let r1 = &placeholders[1].0;
+            let r2 = &placeholders[2].0;
+            let r3 = &placeholders[3].0;
             Ok(Self {
-                before_intent: std::mem::take(&mut segments[0]),
-                between_intent_and_design: std::mem::take(&mut segments[1]),
-                between_design_and_dependencies: std::mem::take(&mut segments[2]),
-                between_dependencies_and_acceptance: std::mem::take(&mut segments[3]),
-                after_acceptance: std::mem::take(&mut segments[4]),
+                before_intent: normalized[..r0.start].to_owned(),
+                between_intent_and_design: normalized[r0.end..r1.start].to_owned(),
+                between_design_and_dependencies: normalized[r1.end..r2.start].to_owned(),
+                between_dependencies_and_acceptance: normalized[r2.end..r3.start].to_owned(),
+                after_acceptance: normalized[r3.end..].to_owned(),
             })
         }
 
-        /// Render validated [`PrBodySections`] into this parsed template layout,
-        /// omitting unused optional sections, verifying balanced code fences and
-        /// exact canonical top-level headings, bounding total length via
-        /// [`PrBodyText`], and verifying final text hygiene.
+        /// Validate each user section independently with `pulldown-cmark`,
+        /// render validated [`PrBodySections`] verbatim into this parsed
+        /// template layout (omitting unused optional sections), bound total
+        /// length via [`PrBodyText`], verify whole-document CommonMark
+        /// canonical headings, and enforce text hygiene.
         pub(crate) fn render(&self, sections: &PrBodySections) -> Result<ValidatedPrBody, String> {
-            let mut rendered = String::new();
-            rendered.push_str(&self.before_intent);
-            rendered.push_str(sections.intent().as_str());
-            rendered.push('\n');
-            rendered.push_str(&self.between_intent_and_design);
-            rendered.push_str(sections.design().as_str());
-            rendered.push('\n');
-            rendered.push_str(&self.between_design_and_dependencies);
+            validate_user_section_markdown("Intent", sections.intent().as_str())?;
+            validate_user_section_markdown("Design", sections.design().as_str())?;
             if let Some(deps) = sections.dependencies() {
-                let _ = write!(rendered, "## Dependencies\n\n{}\n", deps.as_str());
+                validate_user_section_markdown("Dependencies", deps.as_str())?;
             }
-            rendered.push_str(&self.between_dependencies_and_acceptance);
             if let Some(acc) = sections.acceptance() {
-                let _ = write!(rendered, "## Acceptance\n\n{}\n", acc.as_str());
+                validate_user_section_markdown("Acceptance", acc.as_str())?;
             }
-            rendered.push_str(&self.after_acceptance);
 
-            let final_body = normalize_rendered_markdown(&rendered);
+            let mut parts: Vec<String> = Vec::with_capacity(9);
+            push_trimmed_segment(&mut parts, &self.before_intent);
+            parts.push(sections.intent().as_str().to_owned());
+            push_trimmed_segment(&mut parts, &self.between_intent_and_design);
+            parts.push(sections.design().as_str().to_owned());
+            push_trimmed_segment(&mut parts, &self.between_design_and_dependencies);
+            if let Some(deps) = sections.dependencies() {
+                parts.push(format!("## Dependencies\n\n{}", deps.as_str()));
+            }
+            push_trimmed_segment(&mut parts, &self.between_dependencies_and_acceptance);
+            if let Some(acc) = sections.acceptance() {
+                parts.push(format!("## Acceptance\n\n{}", acc.as_str()));
+            }
+            push_trimmed_segment(&mut parts, &self.after_acceptance);
+
+            let final_body = parts.join("\n\n");
             let bounded = PrBodyText::try_new(final_body)
                 .map_err(|err| format!("rendered PR body exceeds repository limits: {err}"))?;
-            verify_rendered_structure(bounded.as_str(), sections)?;
+            verify_rendered_headings(bounded.as_str(), sections)?;
             validate_pr_text_hygiene("PR body", bounded.as_str())?;
             Ok(ValidatedPrBody(bounded))
         }
@@ -1011,27 +994,46 @@ pub(crate) fn run_with_runner(
     }
 }
 
+fn collapse_whitespace_for_hygiene(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
 /// Scan `text` for any forbidden PR hygiene violation (remaining HTML comment
 /// opener `<!--`, session-leak shorthand, or third-person owner references).
 ///
-/// Bare `-->` is permitted in rendered bodies so Mermaid diagrams (`A --> B`)
-/// are not rejected (`ParsedPrTemplate::parse` already rejects stray `-->` in
-/// the template itself).
+/// Collapses contiguous Unicode whitespace runs to single ASCII spaces before
+/// matching so wrapped lines (`as\ndiscussed`) and wide spacing
+/// (`Choice         1`) cannot evade detection. Bare `-->` is permitted in
+/// rendered bodies so Mermaid diagrams (`A --> B`) are not rejected.
 #[must_use]
 pub(crate) fn find_pr_hygiene_violation(text: &str) -> Option<(PrHygieneViolationKind, String)> {
     if text.contains("<!--") {
         return Some((PrHygieneViolationKind::HtmlComment, "<!--".to_owned()));
     }
-    if let Some(found) = SESSION_NUMBER_SHORTHAND_RE.find(text) {
+    let collapsed = collapse_whitespace_for_hygiene(text);
+    if let Some(found) = SESSION_NUMBER_SHORTHAND_RE.find(&collapsed) {
         return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
     }
-    if let Some(found) = SESSION_LETTER_SHORTHAND_RE.find(text) {
+    if let Some(found) = SESSION_LETTER_SHORTHAND_RE.find(&collapsed) {
         return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
     }
-    if let Some(found) = SESSION_PHRASE_SHORTHAND_RE.find(text) {
+    if let Some(found) = SESSION_PHRASE_SHORTHAND_RE.find(&collapsed) {
         return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
     }
-    if let Some(found) = THIRD_PERSON_OWNER_RE.find(text) {
+    if let Some(found) = THIRD_PERSON_OWNER_RE.find(&collapsed) {
         return Some((PrHygieneViolationKind::ThirdPersonOwner, found.as_str().to_owned()));
     }
     None
@@ -1060,7 +1062,7 @@ pub(crate) fn validate_pr_text_hygiene(label: &str, text: &str) -> Result<(), St
 /// Parse and hygiene-check a conventional `type(scope): imperative summary` PR title.
 pub(crate) fn parse_validated_pr_title(raw: &str) -> Result<PrTitle, String> {
     let title = PrTitle::parse(raw)?;
-    validate_pr_text_hygiene("PR title", title.summary().as_str())?;
+    validate_pr_text_hygiene("PR title", &title.summary().to_string())?;
     Ok(title)
 }
 

@@ -1001,6 +1001,8 @@ proptest! {
             "feat(scope): Add upper summary",
             "feat(scope): add period.",
             "feat(scope): add",
+            "feat(scope): add \u{00a0}",
+            "feat(scope): add \x07bell",
             "feat(scope): add  double space",
             "feat(scope): documenting workflow",
             "feat(scope): added: pr",
@@ -1010,6 +1012,8 @@ proptest! {
             prop_assert!(super::PrTitle::parse(bad).is_err());
         }
         prop_assert!(super::PrTitleSummary::parse("").is_err());
+        let too_long_summary = format!("add {}", "a".repeat(120));
+        prop_assert!(super::PrTitleSummary::parse(&too_long_summary).is_err());
 
         let raw_branch = format!("{owner}/add/{slug}");
         let parsed_branch = super::RepoBranchName::parse(&raw_branch);
@@ -1047,6 +1051,8 @@ proptest! {
             prop_assert_eq!(sections.acceptance(), Some(&design));
         }
         prop_assert!(super::PrSectionContent::parse_multiline("   ").is_err());
+        let unicode_blank = "\u{00a0}\u{2003}";
+        prop_assert!(super::PrSectionContent::parse_multiline(unicode_blank).is_err());
         prop_assert!(super::PrSectionContent::parse_multiline("a\0b").is_err());
         prop_assert!(super::PrSectionContent::parse_multiline("a\x07b").is_err());
         let body_ok = super::PrBodyText::try_new("Body text.".to_owned());

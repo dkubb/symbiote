@@ -41,7 +41,7 @@ Symbiote gate bindings:
   and automated slow-test/hotspot detection remains
   `planned (T-ADAPTER-CI-ARTIFACT-INGEST-S3-AND-PRUNE)` and
   `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
-  Branch names follow `dkubb/${verb}/${slug}` using the 9 closed
+  Branch names follow `<owner>/${verb}/${slug}` using the 9 closed
   `atomic-changes` verbs. `cargo xtask commit-msg --candidate <RANGE>`
   enforces strict candidate-range admission (72-byte wrap, closed 9-verb
   subjects without `and`/`or` or trailing periods, valid `- <Verb> <reason>.`
