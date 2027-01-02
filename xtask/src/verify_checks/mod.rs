@@ -359,7 +359,7 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_plan_yaml_port_budget",
         stratum: WorkStratum::L4Governance,
-        rule: "Keep plan.yaml root (first task) and leaf (end task) counts within the 64-port PlanFork/PlanJoin hard limit and warn at the 48-task soft threshold to archive completed leaves into docs/plan-archive.yaml.",
+        rule: "Keep plan.yaml root (first task) and leaf (end task) counts within the 64-port PlanFork/PlanJoin hard limit and warn at the 48-task soft threshold to archive completed tasks into docs/plan-archive.yaml.",
         distinction: "Prevents live plan.yaml from silently reaching the 64-port symbiote-petri ceiling and breaking dry-run compilation across branches.",
         origin_task: "T-SDLC-ARCHIVE-COMPLETED-PLAN-LEAVES",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/plan_ports.rs::check_plan_yaml_port_budget) (active)",

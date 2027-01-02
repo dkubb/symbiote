@@ -12,9 +12,13 @@ use yaml_rust2::{Yaml, YamlLoader};
 use crate::domain::TaskId;
 
 /// Soft warning threshold for `plan.yaml` first-task (root) or end-task (leaf)
-/// counts so contributors archive completed leaves into `docs/plan-archive.yaml`
+/// counts so contributors archive completed tasks into `docs/plan-archive.yaml`
 /// well before hitting the 64-port ceiling.
 pub(crate) const PLAN_PORT_SOFT_LIMIT: usize = 48;
+
+/// What lowers the counts. Archiving can add first tasks, and the preview does not
+/// count them, so this check has to run again afterwards.
+const PLAN_PORT_ADVICE: &str = "link open tasks, or preview which completed tasks can move with `dag-chart --file plan.yaml archive --to docs/plan-archive.yaml --prune-completed-deps --dry-run` and run `cargo xtask verify` again after the move (it can add first tasks)";
 
 /// Hard port limit matching `symbiote-petri` `MAX_OUTPUT_PLACES` (`PlanFork`)
 /// and `MAX_INPUT_PORTS` (`PlanJoin`).
@@ -53,26 +57,26 @@ pub(super) fn evaluate_plan_port_budget(
     let source = plan_path.display();
     if counts.roots > PLAN_PORT_HARD_LIMIT {
         return Err(format!(
-            "plan manifest `{source}` has {} first tasks (roots), exceeding the PlanFork limit of {PLAN_PORT_HARD_LIMIT}; archive completed tasks with no active or pending dependent into `docs/plan-archive.yaml`",
+            "plan manifest `{source}` has {} first tasks (roots), exceeding the PlanFork limit of {PLAN_PORT_HARD_LIMIT}; {PLAN_PORT_ADVICE}",
             counts.roots,
         ));
     }
     if counts.leaves > PLAN_PORT_HARD_LIMIT {
         return Err(format!(
-            "plan manifest `{source}` has {} end tasks (leaves), exceeding the PlanJoin limit of {PLAN_PORT_HARD_LIMIT}; archive completed tasks with no active or pending dependent into `docs/plan-archive.yaml`",
+            "plan manifest `{source}` has {} end tasks (leaves), exceeding the PlanJoin limit of {PLAN_PORT_HARD_LIMIT}; {PLAN_PORT_ADVICE}",
             counts.leaves,
         ));
     }
     let mut warnings = Vec::new();
     if counts.roots >= PLAN_PORT_SOFT_LIMIT {
         warnings.push(format!(
-            "plan manifest `{source}` has {} first tasks (roots) (soft limit {PLAN_PORT_SOFT_LIMIT}/{PLAN_PORT_HARD_LIMIT}); archive completed tasks with no active or pending dependent into `docs/plan-archive.yaml` before reaching the {PLAN_PORT_HARD_LIMIT}-port PlanFork limit",
+            "plan manifest `{source}` has {} first tasks (roots) (soft limit {PLAN_PORT_SOFT_LIMIT}/{PLAN_PORT_HARD_LIMIT}); before reaching the {PLAN_PORT_HARD_LIMIT}-port PlanFork limit, {PLAN_PORT_ADVICE}",
             counts.roots,
         ));
     }
     if counts.leaves >= PLAN_PORT_SOFT_LIMIT {
         warnings.push(format!(
-            "plan manifest `{source}` has {} end tasks (leaves) (soft limit {PLAN_PORT_SOFT_LIMIT}/{PLAN_PORT_HARD_LIMIT}); archive completed tasks with no active or pending dependent into `docs/plan-archive.yaml` before reaching the {PLAN_PORT_HARD_LIMIT}-port PlanJoin limit",
+            "plan manifest `{source}` has {} end tasks (leaves) (soft limit {PLAN_PORT_SOFT_LIMIT}/{PLAN_PORT_HARD_LIMIT}); before reaching the {PLAN_PORT_HARD_LIMIT}-port PlanJoin limit, {PLAN_PORT_ADVICE}",
             counts.leaves,
         ));
     }
