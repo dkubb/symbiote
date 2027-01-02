@@ -1182,10 +1182,14 @@ tasks:
 - id: T-BUG-COVERAGE-NONDETERMINISTIC-TIMING
   title: Eliminate timing-dependent coverage flakes in plan_runner and watch
   description: 'Maturity: publishable. Confirmed CI flake: commit 22c0aa7a3 (run 52132901411) failed Coverage Gate --property on attempt 1 (missed 4 regions, 1 function, 5 lines in apps/symbiote/src/plan_runner/execution.rs) and passed on attempt 2; probable timing flake in runs 52108882099 and 52109567543 missed 1 region in crates/symbiote-babl-runner/src/watch.rs. PROPTEST_RNG_SEED=0 fixes generated inputs but not OS thread or process timing. Keep retries = 0 (never paper over flakes with retries), isolate the exact timing-dependent branches in execution.rs and watch.rs, and drive them deterministically through injected clock/process ports or pure state-machine transitions so cargo xtask coverage --property is 100% deterministic across repeated runs. Acceptance: 10 consecutive local runs of the affected property suites show 0 missed regions/functions/lines/branches, and cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-APP
+  git_branch: dkubb/fix/coverage-nondeterministic-timing
+  git_base_revision: ae025997ad8245e6cb529cfc3c66ed8032c706ee
+  git_head_revision: d2c6ac7a2e03af2959a75679387e914397050ddb
+  evidence: Verified 10/10 consecutive PROPTEST_RNG_SEED=0 4-axis property coverage runs and fixed 4-axis coverage on symbiote and symbiote-babl-runner (nightly-2027-01-01, 36 files, R=19489/19489, F=2245/2245, L=20165/20165, B=2376/2376, 0 missed). Passed cargo xtask gate --level publishable --base ae025997a, verus (16/16), deny, commit-msg, skill git-review, and 3 rounds of dual-model non-author review (Claude Opus + GPT gpt-6.3-astra via dogfood sym, 0 code defects).
 - id: T-DST-CONTINUOUS
   title: Expand symbiote-sim DST coverage and run continuous bug-hunting sweeps
   description: 'Maturity: publishable. Expand symbiote-sim to stress deeper harness functionality: 3-level nested hierarchies, concurrent invocations of the same composite transition, guarded conflict branching, Stuck unmatched-token diagnosis, ArtifactStore fault statuses, and fuzzing CliWorkerPort and OpenResponsesWorkerPort. Run high-seed continuous chaos sweeps and escalate any discovered bug immediately to the coordinator for dag-chart triage.'
