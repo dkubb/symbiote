@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v21"
+  version: "2026-12-v22"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
