@@ -480,6 +480,40 @@ fn classifier_handles_hints_proposals_and_tensions() -> Result<(), String> {
     Ok(())
 }
 
+/// `T-BUG-REPORT-DROPS-CAUSES`: a cluster counts each signal, but names only
+/// the first 64 as its causes, and nothing says that others are missing.
+#[test]
+fn a_cluster_of_more_than_64_signals_leaves_out_causes() -> Result<(), String> {
+    let cluster_of = |signals: u64| -> Result<_, String> {
+        let mut log = SignalLog::with_defaults();
+        for seq in 1..=signals {
+            let event = obs_event(
+                SignalSource::StaticVerify,
+                WorkStratum::L3,
+                &["symbiote-babl"],
+                &["@BABL-13"],
+                "the same weakness again",
+                Some(PreventionLayer::DeterministicTool),
+                None,
+            )?;
+            assert!(log.admit(ev_id(1, seq)?, event).is_ok());
+        }
+        let report = analyze_signal_log(&log, &[]);
+        assert_eq!(report.clusters.len(), 1);
+        let cluster = &report.clusters[0];
+        Ok((cluster.recurrence_count, cluster.causal_parents.as_slice().to_vec()))
+    };
+
+    let (count, causes) = cluster_of(64)?;
+    assert_eq!((count, causes.len()), (64, 64));
+    assert_eq!(causes.last(), Some(&ev_id(1, 64)?));
+
+    let (count, causes) = cluster_of(65)?;
+    assert_eq!((count, causes.len()), (65, 64));
+    assert!(!causes.contains(&ev_id(1, 65)?));
+    Ok(())
+}
+
 #[test]
 fn clustering_ranking_and_retirement_ruling_flow() -> Result<(), String> {
     let (mut log, mut prefs) = seed_engine_fixture()?;
