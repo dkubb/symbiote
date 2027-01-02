@@ -319,7 +319,7 @@ claude -p --model "$CLAUDE_MODEL" --permission-mode plan \
 # and advancing LAST_VERIFIED only across a contiguous prefix cleared by RTI
 # exit 0 with matching working_tree == REVIEWED_TREE):
 PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
-  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
+  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2027-01-01}" \
   "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
   "${LAST_VERIFIED}..${REVIEWED_HEAD}"
 ```

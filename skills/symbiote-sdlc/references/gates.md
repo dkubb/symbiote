@@ -20,7 +20,7 @@ binds only Symbiote's exact commands, tooling, and layouts.
 Symbiote gate bindings:
 
 - **Test runners**: `cargo xtask test`, `coverage`, and `dst-cov` use
-  `cargo-nextest` (pinned `0.9.152` in CI, with `.config/nextest.toml` setting
+  `cargo-nextest` (pinned `0.9.155` in CI, with `.config/nextest.toml` setting
   `retries = 0`). Doctests run via `cargo test --workspace --doc`.
 - **Actions lockfile**: after editing `.github/workflows/*.yml`, run
   `gh actions-lock` and verify with `gh actions-lock --verify` and
@@ -212,7 +212,7 @@ cargo xtask rti --jobs 4 --fast --verbose "${BASE_REF}.." # checkpoint range
 # BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD per workflow-nets.md §2), and
 # verify RTI reports working_tree == REVIEWED_TREE:
 PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
-  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
+  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2027-01-01}" \
   "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
   "${LAST_VERIFIED}..${REVIEWED_HEAD}"
 
@@ -274,12 +274,15 @@ Symbiote-specific `rti` notes:
   `publishable` atomic-commit row passed with that exact SHA checked out —
   Stage 2 coverage-only, `--fast`, provisional, and range-tip results never
   qualify.
-- **`cargo xtask rti` exit-code caveat**: `"$RTI_BIN"` distinguishes exit `0`
-  (pass), `1` (uncovered or survived), and `2` (invalid, incomplete, or
-  superseded — never pass). `cargo xtask rti` prints the child's exact status
-  to stderr but collapses child `1` and `2` to exit `1`. Inspect stderr and
-  `target/rti/run-<ID>/events.jsonl` (or invoke `"$RTI_BIN"` directly when
-  scripting on exact exit `1` vs. `2`).
+- **`cargo xtask check` and `cargo xtask rti` exit-code mapping**: `"$RTI_BIN"`
+  distinguishes exit `0` (pass), `1` (uncovered or survived), and `2` (invalid,
+  incomplete, or superseded — never pass). `cargo xtask check` and
+  `cargo xtask rti` print the child's exact status to stderr and map confirmed
+  rejections (validated-span compiler errors or raw `rti` exit `1`) to exit `3`,
+  while mapping all other `xtask`, CLI, or raw `rti` exit `2` errors to exit
+  `1` (outer `cargo` may exit `101` before `xtask` runs, and signal termination
+  yields no exit code). Inspect stderr and `target/rti/run-<ID>/events.jsonl`
+  (or invoke `"$RTI_BIN"` directly when scripting on exact raw `rti` exit codes).
 - **`rti 0.1.0` `--capture-parent` workspace limit**: `--capture-parent`
   currently supports single library-only packages, not multi-package
   workspaces. If an exit-`2` log hits this in Symbiote, report command, exit
