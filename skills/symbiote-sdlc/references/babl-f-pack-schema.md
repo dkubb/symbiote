@@ -61,6 +61,7 @@ principles:
     - data-modelling
     - state-space-minimization
     - atomic-changes
+    - gh-review
     - surface-hardening
   preferences_file: spec/PREFERENCES.md
   preferences_union_command: cargo xtask preferences
@@ -227,6 +228,7 @@ cross_review:
         - offensive-verin-verus-shift-left
         - contract-and-glossary-parity
         - bug-vs-feature-scope-and-now-only
+        - externalized-draft-pr-inline-threads
       triage_route: "plan.yaml (confirmed bugs and authorized work) / Outputs section 5 (unproposed feature ideas to Dan)"
     - id: pre-publish-history-lens
       target_strata: [L1, L2, L3, L4]
@@ -243,6 +245,7 @@ cross_review:
         - analytical-grammar-and-sibling-audit
         - offensive-verin-verus-shift-left
         - identical-tree-clean-convergence
+        - externalized-draft-pr-inline-threads
       triage_route: "plan.yaml (confirmed bugs and authorized work) / Outputs section 5 (unproposed feature ideas to Dan)"
     - id: sop-read-back-reviewer
       target_strata: [L4]
@@ -259,8 +262,8 @@ cross_review:
 schema:
 
 - **Principles and preferences:** composed from `daas`, `sdlc`,
-  `data-modelling`, `state-space-minimization`, `atomic-changes`, and
-  `surface-hardening`, with repository-specific preferences recorded and
+  `data-modelling`, `state-space-minimization`, `atomic-changes`, `gh-review`,
+  and `surface-hardening`, with repository-specific preferences recorded and
   stratified in `spec/PREFERENCES.md`.
 - **Stratified rubrics:** every section in [`../SKILL.md`](../SKILL.md),
   [`gates.md`](gates.md), [`triad-and-glossary.md`](triad-and-glossary.md),

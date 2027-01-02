@@ -674,36 +674,84 @@ stratum rubric plus compact hard constraints:
        landing with zero rebuild on the happy path, or dropping `Q2` and
        re-merging `F2` onto the surviving base if `PR1` is evicted).
     1. **Permitted rebasing on unmerged PR branches:** Permit rebasing an
-       unmerged PR branch (1) to fold a CI fix directly into the commit that
-       caused it (reproduce, find the owning commit, fix it there, rebase the
-       later commits and dependent unmerged branches, push with
-       `--force-with-lease`, and repeat until green — never add fix-up commits
-       on top of a failing commit), (2) to reduce overall diff size, or (3) to
-       rewrite unshared `[WIP]` checkpoints into atomic commits.
+       unmerged PR branch (1) locally in Stage 3 (with Stage 4 publication as
+       the sole authority for pushing rewritten history via a single pinned
+       `--force-with-lease` push once Stage 4 passes) to fold a CI fix directly
+       into the commit that caused it (reproduce, find the owning commit, fix
+       it there, rebase the later commits and dependent unmerged branches,
+       re-verify, and repeat until green — never add fix-up commits on top of a
+       failing commit from Stage 3 onward, while Stage 2 Draft convergence
+       stays append-only until Stage 3), (2) to reduce overall diff size, or
+       (3) to rewrite unshared local `[WIP]` checkpoints or Stage 2 Draft-PR
+       follow-up commits into clean atomic commits in Stage 3.
     1. **Green feature head and ancestor-gated CI:** Run gates on branch `HEAD`
        on push. The feature head shows that the feature works by itself, and
        the merge commit shows that it works with the new base. Both must pass
-       every required check before a merge; they are the same commit if the
+       every required check before a merge, and they are the same commit if the
        base did not move. Push the merge commit only after the feature head
-       passed. Push no new commits onto a failing or running build: wait for
-       it, or replace its commit by a rebase, since
-       `.github/workflows/ci.yml` cancels the older run of a pull request via
-       `cancel-in-progress`. A failed, cancelled or still-running build on
-       `origin/<base>` or on any commit in `base..HEAD` blocks merging, also
-       if a later commit passed the same check. Repeat the run once no
-       other run of the pull request is active, since a rerun cancels it, or
-       leave a commit that is not on `origin/<base>` yet out by a rebase. A
-       commit in the middle that was never pushed as `HEAD` has no run and
-       needs none.
+       passed. During Stage 2 on a Draft PR (below), append-only follow-up
+       commits and `gh run cancel` are permitted to preserve inline review
+       thread anchors because Stage 3 rewrites those intermediate commits
+       locally (verifying that no retained commit in the entire normalized
+       `base..HEAD` keeps a failed, cancelled, or still-running CI run, waiting
+       for any running check on a retained commit to pass or rewriting it out)
+       and the single pinned
+       `--force-with-lease="refs/heads/<branch>:<PINNED_DRAFT_SHA>"` push after
+       Stage 4 verification removes cancelled or failed Stage 2 SHAs from
+       `base..HEAD` before `gh pr ready`. From Stage 3 onward, push no new
+       commits onto a failing or running build: wait for it, or replace its
+       commit by a rebase, since `.github/workflows/ci.yml` cancels the older
+       run of a pull request via `cancel-in-progress`. A failed, cancelled, or
+       still-running build on `origin/<base>` or on any retained commit in
+       `base..HEAD` blocks merging, also if a later commit passed the same
+       check. Repeat the run once no other run of the pull request is active,
+       since a rerun cancels it, or leave a commit that is not on
+       `origin/<base>` yet out by a rebase. A commit in the middle that was
+       never pushed as `HEAD` has no run and needs none.
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-SDLC-PARALLEL-MERGE-AND-FAULT-ASSERTION` (expanded in
-      `T-SDLC-DAG-MERGE-TOPOLOGY-AND-ANCESTOR-CI`).
+      `T-SDLC-DAG-MERGE-TOPOLOGY-AND-ANCESTOR-CI` and reconciled with Stage 2
+      Draft-PR convergence in
+      `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`).
     - `enforcement_owner`: `cargo xtask merge-pr` (fail-closed topology,
       parent-order, ancestor-build, and unchanged-base verification) and
       `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
       `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
       merge ancestry and ancestor-gated CI across all branches natively.
+- **Externalized Draft-PR, CI-first, and inline `gh-review` flow:** Run Stage 2
+    cross-model convergence in the open on a Draft pull request so Linux CI and
+    cross-model review execute in parallel while keeping review decisions
+    auditable. Follow
+    [`skills/symbiote-sdlc/references/workflow-nets.md`](../skills/symbiote-sdlc/references/workflow-nets.md)
+    §§ 2–3 for the full lifecycle (including `COMMENT` fallback on
+    self-authored PRs, local-only Stage 2 re-entry, thread closure rules,
+    Stage 3 normalization, and post-Stage-4 pinned lease pushes),
+    [`.github/pull_request_template.md`](../.github/pull_request_template.md)
+    for PR structure, and
+    [`.github/CONTRIBUTING.md`](../.github/CONTRIBUTING.md) for narrative style,
+    commit messages, inline prefixes, and `Round N` summaries. Push only
+    commits passing `cargo xtask commit-msg --candidate <base>..HEAD` (no
+    Draft-PR exemption in CI), cancel superseded CI runs manually via
+    `gh run cancel` on local blockers (automated cancellation
+    `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`), resolve all required review
+    threads before marking Ready (`required_review_thread_resolution: true`),
+    and land via `cargo xtask merge-pr` (moving to `cargo xtask pr`
+    `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`).
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/workflow-nets.md`,
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`, and
+      `skills/symbiote-sdlc/references/gates.md`) and GitHub ruleset
+      `required_review_thread_resolution: true` (`active`), with PR CLI
+      validation and local CI cancellation
+      `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)` and
+      `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`.
+    - `Revisit when:` `T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE`,
+      `T-XTASK-CI-CANCEL-LOCAL-FAILURE`, and dedicated agent GitHub accounts
+      mechanically enforce PR creation, thread resolution checks, and
+      local-blocker CI cancellation.
 - **Adopt proven practices immediately ("as-if" tool rule):** Practice every
     newly identified, ratified good practice immediately at the `Prose`
     (manual) rung as if its supporting automation already exists rather than
