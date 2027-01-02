@@ -2224,9 +2224,11 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
         &[String],
         &mut super::ci_telemetry::CiTelemetryRecorder,
     ) -> Result<(), String> = |_, _, _| Ok(());
+    let ok_exit_path: fn(&Path) -> Result<ExitCode, String> = |_| Ok(ExitCode::SUCCESS);
     let ok_exit_args: fn(&Path, &[String]) -> Result<ExitCode, String> =
         |_, _| Ok(ExitCode::SUCCESS);
-    let ok_rti: fn(&Path, bool, &[String]) -> Result<(), String> = |_, _, _| Ok(());
+    let ok_rti: fn(&Path, bool, &[String]) -> Result<ExitCode, String> =
+        |_, _, _| Ok(ExitCode::SUCCESS);
     let fail_path: fn(&Path) -> Result<(), String> = |_| Err("step failed".to_owned());
     let fail_rec: fn(&Path, &mut super::ci_telemetry::CiTelemetryRecorder) -> Result<(), String> =
         |_, _| Err("step failed".to_owned());
@@ -2235,7 +2237,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
 
     let ok_handlers = super::CommandHandlers {
         gate: ok_args,
-        check: ok_path,
+        check: ok_exit_path,
         isolated_check: ok_rec,
         fmt_check: ok_path,
         lint: ok_rec,
@@ -2312,7 +2314,7 @@ fn dispatch_with_telemetry_exports_reports_and_propagates_start_errors() -> Resu
     ) -> Result<(), String> = |_, _, _| Ok(());
     let ok_handlers = super::CommandHandlers {
         gate: ok_args,
-        check: ok_path,
+        check: |_| Ok(ExitCode::SUCCESS),
         isolated_check: ok_rec,
         fmt_check: ok_path,
         lint: ok_rec,
@@ -2328,7 +2330,7 @@ fn dispatch_with_telemetry_exports_reports_and_propagates_start_errors() -> Resu
         dst_cov: ok_args,
         dst_mutants: ok_args,
         deny: ok_rec,
-        rti: |_, _, _| Ok(()),
+        rti: |_, _, _| Ok(ExitCode::SUCCESS),
         primitive_audit: ok_args,
         merge_pr: ok_args,
         ci_fail_fast: |_, _| Ok(ExitCode::SUCCESS),
@@ -2339,6 +2341,17 @@ fn dispatch_with_telemetry_exports_reports_and_propagates_start_errors() -> Resu
     };
 
     let missing_repo = Path::new("/nonexistent-symbiote-telemetry-repo");
+    let rejected_handlers = super::CommandHandlers {
+        check: |_| Ok(ExitCode::from(crate::domain::GATE_REJECTED_EXIT_CODE)),
+        rti: |_, _, _| Ok(ExitCode::from(crate::domain::GATE_REJECTED_EXIT_CODE)),
+        ..ok_handlers
+    };
+    for cmd in [TaskCommand::Check, TaskCommand::Rti, TaskCommand::RtiAll] {
+        assert_eq!(
+            super::dispatch_with_telemetry(cmd, missing_repo, &[], &rejected_handlers, None),
+            Ok(ExitCode::from(crate::domain::GATE_REJECTED_EXIT_CODE))
+        );
+    }
     let temp_dir = TestTempDir::new("dispatch-telemetry-err")?;
     for cmd in [TaskCommand::Ci, TaskCommand::Coverage, TaskCommand::Deny] {
         assert!(
@@ -2385,7 +2398,6 @@ fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
     fn record_step(name: &'static str) {
         CI_ORDER.with(|steps| steps.borrow_mut().push(name));
     }
-    let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
     let ok_rec: fn(&Path, &mut super::ci_telemetry::CiTelemetryRecorder) -> Result<(), String> =
         |_, _| Ok(());
     let ok_args: fn(&Path, &[String]) -> Result<(), String> = |_, _| Ok(());
@@ -2394,10 +2406,11 @@ fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
         &[String],
         &mut super::ci_telemetry::CiTelemetryRecorder,
     ) -> Result<(), String> = |_, _, _| Ok(());
-    let ok_rti: fn(&Path, bool, &[String]) -> Result<(), String> = |_, _, _| Ok(());
+    let ok_rti: fn(&Path, bool, &[String]) -> Result<std::process::ExitCode, String> =
+        |_, _, _| Ok(std::process::ExitCode::SUCCESS);
     let recording_handlers = super::CommandHandlers {
         gate: ok_args,
-        check: ok_path,
+        check: |_| Ok(std::process::ExitCode::SUCCESS),
         commit_msg: |_, _| {
             record_step("commit_msg");
             Ok(())

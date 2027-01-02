@@ -1,13 +1,18 @@
 use std::num::{NonZeroU16, NonZeroU32};
 
 use super::{
-    AuditRuleId, AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSuite,
-    CoverageSuiteSelection, CoverageToolchain, CoverageTotals, CrateEdge, CrateTier,
-    DEFAULT_MUTANT_TIMEOUT_SECS, DepSection, DstMutantsMode, FullGitSha, GherkinStepKeyword,
-    GitBaseRef, GitOid, GlossaryScope, LeadingDashError, MAX_MUTANT_TIMEOUT_SECS,
-    MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, MutantsPathFilter, NonEmptyProvenanceField,
-    PackageName, ProvenanceKey, PublicTraitKind, ScenarioTag, SourceColumnNumber, SourceLineNumber,
-    StaticCrateEdge, TaskId, TierDependencyKind, VerusLinkageTier,
+    AttemptInclusion, AttemptProgress, AuditRuleId, AxisCounts, BisectProbeOutcome, BisectWindow,
+    CheckEvidence, CollapseAction, CollapseFailureKind, CoverageAxis, CoverageFloor, CoverageMode,
+    CoverageSuite, CoverageSuiteSelection, CoverageToolchain, CoverageTotals, CrateEdge, CrateTier,
+    DEFAULT_MUTANT_TIMEOUT_SECS, DepSection, DstMutantsMode, FullGitSha, GATE_REJECTED_EXIT_CODE,
+    GateExit, GherkinStepKeyword, GitBaseRef, GitOid, GlossaryScope, LeadingDashError,
+    MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, MutantsPathFilter,
+    NonEmptyProvenanceField, PackageName, ParentTipChoice, ParentTipRelation, ProbeDisposition,
+    ProvenanceKey, PublicTraitKind, PushAction, ReplayExit, ScenarioTag, SourceColumnNumber,
+    SourceLineNumber, StaticCrateEdge, TaskId, TierDependencyKind, VerusLinkageTier, WhatIfCiState,
+    WhatIfVerdictKind, classify_check_evidence, classify_gate_exit, classify_replay_exit,
+    classify_suite_attempt, decide_collapse_action, decide_probe_disposition,
+    decide_push_what_if_action, resolve_parent_tip, summarize_attempt_verdict,
 };
 
 #[test]
@@ -1026,6 +1031,144 @@ fn check_run_head_and_ancestor_truth_tables_fail_closed() {
                     && role != CheckRunRole::VerificationGate);
             let decision = decide_ancestor_check_run(outcome, role);
             assert_eq!(decision == AncestorCheckRunDecision::Accept, accepted);
+        }
+    }
+}
+
+#[test]
+fn try_reparent_verus_decision_models_and_bisect_window_hold_invariants() {
+    assert_eq!(WhatIfCiState::parse("pending"), Ok(WhatIfCiState::Pending));
+    assert_eq!(WhatIfCiState::Pending.as_str(), "pending");
+
+    for verdict in [
+        WhatIfVerdictKind::Empty,
+        WhatIfVerdictKind::Pending,
+        WhatIfVerdictKind::Passed,
+        WhatIfVerdictKind::Failed,
+    ] {
+        let push_expected = match verdict {
+            WhatIfVerdictKind::Passed => PushAction::AcceptPassed,
+            WhatIfVerdictKind::Pending => PushAction::PreservePending,
+            WhatIfVerdictKind::Empty | WhatIfVerdictKind::Failed => PushAction::DispatchWorkflow,
+        };
+        assert_eq!(decide_push_what_if_action(verdict), push_expected);
+        let collapse_expected = match verdict {
+            WhatIfVerdictKind::Passed => CollapseAction::AcceptPassed,
+            WhatIfVerdictKind::Pending => CollapseAction::WaitOnPending,
+            WhatIfVerdictKind::Empty => CollapseAction::RequirePriorDispatch,
+            WhatIfVerdictKind::Failed => CollapseAction::DeleteProbeAndFail,
+        };
+        assert_eq!(decide_collapse_action(verdict), collapse_expected);
+    }
+    for pending in [0usize, 1] {
+        for failed in [0usize, 1] {
+            for missing in [0usize, 1] {
+                for passed in [0usize, 1] {
+                    let expected = if pending > 0 {
+                        CheckEvidence::AnyPending
+                    } else if failed > 0 {
+                        CheckEvidence::AnyFailed
+                    } else if missing > 0 {
+                        CheckEvidence::MissingRequired
+                    } else if passed > 0 {
+                        CheckEvidence::CompletePassing
+                    } else {
+                        CheckEvidence::NoneObserved
+                    };
+                    assert_eq!(classify_check_evidence(pending, failed, missing, passed), expected);
+                }
+            }
+        }
+    }
+
+    for (rel, expected) in [
+        (ParentTipRelation::LocalOnly, ParentTipChoice::UseLocal),
+        (ParentTipRelation::Equal, ParentTipChoice::UseLocal),
+        (ParentTipRelation::LocalAhead, ParentTipChoice::UseLocal),
+        (ParentTipRelation::RemoteOnly, ParentTipChoice::UseRemote),
+        (ParentTipRelation::RemoteAhead, ParentTipChoice::UseRemote),
+        (ParentTipRelation::Diverged, ParentTipChoice::RejectDiverged),
+    ] {
+        assert_eq!(resolve_parent_tip(rel), expected);
+    }
+
+    for latest in [None, Some(10), Some(20)] {
+        for run_sid in [None, Some(10), Some(20), Some(30)] {
+            for is_wd in [false, true] {
+                let got = classify_suite_attempt(latest, run_sid, is_wd);
+                let expected = match (latest, run_sid) {
+                    (Some(l), Some(s)) if s == l => AttemptInclusion::LatestAttempt,
+                    (Some(l), Some(s)) if is_wd && s < l => AttemptInclusion::SupersededAttempt,
+                    _ => AttemptInclusion::UnrelatedSuite,
+                };
+                assert_eq!(got, expected);
+            }
+        }
+    }
+    {
+        use {AttemptProgress as Ap, CheckEvidence as Ce, WhatIfVerdictKind as Wv};
+        for p in [Ap::NoDispatch, Ap::InProgress, Ap::CompletedSuccess, Ap::CompletedFailed] {
+            for e in [
+                Ce::NoneObserved,
+                Ce::AnyPending,
+                Ce::AnyFailed,
+                Ce::MissingRequired,
+                Ce::CompletePassing,
+            ] {
+                let expected = match (p, e) {
+                    (Ap::NoDispatch, _) => Wv::Empty,
+                    (Ap::InProgress, _)
+                    | (
+                        Ap::CompletedSuccess,
+                        Ce::AnyPending | Ce::MissingRequired | Ce::NoneObserved,
+                    ) => Wv::Pending,
+                    (Ap::CompletedFailed, _) | (Ap::CompletedSuccess, Ce::AnyFailed) => Wv::Failed,
+                    (Ap::CompletedSuccess, Ce::CompletePassing) => Wv::Passed,
+                };
+                assert_eq!(summarize_attempt_verdict(p, e), expected);
+            }
+        }
+    }
+
+    for (kind, expected) in [
+        (CollapseFailureKind::CandidateRejected, ProbeDisposition::DeleteWithLease),
+        (CollapseFailureKind::BranchMoved, ProbeDisposition::PreserveProbe),
+        (CollapseFailureKind::Infrastructure, ProbeDisposition::PreserveProbe),
+    ] {
+        assert_eq!(decide_probe_disposition(kind), expected);
+    }
+}
+
+#[test]
+fn bisect_window_and_gate_exit_verus_models_hold_invariants() {
+    assert_eq!(GATE_REJECTED_EXIT_CODE, 3);
+    assert_eq!(classify_gate_exit(Some(0)), GateExit::Passed);
+    assert_eq!(classify_gate_exit(Some(i32::from(GATE_REJECTED_EXIT_CODE))), GateExit::Rejected);
+    for infra in [None, Some(1), Some(2), Some(101), Some(127), Some(-1)] {
+        assert_eq!(classify_gate_exit(infra), GateExit::Infrastructure);
+    }
+    for confirmed in [false, true] {
+        assert_eq!(classify_replay_exit(Some(0), confirmed), ReplayExit::Applied);
+        assert_eq!(classify_replay_exit(None, confirmed), ReplayExit::Infrastructure);
+        assert_eq!(classify_replay_exit(Some(128), confirmed), ReplayExit::Infrastructure);
+        assert_eq!(classify_replay_exit(Some(2), confirmed), ReplayExit::Infrastructure);
+    }
+    assert_eq!(classify_replay_exit(Some(1), true), ReplayExit::Conflict);
+    assert_eq!(classify_replay_exit(Some(1), false), ReplayExit::Infrastructure);
+
+    for len in 0usize..=6 {
+        for threshold in 0usize..=len {
+            let mut w = BisectWindow::new(len);
+            while let Some(mid) = w.next_mid() {
+                let outcome = if mid >= threshold {
+                    BisectProbeOutcome::Passed
+                } else {
+                    BisectProbeOutcome::Failed
+                };
+                w = w.step(outcome);
+            }
+            let expected = if threshold < len { Some(threshold) } else { None };
+            assert_eq!(w.best(), expected);
         }
     }
 }

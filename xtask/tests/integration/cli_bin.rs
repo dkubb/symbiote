@@ -2084,3 +2084,155 @@ fn ci_workflow_and_nextest_export_zstd_telemetry_artifacts() -> Result<(), Strin
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn check_and_rti_distinguish_candidate_rejection_from_infrastructure() -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = std::env::temp_dir().join(format!("xtask-gate-exit-{}", std::process::id()));
+    if temp.exists() {
+        fs::remove_dir_all(&temp)?;
+    }
+    let dir = temp.join("repo");
+    fs::create_dir_all(dir.join("src"))?;
+    fs::create_dir_all(dir.join("xtask/src"))?;
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"gate_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\nexclude = [\"xtask\"]\n",
+    )?;
+    fs::write(dir.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n")?;
+    fs::write(
+        dir.join("xtask/Cargo.toml"),
+        "[package]\nname = \"xtask\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(dir.join("xtask/src/main.rs"), "fn main() {}\n")?;
+    let fake_rti = temp.join("fake-rti.sh");
+    fs::write(
+        &fake_rti,
+        "#!/bin/sh\nif [ \"${FAKE_RTI_SIGNAL:-0}\" = \"1\" ]; then\n  kill -9 $$\nfi\nexit \"${FAKE_RTI_CODE:-0}\"\n",
+    )?;
+    fs::set_permissions(&fake_rti, fs::Permissions::from_mode(0o755))?;
+
+    let target_dir = temp.join("target");
+    let run_xtask =
+        |args: &[&str], envs: &[(&str, &str)]| -> std::io::Result<std::process::Output> {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
+            cmd.current_dir(&dir)
+                .args(args)
+                .env("CARGO_TARGET_DIR", &target_dir)
+                .env("RTI_BIN", &fake_rti);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            cmd.output()
+        };
+
+    // Real `xtask rti` exit-code contract: raw 0 -> 0, raw 1 -> 3 (rejected), raw 2 -> 1 (invalid/infra), signal -> 1.
+    assert_eq!(run_xtask(&["rti"], &[("FAKE_RTI_CODE", "0")])?.status.code(), Some(0));
+    assert_eq!(run_xtask(&["rti"], &[("FAKE_RTI_CODE", "1")])?.status.code(), Some(3));
+    assert_eq!(run_xtask(&["rti"], &[("FAKE_RTI_CODE", "2")])?.status.code(), Some(1));
+    assert_eq!(run_xtask(&["rti"], &[("FAKE_RTI_SIGNAL", "1")])?.status.code(), Some(1));
+
+    // Real `xtask check`: warning-producing crate exits 0 and forwards rendered warning on stderr.
+    fs::write(dir.join("src/lib.rs"), "pub fn warn_me() -> u32 { let unused_var = 1u32; 1 }\n")?;
+    let warn_ok = run_xtask(&["check"], &[])?;
+    assert_eq!(
+        warn_ok.status.code(),
+        Some(0),
+        "warning-only check must exit 0, stderr={}",
+        String::from_utf8_lossy(&warn_ok.stderr)
+    );
+    let warn_stderr = String::from_utf8_lossy(&warn_ok.stderr);
+    assert!(
+        warn_stderr.contains("unused_var"),
+        "exit-0 check must preserve rendered warnings on stderr, got: {warn_stderr}"
+    );
+
+    // Real `xtask check`: broken RUSTC exits 101 without compiler JSON -> 1 (infra).
+    let broken_rustc = run_xtask(&["check"], &[("RUSTC", "/dev/null/rustc")])?;
+    assert_eq!(
+        broken_rustc.status.code(),
+        Some(1),
+        "broken RUSTC must report infra exit 1, stderr={}",
+        String::from_utf8_lossy(&broken_rustc.stderr)
+    );
+    // Real `xtask check`: genuine compiler error emits compiler-message JSON on exit 101 -> 3 (rejected).
+    fs::write(dir.join("src/lib.rs"), "pub fn broken() -> u32 { \"nope\" }\n")?;
+    let compile_err = run_xtask(&["check"], &[])?;
+    assert_eq!(
+        compile_err.status.code(),
+        Some(3),
+        "compiler error must report rejected exit 3, stderr={}",
+        String::from_utf8_lossy(&compile_err.stderr)
+    );
+
+    fs::remove_dir_all(&temp)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn try_reparent_pins_github_com_repo_even_with_conflicting_ambient_gh_host() -> std::io::Result<()>
+{
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = std::env::temp_dir().join(format!("xtask-gh-host-pin-{}", std::process::id()));
+    if temp.exists() {
+        fs::remove_dir_all(&temp)?;
+    }
+    let repo = temp.join("repo");
+    let bin_dir = temp.join("bin");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&bin_dir)?;
+    let mut init_cmd = Command::new("git");
+    clear_caller_git_env(&mut init_cmd);
+    let init = init_cmd
+        .current_dir(&repo)
+        .args(["init", "-q", "-b", "main"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .status()?;
+    assert!(init.success());
+    let mut add_remote_cmd = Command::new("git");
+    clear_caller_git_env(&mut add_remote_cmd);
+    let add_remote = add_remote_cmd
+        .current_dir(&repo)
+        .args(["remote", "add", "origin", "https://github.com/dkubb/symbiote.git"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .status()?;
+    assert!(add_remote.success());
+
+    let fake_gh = bin_dir.join("gh");
+    fs::write(
+        &fake_gh,
+        "#!/bin/sh\nif [ \"$1\" = \"repo\" ] && [ \"$2\" = \"view\" ]; then\n  printf 'dkubb/symbiote\\n'\n  exit 0\nfi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n  case \"$*\" in\n    *\"--repo github.com/dkubb/symbiote\"*) echo \"GH_HOST_PINNED_OK:$GH_HOST\" >&2; exit 1 ;;\n    *) echo \"MISSING_HOST_QUALIFIED_REPO:$*\" >&2; exit 2 ;;\n  esac\nfi\necho \"UNEXPECTED_GH:$*\" >&2\nexit 3\n",
+    )?;
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755))?;
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+
+    let mut out_cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    clear_caller_git_env(&mut out_cmd);
+    let out = out_cmd
+        .current_dir(&repo)
+        .args(["try-reparent", "dkubb/add/child", "--onto", "main", "--push-what-if"])
+        .env("PATH", &path_env)
+        .env("GH_HOST", "enterprise.example.test")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("GH_HOST_PINNED_OK:enterprise.example.test"),
+        "expected host-qualified --repo github.com/dkubb/symbiote under conflicting GH_HOST, stderr={stderr}"
+    );
+
+    fs::remove_dir_all(&temp)?;
+    Ok(())
+}

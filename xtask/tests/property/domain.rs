@@ -787,4 +787,142 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn try_reparent_verus_models_and_bisect_window_hold_invariants(
+        len in 0usize..=16,
+        threshold_offset in 0usize..=16,
+    ) {
+        prop_assert_eq!(super::WhatIfCiState::parse("pending"), Ok(super::WhatIfCiState::Pending));
+        prop_assert_eq!(super::WhatIfCiState::Pending.as_str(), "pending");
+
+        for verdict in [
+            super::WhatIfVerdictKind::Empty,
+            super::WhatIfVerdictKind::Pending,
+            super::WhatIfVerdictKind::Passed,
+            super::WhatIfVerdictKind::Failed,
+        ] {
+            let push_expected = match verdict {
+                super::WhatIfVerdictKind::Passed => super::PushAction::AcceptPassed,
+                super::WhatIfVerdictKind::Pending => super::PushAction::PreservePending,
+                super::WhatIfVerdictKind::Empty | super::WhatIfVerdictKind::Failed => {
+                    super::PushAction::DispatchWorkflow
+                }
+            };
+            prop_assert_eq!(super::decide_push_what_if_action(verdict), push_expected);
+            let collapse_expected = match verdict {
+                super::WhatIfVerdictKind::Passed => super::CollapseAction::AcceptPassed,
+                super::WhatIfVerdictKind::Pending => super::CollapseAction::WaitOnPending,
+                super::WhatIfVerdictKind::Empty => super::CollapseAction::RequirePriorDispatch,
+                super::WhatIfVerdictKind::Failed => super::CollapseAction::DeleteProbeAndFail,
+            };
+            prop_assert_eq!(super::decide_collapse_action(verdict), collapse_expected);
+        }
+        for pending in [0usize, 1] {
+            for failed in [0usize, 1] {
+                for missing in [0usize, 1] {
+                    for passed in [0usize, 1] {
+                        let expected = if pending > 0 {
+                            super::CheckEvidence::AnyPending
+                        } else if failed > 0 {
+                            super::CheckEvidence::AnyFailed
+                        } else if missing > 0 {
+                            super::CheckEvidence::MissingRequired
+                        } else if passed > 0 {
+                            super::CheckEvidence::CompletePassing
+                        } else {
+                            super::CheckEvidence::NoneObserved
+                        };
+                        prop_assert_eq!(
+                            super::classify_check_evidence(pending, failed, missing, passed),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+
+        for (rel, expected) in [
+            (super::ParentTipRelation::LocalOnly, super::ParentTipChoice::UseLocal),
+            (super::ParentTipRelation::Equal, super::ParentTipChoice::UseLocal),
+            (super::ParentTipRelation::LocalAhead, super::ParentTipChoice::UseLocal),
+            (super::ParentTipRelation::RemoteOnly, super::ParentTipChoice::UseRemote),
+            (super::ParentTipRelation::RemoteAhead, super::ParentTipChoice::UseRemote),
+            (super::ParentTipRelation::Diverged, super::ParentTipChoice::RejectDiverged),
+        ] {
+            prop_assert_eq!(super::resolve_parent_tip(rel), expected);
+        }
+
+        for latest in [None, Some(10), Some(20)] {
+            for run_sid in [None, Some(10), Some(20), Some(30)] {
+                for is_wd in [false, true] {
+                    let got = super::classify_suite_attempt(latest, run_sid, is_wd);
+                    let expected = match (latest, run_sid) {
+                        (Some(l), Some(s)) if s == l => super::AttemptInclusion::LatestAttempt,
+                        (Some(l), Some(s)) if is_wd && s < l => {
+                            super::AttemptInclusion::SupersededAttempt
+                        }
+                        _ => super::AttemptInclusion::UnrelatedSuite,
+                    };
+                    prop_assert_eq!(got, expected);
+                }
+            }
+        }
+        {
+            use super::{AttemptProgress as Ap, CheckEvidence as Ce, WhatIfVerdictKind as Wv};
+            for p in [Ap::NoDispatch, Ap::InProgress, Ap::CompletedSuccess, Ap::CompletedFailed] {
+                for e in [Ce::NoneObserved, Ce::AnyPending, Ce::AnyFailed, Ce::MissingRequired, Ce::CompletePassing] {
+                    let expected = match (p, e) {
+                        (Ap::NoDispatch, _) => Wv::Empty,
+                        (Ap::InProgress, _)
+                        | (Ap::CompletedSuccess, Ce::AnyPending | Ce::MissingRequired | Ce::NoneObserved) => {
+                            Wv::Pending
+                        }
+                        (Ap::CompletedFailed, _) | (Ap::CompletedSuccess, Ce::AnyFailed) => Wv::Failed,
+                        (Ap::CompletedSuccess, Ce::CompletePassing) => Wv::Passed,
+                    };
+                    prop_assert_eq!(super::summarize_attempt_verdict(p, e), expected);
+                }
+            }
+        }
+
+        for (kind, expected) in [
+            (
+                super::CollapseFailureKind::CandidateRejected,
+                super::ProbeDisposition::DeleteWithLease,
+            ),
+            (super::CollapseFailureKind::BranchMoved, super::ProbeDisposition::PreserveProbe),
+            (super::CollapseFailureKind::Infrastructure, super::ProbeDisposition::PreserveProbe),
+        ] {
+            prop_assert_eq!(super::decide_probe_disposition(kind), expected);
+        }
+
+        prop_assert_eq!(super::GATE_REJECTED_EXIT_CODE, 3);
+        prop_assert_eq!(super::classify_gate_exit(Some(0)), super::GateExit::Passed);
+        prop_assert_eq!(super::classify_gate_exit(Some(3)), super::GateExit::Rejected);
+        for infra in [None, Some(1), Some(2), Some(101), Some(127), Some(-1)] {
+            prop_assert_eq!(super::classify_gate_exit(infra), super::GateExit::Infrastructure);
+        }
+        for confirmed in [false, true] {
+            prop_assert_eq!(super::classify_replay_exit(Some(0), confirmed), super::ReplayExit::Applied);
+            prop_assert_eq!(super::classify_replay_exit(None, confirmed), super::ReplayExit::Infrastructure);
+            prop_assert_eq!(super::classify_replay_exit(Some(128), confirmed), super::ReplayExit::Infrastructure);
+            prop_assert_eq!(super::classify_replay_exit(Some(2), confirmed), super::ReplayExit::Infrastructure);
+        }
+        prop_assert_eq!(super::classify_replay_exit(Some(1), true), super::ReplayExit::Conflict);
+        prop_assert_eq!(super::classify_replay_exit(Some(1), false), super::ReplayExit::Infrastructure);
+
+        let threshold = threshold_offset.min(len);
+        let mut w = super::BisectWindow::new(len);
+        while let Some(mid) = w.next_mid() {
+            let outcome = if mid >= threshold {
+                super::BisectProbeOutcome::Passed
+            } else {
+                super::BisectProbeOutcome::Failed
+            };
+            w = w.step(outcome);
+        }
+        let expected = if threshold < len { Some(threshold) } else { None };
+        prop_assert_eq!(w.best(), expected);
+    }
 }

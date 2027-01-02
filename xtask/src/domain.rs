@@ -1448,13 +1448,804 @@ pub enum WhatIfCiState {
     /// Hosted what-if CI was not requested (`--push-what-if` and `--collapse` absent).
     #[verin(wire = "not-requested")]
     NotRequested,
-    /// Reparented HEAD was pushed to `dkubb/try/reparent-<slug>` and CI was dispatched.
+    /// Reparented HEAD was pushed to the probe ref and hosted CI was newly dispatched.
     #[verin(wire = "dispatched")]
     Dispatched,
+    /// Existing hosted what-if CI probe is already queued or running without duplicate dispatch.
+    #[verin(wire = "pending")]
+    Pending,
     /// All required grandparent checks passed on the reparented HEAD SHA.
     #[verin(wire = "passed")]
     Passed,
 }
+
+mod try_reparent_proofs {
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::use_type_invariant;
+
+    verin::verus! {
+        /// Closed verdict class of hosted what-if CI check runs for `try-reparent`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum WhatIfVerdictKind {
+            /// No verification check runs observed on the candidate SHA yet.
+            Empty,
+            /// One or more required checks are still queued, running, or missing.
+            Pending,
+            /// All required checks passed on the candidate SHA.
+            Passed,
+            /// At least one check failed or was rejected fail-closed.
+            Failed,
+        }
+
+        /// Closed action selected by `try-reparent --push-what-if` for a hosted CI verdict.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum PushAction {
+            /// Candidate checks passed and require no new dispatch.
+            AcceptPassed,
+            /// Preserve the pending remote probe ref without duplicating dispatch.
+            PreservePending,
+            /// Push the candidate ref with lease and trigger `workflow_dispatch` CI.
+            DispatchWorkflow,
+        }
+
+        /// Closed action selected by `try-reparent --collapse` for a hosted CI verdict.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CollapseAction {
+            /// Candidate checks passed and may proceed to Stage 3 RTI and promotion.
+            AcceptPassed,
+            /// Preserve the pending remote probe ref and fail closed until green.
+            WaitOnPending,
+            /// Preserve any existing remote probe ref and require prior `--push-what-if`.
+            RequirePriorDispatch,
+            /// Delete the failed remote probe ref with lease and fail closed.
+            DeleteProbeAndFail,
+        }
+
+        /// Closed relationship between local and remote tips of the parent branch.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ParentTipRelation {
+            /// Parent exists only locally and was confirmed absent on the remote.
+            LocalOnly,
+            /// Parent exists only on the remote tracking ref.
+            RemoteOnly,
+            /// Local and remote parent refs point to the same commit SHA.
+            Equal,
+            /// Local parent ref is strictly ahead of the remote tracking ref.
+            LocalAhead,
+            /// Remote parent ref is strictly ahead of the local ref.
+            RemoteAhead,
+            /// Local and remote parent refs have diverged without ancestry.
+            Diverged,
+        }
+
+        /// Closed resolution decision for selecting the canonical parent tip.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ParentTipChoice {
+            /// Use the local `refs/heads/<parent>` commit SHA.
+            UseLocal,
+            /// Use the fetched `refs/remotes/<remote>/<parent>` commit SHA.
+            UseRemote,
+            /// Refuse to proceed because local and remote parent tips diverged.
+            RejectDiverged,
+        }
+
+        /// Specification for strictly monotonic saturating deterministic committer timestamp.
+        pub open spec fn spec_next_deterministic_committer_timestamp(
+            prev_ts: u64,
+            source_ts: u64,
+        ) -> u64 {
+            let min_next: u64 = if prev_ts == u64::MAX { u64::MAX } else { (prev_ts + 1) as u64 };
+            if source_ts >= min_next { source_ts } else { min_next }
+        }
+
+        /// Compute the deterministic replay committer timestamp strictly after `prev_ts`
+        /// (saturating at `u64::MAX`) while preserving `source_ts` when already strictly newer.
+        #[inline]
+        #[must_use]
+        pub const fn next_deterministic_committer_timestamp(prev_ts: u64, source_ts: u64) -> (out: u64)
+            ensures
+                out == spec_next_deterministic_committer_timestamp(prev_ts, source_ts),
+                out >= source_ts,
+                prev_ts < u64::MAX ==> out > prev_ts,
+                prev_ts == u64::MAX ==> out == u64::MAX,
+        {
+            let min_next = if prev_ts == u64::MAX { u64::MAX } else { prev_ts + 1 };
+            if source_ts >= min_next { source_ts } else { min_next }
+        }
+
+        /// Compute overflow-free binary-search midpoint in `[lo, hi)`.
+        #[inline]
+        #[must_use]
+        pub const fn bisect_midpoint(lo: usize, hi: usize) -> (mid: usize)
+            requires
+                lo < hi,
+            ensures
+                lo <= mid && mid < hi,
+                mid == lo + (hi - lo) / 2,
+        {
+            lo + (hi - lo) / 2
+        }
+
+        /// Exit code returned by `xtask` itself for `cargo xtask check` and
+        /// `cargo xtask rti` when a candidate is confirmed rejected (`0` pass,
+        /// `3` confirmed rejection, and `1` for all other `xtask`, CLI, or raw
+        /// `rti` exit-`2` errors, while outer `cargo` may exit `101` before
+        /// `xtask` runs and signal termination yields `None`).
+        pub const GATE_REJECTED_EXIT_CODE: u8 = 3;
+
+        /// Closed outcome class of a subprocess verification gate (`cargo xtask check` / `rti`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum GateExit {
+            Passed,
+            Rejected,
+            Infrastructure,
+        }
+
+        /// Specification classifier for subprocess gate exit codes.
+        pub open spec fn spec_classify_gate_exit(status_code: Option<i32>) -> GateExit {
+            match status_code {
+                Some(0i32) => GateExit::Passed,
+                Some(code) if code == GATE_REJECTED_EXIT_CODE as i32 => GateExit::Rejected,
+                _ => GateExit::Infrastructure,
+            }
+        }
+
+        /// Classify a subprocess gate's exit status into [`GateExit`].
+        ///
+        /// Proves that signal termination (`None`) and generic/tool failures (any code other
+        /// than `0` or `GATE_REJECTED_EXIT_CODE`) never classify as `Rejected`.
+        #[inline]
+        #[must_use]
+        pub const fn classify_gate_exit(status_code: Option<i32>) -> (out: GateExit)
+            ensures
+                out == spec_classify_gate_exit(status_code),
+                status_code is None ==> out == GateExit::Infrastructure,
+                (out == GateExit::Passed) <==> (status_code == Some(0i32)),
+                (out == GateExit::Rejected) <==> (status_code == Some(GATE_REJECTED_EXIT_CODE as i32)),
+        {
+            match status_code {
+                Some(0) => GateExit::Passed,
+                Some(code) if code == GATE_REJECTED_EXIT_CODE as i32 => GateExit::Rejected,
+                _ => GateExit::Infrastructure,
+            }
+        }
+
+        /// Closed outcome class of a `git cherry-pick` replay step.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ReplayExit {
+            /// Commit applied cleanly (`status == Some(0)`).
+            Applied,
+            /// Commit hit a confirmed merge conflict or empty cherry-pick (`status == Some(1)` with conflict evidence).
+            Conflict,
+            /// Non-conflict Git/signal/fatal failure (`None`, `128`, or unconfirmed non-zero exit).
+            Infrastructure,
+        }
+
+        /// Specification classifier for `git cherry-pick` exit status and conflict evidence.
+        pub open spec fn spec_classify_replay_exit(
+            status_code: Option<i32>,
+            confirmed_conflict: bool,
+        ) -> ReplayExit {
+            match status_code {
+                Some(0i32) => ReplayExit::Applied,
+                Some(1i32) if confirmed_conflict => ReplayExit::Conflict,
+                _ => ReplayExit::Infrastructure,
+            }
+        }
+
+        /// Classify a `git cherry-pick` invocation into [`ReplayExit`].
+        ///
+        /// Proves that signal termination (`None`), fatal Git errors (`Some(128)`), and any
+        /// non-zero exit lacking affirmative conflict evidence classify as `Infrastructure`
+        /// rather than a replay conflict.
+        #[inline]
+        #[must_use]
+        pub const fn classify_replay_exit(
+            status_code: Option<i32>,
+            confirmed_conflict: bool,
+        ) -> (out: ReplayExit)
+            ensures
+                out == spec_classify_replay_exit(status_code, confirmed_conflict),
+                status_code is None ==> out == ReplayExit::Infrastructure,
+                status_code == Some(128i32) ==> out == ReplayExit::Infrastructure,
+                (!confirmed_conflict && status_code != Some(0i32))
+                    ==> out == ReplayExit::Infrastructure,
+                (out == ReplayExit::Applied) <==> (status_code == Some(0i32)),
+                (out == ReplayExit::Conflict) <==> (status_code == Some(1i32) && confirmed_conflict),
+        {
+            match status_code {
+                Some(0) => ReplayExit::Applied,
+                Some(1) if confirmed_conflict => ReplayExit::Conflict,
+                _ => ReplayExit::Infrastructure,
+            }
+        }
+
+        /// Closed probe outcome fed to [`BisectWindow::step`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum BisectProbeOutcome {
+            Passed,
+            Failed,
+        }
+
+        /// Verified half-open binary-search window `[lo, hi)` over `0..len` candidate indices.
+        ///
+        /// `hi == len` denotes that no passing candidate has been found yet, while
+        /// `hi < len` uniquely represents the shortest passing candidate index discovered so far.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct BisectWindow {
+            len: usize,
+            lo: usize,
+            hi: usize,
+        }
+
+        impl BisectWindow {
+            /// Representation invariant enforced on every [`BisectWindow`] value.
+            #[verifier::type_invariant]
+            spec fn wf(self) -> bool {
+                self.lo <= self.hi && self.hi <= self.len
+            }
+
+            /// Ghost length of the search domain.
+            pub closed spec fn spec_len(&self) -> usize {
+                self.len
+            }
+
+            /// Ghost inclusive lower bound of the active search window.
+            pub closed spec fn spec_lo(&self) -> usize {
+                self.lo
+            }
+
+            /// Ghost exclusive upper bound of the active search window.
+            pub closed spec fn spec_hi(&self) -> usize {
+                self.hi
+            }
+
+            /// Ghost derived best passing index (`Some(hi)` iff `hi < len`).
+            pub open spec fn spec_best(&self) -> Option<usize> {
+                if self.spec_hi() < self.spec_len() {
+                    Some(self.spec_hi())
+                } else {
+                    None
+                }
+            }
+
+            /// Specification constructor for an initial window over `0..len`.
+            pub closed spec fn spec_new(len: usize) -> Self {
+                Self { len, lo: 0, hi: len }
+            }
+
+            /// Specification transition advancing `self` at its internal midpoint for `outcome`.
+            pub closed spec fn spec_step(self, outcome: BisectProbeOutcome) -> Self {
+                let mid = (self.lo + (self.hi - self.lo) / 2) as usize;
+                match outcome {
+                    BisectProbeOutcome::Passed => Self { len: self.len, lo: self.lo, hi: mid },
+                    BisectProbeOutcome::Failed => Self { len: self.len, lo: (mid + 1) as usize, hi: self.hi },
+                }
+            }
+
+            /// Construct an initial binary-search window spanning `0..len`.
+            #[inline]
+            #[must_use]
+            pub const fn new(len: usize) -> (out: Self)
+                ensures
+                    out == Self::spec_new(len),
+                    out.spec_len() == len,
+                    out.spec_lo() == 0,
+                    out.spec_hi() == len,
+                    out.spec_best() is None,
+            {
+                Self { len, lo: 0, hi: len }
+            }
+
+            /// Return the next in-bounds midpoint `mid` in `[lo, hi)`, or `None` when converged.
+            #[inline]
+            #[must_use]
+            pub const fn next_mid(&self) -> (out: Option<usize>)
+                ensures
+                    (out is Some) <==> (self.spec_lo() < self.spec_hi()),
+                    out matches Some(m) ==> (
+                        self.spec_lo() <= m
+                            && m < self.spec_hi()
+                            && m < self.spec_len()
+                            && m == self.spec_lo() + (self.spec_hi() - self.spec_lo()) / 2
+                    ),
+            {
+                proof { use_type_invariant(self); }
+                if self.lo < self.hi { Some(bisect_midpoint(self.lo, self.hi)) } else { None }
+            }
+
+            /// Advance the search window using its internally computed midpoint and probe `outcome`.
+            #[inline]
+            #[must_use]
+            pub const fn step(self, outcome: BisectProbeOutcome) -> (out: Self)
+                requires
+                    self.spec_lo() < self.spec_hi(),
+                ensures
+                    out == self.spec_step(outcome),
+                    out.spec_len() == self.spec_len(),
+                    (out.spec_hi() - out.spec_lo()) < (self.spec_hi() - self.spec_lo()),
+            {
+                proof { use_type_invariant(&self); }
+                let mid = bisect_midpoint(self.lo, self.hi);
+                match outcome {
+                    BisectProbeOutcome::Passed => Self { len: self.len, lo: self.lo, hi: mid },
+                    BisectProbeOutcome::Failed => Self { len: self.len, lo: mid + 1, hi: self.hi },
+                }
+            }
+
+            /// Return the shortest passing candidate index found so far, if any.
+            #[inline]
+            #[must_use]
+            pub const fn best(&self) -> (out: Option<usize>)
+                ensures
+                    out == self.spec_best(),
+                    out matches Some(b) ==> b < self.spec_len(),
+            {
+                proof { use_type_invariant(self); }
+                if self.hi < self.len { Some(self.hi) } else { None }
+            }
+        }
+
+        /// Upward-closed monotonicity predicate over candidate domain `0..len`.
+        pub open spec fn spec_bisect_monotone(len: usize, pred: spec_fn(usize) -> bool) -> bool {
+            forall|i: usize, j: usize|
+                i <= j && j < len && #[trigger] pred(i) ==> #[trigger] pred(j)
+        }
+
+        /// Inductive loop invariant linking a [`BisectWindow`] to a predicate `pred`:
+        /// every index strictly below `lo` fails `pred`, and whenever `hi < len`, `hi` passes `pred`.
+        pub open spec fn spec_bisect_consistent(
+            w: BisectWindow,
+            pred: spec_fn(usize) -> bool,
+        ) -> bool {
+            w.spec_lo() <= w.spec_hi()
+                && w.spec_hi() <= w.spec_len()
+                && (forall|i: usize| i < w.spec_lo() ==> !#[trigger] pred(i))
+                && (w.spec_hi() < w.spec_len() ==> #[trigger] pred(w.spec_hi()))
+        }
+
+        /// Base case: an initial [`BisectWindow::spec_new`] satisfies [`spec_bisect_consistent`].
+        pub proof fn lemma_bisect_window_new_consistent(len: usize, pred: spec_fn(usize) -> bool)
+            ensures
+                spec_bisect_consistent(BisectWindow::spec_new(len), pred),
+        {
+        }
+
+        /// Inductive step: advancing a consistent window with the true `pred(mid)` outcome
+        /// preserves [`spec_bisect_consistent`] and strictly decreases `hi - lo`.
+        pub proof fn lemma_bisect_window_step_consistent(
+            w: BisectWindow,
+            pred: spec_fn(usize) -> bool,
+            outcome: BisectProbeOutcome,
+        )
+            requires
+                spec_bisect_monotone(w.spec_len(), pred),
+                spec_bisect_consistent(w, pred),
+                w.spec_lo() < w.spec_hi(),
+                (outcome == BisectProbeOutcome::Passed)
+                    <==> pred((w.spec_lo() + (w.spec_hi() - w.spec_lo()) / 2) as usize),
+            ensures
+                spec_bisect_consistent(w.spec_step(outcome), pred),
+                (w.spec_step(outcome).spec_hi() - w.spec_step(outcome).spec_lo())
+                    < (w.spec_hi() - w.spec_lo()),
+        {
+            let mid = (w.spec_lo() + (w.spec_hi() - w.spec_lo()) / 2) as usize;
+            match outcome {
+                BisectProbeOutcome::Passed => {}
+                BisectProbeOutcome::Failed => {
+                    assert forall|i: usize| i < mid + 1 implies !#[trigger] pred(i) by {
+                        if pred(i) {
+                            assert(i <= mid && mid < w.spec_len());
+                            assert(pred(mid));
+                        }
+                    };
+                }
+            }
+        }
+
+        /// Convergence corollary: a converged consistent window yields the unique minimum
+        /// passing index (or `None` iff no index in `0..len` passes `pred`).
+        pub proof fn lemma_bisect_window_minimality(w: BisectWindow, pred: spec_fn(usize) -> bool)
+            requires
+                spec_bisect_consistent(w, pred),
+                w.spec_lo() == w.spec_hi(),
+            ensures
+                match w.spec_best() {
+                    Some(b) => b < w.spec_len() && pred(b) && forall|k: usize| k < b ==> !#[trigger] pred(k),
+                    None => forall|k: usize| k < w.spec_len() ==> !#[trigger] pred(k),
+                },
+        {
+        }
+
+        /// Specification action for `try-reparent --push-what-if`.
+        pub open spec fn spec_decide_push_what_if_action(
+            verdict: WhatIfVerdictKind,
+        ) -> PushAction {
+            match verdict {
+                WhatIfVerdictKind::Passed => PushAction::AcceptPassed,
+                WhatIfVerdictKind::Pending => PushAction::PreservePending,
+                WhatIfVerdictKind::Empty | WhatIfVerdictKind::Failed => {
+                    PushAction::DispatchWorkflow
+                }
+            }
+        }
+
+        /// Decide the hosted what-if CI probe action for `--push-what-if`.
+        ///
+        /// Proves `Passed` never re-dispatches, `Pending` preserves the remote probe without
+        /// duplicate dispatch, and `Empty` or `Failed` re-dispatches via `workflow_dispatch`.
+        #[inline]
+        #[must_use]
+        pub const fn decide_push_what_if_action(verdict: WhatIfVerdictKind) -> (out: PushAction)
+            ensures
+                out == spec_decide_push_what_if_action(verdict),
+                (verdict == WhatIfVerdictKind::Passed) ==> (out == PushAction::AcceptPassed),
+                (verdict == WhatIfVerdictKind::Pending) ==> (out == PushAction::PreservePending),
+                (verdict == WhatIfVerdictKind::Empty || verdict == WhatIfVerdictKind::Failed)
+                    ==> (out == PushAction::DispatchWorkflow),
+        {
+            match verdict {
+                WhatIfVerdictKind::Passed => PushAction::AcceptPassed,
+                WhatIfVerdictKind::Pending => PushAction::PreservePending,
+                WhatIfVerdictKind::Empty | WhatIfVerdictKind::Failed => {
+                    PushAction::DispatchWorkflow
+                }
+            }
+        }
+
+        /// Specification action for `try-reparent --collapse`.
+        pub open spec fn spec_decide_collapse_action(
+            verdict: WhatIfVerdictKind,
+        ) -> CollapseAction {
+            match verdict {
+                WhatIfVerdictKind::Passed => CollapseAction::AcceptPassed,
+                WhatIfVerdictKind::Pending => CollapseAction::WaitOnPending,
+                WhatIfVerdictKind::Empty => CollapseAction::RequirePriorDispatch,
+                WhatIfVerdictKind::Failed => CollapseAction::DeleteProbeAndFail,
+            }
+        }
+
+        /// Decide the hosted what-if CI probe action for `--collapse`.
+        ///
+        /// Proves `Empty` and `Pending` never delete remote probes, `Failed` deletes with
+        /// lease and fails closed, and `Passed` authorizes proceeding to Stage 3 RTI.
+        #[inline]
+        #[must_use]
+        pub const fn decide_collapse_action(verdict: WhatIfVerdictKind) -> (out: CollapseAction)
+            ensures
+                out == spec_decide_collapse_action(verdict),
+                (verdict == WhatIfVerdictKind::Empty || verdict == WhatIfVerdictKind::Pending)
+                    ==> out != CollapseAction::DeleteProbeAndFail,
+                (verdict == WhatIfVerdictKind::Failed)
+                    ==> (out == CollapseAction::DeleteProbeAndFail),
+                (verdict == WhatIfVerdictKind::Passed)
+                    ==> (out == CollapseAction::AcceptPassed),
+        {
+            match verdict {
+                WhatIfVerdictKind::Passed => CollapseAction::AcceptPassed,
+                WhatIfVerdictKind::Pending => CollapseAction::WaitOnPending,
+                WhatIfVerdictKind::Empty => CollapseAction::RequirePriorDispatch,
+                WhatIfVerdictKind::Failed => CollapseAction::DeleteProbeAndFail,
+            }
+        }
+
+        /// Specification selector for canonical parent branch tip resolution.
+        pub open spec fn spec_resolve_parent_tip(relation: ParentTipRelation) -> ParentTipChoice {
+            match relation {
+                ParentTipRelation::LocalOnly
+                | ParentTipRelation::Equal
+                | ParentTipRelation::LocalAhead => ParentTipChoice::UseLocal,
+                ParentTipRelation::RemoteOnly | ParentTipRelation::RemoteAhead => {
+                    ParentTipChoice::UseRemote
+                }
+                ParentTipRelation::Diverged => ParentTipChoice::RejectDiverged,
+            }
+        }
+
+        /// Select the canonical parent tip from the local-vs-remote ancestry relationship.
+        #[inline]
+        #[must_use]
+        pub const fn resolve_parent_tip(relation: ParentTipRelation) -> (out: ParentTipChoice)
+            ensures
+                out == spec_resolve_parent_tip(relation),
+                (relation == ParentTipRelation::RemoteAhead
+                    || relation == ParentTipRelation::RemoteOnly)
+                    ==> out == ParentTipChoice::UseRemote,
+                (relation == ParentTipRelation::Diverged)
+                    ==> out == ParentTipChoice::RejectDiverged,
+                (relation == ParentTipRelation::LocalOnly
+                    || relation == ParentTipRelation::Equal
+                    || relation == ParentTipRelation::LocalAhead)
+                    ==> out == ParentTipChoice::UseLocal,
+        {
+            match relation {
+                ParentTipRelation::LocalOnly
+                | ParentTipRelation::Equal
+                | ParentTipRelation::LocalAhead => ParentTipChoice::UseLocal,
+                ParentTipRelation::RemoteOnly | ParentTipRelation::RemoteAhead => {
+                    ParentTipChoice::UseRemote
+                }
+                ParentTipRelation::Diverged => ParentTipChoice::RejectDiverged,
+            }
+        }
+
+        /// Closed decision for how a check run relates to the active latest dispatch attempt.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum AttemptInclusion {
+            /// Belongs to the active latest verified `workflow_dispatch` suite.
+            LatestAttempt,
+            /// Belongs to a superseded earlier verified `workflow_dispatch` suite.
+            SupersededAttempt,
+            /// Does not belong to the active verified `workflow_dispatch` suite.
+            UnrelatedSuite,
+        }
+
+        /// Specification classifier deciding whether a check run belongs to the latest dispatch attempt.
+        pub open spec fn spec_classify_suite_attempt(
+            latest_dispatch_suite_id: Option<u64>,
+            run_suite_id: Option<u64>,
+            run_is_workflow_dispatch: bool,
+        ) -> AttemptInclusion {
+            match (latest_dispatch_suite_id, run_suite_id) {
+                (Some(latest), Some(sid)) => {
+                    if sid == latest {
+                        AttemptInclusion::LatestAttempt
+                    } else if run_is_workflow_dispatch && sid < latest {
+                        AttemptInclusion::SupersededAttempt
+                    } else {
+                        AttemptInclusion::UnrelatedSuite
+                    }
+                }
+                _ => AttemptInclusion::UnrelatedSuite,
+            }
+        }
+
+        /// Classify a check run against the latest verified `workflow_dispatch` check-suite ID.
+        ///
+        /// Proves that only runs with `run_suite_id == Some(latest)` enter `LatestAttempt`,
+        /// earlier `workflow_dispatch` suites (`sid < latest`) enter `SupersededAttempt`, and all
+        /// other runs enter `UnrelatedSuite`.
+        #[inline]
+        #[must_use]
+        pub const fn classify_suite_attempt(
+            latest_dispatch_suite_id: Option<u64>,
+            run_suite_id: Option<u64>,
+            run_is_workflow_dispatch: bool,
+        ) -> (out: AttemptInclusion)
+            ensures
+                out == spec_classify_suite_attempt(
+                    latest_dispatch_suite_id,
+                    run_suite_id,
+                    run_is_workflow_dispatch,
+                ),
+                (latest_dispatch_suite_id matches Some(latest)
+                    && run_suite_id matches Some(sid)
+                    && sid == latest)
+                    <==> (out == AttemptInclusion::LatestAttempt),
+                (latest_dispatch_suite_id matches Some(latest)
+                    && run_suite_id matches Some(sid)
+                    && run_is_workflow_dispatch
+                    && sid < latest)
+                    <==> (out == AttemptInclusion::SupersededAttempt),
+                (latest_dispatch_suite_id is None) ==> (out == AttemptInclusion::UnrelatedSuite),
+        {
+            match (latest_dispatch_suite_id, run_suite_id) {
+                (Some(latest), Some(sid)) if sid == latest => AttemptInclusion::LatestAttempt,
+                (Some(latest), Some(sid)) if run_is_workflow_dispatch && sid < latest => {
+                    AttemptInclusion::SupersededAttempt
+                }
+                _ => AttemptInclusion::UnrelatedSuite,
+            }
+        }
+
+        /// Closed progress state of the latest verified `workflow_dispatch` attempt.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum AttemptProgress {
+            /// No verified `workflow_dispatch` attempt exists for the candidate SHA yet.
+            NoDispatch,
+            /// The latest verified `workflow_dispatch` attempt is queued or in progress.
+            InProgress,
+            /// The latest verified `workflow_dispatch` attempt completed with `success`.
+            CompletedSuccess,
+            /// The latest verified `workflow_dispatch` attempt completed without `success`.
+            CompletedFailed,
+        }
+
+        /// Closed aggregate evidence state from relevant check runs for the active attempt.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CheckEvidence {
+            /// No relevant check runs were observed.
+            NoneObserved,
+            /// At least one relevant check run is still queued or in progress.
+            AnyPending,
+            /// No check run is pending and at least one relevant check run failed.
+            AnyFailed,
+            /// No check run is pending or failed, but required or gate evidence is missing.
+            MissingRequired,
+            /// All required checks and verification gate checks passed cleanly.
+            CompletePassing,
+        }
+
+        /// Specification classifier turning active-attempt check tallies into [`CheckEvidence`].
+        pub open spec fn spec_classify_check_evidence(
+            pending_count: usize,
+            failed_count: usize,
+            missing_count: usize,
+            passed_count: usize,
+        ) -> CheckEvidence {
+            if pending_count > 0 {
+                CheckEvidence::AnyPending
+            } else if failed_count > 0 {
+                CheckEvidence::AnyFailed
+            } else if missing_count > 0 {
+                CheckEvidence::MissingRequired
+            } else if passed_count > 0 {
+                CheckEvidence::CompletePassing
+            } else {
+                CheckEvidence::NoneObserved
+            }
+        }
+
+        /// Classify active-attempt check-run counts into [`CheckEvidence`].
+        ///
+        /// Proves `CompletePassing` holds if and only if zero checks are pending, failed,
+        /// or missing and at least one check passed.
+        #[inline]
+        #[must_use]
+        pub const fn classify_check_evidence(
+            pending_count: usize,
+            failed_count: usize,
+            missing_count: usize,
+            passed_count: usize,
+        ) -> (out: CheckEvidence)
+            ensures
+                out == spec_classify_check_evidence(
+                    pending_count,
+                    failed_count,
+                    missing_count,
+                    passed_count,
+                ),
+                (out == CheckEvidence::CompletePassing)
+                    <==> (pending_count == 0
+                        && failed_count == 0
+                        && missing_count == 0
+                        && passed_count > 0),
+                (pending_count > 0) ==> (out == CheckEvidence::AnyPending),
+                (pending_count == 0 && failed_count > 0) ==> (out == CheckEvidence::AnyFailed),
+                (pending_count == 0 && failed_count == 0 && missing_count > 0)
+                    ==> (out == CheckEvidence::MissingRequired),
+                (pending_count == 0 && failed_count == 0 && missing_count == 0 && passed_count == 0)
+                    ==> (out == CheckEvidence::NoneObserved),
+        {
+            if pending_count > 0 {
+                CheckEvidence::AnyPending
+            } else if failed_count > 0 {
+                CheckEvidence::AnyFailed
+            } else if missing_count > 0 {
+                CheckEvidence::MissingRequired
+            } else if passed_count > 0 {
+                CheckEvidence::CompletePassing
+            } else {
+                CheckEvidence::NoneObserved
+            }
+        }
+
+        /// Specification verdict summary for attempt-scoped what-if CI evaluation.
+        pub open spec fn spec_summarize_attempt_verdict(
+            progress: AttemptProgress,
+            evidence: CheckEvidence,
+        ) -> WhatIfVerdictKind {
+            match progress {
+                AttemptProgress::NoDispatch => WhatIfVerdictKind::Empty,
+                AttemptProgress::InProgress => WhatIfVerdictKind::Pending,
+                AttemptProgress::CompletedFailed => WhatIfVerdictKind::Failed,
+                AttemptProgress::CompletedSuccess => match evidence {
+                    CheckEvidence::AnyPending
+                    | CheckEvidence::MissingRequired
+                    | CheckEvidence::NoneObserved => WhatIfVerdictKind::Pending,
+                    CheckEvidence::AnyFailed => WhatIfVerdictKind::Failed,
+                    CheckEvidence::CompletePassing => WhatIfVerdictKind::Passed,
+                },
+            }
+        }
+
+        /// Summarize latest-attempt workflow progress and check evidence into [`WhatIfVerdictKind`].
+        ///
+        /// Proves that `NoDispatch` always yields `Empty` (unrelated suites can never authorize
+        /// `Passed` or stall dispatch), `Passed` requires both workflow completion with
+        /// `CompletedSuccess` and `CompletePassing` check evidence from that latest attempt, an
+        /// in-progress attempt is always `Pending`, and a failed/cancelled attempt is always
+        /// `Failed`.
+        #[inline]
+        #[must_use]
+        pub const fn summarize_attempt_verdict(
+            progress: AttemptProgress,
+            evidence: CheckEvidence,
+        ) -> (out: WhatIfVerdictKind)
+            ensures
+                out == spec_summarize_attempt_verdict(progress, evidence),
+                (progress == AttemptProgress::NoDispatch) ==> (out == WhatIfVerdictKind::Empty),
+                (progress == AttemptProgress::InProgress) ==> (out == WhatIfVerdictKind::Pending),
+                (progress == AttemptProgress::CompletedFailed)
+                    ==> (out == WhatIfVerdictKind::Failed),
+                (out == WhatIfVerdictKind::Passed)
+                    ==> (progress == AttemptProgress::CompletedSuccess
+                        && evidence == CheckEvidence::CompletePassing),
+        {
+            match progress {
+                AttemptProgress::NoDispatch => WhatIfVerdictKind::Empty,
+                AttemptProgress::InProgress => WhatIfVerdictKind::Pending,
+                AttemptProgress::CompletedFailed => WhatIfVerdictKind::Failed,
+                AttemptProgress::CompletedSuccess => match evidence {
+                    CheckEvidence::AnyPending
+                    | CheckEvidence::MissingRequired
+                    | CheckEvidence::NoneObserved => WhatIfVerdictKind::Pending,
+                    CheckEvidence::AnyFailed => WhatIfVerdictKind::Failed,
+                    CheckEvidence::CompletePassing => WhatIfVerdictKind::Passed,
+                },
+            }
+        }
+
+        /// Closed failure classification for Stage 3 RTI and local branch promotion.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CollapseFailureKind {
+            /// Candidate commit failed verification (`cargo xtask rti` rejected the candidate).
+            CandidateRejected,
+            /// Local branch moved concurrently before CAS promotion.
+            BranchMoved,
+            /// Non-candidate infrastructure, Git, or I/O failure.
+            Infrastructure,
+        }
+
+        /// Closed remote probe disposition after a collapse failure.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ProbeDisposition {
+            /// Delete the rejected remote probe ref with a SHA-bound lease.
+            DeleteWithLease,
+            /// Preserve the passing remote probe ref for safe retry.
+            PreserveProbe,
+        }
+
+        /// Specification disposition for remote probe cleanup on collapse failure.
+        pub open spec fn spec_decide_probe_disposition(
+            kind: CollapseFailureKind,
+        ) -> ProbeDisposition {
+            match kind {
+                CollapseFailureKind::CandidateRejected => ProbeDisposition::DeleteWithLease,
+                CollapseFailureKind::BranchMoved | CollapseFailureKind::Infrastructure => {
+                    ProbeDisposition::PreserveProbe
+                }
+            }
+        }
+
+        /// Decide whether a remote probe ref should be deleted or preserved after collapse failure.
+        ///
+        /// Proves that `Infrastructure` and `BranchMoved` failures always preserve a green remote
+        /// probe ref while `CandidateRejected` always deletes the probe ref with a lease.
+        #[inline]
+        #[must_use]
+        pub const fn decide_probe_disposition(
+            kind: CollapseFailureKind,
+        ) -> (out: ProbeDisposition)
+            ensures
+                out == spec_decide_probe_disposition(kind),
+                (kind == CollapseFailureKind::Infrastructure
+                    || kind == CollapseFailureKind::BranchMoved)
+                    ==> out == ProbeDisposition::PreserveProbe,
+                (kind == CollapseFailureKind::CandidateRejected)
+                    ==> out == ProbeDisposition::DeleteWithLease,
+        {
+            match kind {
+                CollapseFailureKind::CandidateRejected => ProbeDisposition::DeleteWithLease,
+                CollapseFailureKind::BranchMoved | CollapseFailureKind::Infrastructure => {
+                    ProbeDisposition::PreserveProbe
+                }
+            }
+        }
+    }
+}
+
+pub use try_reparent_proofs::*;
 
 /// Closed set of L4–L1 Work Strata used to group preferences and rubrics.
 #[verin::closed_set]
@@ -1512,94 +2303,98 @@ pub enum TopLevelVerifyCheck {
 }
 
 /// Closed set of mechanical SDLC ratchet checks executed by `xtask/src/verify_checks/mod.rs::run_all`.
-#[verin::closed_set]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RatchetVerifyCheck {
-    /// Reject forbidden glossary synonyms within each architectural scope.
-    #[verin(wire = "check_glossary_forbidden_synonyms")]
-    GlossaryForbiddenSynonyms,
-    /// Reject machine-specific personal filesystem paths.
-    #[verin(wire = "check_no_personal_paths")]
-    NoPersonalPaths,
-    /// Enforce `mod tests` before `mod proptests`.
-    #[verin(wire = "check_tests_before_proptests")]
-    TestsBeforeProptests,
-    /// Enforce out-of-line `./tests/` layout.
-    #[verin(wire = "check_external_test_layout")]
-    ExternalTestLayout,
-    /// Enforce every `proptest!` block resides in `mod proptests`.
-    #[verin(wire = "check_proptest_module_isolation")]
-    ProptestModuleIsolation,
-    /// Enforce public-API-only test imports outside the shrinking allowlist.
-    #[verin(wire = "check_blackbox_unit_prop_imports")]
-    BlackboxUnitPropImports,
-    /// Enforce consistent `verus` feature forwarding across workspace dependencies.
-    #[verin(wire = "check_verus_feature_forwarding")]
-    VerusFeatureForwarding,
-    /// Require crates using `verin` macros to enable Verus verification.
-    #[verin(wire = "check_verin_crates_enable_verus")]
-    VerinCratesEnableVerus,
-    /// Reject `.unwrap_or_default()` on `EventLogStore::load_snapshot()`.
-    #[verin(wire = "check_no_load_snapshot_unwrap_or_default")]
-    NoLoadSnapshotUnwrapOrDefault,
-    /// Reject local `.sort()` normalization on replay-confluence oracles.
-    #[verin(wire = "check_no_oracle_fingerprint_sort")]
-    NoOracleFingerprintSort,
-    /// Verify `skills/` naming, frontmatter, index parity, and relative links.
-    #[verin(wire = "check_skills_artifacts")]
-    SkillsArtifacts,
-    /// Verify 100% `@TAG` and `@DST` scenario parity in `spec/features/*.feature`.
-    #[verin(wire = "check_gherkin_scenario_tag_parity")]
-    GherkinScenarioTagParity,
-    /// Reject Rust implementation leakage in Gherkin `.feature` steps.
-    #[verin(wire = "check_gherkin_no_implementation_leakage")]
-    GherkinNoImplementationLeakage,
-    /// Require generic `JsonSchema` types to override `schema_id`.
-    #[verin(wire = "check_generic_json_schema_id")]
-    GenericJsonSchemaId,
-    /// Verify GitHub Actions workflow pinning and `actions.lock` parity.
-    #[verin(wire = "check_github_workflows_pinned")]
-    GithubWorkflowsPinned,
-    /// Verify identical `verin` git revision across workspace and `xtask` manifests/lockfiles.
-    #[verin(wire = "check_verin_pin_parity")]
-    VerinPinParity,
-    /// Verify closed `PUBLIC_TRAIT_MANIFEST` and simulator port coverage.
-    #[verin(wire = "check_port_parity")]
-    PortParity,
-    /// Verify `docs/architecture.md` crate and trait inventory parity.
-    #[verin(wire = "check_architecture_doc_parity")]
-    ArchitectureDocParity,
-    /// Verify strictly downward workspace crate tier dependencies.
-    #[verin(wire = "check_crate_tier_dependencies")]
-    CrateTierDependencies,
-    /// Confine direct concrete real-world port construction to composition roots.
-    #[verin(wire = "check_composition_root_isolation")]
-    CompositionRootIsolation,
-    /// Verify every documented `cargo xtask <cmd>` matches a valid `TaskCommand`.
-    #[verin(wire = "check_xtask_command_doc_parity")]
-    XtaskCommandDocParity,
-    /// Verify completed `plan.yaml` tasks have reachable commits and non-empty evidence.
-    #[verin(wire = "check_plan_yaml_provenance")]
-    PlanYamlProvenance,
-    /// Enforce `plan.yaml` root/leaf port budget limits.
-    #[verin(wire = "check_plan_yaml_port_budget")]
-    PlanYamlPortBudget,
-    /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
-    #[verin(wire = "check_constraint_provenance")]
-    ConstraintProvenance,
-    /// Enforce 1:1 readable prose metadata across workspace lints, deny, ast-grep, and preferences.
-    #[verin(wire = "check_preferences_union_provenance")]
-    PreferencesUnionProvenance,
-    /// Verify documented repository file paths resolve to existing files.
-    #[verin(wire = "check_doc_repo_path_references")]
-    DocRepoPathReferences,
-    /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
-    #[verin(wire = "check_verin_domain_backing")]
-    VerinDomainBacking,
-    /// Verify the reviewed snapshot of exported Verus postconditions.
-    #[verin(wire = "check_ensures_clauses")]
-    EnsuresSnapshot,
+mod ratchet_verify_check_set {
+    #[verin::closed_set]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum RatchetVerifyCheck {
+        /// Reject forbidden glossary synonyms within each architectural scope.
+        #[verin(wire = "check_glossary_forbidden_synonyms")]
+        GlossaryForbiddenSynonyms,
+        /// Reject machine-specific personal filesystem paths.
+        #[verin(wire = "check_no_personal_paths")]
+        NoPersonalPaths,
+        /// Enforce `mod tests` before `mod proptests`.
+        #[verin(wire = "check_tests_before_proptests")]
+        TestsBeforeProptests,
+        /// Enforce out-of-line `./tests/` layout.
+        #[verin(wire = "check_external_test_layout")]
+        ExternalTestLayout,
+        /// Enforce every `proptest!` block resides in `mod proptests`.
+        #[verin(wire = "check_proptest_module_isolation")]
+        ProptestModuleIsolation,
+        /// Enforce public-API-only test imports outside the shrinking allowlist.
+        #[verin(wire = "check_blackbox_unit_prop_imports")]
+        BlackboxUnitPropImports,
+        /// Enforce consistent `verus` feature forwarding across workspace dependencies.
+        #[verin(wire = "check_verus_feature_forwarding")]
+        VerusFeatureForwarding,
+        /// Require crates using `verin` macros to enable Verus verification.
+        #[verin(wire = "check_verin_crates_enable_verus")]
+        VerinCratesEnableVerus,
+        /// Reject `.unwrap_or_default()` on `EventLogStore::load_snapshot()`.
+        #[verin(wire = "check_no_load_snapshot_unwrap_or_default")]
+        NoLoadSnapshotUnwrapOrDefault,
+        /// Reject local `.sort()` normalization on replay-confluence oracles.
+        #[verin(wire = "check_no_oracle_fingerprint_sort")]
+        NoOracleFingerprintSort,
+        /// Verify `skills/` naming, frontmatter, index parity, and relative links.
+        #[verin(wire = "check_skills_artifacts")]
+        SkillsArtifacts,
+        /// Verify 100% `@TAG` and `@DST` scenario parity in `spec/features/*.feature`.
+        #[verin(wire = "check_gherkin_scenario_tag_parity")]
+        GherkinScenarioTagParity,
+        /// Reject Rust implementation leakage in Gherkin `.feature` steps.
+        #[verin(wire = "check_gherkin_no_implementation_leakage")]
+        GherkinNoImplementationLeakage,
+        /// Require generic `JsonSchema` types to override `schema_id`.
+        #[verin(wire = "check_generic_json_schema_id")]
+        GenericJsonSchemaId,
+        /// Verify GitHub Actions workflow pinning and `actions.lock` parity.
+        #[verin(wire = "check_github_workflows_pinned")]
+        GithubWorkflowsPinned,
+        /// Verify identical `verin` git revision across workspace and `xtask` manifests/lockfiles.
+        #[verin(wire = "check_verin_pin_parity")]
+        VerinPinParity,
+        /// Verify closed `PUBLIC_TRAIT_MANIFEST` and simulator port coverage.
+        #[verin(wire = "check_port_parity")]
+        PortParity,
+        /// Verify `docs/architecture.md` crate and trait inventory parity.
+        #[verin(wire = "check_architecture_doc_parity")]
+        ArchitectureDocParity,
+        /// Verify strictly downward workspace crate tier dependencies.
+        #[verin(wire = "check_crate_tier_dependencies")]
+        CrateTierDependencies,
+        /// Confine direct concrete real-world port construction to composition roots.
+        #[verin(wire = "check_composition_root_isolation")]
+        CompositionRootIsolation,
+        /// Verify every documented `cargo xtask <cmd>` matches a valid `TaskCommand`.
+        #[verin(wire = "check_xtask_command_doc_parity")]
+        XtaskCommandDocParity,
+        /// Verify completed `plan.yaml` tasks have reachable commits and non-empty evidence.
+        #[verin(wire = "check_plan_yaml_provenance")]
+        PlanYamlProvenance,
+        /// Enforce `plan.yaml` root/leaf port budget limits.
+        #[verin(wire = "check_plan_yaml_port_budget")]
+        PlanYamlPortBudget,
+        /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
+        #[verin(wire = "check_constraint_provenance")]
+        ConstraintProvenance,
+        /// Enforce 1:1 readable prose metadata across workspace lints, deny, ast-grep, and preferences.
+        #[verin(wire = "check_preferences_union_provenance")]
+        PreferencesUnionProvenance,
+        /// Verify documented repository file paths resolve to existing files.
+        #[verin(wire = "check_doc_repo_path_references")]
+        DocRepoPathReferences,
+        /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
+        #[verin(wire = "check_verin_domain_backing")]
+        VerinDomainBacking,
+        /// Verify the reviewed snapshot of exported Verus postconditions.
+        #[verin(wire = "check_ensures_clauses")]
+        EnsuresSnapshot,
+    }
 }
+
+pub use ratchet_verify_check_set::RatchetVerifyCheck;
 
 mod verify_check {
     /// Closed set of all mechanical checks runnable via `cargo xtask verify --check <NAME>`.

@@ -42,17 +42,21 @@ fn step_cov_ok_or_fail(
     step_ok_or_fail(repo)
 }
 
+fn step_exit_path_ok_or_fail(repo: &Path) -> Result<ExitCode, String> {
+    step_ok_or_fail(repo).map(|()| ExitCode::SUCCESS)
+}
+
 fn step_exit_args_ok_or_fail(repo: &Path, _args: &[String]) -> Result<ExitCode, String> {
     step_ok_or_fail(repo).map(|()| ExitCode::SUCCESS)
 }
 
-fn step_rti_ok(repo: &Path, _all: bool, _args: &[String]) -> Result<(), String> {
-    step_ok_or_fail(repo)
+fn step_rti_ok(repo: &Path, _all: bool, _args: &[String]) -> Result<ExitCode, String> {
+    step_ok_or_fail(repo).map(|()| ExitCode::SUCCESS)
 }
 
 const STUB_HANDLERS: CommandHandlers = CommandHandlers {
     gate: step_args_ok_or_fail,
-    check: step_ok_or_fail,
+    check: step_exit_path_ok_or_fail,
     isolated_check: step_rec_ok_or_fail,
     fmt_check: step_ok_or_fail,
     lint: step_rec_ok_or_fail,
@@ -122,6 +126,10 @@ proptest! {
             |_cmd: TaskCommand, _repo: &Path, _args: &[String]| -> Result<ExitCode, String> {
                 Ok(ExitCode::from(2))
             };
+        let rejected_exec =
+            |_cmd: TaskCommand, _repo: &Path, _args: &[String]| -> Result<ExitCode, String> {
+                Ok(ExitCode::from(crate::domain::GATE_REJECTED_EXIT_CODE))
+            };
         prop_assert_eq!(run_cli(&[], Ok(PathBuf::from(".")), ok_exec), ExitCode::FAILURE);
         prop_assert_eq!(
             run_cli(std::slice::from_ref(&unknown_cmd), Ok(PathBuf::from(".")), ok_exec),
@@ -134,6 +142,10 @@ proptest! {
         prop_assert_eq!(
             run_cli(&["check".to_owned()], Ok(PathBuf::from(".")), ok_exec),
             ExitCode::SUCCESS
+        );
+        prop_assert_eq!(
+            run_cli(&["check".to_owned()], Ok(PathBuf::from(".")), rejected_exec),
+            ExitCode::from(crate::domain::GATE_REJECTED_EXIT_CODE)
         );
         prop_assert_eq!(
             run_cli(&["ci-fail-fast".to_owned()], Ok(PathBuf::from(".")), coded_exec),
