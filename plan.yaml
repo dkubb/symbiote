@@ -187,6 +187,11 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-REVIEW-READS-DO-NOT-USE-AS-USE
+- id: T-BUG-REVISIT-CHECK-MISSES-ARCHIVED-TASKS
+  title: Fix revisit_when check that misses archived tasks
+  description: 'Severity: S3. caught_at: review. shift_left_candidate: test. Maturity: publishable. Feature and promise: cargo xtask verify refuses an allowlist or exemption entry whose revisit_when names a completed task (skills/symbiote-sdlc/references/recursive-ratchet.md section 5). Use case: an entry waits for a task, the task is completed and then moved to docs/plan-archive.yaml, and nobody is told that the exemption is due. load_plan_task_statuses in xtask/src/verify_checks/provenance.rs reads plan.yaml only. Introduced by 1fbe7fe1e, when the archive already existed. No current entry names a completed task. Repro: allowlist_revisit_when_accepts_a_completed_task_once_it_is_archived in xtask/tests/unit/verify_checks/provenance.rs passes today; flip its last assertion to the refusal. Fix: read the states from both files through one shared reader, keep a missing archive valid, and name the file in the message. Check that planned (T-ID) rules in spec/PREFERENCES.md still refuse archived tasks, now with the completed message. Cover both in the unit and the property suite.'
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-BUG-TELEMETRY-FLOODS-OUTPUT
   title: Print fewer progress lines for a running worker
   description: 'Maturity: publishable. Medium severity: TelemetryEmissionTracker::emit_active in apps/symbiote/src/plan_runner/execution.rs includes elapsed_ms in its dedup key, so elapsed_ms changing on every 50 ms poll defeats deduplication and prints 4,000+ lines in five minutes for a silent worker. Repro: a_silent_worker_gives_few_lines in apps/symbiote/tests/integration/app_dst/long_task.rs (remove should_panic with the fix). Minimal scope (no new CLI cadence flags): fix the broken deduplication/throttling in TelemetryEmissionTracker so silent polls do not flood worker_telemetry lines while preserving start, end, and observe_job_telemetry signal samples. Pass cargo xtask ci, cargo xtask coverage, and cargo xtask commit-msg.'
