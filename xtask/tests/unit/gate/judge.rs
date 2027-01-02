@@ -175,6 +175,44 @@ pub(in crate::gate) fn check_mutant_commands(detail: &str, code: i32) -> Result<
     Ok(())
 }
 
+/// `T-BUG-GIT-SETTING-HIDES-MUTATIONS`: cargo-mutants reads the new path after
+/// `+++ b/`. Git settings change that prefix, and then it finds no mutations.
+#[test]
+fn a_git_setting_changes_the_paths_given_to_cargo_mutants() -> Result<(), String> {
+    let dir = repository()?;
+    dir.write(SOURCE, "#[ignore]\nfn old() {}\nfn new() -> bool { true }\n")?;
+    let change = diff::inspect(&dir.path, &parse(&[])?)?;
+    let scopes = judge::scopes(&dir.path, &change)?;
+    let header = || {
+        let mut headers = Vec::new();
+        let mutations = super::run(
+            &dir.path,
+            &change,
+            &scopes,
+            &mut |_, _, args, _| {
+                assert!(args.contains(&"--list"));
+                let patch = fs::read_to_string(args[2]).unwrap();
+                headers.extend(
+                    patch.lines().filter(|line| line.starts_with("+++ ")).map(str::to_owned),
+                );
+                Ok(output(0, ""))
+            },
+            &mut diff::git,
+        )?;
+        assert_eq!(mutations, 0);
+        Ok::<_, String>(headers)
+    };
+
+    diff::git(&dir.path, &["config", "diff.mnemonicPrefix", "false"])?;
+    assert_eq!(header()?, ["+++ b/crates/a/src/lib.rs"]);
+    diff::git(&dir.path, &["config", "diff.mnemonicPrefix", "true"])?;
+    assert_eq!(header()?, ["+++ w/crates/a/src/lib.rs"]);
+    diff::git(&dir.path, &["config", "diff.mnemonicPrefix", "false"])?;
+    diff::git(&dir.path, &["config", "diff.dstPrefix", "new/"])?;
+    assert_eq!(header()?, ["+++ new/crates/a/src/lib.rs"]);
+    Ok(())
+}
+
 pub(in crate::gate) fn check_routing(name: &str) -> Result<(), String> {
     let dir = repository()?;
     let root = &dir.path;
