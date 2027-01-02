@@ -122,7 +122,7 @@ review and coverage (using `cargo xtask pr create --draft` and manual
    and [`.github/CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md):
 
    ```bash
-   cargo xtask pr create --draft --base "$TARGET_BRANCH" --title "type(scope): imperative summary" --intent-file /tmp/intent.md --design-file /tmp/design.md
+   cargo xtask pr create --draft --base "$TARGET_BRANCH" --title "feat(scope): add feature" --intent-file /tmp/intent.md --design-file /tmp/design.md
    gh pr view <PR> --json baseRefName --jq .baseRefName
    ```
 

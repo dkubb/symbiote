@@ -25,7 +25,14 @@ messages, and review comments:
 
 Keep every pull request brief, reviewable, and specific to the branch.
 
-- **Title:** Use conventional commit syntax (`type(scope): imperative summary`).
+- **Title:** Use conventional commit syntax (`type(scope): imperative summary`),
+    starting the summary with a recognized lowercase imperative verb from the
+    closed `PrTitleVerb` vocabulary (`add`, `align`, `allow`, `audit`, `bind`,
+    `change`, `clarify`, `codify`, `disable`, `document`, `downgrade`, `enable`,
+    `enforce`, `extract`, `fix`, `harden`, `inline`, `merge`, `migrate`, `move`,
+    `pin`, `prevent`, `refactor`, `remove`, `rename`, `replace`, `simplify`,
+    `split`, `tighten`, `update`, `upgrade`, `verify`) and omitting any trailing
+    period.
 - **Description:** Follow
     [`.github/pull_request_template.md`](pull_request_template.md), which
     structures every pull request with `## Intent` and `## Design`, plus

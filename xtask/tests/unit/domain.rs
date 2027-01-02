@@ -1178,7 +1178,7 @@ fn pr_namespace_domain_types_and_decisions_validate_and_round_trip() -> Result<(
     use super::{
         BranchVerb, ConventionalCommitType, GitHubLogin, InvalidBranchSegmentError,
         InvalidGitHubLoginError, InvalidPrSectionControlCharError, InvalidPrTitleScopeError,
-        InvalidPrTitleSummaryError, PrAssignee, PrHygieneViolationKind, PrSubcommand,
+        PrAssignee, PrHygieneViolationKind, PrSubcommand, PrTitleVerb,
     };
 
     for &sub in PrSubcommand::members() {
@@ -1190,6 +1190,11 @@ fn pr_namespace_domain_types_and_decisions_validate_and_round_trip() -> Result<(
         assert_eq!(ConventionalCommitType::parse(ty.as_str()), Ok(ty));
     }
     assert!(ConventionalCommitType::parse("unknown").is_err());
+
+    for &verb in PrTitleVerb::members() {
+        assert_eq!(PrTitleVerb::parse(verb.as_str()), Ok(verb));
+    }
+    assert!(PrTitleVerb::parse("documenting").is_err());
 
     for &kind in PrHygieneViolationKind::members() {
         assert_eq!(PrHygieneViolationKind::parse(kind.as_str()), Ok(kind));
@@ -1208,10 +1213,6 @@ fn pr_namespace_domain_types_and_decisions_validate_and_round_trip() -> Result<(
     assert_eq!(
         InvalidPrTitleScopeError.to_string(),
         "PR title scope must use lowercase ASCII `[a-z0-9_/-]`, start and end with `[a-z0-9]`, and avoid `//`"
-    );
-    assert_eq!(
-        InvalidPrTitleSummaryError.to_string(),
-        "PR title summary must start with a lowercase imperative verb (not an article or past/gerund form) and omit any trailing period"
     );
     assert_eq!(
         InvalidBranchSegmentError.to_string(),
@@ -1240,33 +1241,40 @@ fn pr_namespace_domain_types_and_decisions_validate_and_round_trip() -> Result<(
 fn pr_title_and_repo_branch_domains_enforce_strict_syntax() -> Result<(), String> {
     use super::{
         BranchOwner, BranchSlug, BranchVerb, ConventionalCommitType, PrTitle, PrTitleScope,
-        PrTitleSummary, RepoBranchName,
+        PrTitleSummary, PrTitleVerb, RepoBranchName,
     };
 
     let title = PrTitle::parse("feat(xtask/pr): add pr create and edit")?;
     assert_eq!(title.commit_type(), ConventionalCommitType::Feat);
     assert_eq!(title.scope().as_str(), "xtask/pr");
+    assert_eq!(title.verb(), PrTitleVerb::Add);
+    assert_eq!(title.summary().verb(), PrTitleVerb::Add);
     assert_eq!(title.summary().as_str(), "add pr create and edit");
+    assert_eq!(title.summary().to_string(), "add pr create and edit");
     assert_eq!(title.to_string(), "feat(xtask/pr): add pr create and edit");
     for bad in [
         "no separator",
         "feat: missing scope",
         "feat(xtask: unclosed scope",
-        "unknown(xtask): valid summary",
-        "feat(XTASK): uppercase scope",
-        "feat(-xtask): leading dash scope",
-        "feat(xtask-): trailing dash scope",
-        "feat(a//b): double slash scope",
-        "feat(): empty scope",
-        "feat(xtask):  two spaces",
-        "feat(xtask): Uppercase start",
-        "feat(xtask): trailing period.",
+        "unknown(xtask): add valid summary",
+        "feat(XTASK): add uppercase scope",
+        "feat(-xtask): add leading dash scope",
+        "feat(xtask-): add trailing dash scope",
+        "feat(a//b): add double slash scope",
+        "feat(): add empty scope",
+        "feat(xtask):  add two spaces",
+        "feat(xtask): Add uppercase start",
+        "feat(xtask): add trailing period.",
+        "feat(xtask): add",
+        "feat(xtask): add  double space after verb",
         "feat(xtask): ",
     ] {
         assert!(PrTitle::parse(bad).is_err(), "expected invalid PR title `{bad}`");
     }
     assert!(PrTitleScope::try_new("xtask_1".to_owned()).is_ok());
-    assert!(PrTitleSummary::try_new("fix parser".to_owned()).is_ok());
+    assert!(PrTitleSummary::parse("fix parser").is_ok());
+    assert!(PrTitleSummary::parse("").is_err());
+    assert!(PrTitleSummary::parse(&format!("add {}", "a".repeat(120))).is_err());
 
     let branch = RepoBranchName::parse("dkubb/add/xtask-pr-namespace")?;
     assert_eq!(branch.owner().as_str(), "dkubb");
@@ -1574,9 +1582,45 @@ fn pr_domain_parity_host_qualification_imperative_title_and_body_cap_hold() -> R
     assert_eq!(branch_verbs, commit_verbs);
     let slug = super::RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())?;
     assert_eq!(slug.github_host_qualified(), "github.com/dkubb/symbiote");
-    assert!(super::PrTitle::parse("fix(xtask): the merge queue").is_err());
-    assert!(super::PrTitle::parse("feat(xtask): added pr namespace").is_err());
-    assert!(super::PrBodyText::try_new("a".repeat(65_536)).is_ok());
+    for bad in [
+        "fix(xtask): the merge queue",
+        "feat(xtask): added pr namespace",
+        "feat(xtask): added: pr namespace",
+        "feat(xtask): adds pr namespace",
+        "docs(xtask): documenting pull request workflow",
+        "fix(xtask): rebased the queue",
+    ] {
+        assert!(super::PrTitle::parse(bad).is_err(), "expected non-imperative rejection `{bad}`");
+    }
+    let section = super::PrSectionContent::parse_multiline("Intent line.")?;
+    assert_eq!(section.to_string(), "Intent line.");
+    let max_body = super::PrBodyText::try_new("a".repeat(65_536))?;
+    assert_eq!(max_body.to_string().len(), 65_536);
     assert!(super::PrBodyText::try_new("a".repeat(65_537)).is_err());
+    assert!(super::PrBodyText::try_new("a\0b".to_owned()).is_err());
+
+    let (p1, cont) =
+        super::ReviewThreadPaginationState::new().step(super::ReviewThreadPageSummary {
+            total_count: 3,
+            page_new_nodes: 1,
+            page_unresolved_nodes: 0,
+            has_next_page: true,
+            next_cursor_valid: true,
+        });
+    assert_eq!(cont, super::ReviewThreadPaginationStep::Continue);
+    let (_, drift_cont) = p1.step(super::ReviewThreadPageSummary {
+        total_count: 4,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 0,
+        has_next_page: true,
+        next_cursor_valid: true,
+    });
+    assert_eq!(
+        drift_cont,
+        super::ReviewThreadPaginationStep::Refuse(super::ReviewThreadRefusal::TotalCountChanged {
+            previous: 3,
+            current: 4,
+        })
+    );
     Ok(())
 }

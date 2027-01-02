@@ -4998,85 +4998,178 @@ impl verin::Predicate<str> for ValidPrTitleScope {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrTitleScope(String);
 
-/// Typed error returned when a conventional PR title summary violates imperative style rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InvalidPrTitleSummaryError;
-
-impl fmt::Display for InvalidPrTitleSummaryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "PR title summary must start with a lowercase imperative verb (not an article or past/gerund form) and omit any trailing period",
-        )
-    }
+/// Closed, Verus-verified vocabulary of 32 lowercase imperative opening verbs
+/// for conventional pull request titles (`type(scope): <verb> <rest>`).
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrTitleVerb {
+    /// Imperative opener `add`.
+    #[verin(wire = "add")]
+    Add,
+    /// Imperative opener `align`.
+    #[verin(wire = "align")]
+    Align,
+    /// Imperative opener `allow`.
+    #[verin(wire = "allow")]
+    Allow,
+    /// Imperative opener `audit`.
+    #[verin(wire = "audit")]
+    Audit,
+    /// Imperative opener `bind`.
+    #[verin(wire = "bind")]
+    Bind,
+    /// Imperative opener `change`.
+    #[verin(wire = "change")]
+    Change,
+    /// Imperative opener `clarify`.
+    #[verin(wire = "clarify")]
+    Clarify,
+    /// Imperative opener `codify`.
+    #[verin(wire = "codify")]
+    Codify,
+    /// Imperative opener `disable`.
+    #[verin(wire = "disable")]
+    Disable,
+    /// Imperative opener `document`.
+    #[verin(wire = "document")]
+    Document,
+    /// Imperative opener `downgrade`.
+    #[verin(wire = "downgrade")]
+    Downgrade,
+    /// Imperative opener `enable`.
+    #[verin(wire = "enable")]
+    Enable,
+    /// Imperative opener `enforce`.
+    #[verin(wire = "enforce")]
+    Enforce,
+    /// Imperative opener `extract`.
+    #[verin(wire = "extract")]
+    Extract,
+    /// Imperative opener `fix`.
+    #[verin(wire = "fix")]
+    Fix,
+    /// Imperative opener `harden`.
+    #[verin(wire = "harden")]
+    Harden,
+    /// Imperative opener `inline`.
+    #[verin(wire = "inline")]
+    Inline,
+    /// Imperative opener `merge`.
+    #[verin(wire = "merge")]
+    Merge,
+    /// Imperative opener `migrate`.
+    #[verin(wire = "migrate")]
+    Migrate,
+    /// Imperative opener `move`.
+    #[verin(wire = "move")]
+    Move,
+    /// Imperative opener `pin`.
+    #[verin(wire = "pin")]
+    Pin,
+    /// Imperative opener `prevent`.
+    #[verin(wire = "prevent")]
+    Prevent,
+    /// Imperative opener `refactor`.
+    #[verin(wire = "refactor")]
+    Refactor,
+    /// Imperative opener `remove`.
+    #[verin(wire = "remove")]
+    Remove,
+    /// Imperative opener `rename`.
+    #[verin(wire = "rename")]
+    Rename,
+    /// Imperative opener `replace`.
+    #[verin(wire = "replace")]
+    Replace,
+    /// Imperative opener `simplify`.
+    #[verin(wire = "simplify")]
+    Simplify,
+    /// Imperative opener `split`.
+    #[verin(wire = "split")]
+    Split,
+    /// Imperative opener `tighten`.
+    #[verin(wire = "tighten")]
+    Tighten,
+    /// Imperative opener `update`.
+    #[verin(wire = "update")]
+    Update,
+    /// Imperative opener `upgrade`.
+    #[verin(wire = "upgrade")]
+    Upgrade,
+    /// Imperative opener `verify`.
+    #[verin(wire = "verify")]
+    Verify,
 }
 
-impl std::error::Error for InvalidPrTitleSummaryError {}
-
-/// Closed set of non-imperative opening words refused at the start of a
-/// conventional PR title summary.
-const NON_IMPERATIVE_FIRST_WORDS: &[&str] = &[
-    "a",
-    "an",
-    "the",
-    "this",
-    "that",
-    "these",
-    "those",
-    "added",
-    "adding",
-    "changed",
-    "changing",
-    "fixed",
-    "fixing",
-    "removed",
-    "removing",
-    "updated",
-    "updating",
-    "moved",
-    "moving",
-    "renamed",
-    "renaming",
-    "refactored",
-    "refactoring",
-    "extracted",
-    "extracting",
-    "inlined",
-    "inlining",
-    "upgraded",
-    "upgrading",
-    "downgraded",
-    "downgrading",
-];
-
-/// Pure `verin` predicate enforcing conventional imperative PR title summary rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ValidPrTitleSummary;
-
-impl verin::Predicate<str> for ValidPrTitleSummary {
-    type Error = InvalidPrTitleSummaryError;
-
-    fn check(value: &str) -> Result<(), Self::Error> {
-        let starts_lower = value.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
-        let first_word = value.split_ascii_whitespace().next().unwrap_or("");
-        if !starts_lower || value.ends_with('.') || NON_IMPERATIVE_FIRST_WORDS.contains(&first_word)
-        {
-            Err(InvalidPrTitleSummaryError)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-/// Validated conventional PR title imperative summary (`1..=120` single-line printable bytes).
-#[verin::domain(
-    normalize(trim_ascii),
-    bytes(1..=120),
-    printable_line,
-    predicate(ValidPrTitleSummary),
-    error_copy
-)]
+/// Verus-verified bounded single-line printable PR title summary text (`1..=120` bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=120), printable_line, error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PrTitleSummary(String);
+pub struct PrTitleSummaryText(String);
+
+/// Validated conventional PR title imperative summary (`1..=120` single-line printable bytes)
+/// whose opening token is a closed Verus-verified [`PrTitleVerb`] followed by a single space
+/// and a non-empty description without a trailing period.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrTitleSummary {
+    /// Closed lowercase imperative opening verb.
+    verb: PrTitleVerb,
+    /// Full bounded printable summary text (`<verb> <rest>`).
+    text: PrTitleSummaryText,
+}
+
+impl PrTitleSummary {
+    /// Parse a validated imperative PR title summary starting with a closed [`PrTitleVerb`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates the `1..=120` printable-line bound,
+    /// ends with a trailing period, omits the space-separated description after
+    /// the verb, or starts with a token outside [`PrTitleVerb`].
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let text = PrTitleSummaryText::try_new(raw.to_owned())
+            .map_err(|err| format!("invalid PR title summary `{raw}`: {err}"))?;
+        let summary = text.as_str();
+        if summary.ends_with('.') {
+            return Err(format!("invalid PR title summary `{summary}`: omit any trailing period"));
+        }
+        let Some((raw_verb, rest)) = summary.split_once(' ') else {
+            return Err(format!(
+                "invalid PR title summary `{summary}`: expected `<imperative-verb> <description>`"
+            ));
+        };
+        let verb = PrTitleVerb::parse(raw_verb).map_err(|_| {
+            format!(
+                "invalid PR title summary `{summary}`: opening token `{raw_verb}` is not a recognized lowercase imperative verb (for example `add`, `change`, `fix`, `remove`, `replace`, `update`, `harden`, or `document`)"
+            )
+        })?;
+        if rest.starts_with(char::is_whitespace) {
+            return Err(format!(
+                "invalid PR title summary `{summary}`: use a single space after opening verb `{}`",
+                verb.as_str()
+            ));
+        }
+        Ok(Self { verb, text })
+    }
+
+    /// Return the parsed closed imperative opening verb.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn verb(&self) -> PrTitleVerb {
+        self.verb
+    }
+
+    /// Return the validated summary text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl fmt::Display for PrTitleSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Validated conventional pull request title (`type(scope): imperative summary`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -5100,6 +5193,13 @@ impl PrTitle {
     #[must_use]
     pub const fn scope(&self) -> &PrTitleScope {
         &self.scope
+    }
+
+    /// Return the parsed imperative opening verb.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn verb(&self) -> PrTitleVerb {
+        self.summary.verb()
     }
 
     /// Return the imperative single-line summary.
@@ -5136,7 +5236,7 @@ impl PrTitle {
             let valid: Vec<&str> =
                 ConventionalCommitType::members().iter().map(|t| t.as_str()).collect();
             format!(
-                "invalid PR title type `{raw_type}` in `{trimmed}`; expected one of: {}",
+                "invalid PR title type `{raw_type}` in `{trimmed}`: expected one of: {}",
                 valid.join(", "),
             )
         })?;
@@ -5147,8 +5247,7 @@ impl PrTitle {
                 "invalid PR title `{trimmed}`: use exactly one space after `type(scope):`"
             ));
         }
-        let summary = PrTitleSummary::try_new(raw_summary.to_owned())
-            .map_err(|err| format!("invalid PR title summary `{raw_summary}`: {err}"))?;
+        let summary = PrTitleSummary::parse(raw_summary)?;
         Ok(Self { commit_type, scope, summary })
     }
 }
@@ -5260,7 +5359,7 @@ impl RepoBranchName {
         let verb = BranchVerb::parse(raw_verb).map_err(|_| {
             let valid: Vec<&str> = BranchVerb::members().iter().map(|v| v.as_str()).collect();
             format!(
-                "invalid PR branch verb `{raw_verb}` in `{branch}`; expected one of: {}",
+                "invalid PR branch verb `{raw_verb}` in `{branch}`: expected one of: {}",
                 valid.join(", "),
             )
         })?;
@@ -5288,32 +5387,23 @@ impl fmt::Display for InvalidPrSectionControlCharError {
 
 impl std::error::Error for InvalidPrSectionControlCharError {}
 
-/// Pure `verin` predicate rejecting NUL and disallowed control characters in PR body sections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ValidPrSectionText;
-
-impl verin::Predicate<str> for ValidPrSectionText {
-    type Error = InvalidPrSectionControlCharError;
-
-    fn check(value: &str) -> Result<(), Self::Error> {
-        if value.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t')) {
-            Err(InvalidPrSectionControlCharError)
-        } else {
-            Ok(())
-        }
+fn check_pr_section_control_chars(value: &str) -> Result<(), InvalidPrSectionControlCharError> {
+    if value.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t')) {
+        Err(InvalidPrSectionControlCharError)
+    } else {
+        Ok(())
     }
 }
 
+/// Verus-verified bounded PR section text (`1..=32_768` trimmed UTF-8 bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=32_768), error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedPrSectionText(String);
+
 /// Validated non-empty PR section body content (`1..=32_768` trimmed UTF-8 bytes,
 /// NUL-free and control-character-free except LF/TAB).
-#[verin::domain(
-    normalize(trim_ascii),
-    bytes(1..=32_768),
-    predicate(ValidPrSectionText),
-    error_copy
-)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PrSectionContent(String);
+pub struct PrSectionContent(BoundedPrSectionText);
 
 impl PrSectionContent {
     /// Normalize CRLF line endings to LF before validating section content.
@@ -5324,21 +5414,62 @@ impl PrSectionContent {
     /// or contains NUL or disallowed control characters.
     pub fn parse_multiline(raw: &str) -> Result<Self, String> {
         let normalized = raw.replace("\r\n", "\n");
-        Self::try_new(normalized).map_err(|err| format!("invalid PR section text: {err}"))
+        let bounded = BoundedPrSectionText::try_new(normalized)
+            .map_err(|err| format!("invalid PR section text: {err}"))?;
+        check_pr_section_control_chars(bounded.as_str())
+            .map_err(|err| format!("invalid PR section text: {err}"))?;
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated section text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
     }
 }
 
-/// Validated rendered PR body text bounded to GitHub's 65,536-byte limit
-/// (`1..=65_536` trimmed UTF-8 bytes, NUL-free and control-character-free
-/// except LF/TAB).
-#[verin::domain(
-    normalize(trim_ascii),
-    bytes(1..=65_536),
-    predicate(ValidPrSectionText),
-    error_copy
-)]
+impl fmt::Display for PrSectionContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Verus-verified bounded PR body text (`1..=65_536` trimmed UTF-8 bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=65_536), error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PrBodyText(String);
+pub struct BoundedPrBodyText(String);
+
+/// Validated rendered PR body text bounded to GitHub's 65,536-byte limit
+/// (`1..=65_536` trimmed UTF-8 bytes via Verus-verified [`BoundedPrBodyText`],
+/// NUL-free and control-character-free except LF/TAB).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrBodyText(BoundedPrBodyText);
+
+impl PrBodyText {
+    /// Validate rendered PR body bounds and disallowed control characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` is empty, exceeds `65_536` bytes after ASCII
+    /// trimming, or contains NUL or disallowed control characters.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedPrBodyText::try_new(raw).map_err(|err| err.to_string())?;
+        check_pr_section_control_chars(bounded.as_str()).map_err(|err| err.to_string())?;
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated PR body text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for PrBodyText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Structured PR body inputs making missing `Intent` or `Design` unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5597,6 +5728,9 @@ mod review_threads_model {
                                 && page.has_next_page
                                 && page.next_cursor_valid
                                 && page.page_new_nodes > 0
+                                && page.page_unresolved_nodes <= page.page_new_nodes
+                                && (self.spec_expected_total() is None
+                                    || self.spec_expected_total() == Some(page.total_count))
                                 && out.0.spec_pages_seen() as int
                                     == self.spec_pages_seen() as int + 1
                                 && out.0.spec_expected_total() == Some(page.total_count)

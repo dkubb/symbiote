@@ -1971,13 +1971,13 @@ pub(crate) mod review_thread_gate {
                 "GitHub GraphQL reviewThreads pagination for PR #{pr_number} reported contradictory `hasNextPage: true` at {observed}/{total_count} thread(s)"
             ),
             ReviewThreadRefusal::IncompleteCount { observed, total_count } => format!(
-                "GitHub GraphQL reviewThreads pagination for PR #{pr_number} was incomplete (observed {observed} of {total_count} thread(s)); refusing to merge"
+                "GitHub GraphQL reviewThreads pagination for PR #{pr_number} was incomplete (observed {observed} of {total_count} thread(s)). Refusing to merge"
             ),
             ReviewThreadRefusal::UnresolvedThreads { unresolved_count } => {
                 let preview: Vec<&str> =
                     unresolved_details.iter().take(5).map(String::as_str).collect();
                 format!(
-                    "PR #{pr_number} has {unresolved_count} unresolved GitHub review thread(s): {}; resolve every review thread before merging",
+                    "PR #{pr_number} has {unresolved_count} unresolved GitHub review thread(s): {}. Resolve every review thread before merging",
                     preview.join(", "),
                 )
             }
@@ -2088,15 +2088,19 @@ fn fetch_verified_ref_sha_from(
     let nonce = format_nonce_hex(read_os_nonce_from(entropy_path)?);
     let temp_ref = format!("refs/symbiote-tmp/fetch-{nonce}");
     let private_refspec = format!("+{refspec}:{temp_ref}");
-    drop(run_checked_with_verified_remote(
+    let fetch_res = run_checked_with_verified_remote(
         runner,
         repo_root,
         verified_url,
         &["fetch", "--no-tags", VERIFIED_REMOTE_SLOT, &private_refspec],
-    )?);
+    );
     let peel_spec = format!("{temp_ref}^{{commit}}");
-    let raw_sha =
-        run_checked(runner, "git", &["rev-parse", "--verify", "--quiet", &peel_spec], repo_root);
+    let raw_sha = match fetch_res {
+        Ok(_) => {
+            run_checked(runner, "git", &["rev-parse", "--verify", "--quiet", &peel_spec], repo_root)
+        }
+        Err(err) => Err(err),
+    };
     drop(runner.run("git", &["update-ref", "-d", &temp_ref], repo_root));
     parse_fetched_sha(&raw_sha?, label)
 }
@@ -3614,7 +3618,7 @@ fn current_unix_timestamp() -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
-pub(crate) fn load_plan_task_ids_from_git_tree(
+fn load_plan_task_ids_from_git_tree(
     runner: &mut dyn CommandRunner,
     repo_root: &Path,
     tree_ref: &str,

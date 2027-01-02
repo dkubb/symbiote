@@ -933,7 +933,7 @@ proptest! {
         owner in "[a-z][a-z0-9]{0,5}",
         slug in "[a-z][a-z0-9]{0,6}(-[a-z0-9]{1,5}){0,2}",
         scope in "[a-z][a-z0-9_-]{0,6}[a-z0-9]",
-        summary_word in "[a-z]{3,8}",
+        verb in proptest::sample::select(super::PrTitleVerb::members()),
     ) {
         for &sub in super::PrSubcommand::members() {
             prop_assert_eq!(super::PrSubcommand::parse(sub.as_str()), Ok(sub));
@@ -944,6 +944,11 @@ proptest! {
             prop_assert_eq!(super::ConventionalCommitType::parse(ty.as_str()), Ok(ty));
         }
         prop_assert!(super::ConventionalCommitType::parse("nope").is_err());
+
+        for &tv in super::PrTitleVerb::members() {
+            prop_assert_eq!(super::PrTitleVerb::parse(tv.as_str()), Ok(tv));
+        }
+        prop_assert!(super::PrTitleVerb::parse("documenting").is_err());
 
         for &kind in super::PrHygieneViolationKind::members() {
             prop_assert_eq!(super::PrHygieneViolationKind::parse(kind.as_str()), Ok(kind));
@@ -957,7 +962,6 @@ proptest! {
 
         prop_assert!(!super::InvalidGitHubLoginError.to_string().is_empty());
         prop_assert!(!super::InvalidPrTitleScopeError.to_string().is_empty());
-        prop_assert!(!super::InvalidPrTitleSummaryError.to_string().is_empty());
         prop_assert!(!super::InvalidBranchSegmentError.to_string().is_empty());
         prop_assert!(!super::InvalidPrSectionControlCharError.to_string().is_empty());
 
@@ -975,27 +979,37 @@ proptest! {
             prop_assert!(super::PrAssignee::parse(bad).is_err());
         }
 
-        let raw_title = format!("feat({scope}): {summary_word} behavior");
+        let raw_title = format!("feat({scope}): {} behavior", verb.as_str());
         let parsed_title = super::PrTitle::parse(&raw_title);
         prop_assert!(parsed_title.is_ok(), "unexpected error for `{raw_title}`: {parsed_title:?}");
         if let Ok(title) = parsed_title {
+            prop_assert_eq!(title.verb(), verb);
+            prop_assert_eq!(title.summary().verb(), verb);
+            prop_assert_eq!(title.summary().to_string(), format!("{} behavior", verb.as_str()));
             prop_assert_eq!(title.to_string(), raw_title);
         }
         for bad in [
             "plain title",
             "feat: no scope",
             "feat(scope: unclosed",
-            "bogus(scope): summary",
-            "feat(Bad): upper scope",
-            "feat(-bad): leading dash",
-            "feat(bad-): trailing dash",
-            "feat(a//b): double slash",
-            "feat(scope):  extra space",
-            "feat(scope): Upper summary",
-            "feat(scope): period.",
+            "bogus(scope): add summary",
+            "feat(Bad): add upper scope",
+            "feat(-bad): add leading dash",
+            "feat(bad-): add trailing dash",
+            "feat(a//b): add double slash",
+            "feat(scope):  add extra space",
+            "feat(scope): Add upper summary",
+            "feat(scope): add period.",
+            "feat(scope): add",
+            "feat(scope): add  double space",
+            "feat(scope): documenting workflow",
+            "feat(scope): added: pr",
+            "feat(scope): rebased queue",
+            "feat(scope): the summary",
         ] {
             prop_assert!(super::PrTitle::parse(bad).is_err());
         }
+        prop_assert!(super::PrTitleSummary::parse("").is_err());
 
         let raw_branch = format!("{owner}/add/{slug}");
         let parsed_branch = super::RepoBranchName::parse(&raw_branch);
@@ -1025,6 +1039,7 @@ proptest! {
         let design = super::PrSectionContent::parse_multiline("Design line.");
         prop_assert!(intent.is_ok() && design.is_ok());
         if let (Ok(intent), Ok(design)) = (intent, design) {
+            prop_assert_eq!(intent.to_string(), "Intent line.\nSecond.");
             let sections = super::PrBodySections::new(intent.clone(), design.clone(), Some(intent.clone()), Some(design.clone()));
             prop_assert_eq!(sections.intent(), &intent);
             prop_assert_eq!(sections.design(), &design);
@@ -1034,6 +1049,13 @@ proptest! {
         prop_assert!(super::PrSectionContent::parse_multiline("   ").is_err());
         prop_assert!(super::PrSectionContent::parse_multiline("a\0b").is_err());
         prop_assert!(super::PrSectionContent::parse_multiline("a\x07b").is_err());
+        let body_ok = super::PrBodyText::try_new("Body text.".to_owned());
+        prop_assert!(body_ok.is_ok());
+        if let Ok(body_val) = body_ok {
+            prop_assert_eq!(body_val.to_string(), "Body text.");
+        }
+        prop_assert!(super::PrBodyText::try_new("a\0b".to_owned()).is_err());
+        prop_assert!(super::PrBodyText::try_new("a".repeat(65_537)).is_err());
 
         let parsed_slug_res = super::RepoSlug::try_new(format!("{owner}/{slug}"));
         prop_assert!(parsed_slug_res.is_ok());

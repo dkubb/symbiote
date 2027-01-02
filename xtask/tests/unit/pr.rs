@@ -24,8 +24,15 @@ const BASE_SHA: &str = "2ec9668744b4bf438746a3c399f34a9eb2d31e05";
 const HEAD_SHA: &str = "86db1300b8af1ab07b340fb9cff47d4a8563e1d1";
 const OTHER_SHA: &str = "1111111111111111111111111111111111111111";
 const REMOTE_URL: &str = "https://github.com/dkubb/symbiote.git\n";
-const REPO_VIEW_ARGS: &[&str] =
-    &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"];
+const REPO_VIEW_ARGS: &[&str] = &["repo", "view", "--json", "nameWithOwner,url"];
+const REPO_VIEW_OK: &str =
+    r#"{"nameWithOwner":"dkubb/symbiote","url":"https://github.com/dkubb/symbiote"}"#;
+const REPO_VIEW_OTHER: &str =
+    r#"{"nameWithOwner":"other/repo","url":"https://github.com/other/repo"}"#;
+const REPO_VIEW_GHE: &str =
+    r#"{"nameWithOwner":"dkubb/symbiote","url":"https://ghe.example.com/dkubb/symbiote"}"#;
+const REPO_VIEW_BAD_SLUG: &str =
+    r#"{"nameWithOwner":"invalid","url":"https://github.com/invalid"}"#;
 const FETCH_MAIN: &[&str] =
     &["fetch", "--no-tags", "__symbiote_verified", "+refs/heads/main:refs/symbiote-tmp/fetch"];
 const FETCH_HEAD_BRANCH: &[&str] = &[
@@ -309,7 +316,7 @@ fn hygiene_validator_rejects_comments_shorthand_and_third_person_owner() -> Resu
         assert_eq!(found.0, expected, "wrong violation kind for `{text}`");
         assert!(validate_pr_text_hygiene("PR body", text).is_err());
     }
-    assert!(parse_validated_pr_title("feat(xtask): implement Option B").is_err());
+    assert!(parse_validated_pr_title("feat(xtask): add Option B").is_err());
     Ok(())
 }
 
@@ -383,12 +390,13 @@ fn cli_parser_accepts_valid_create_flags_and_blocks_swallowed_flags() -> Result<
     assert_eq!(escaped.body.intent, SectionInput::Inline("--dry-run".to_owned()));
     assert_eq!(escaped.mode, PrExecutionMode::DryRun);
 
-    // Standalone flag after a value flag MUST fail closed instead of swallowing `--dry-run`!
+    // Standalone flag or mistyped `--...` option after a value flag MUST fail closed.
     for swallowed in [
-        s(&["--title", "fix(x): y", "--design", "d", "--intent", "--dry-run"]),
-        s(&["--title", "fix(x): y", "--intent", "i", "--design", "--title=foo"]),
-        s(&["--title", "fix(x): y", "--intent", "i", "--design", "d", "--draft=true"]),
-        s(&["--title", "fix(x): y", "--intent", "i", "--design", "d", "--dry-run=false"]),
+        s(&["--title", "fix(x): fix bug", "--design", "d", "--intent", "--dry-run"]),
+        s(&["--title", "fix(x): fix bug", "--design", "d", "--intent", "--dryrun"]),
+        s(&["--title", "fix(x): fix bug", "--intent", "i", "--design", "--title=foo"]),
+        s(&["--title", "fix(x): fix bug", "--intent", "i", "--design", "d", "--draft=true"]),
+        s(&["--title", "fix(x): fix bug", "--intent", "i", "--design", "d", "--dry-run=false"]),
     ] {
         assert!(parse_create_args(&swallowed).is_err(), "expected failure for {swallowed:?}");
     }
@@ -406,13 +414,13 @@ fn cli_parser_rejects_invalid_create_flag_combinations() {
         s(&["--head"]),
         s(&["--remote"]),
         s(&["--assignee"]),
-        s(&["--title", "feat(x): ok", "--title", "feat(x): dup"]),
+        s(&["--title", "feat(x): add pr", "--title", "feat(x): fix pr"]),
         s(&["--title", "not conventional", "--intent", "a", "--design", "b"]),
-        s(&["--title", "feat(x): ok", "--intent", "a", "--intent", "b"]),
-        s(&["--title", "feat(x): ok", "--intent", "a", "--intent-file", "b"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a", "--intent", "b"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a", "--intent-file", "b"]),
         s(&[
             "--title",
-            "feat(x): ok",
+            "feat(x): add pr",
             "--intent",
             "a",
             "--design",
@@ -424,7 +432,7 @@ fn cli_parser_rejects_invalid_create_flag_combinations() {
         ]),
         s(&[
             "--title",
-            "feat(x): ok",
+            "feat(x): add pr",
             "--intent",
             "a",
             "--design",
@@ -436,7 +444,7 @@ fn cli_parser_rejects_invalid_create_flag_combinations() {
         ]),
         s(&[
             "--title",
-            "feat(x): ok",
+            "feat(x): add pr",
             "--intent",
             "a",
             "--design",
@@ -448,7 +456,7 @@ fn cli_parser_rejects_invalid_create_flag_combinations() {
         ]),
         s(&[
             "--title",
-            "feat(x): ok",
+            "feat(x): add pr",
             "--intent",
             "a",
             "--design",
@@ -458,14 +466,14 @@ fn cli_parser_rejects_invalid_create_flag_combinations() {
             "--assignee",
             "dkubb",
         ]),
-        s(&["--title", "feat(x): ok", "--intent", "a"]),
-        s(&["--title", "feat(x): ok", "--design", "b"]),
-        s(&["--title", "feat(x): ok", "--intent", "a", "--design", "b", "--base", "-bad"]),
-        s(&["--title", "feat(x): ok", "--intent", "a", "--design", "b", "--head", "main"]),
-        s(&["--title", "feat(x): ok", "--intent", "a", "--design", "b", "--remote", "-bad"]),
-        s(&["--title", "feat(x): ok", "--intent", "a", "--design", "b", "--assignee", "-bad"]),
-        s(&["--title", "feat(x): ok", "--intent", "a", "--design", "b", "--unknown"]),
-        s(&["--title", "feat(x): ok", "--intent", "a", "--design", "b", "positional"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a"]),
+        s(&["--title", "feat(x): add pr", "--design", "b"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a", "--design", "b", "--base", "-bad"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a", "--design", "b", "--head", "main"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a", "--design", "b", "--remote", "-bad"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a", "--design", "b", "--assignee", "-bad"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a", "--design", "b", "--unknown"]),
+        s(&["--title", "feat(x): add pr", "--intent", "a", "--design", "b", "positional"]),
     ] {
         assert!(parse_create_args(&bad).is_err(), "expected create failure for {bad:?}");
     }
@@ -510,22 +518,23 @@ fn cli_parser_validates_edit_flags_and_non_empty_changes() -> Result<(), String>
         s(&[]),
         s(&["42", "--title"]),
         s(&["42", "--intent", "--dry-run"]),
-        s(&["42", "--draft", "--title", "fix(x): a"]),
-        s(&["42", "--base", "main", "--title", "fix(x): a"]),
-        s(&["42", "--head", "dkubb/add/a", "--title", "fix(x): a"]),
-        s(&["42", "--title", "fix(x): a", "--title", "fix(x): b"]),
+        s(&["42", "--intent", "--dryrun"]),
+        s(&["42", "--draft", "--title", "fix(x): fix one"]),
+        s(&["42", "--base", "main", "--title", "fix(x): fix one"]),
+        s(&["42", "--head", "dkubb/add/a", "--title", "fix(x): fix one"]),
+        s(&["42", "--title", "fix(x): fix one", "--title", "fix(x): fix two"]),
         s(&["42", "--title", "not conventional"]),
-        s(&["42", "--title", "fix(x): a", "--assignee", "@me", "--assignee", "dkubb"]),
-        s(&["42", "--title", "fix(x): a", "--remote", "origin", "--remote", "up"]),
-        s(&["0", "--title", "fix(x): valid"]),
-        s(&["42", "43", "--title", "fix(x): valid"]),
+        s(&["42", "--title", "fix(x): fix one", "--assignee", "@me", "--assignee", "dkubb"]),
+        s(&["42", "--title", "fix(x): fix one", "--remote", "origin", "--remote", "up"]),
+        s(&["0", "--title", "fix(x): fix bug"]),
+        s(&["42", "43", "--title", "fix(x): fix bug"]),
         s(&["42"]),
         s(&["42", "--intent", "only intent"]),
         s(&["42", "--dependencies", "- [x] #1"]),
         s(&["42", "--acceptance", "- [ ] check"]),
-        s(&["42", "--title", "fix(x): valid", "--unknown"]),
-        s(&["42", "--title", "fix(x): valid", "--remote", "-bad"]),
-        s(&["42", "--title", "fix(x): valid", "--assignee", "-bad"]),
+        s(&["42", "--title", "fix(x): fix bug", "--unknown"]),
+        s(&["42", "--title", "fix(x): fix bug", "--remote", "-bad"]),
+        s(&["42", "--title", "fix(x): fix bug", "--assignee", "-bad"]),
     ] {
         assert!(parse_edit_args(&bad).is_err(), "expected edit failure for {bad:?}");
     }
@@ -540,7 +549,7 @@ fn run_create_with_executes_remote_bound_dry_run_and_live_creation() -> Result<(
 
     let mut dry_runner = MockRunner::new(vec![
         ("git", &["rev-parse", "--abbrev-ref", "HEAD"], ok_out("dkubb/add/xtask-pr-namespace\n")),
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -594,7 +603,7 @@ fn run_create_with_executes_remote_bound_live_creation() -> Result<(), String> {
 
     let expected_body = "## Intent\n\nReplace merge-pr with pr namespace.\n\n## Design\n\nKeep validation pure and typed.\n\n## Dependencies\n\n- [x] #314\n\n## Acceptance\n\n- [ ] Run check.";
     let mut live_runner = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -670,7 +679,7 @@ fn run_create_with_fails_closed_on_head_drift_repo_mismatch_and_bad_url() -> Res
 
     // 1. Local head != fetched remote head (unpushed rewrite) MUST fail closed before `gh pr create`.
     let mut drift_runner = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -706,7 +715,7 @@ fn run_create_with_fails_closed_on_head_drift_repo_mismatch_and_bad_url() -> Res
 
     // 2. Mismatched `GH_REPO` vs `--remote` fails closed.
     let mut wrong_repo = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("other/repo\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OTHER)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
     ]);
@@ -740,7 +749,7 @@ fn run_create_with_warns_when_gh_pr_create_returns_mismatched_url() -> Result<()
     let mut ok_commits = ok_commits_fn;
 
     let mut bad_url = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -900,10 +909,11 @@ fn run_create_with_propagates_repo_and_fetch_errors() -> Result<(), String> {
         .is_err()
     );
     let mut fetch_base_err = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, err_out("fetch base err")),
+        ("git", DELETE_TEMP_FETCH, ok_out("")),
     ]);
     assert!(
         run_create_with(
@@ -924,13 +934,14 @@ fn run_create_with_propagates_repo_and_fetch_errors() -> Result<(), String> {
         .is_err()
     );
     let mut fetch_head_err = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
         ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
         ("git", FETCH_HEAD_X, err_out("fetch head err")),
+        ("git", DELETE_TEMP_FETCH, ok_out("")),
     ]);
     assert!(
         run_create_with(
@@ -960,7 +971,7 @@ fn run_create_with_propagates_local_head_and_gh_create_errors() -> Result<(), St
     let mut ok_commits = ok_commits_fn;
 
     let mut local_err = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -994,7 +1005,7 @@ fn run_create_with_propagates_local_head_and_gh_create_errors() -> Result<(), St
         .is_err()
     );
     let mut bad_local_sha = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -1036,7 +1047,7 @@ fn run_create_with_propagates_commit_and_gh_create_errors() -> Result<(), String
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
 
     let mut commit_fail = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -1090,7 +1101,7 @@ fn run_create_with_warns_on_gh_create_nonzero_exit_with_and_without_stdout() -> 
         ),
     ] {
         let mut gh_err = MockRunner::new(vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
             ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
             ("git", FETCH_MAIN, ok_out("")),
@@ -1153,7 +1164,7 @@ fn run_create_with_warns_when_gh_pr_create_fails_after_launch() -> Result<(), St
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
     let mut ok_commits = ok_commits_fn;
     let mut spawn_err = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -1290,7 +1301,7 @@ fn run_edit_with_validates_dry_run_and_live_updates_with_explicit_repo() -> Resu
     let mut ok_commits = ok_commits_fn;
 
     let mut dry_runner = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", &view_args, ok_out(&pr_json)),
@@ -1337,12 +1348,12 @@ fn run_edit_with_executes_live_update_with_host_pinned_repo() -> Result<(), Stri
         false,
         "dkubb/add/xtask-pr-namespace",
         HEAD_SHA,
-        "feat(xtask): old title",
+        "feat(xtask): add old title",
         "old",
     );
     let expected_body = "## Intent\n\nUpdated intent.\n\n## Design\n\nUpdated design.";
     let mut live_runner = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", &view_args, ok_out(&ready_json)),
@@ -1414,14 +1425,14 @@ fn run_edit_with_body_only_live_update_omits_title_and_assignee() -> Result<(), 
         false,
         "dkubb/add/xtask-pr-namespace",
         HEAD_SHA,
-        "feat(xtask): old title",
+        "feat(xtask): add old title",
         "old",
     );
     let expected_body = "## Intent\n\nUpdated intent.\n\n## Design\n\nUpdated design.";
     let mut ok_commits = ok_commits_fn;
 
     let mut body_only = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", &view_args, ok_out(&ready_json)),
@@ -1467,23 +1478,23 @@ fn run_edit_with_fails_closed_on_invalid_snapshots_and_hygiene() -> Result<(), S
         ok_out(&editable_pr_json(n, st, false, h, o, t, b))
     };
     let ok_base =
-        editable_pr_json(317, "OPEN", false, "dkubb/add/a", HEAD_SHA, "feat(x): ok", "Clean.");
+        editable_pr_json(317, "OPEN", false, "dkubb/add/a", HEAD_SHA, "feat(x): add pr", "Clean.");
     for bad_view in [
         ok_out("not-json"),
-        bad(0, "OPEN", "dkubb/add/a", HEAD_SHA, "feat(x): ok", "Clean."),
-        bad(317, "CLOSED", "dkubb/add/a", HEAD_SHA, "feat(x): ok", "Clean."),
-        bad(318, "OPEN", "dkubb/add/a", HEAD_SHA, "feat(x): ok", "Clean."),
+        bad(0, "OPEN", "dkubb/add/a", HEAD_SHA, "feat(x): add pr", "Clean."),
+        bad(317, "CLOSED", "dkubb/add/a", HEAD_SHA, "feat(x): add pr", "Clean."),
+        bad(318, "OPEN", "dkubb/add/a", HEAD_SHA, "feat(x): add pr", "Clean."),
         ok_out(&ok_base.replace("https://github.com/dkubb/symbiote/pull/317", "")),
-        bad(317, "UNKNOWN", "dkubb/add/a", HEAD_SHA, "feat(x): ok", "Clean."),
-        bad(317, "OPEN", "bad-branch", HEAD_SHA, "feat(x): ok", "Clean."),
-        bad(317, "OPEN", "dkubb/add/a", "bad-sha", "feat(x): ok", "Clean."),
+        bad(317, "UNKNOWN", "dkubb/add/a", HEAD_SHA, "feat(x): add pr", "Clean."),
+        bad(317, "OPEN", "bad-branch", HEAD_SHA, "feat(x): add pr", "Clean."),
+        bad(317, "OPEN", "dkubb/add/a", "bad-sha", "feat(x): add pr", "Clean."),
         ok_out(&ok_base.replace("\"main\"", "\"-bad\"")),
         bad(317, "OPEN", "dkubb/add/a", HEAD_SHA, "bad title", "Clean."),
-        bad(317, "OPEN", "dkubb/add/a", HEAD_SHA, "feat(x): ok", "<!-- left -->"),
+        bad(317, "OPEN", "dkubb/add/a", HEAD_SHA, "feat(x): add pr", "<!-- left -->"),
         err_out("gh failed"),
     ] {
         let mut r = MockRunner::new(vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
             ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
             ("gh", &view_args, bad_view),
@@ -1539,35 +1550,36 @@ fn run_edit_with_fails_closed_on_url_repo_fetch_commit_and_gh_errors() -> Result
     for steps in [
         vec![("gh", REPO_VIEW_ARGS, err_out("repo err"))],
         vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("other/repo")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OTHER)),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
         ],
         vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
             ("git", &["remote", "get-url", "--all", "origin"][..], err_out("remote err")),
         ],
         vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("gh", &view_args[..], ok_out(&other_repo_pr)),
         ],
         vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("gh", &view_args[..], ok_out(&wrong_url_pr_num)),
         ],
         vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("gh", &view_args[..], ok_out(&pr_json)),
             ("git", FETCH_MAIN, err_out("fetch base err")),
+            ("git", DELETE_TEMP_FETCH, ok_out("")),
         ],
         vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("gh", &view_args[..], ok_out(&pr_json)),
@@ -1575,9 +1587,10 @@ fn run_edit_with_fails_closed_on_url_repo_fetch_commit_and_gh_errors() -> Result
             ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
             ("git", DELETE_TEMP_FETCH, ok_out("")),
             ("git", FETCH_PR317, err_out("fetch pr err")),
+            ("git", DELETE_TEMP_FETCH, ok_out("")),
         ],
         vec![
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+            ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("gh", &view_args[..], ok_out(&pr_json)),
@@ -1629,7 +1642,7 @@ fn run_edit_with_fails_closed_on_commit_and_gh_edit_errors() -> Result<(), Strin
     let mut fail_commits = fail_commits_fn;
 
     let mut commit_err_r = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", &view_args, ok_out(&pr_json)),
@@ -1651,7 +1664,7 @@ fn run_edit_with_fails_closed_on_commit_and_gh_edit_errors() -> Result<(), Strin
     );
 
     let mut gh_edit_err = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", &view_args, ok_out(&pr_json)),
@@ -1726,7 +1739,7 @@ fn pr_namespace_run_with_runner_routes_all_subcommands() -> Result<(), String> {
     )?;
 
     let mut create_dispatch = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", FETCH_MAIN, ok_out("")),
@@ -1761,7 +1774,7 @@ fn pr_namespace_run_with_runner_routes_all_subcommands() -> Result<(), String> {
     )?;
 
     let mut edit_dispatch = MockRunner::new(vec![
-        ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+        ("gh", REPO_VIEW_ARGS, ok_out(REPO_VIEW_OK)),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", &view_args, ok_out(&pr_json)),
@@ -1827,7 +1840,8 @@ fn pr_edge_cases_cover_ambiguous_template_unknown_kv_and_invalid_repo_slug() -> 
     // Unknown `--flag=value` and duplicate `--title` / `--intent` in `pr edit` fail closed.
     assert!(parse_create_args(&s(&["--bogus=value"])).is_err());
     assert!(
-        parse_edit_args(&s(&["317", "--title", "fix(x): one", "--title", "fix(x): two"])).is_err()
+        parse_edit_args(&s(&["317", "--title", "fix(x): fix one", "--title", "fix(x): fix two"]))
+            .is_err()
     );
     assert!(parse_edit_args(&s(&["317", "--intent", "A.", "--intent", "B."])).is_err());
 
@@ -1836,35 +1850,145 @@ fn pr_edge_cases_cover_ambiguous_template_unknown_kv_and_invalid_repo_slug() -> 
     let head_sha = FullGitSha::try_new(HEAD_SHA.to_owned()).map_err(|err| err.to_string())?;
     assert!(crate::commit_msg::validate_candidate_range(tmp.path(), &base_sha, &head_sha).is_err());
 
-    // Invalid repo slug from `gh repo view` fails closed in both create and edit.
-    let mut bad_create_slug = MockRunner::new(vec![("gh", REPO_VIEW_ARGS, ok_out("invalid\n"))]);
+    // Invalid JSON, invalid repo slug, and Enterprise same-slug host mismatch fail closed.
+    for bad_repo in ["not-json", REPO_VIEW_BAD_SLUG, REPO_VIEW_GHE] {
+        let mut bad_create = MockRunner::new(vec![("gh", REPO_VIEW_ARGS, ok_out(bad_repo))]);
+        assert!(
+            run_create_with(
+                tmp.path(),
+                &s(&[
+                    "--title",
+                    "feat(x): add pr",
+                    "--intent",
+                    "A.",
+                    "--design",
+                    "B.",
+                    "--head",
+                    "dkubb/add/x",
+                ]),
+                &mut bad_create,
+                &mut ok_commits,
+            )
+            .is_err()
+        );
+        let mut bad_edit = MockRunner::new(vec![("gh", REPO_VIEW_ARGS, ok_out(bad_repo))]);
+        assert!(
+            run_edit_with(
+                tmp.path(),
+                &s(&["317", "--assignee", "@me", "--dry-run"]),
+                &mut bad_edit,
+                &mut ok_commits,
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn template_and_rendered_body_enforce_commonmark_fences_and_canonical_headings()
+-> Result<(), String> {
+    let intent = PrSectionContent::parse_multiline(
+        "Preserve fenced code:\n\n````rust\n````rust\nfn a() {}\n\nfn b() {}\n````\n\n`short` backticks.\n```inline``` on one line.\n\n    ```indented-not-fence\n\n### Subsection",
+    )?;
+    let design = PrSectionContent::parse_multiline("Keep pure parsing typed.")?;
+    let rendered = render_pr_body_from_template(
+        REAL_TEMPLATE,
+        &PrBodySections::new(intent, design.clone(), None, None),
+    )?;
+    assert!(rendered.as_str().contains("````rust\n````rust\nfn a() {}\n\nfn b() {}\n````"));
+    assert!(rendered.as_str().contains("### Subsection"));
+
+    // Four-backtick outer fence containing a 3-backtick inner line and all four slots MUST fail.
+    let four_tick_trap = format!("````markdown\n```\n{REAL_TEMPLATE}\n````\n");
+    assert!(ParsedPrTemplate::parse(&four_tick_trap).is_err());
+
+    // Unclosed code fence in template MUST fail.
+    assert!(ParsedPrTemplate::parse(&format!("{REAL_TEMPLATE}\n```rust\nfn unclosed()")).is_err());
+
+    // Unclosed code fence in user Intent swallows Design and MUST fail closed.
+    let unclosed_intent = PrSectionContent::parse_multiline("Start:\n```rust\nfn open() {}")?;
     assert!(
-        run_create_with(
-            tmp.path(),
-            &s(&[
-                "--title",
-                "feat(x): add pr",
-                "--intent",
-                "A.",
-                "--design",
-                "B.",
-                "--head",
-                "dkubb/add/x",
-            ]),
-            &mut bad_create_slug,
-            &mut ok_commits,
+        render_pr_body_from_template(
+            REAL_TEMPLATE,
+            &PrBodySections::new(unclosed_intent, design.clone(), None, None),
         )
         .is_err()
     );
-    let mut bad_edit_slug = MockRunner::new(vec![("gh", REPO_VIEW_ARGS, ok_out("invalid\n"))]);
+
+    // Opener in Intent + closer in Design swallows `## Design` and MUST fail closed.
+    let opener_intent = PrSectionContent::parse_multiline("Start:\n```rust\nfn open() {}")?;
+    let closer_design = PrSectionContent::parse_multiline("```\nRest of design.")?;
     assert!(
-        run_edit_with(
-            tmp.path(),
-            &s(&["317", "--assignee", "@me", "--dry-run"]),
-            &mut bad_edit_slug,
-            &mut ok_commits,
+        render_pr_body_from_template(
+            REAL_TEMPLATE,
+            &PrBodySections::new(opener_intent, closer_design, None, None),
         )
         .is_err()
     );
+
+    // Spoofed top-level `# ` / `## ` headings inside a section MUST fail closed.
+    for spoof in ["Normal.\n\n## Extra", "Normal.\n\n# Top", "Normal.\n\n##", "Normal.\n\n#"] {
+        let spoof_intent = PrSectionContent::parse_multiline(spoof)?;
+        assert!(
+            render_pr_body_from_template(
+                REAL_TEMPLATE,
+                &PrBodySections::new(spoof_intent, design.clone(), None, None),
+            )
+            .is_err(),
+            "expected heading rejection for `{spoof}`"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn validate_candidate_range_decodes_pinned_manifests_with_strict_utf8() -> Result<(), String> {
+    let tmp = PrTempDir::new("strict-utf8-manifest")?;
+    run_git_ok(tmp.path(), &["init", "-b", "main"])?;
+    tmp.write(
+        "plan.yaml",
+        "tasks:\n  - id: T-ACTIVE\n    title: A\n    description: A\n    status: pending\n",
+    )?;
+    tmp.write(
+        "docs/plan-archive.yaml",
+        "tasks:\n  - id: T-ARCHIVED\n    title: B\n    description: B\n    status: done\n",
+    )?;
+    run_git_ok(tmp.path(), &["add", "plan.yaml", "docs/plan-archive.yaml"])?;
+    run_git_ok(tmp.path(), &["commit", "-m", "Add base manifests\n\nTask: T-ACTIVE"])?;
+    let base_sha = FullGitSha::try_new(run_git_ok(tmp.path(), &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+
+    // Valid commit referencing an archived task ID in `<head>:docs/plan-archive.yaml` passes.
+    tmp.write("a.txt", "ok\n")?;
+    run_git_ok(tmp.path(), &["add", "a.txt"])?;
+    run_git_ok(tmp.path(), &["commit", "-m", "Add archived task commit\n\nTask: T-ARCHIVED"])?;
+    let ok_head = FullGitSha::try_new(run_git_ok(tmp.path(), &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(commit_msg::validate_candidate_range(tmp.path(), &base_sha, &ok_head)?, nz(1)?);
+
+    // Invalid UTF-8 byte in `<head>:docs/plan-archive.yaml` MUST fail closed.
+    fs::write(
+        tmp.path().join("docs/plan-archive.yaml"),
+        b"tasks:\n  - id: T-ARCHIVED\n    title: \xff\n    description: B\n    status: done\n",
+    )
+    .map_err(|e| e.to_string())?;
+    run_git_ok(tmp.path(), &["add", "docs/plan-archive.yaml"])?;
+    run_git_ok(tmp.path(), &["commit", "-m", "Change archive bytes\n\nTask: T-ACTIVE"])?;
+    let bad_arch_head = FullGitSha::try_new(run_git_ok(tmp.path(), &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+    assert!(commit_msg::validate_candidate_range(tmp.path(), &base_sha, &bad_arch_head).is_err());
+
+    // Invalid UTF-8 byte in `<head>:plan.yaml` MUST fail closed.
+    fs::write(
+        tmp.path().join("plan.yaml"),
+        b"tasks:\n  - id: T-ACTIVE\n    title: \xff\n    description: A\n    status: pending\n",
+    )
+    .map_err(|e| e.to_string())?;
+    run_git_ok(tmp.path(), &["add", "plan.yaml"])?;
+    run_git_ok(tmp.path(), &["commit", "-m", "Change plan bytes\n\nTask: T-ACTIVE"])?;
+    let bad_plan_head = FullGitSha::try_new(run_git_ok(tmp.path(), &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+    assert!(commit_msg::validate_candidate_range(tmp.path(), &base_sha, &bad_plan_head).is_err());
     Ok(())
 }

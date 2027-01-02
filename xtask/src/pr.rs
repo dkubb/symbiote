@@ -19,9 +19,9 @@ use serde::Deserialize;
 
 use crate::commit_msg;
 use crate::domain::{
-    FullGitSha, GateKind, GitBranchName, GitRemoteName, PrAssignee, PrBodySections, PrBodyText,
-    PrCliFlag, PrExecutionMode, PrHygieneViolationKind, PrSectionContent, PrState, PrSubcommand,
-    PrTitle, PullRequestNumber, RepoBranchName, RepoSlug,
+    FullGitSha, GateKind, GitBranchName, GitRemoteName, PrAssignee, PrBodySections, PrCliFlag,
+    PrExecutionMode, PrHygieneViolationKind, PrSectionContent, PrState, PrSubcommand, PrTitle,
+    PullRequestNumber, RepoBranchName, RepoSlug,
 };
 use crate::merge_pr::{
     self, CommandRunner, SystemCommandRunner, check_command_output, parse_repo_slug, run_checked,
@@ -112,21 +112,6 @@ static THIRD_PERSON_OWNER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bDan(?:['\u{2019}]s|[ \t]{1,8}Kubb)?\b|(?i)\bthe[ \t]{1,8}(?:repo|repository)[ \t]{1,8}owner\b")
         .expect("THIRD_PERSON_OWNER_RE must compile")
 });
-
-/// Sealed rendered pull request body guaranteed to be produced from a parsed
-/// `.github/pull_request_template.md`, bounded to GitHub's 65,536-byte body
-/// limit via [`PrBodyText`], with zero remaining HTML comments and zero
-/// session-leak shorthand.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ValidatedPrBody(PrBodyText);
-
-impl ValidatedPrBody {
-    /// Return the validated Markdown body text.
-    #[must_use]
-    pub(crate) fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
 
 /// Validated canonical GitHub pull request URL bound to a [`RepoSlug`] and
 /// [`PullRequestNumber`].
@@ -397,195 +382,370 @@ pub(crate) type CommitRangeValidator<'a> =
 pub(crate) type MergeSubcommandHandler<'a> =
     &'a mut dyn FnMut(&Path, &[String]) -> Result<(), String>;
 
-/// Sealed, parsed `.github/pull_request_template.md` layout containing the five
-/// literal slices around the four canonical placeholder slots in fixed order
-/// (`Intent`, `Design`, `Dependencies`, `Acceptance`).
+/// Sealed template parser, CommonMark fence tracker, renderer, and final
+/// rendered-body witness.
 ///
-/// Parsing the template independently before substituting user section text
-/// ensures user text can never spoof missing template headings or comments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedPrTemplate {
-    before_intent: String,
-    between_intent_and_design: String,
-    between_design_and_dependencies: String,
-    between_dependencies_and_acceptance: String,
-    after_acceptance: String,
-}
+/// Keeping [`ParsedPrTemplate`] and [`ValidatedPrBody`] inside a private module
+/// ensures no code outside this module can construct either witness without
+/// passing independent template parsing, balanced fence tracking, canonical
+/// top-level heading verification, size bounds, and hygiene checks.
+mod pr_template {
+    use std::fmt::Write as _;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TemplateSlot {
-    Intent,
-    Design,
-    Dependencies,
-    Acceptance,
-}
+    use crate::domain::{PrBodySections, PrBodyText};
 
-fn fence_delimiter_byte(trimmed_line: &str) -> Option<u8> {
-    if trimmed_line.starts_with("```") {
-        Some(b'`')
-    } else if trimmed_line.starts_with("~~~") {
-        Some(b'~')
-    } else {
-        None
+    use super::validate_pr_text_hygiene;
+
+    /// Sealed rendered pull request body guaranteed to be produced from a parsed
+    /// `.github/pull_request_template.md`, bounded to GitHub's 65,536-byte body
+    /// limit via [`PrBodyText`], with balanced code fences, exact canonical
+    /// top-level headings, zero remaining HTML comments, and zero session-leak
+    /// shorthand.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct ValidatedPrBody(PrBodyText);
+
+    impl ValidatedPrBody {
+        /// Return the validated Markdown body text.
+        #[must_use]
+        pub(crate) fn as_str(&self) -> &str {
+            self.0.as_str()
+        }
     }
-}
 
-fn validate_comment_fragment(fragment: &str) -> Result<(), String> {
-    if fragment.contains("<!--") {
-        return Err("malformed PR template: nested `<!--` inside HTML comment".to_owned());
+    /// Sealed, parsed `.github/pull_request_template.md` layout containing the
+    /// five literal slices around the four canonical placeholder slots in fixed
+    /// order (`Intent`, `Design`, `Dependencies`, `Acceptance`).
+    ///
+    /// Parsing the template independently before substituting user section text
+    /// ensures user text can never spoof missing template headings or comments.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct ParsedPrTemplate {
+        before_intent: String,
+        between_intent_and_design: String,
+        between_design_and_dependencies: String,
+        between_dependencies_and_acceptance: String,
+        after_acceptance: String,
     }
-    if fragment.contains("-->") {
-        return Err(
-            "malformed PR template: unexpected closing `-->` inside HTML comment".to_owned()
-        );
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TemplateSlot {
+        Intent,
+        Design,
+        Dependencies,
+        Acceptance,
     }
-    Ok(())
-}
 
-fn classify_template_comment_checked(
-    preceding_non_fence: &str,
-    comment_body: &str,
-) -> Result<TemplateSlot, String> {
-    classify_template_comment(preceding_non_fence, comment_body)
-        .ok_or_else(|| "malformed PR template: unrecognized HTML comment placeholder".to_owned())
-}
+    /// CommonMark fenced code block opener (`ch` is `` b'`' `` or `b'~'`, `len >= 3`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FenceOpener {
+        ch: u8,
+        len: usize,
+    }
 
-impl ParsedPrTemplate {
-    /// Parse a raw `.github/pull_request_template.md` string into a verified
-    /// four-slot layout, ignoring fenced code blocks and failing closed on
-    /// inline comment openers, missing, duplicate, out-of-order, nested,
-    /// unclosed, or unrecognized HTML comments.
-    pub(crate) fn parse(template: &str) -> Result<Self, String> {
-        let normalized = template.replace("\r\n", "\n");
-        let mut segments: Vec<String> = Vec::with_capacity(5);
-        let mut slots: Vec<TemplateSlot> = Vec::with_capacity(4);
-        let mut current_segment = String::new();
-        let mut preceding_non_fence = String::new();
-        let mut open_fence: Option<u8> = None;
-        let mut active_comment: Option<String> = None;
-
-        for line in normalized.lines() {
-            let trimmed = line.trim();
-            if let Some(comment_buf) = active_comment.as_mut() {
-                if let Some(before_close) = trimmed.strip_suffix("-->") {
-                    validate_comment_fragment(before_close)?;
-                    comment_buf.push('\n');
-                    comment_buf.push_str(before_close);
-                    slots.push(classify_template_comment_checked(
-                        &preceding_non_fence,
-                        comment_buf,
-                    )?);
-                    active_comment = None;
-                } else {
-                    validate_comment_fragment(line)?;
-                    comment_buf.push('\n');
-                    comment_buf.push_str(line);
-                }
-                continue;
-            }
-
-            if let Some(fence_ch) = fence_delimiter_byte(trimmed) {
-                match open_fence {
-                    Some(active) if active == fence_ch => open_fence = None,
-                    None => open_fence = Some(fence_ch),
-                    Some(_) => {}
-                }
-                current_segment.push_str(line);
-                current_segment.push('\n');
-                continue;
-            }
-
-            if open_fence.is_some() {
-                current_segment.push_str(line);
-                current_segment.push('\n');
-                continue;
-            }
-
-            if let Some(after_open) = trimmed.strip_prefix("<!--") {
-                if let Some(comment_body) = after_open.strip_suffix("-->") {
-                    validate_comment_fragment(comment_body)?;
-                    slots.push(classify_template_comment_checked(
-                        &preceding_non_fence,
-                        comment_body,
-                    )?);
-                    segments.push(std::mem::take(&mut current_segment));
-                } else {
-                    validate_comment_fragment(after_open)?;
-                    segments.push(std::mem::take(&mut current_segment));
-                    active_comment = Some(after_open.to_owned());
-                }
-            } else if line.contains("<!--") {
-                return Err(
-                    "malformed PR template: HTML comment opener `<!--` must appear on its own line"
-                        .to_owned(),
-                );
-            } else if line.contains("-->") {
-                return Err("malformed PR template: unexpected closing `-->` outside HTML comment"
-                    .to_owned());
+    fn strip_up_to_three_spaces(line: &str) -> &str {
+        let mut spaces = 0usize;
+        for byte in line.bytes() {
+            if byte == b' ' && spaces < 3 {
+                spaces += 1;
             } else {
-                current_segment.push_str(line);
-                current_segment.push('\n');
-                preceding_non_fence.push_str(line);
-                preceding_non_fence.push('\n');
+                break;
             }
         }
+        &line[spaces..]
+    }
 
-        if active_comment.is_some() {
-            return Err("malformed PR template: unclosed HTML comment `<!--`".to_owned());
+    fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
+        let rest = strip_up_to_three_spaces(line);
+        let first = *rest.as_bytes().first()?;
+        if first != b'`' && first != b'~' {
+            return None;
         }
-        segments.push(current_segment);
+        let run_len = rest.bytes().take_while(|&b| b == first).count();
+        if run_len < 3 {
+            return None;
+        }
+        Some((first, run_len, &rest[run_len..]))
+    }
 
-        if slots.as_slice()
-            != [
-                TemplateSlot::Intent,
-                TemplateSlot::Design,
-                TemplateSlot::Dependencies,
-                TemplateSlot::Acceptance,
-            ]
-        {
+    /// Advance CommonMark fenced code block state for `line`.
+    /// Returns `true` when `line` opens or closes the active fence.
+    fn update_fence_state(open_fence: &mut Option<FenceOpener>, line: &str) -> bool {
+        let Some((ch, len, after)) = parse_fence_run(line) else {
+            return false;
+        };
+        if let Some(open) = *open_fence {
+            if ch == open.ch && len >= open.len && after.trim().is_empty() {
+                *open_fence = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            // CommonMark prohibits backticks in backtick fence info strings.
+            if ch == b'`' && after.contains('`') {
+                return false;
+            }
+            *open_fence = Some(FenceOpener { ch, len });
+            true
+        }
+    }
+
+    fn last_non_empty_line(text: &str) -> Option<&str> {
+        text.lines().rev().map(str::trim).find(|line| !line.is_empty())
+    }
+
+    fn classify_template_comment(
+        preceding_template: &str,
+        comment_body: &str,
+    ) -> Option<TemplateSlot> {
+        let has_dependencies_heading =
+            comment_body.lines().any(|line| line.trim() == "## Dependencies");
+        let has_acceptance_heading =
+            comment_body.lines().any(|line| line.trim() == "## Acceptance");
+        if has_dependencies_heading && !has_acceptance_heading {
+            return Some(TemplateSlot::Dependencies);
+        }
+        if has_acceptance_heading && !has_dependencies_heading {
+            return Some(TemplateSlot::Acceptance);
+        }
+        match last_non_empty_line(preceding_template) {
+            Some("## Intent") => Some(TemplateSlot::Intent),
+            Some("## Design") => Some(TemplateSlot::Design),
+            _ => None,
+        }
+    }
+
+    fn validate_comment_fragment(fragment: &str) -> Result<(), String> {
+        if fragment.contains("<!--") {
+            return Err("malformed PR template: nested `<!--` inside HTML comment".to_owned());
+        }
+        if fragment.contains("-->") {
             return Err(
-                "malformed PR template: expected placeholders in exact canonical order (`Intent`, `Design`, `Dependencies`, `Acceptance`)"
-                    .to_owned(),
+                "malformed PR template: unexpected closing `-->` inside HTML comment".to_owned()
             );
         }
+        Ok(())
+    }
 
-        Ok(Self {
-            before_intent: std::mem::take(&mut segments[0]),
-            between_intent_and_design: std::mem::take(&mut segments[1]),
-            between_design_and_dependencies: std::mem::take(&mut segments[2]),
-            between_dependencies_and_acceptance: std::mem::take(&mut segments[3]),
-            after_acceptance: std::mem::take(&mut segments[4]),
+    fn classify_template_comment_checked(
+        preceding_non_fence: &str,
+        comment_body: &str,
+    ) -> Result<TemplateSlot, String> {
+        classify_template_comment(preceding_non_fence, comment_body).ok_or_else(|| {
+            "malformed PR template: unrecognized HTML comment placeholder".to_owned()
         })
     }
 
-    /// Render validated [`PrBodySections`] into this parsed template layout,
-    /// omitting unused optional sections, bounding total length via
-    /// [`PrBodyText`], and verifying final text hygiene.
-    pub(crate) fn render(&self, sections: &PrBodySections) -> Result<ValidatedPrBody, String> {
-        let mut rendered = String::new();
-        rendered.push_str(&self.before_intent);
-        rendered.push_str(sections.intent().as_str());
-        rendered.push('\n');
-        rendered.push_str(&self.between_intent_and_design);
-        rendered.push_str(sections.design().as_str());
-        rendered.push('\n');
-        rendered.push_str(&self.between_design_and_dependencies);
-        if let Some(deps) = sections.dependencies() {
-            let _ = write!(rendered, "## Dependencies\n\n{}\n", deps.as_str());
-        }
-        rendered.push_str(&self.between_dependencies_and_acceptance);
-        if let Some(acc) = sections.acceptance() {
-            let _ = write!(rendered, "## Acceptance\n\n{}\n", acc.as_str());
-        }
-        rendered.push_str(&self.after_acceptance);
+    fn normalize_rendered_markdown(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut pending_blank = false;
+        let mut open_fence: Option<FenceOpener> = None;
 
-        let final_body = normalize_rendered_markdown(&rendered);
-        let bounded = PrBodyText::try_new(final_body)
-            .map_err(|err| format!("rendered PR body exceeds repository limits: {err}"))?;
-        validate_pr_text_hygiene("PR body", bounded.as_str())?;
-        Ok(ValidatedPrBody(bounded))
+        for line in raw.lines() {
+            let was_in_fence = open_fence.is_some();
+            let fence_changed = update_fence_state(&mut open_fence, line);
+            if was_in_fence && !fence_changed {
+                out.push('\n');
+                out.push_str(line);
+                continue;
+            }
+
+            let trimmed_end = line.trim_end();
+            if trimmed_end.is_empty() {
+                if !out.is_empty() {
+                    pending_blank = true;
+                }
+            } else {
+                if !out.is_empty() {
+                    out.push('\n');
+                    if pending_blank {
+                        out.push('\n');
+                    }
+                }
+                out.push_str(trimmed_end);
+                pending_blank = false;
+            }
+        }
+        out
+    }
+
+    fn verify_rendered_structure(rendered: &str, sections: &PrBodySections) -> Result<(), String> {
+        let mut expected_headings = vec!["## Intent", "## Design"];
+        if sections.dependencies().is_some() {
+            expected_headings.push("## Dependencies");
+        }
+        if sections.acceptance().is_some() {
+            expected_headings.push("## Acceptance");
+        }
+
+        let mut open_fence: Option<FenceOpener> = None;
+        let mut observed_headings: Vec<&str> = Vec::new();
+        for line in rendered.lines() {
+            let was_in_fence = open_fence.is_some();
+            let fence_changed = update_fence_state(&mut open_fence, line);
+            if was_in_fence || fence_changed {
+                continue;
+            }
+            let stripped = strip_up_to_three_spaces(line);
+            if stripped.starts_with("# ")
+                || stripped == "#"
+                || stripped.starts_with("## ")
+                || stripped == "##"
+            {
+                observed_headings.push(stripped.trim_end());
+            }
+        }
+
+        if open_fence.is_some() {
+            return Err("rendered PR body contains an unclosed fenced code block".to_owned());
+        }
+        if observed_headings != expected_headings {
+            return Err(format!(
+                "rendered PR body top-level headings `{}` do not match expected canonical headings `{}`",
+                observed_headings.join(", "),
+                expected_headings.join(", "),
+            ));
+        }
+        Ok(())
+    }
+
+    impl ParsedPrTemplate {
+        /// Parse a raw `.github/pull_request_template.md` string into a verified
+        /// four-slot layout, tracking CommonMark fenced code blocks and failing
+        /// closed on inline comment openers, unclosed fences, or missing,
+        /// duplicate, out-of-order, nested, unclosed, or unrecognized HTML comments.
+        pub(crate) fn parse(template: &str) -> Result<Self, String> {
+            let normalized = template.replace("\r\n", "\n");
+            let mut segments: Vec<String> = Vec::with_capacity(5);
+            let mut slots: Vec<TemplateSlot> = Vec::with_capacity(4);
+            let mut current_segment = String::new();
+            let mut preceding_non_fence = String::new();
+            let mut open_fence: Option<FenceOpener> = None;
+            let mut active_comment: Option<String> = None;
+
+            for line in normalized.lines() {
+                let trimmed = line.trim();
+                if let Some(comment_buf) = active_comment.as_mut() {
+                    if let Some(before_close) = trimmed.strip_suffix("-->") {
+                        validate_comment_fragment(before_close)?;
+                        comment_buf.push('\n');
+                        comment_buf.push_str(before_close);
+                        slots.push(classify_template_comment_checked(
+                            &preceding_non_fence,
+                            comment_buf,
+                        )?);
+                        active_comment = None;
+                    } else {
+                        validate_comment_fragment(line)?;
+                        comment_buf.push('\n');
+                        comment_buf.push_str(line);
+                    }
+                    continue;
+                }
+
+                let was_in_fence = open_fence.is_some();
+                let fence_changed = update_fence_state(&mut open_fence, line);
+                if was_in_fence || fence_changed {
+                    current_segment.push_str(line);
+                    current_segment.push('\n');
+                    continue;
+                }
+
+                if let Some(after_open) = trimmed.strip_prefix("<!--") {
+                    if let Some(comment_body) = after_open.strip_suffix("-->") {
+                        validate_comment_fragment(comment_body)?;
+                        slots.push(classify_template_comment_checked(
+                            &preceding_non_fence,
+                            comment_body,
+                        )?);
+                        segments.push(std::mem::take(&mut current_segment));
+                    } else {
+                        validate_comment_fragment(after_open)?;
+                        segments.push(std::mem::take(&mut current_segment));
+                        active_comment = Some(after_open.to_owned());
+                    }
+                } else if line.contains("<!--") {
+                    return Err(
+                        "malformed PR template: HTML comment opener `<!--` must appear on its own line"
+                            .to_owned(),
+                    );
+                } else if line.contains("-->") {
+                    return Err(
+                        "malformed PR template: unexpected closing `-->` outside HTML comment"
+                            .to_owned(),
+                    );
+                } else {
+                    current_segment.push_str(line);
+                    current_segment.push('\n');
+                    preceding_non_fence.push_str(line);
+                    preceding_non_fence.push('\n');
+                }
+            }
+
+            if open_fence.is_some() {
+                return Err("malformed PR template: unclosed fenced code block".to_owned());
+            }
+            if active_comment.is_some() {
+                return Err("malformed PR template: unclosed HTML comment `<!--`".to_owned());
+            }
+            segments.push(current_segment);
+
+            if slots.as_slice()
+                != [
+                    TemplateSlot::Intent,
+                    TemplateSlot::Design,
+                    TemplateSlot::Dependencies,
+                    TemplateSlot::Acceptance,
+                ]
+            {
+                return Err(
+                    "malformed PR template: expected placeholders in exact canonical order (`Intent`, `Design`, `Dependencies`, `Acceptance`)"
+                        .to_owned(),
+                );
+            }
+
+            Ok(Self {
+                before_intent: std::mem::take(&mut segments[0]),
+                between_intent_and_design: std::mem::take(&mut segments[1]),
+                between_design_and_dependencies: std::mem::take(&mut segments[2]),
+                between_dependencies_and_acceptance: std::mem::take(&mut segments[3]),
+                after_acceptance: std::mem::take(&mut segments[4]),
+            })
+        }
+
+        /// Render validated [`PrBodySections`] into this parsed template layout,
+        /// omitting unused optional sections, verifying balanced code fences and
+        /// exact canonical top-level headings, bounding total length via
+        /// [`PrBodyText`], and verifying final text hygiene.
+        pub(crate) fn render(&self, sections: &PrBodySections) -> Result<ValidatedPrBody, String> {
+            let mut rendered = String::new();
+            rendered.push_str(&self.before_intent);
+            rendered.push_str(sections.intent().as_str());
+            rendered.push('\n');
+            rendered.push_str(&self.between_intent_and_design);
+            rendered.push_str(sections.design().as_str());
+            rendered.push('\n');
+            rendered.push_str(&self.between_design_and_dependencies);
+            if let Some(deps) = sections.dependencies() {
+                let _ = write!(rendered, "## Dependencies\n\n{}\n", deps.as_str());
+            }
+            rendered.push_str(&self.between_dependencies_and_acceptance);
+            if let Some(acc) = sections.acceptance() {
+                let _ = write!(rendered, "## Acceptance\n\n{}\n", acc.as_str());
+            }
+            rendered.push_str(&self.after_acceptance);
+
+            let final_body = normalize_rendered_markdown(&rendered);
+            let bounded = PrBodyText::try_new(final_body)
+                .map_err(|err| format!("rendered PR body exceeds repository limits: {err}"))?;
+            verify_rendered_structure(bounded.as_str(), sections)?;
+            validate_pr_text_hygiene("PR body", bounded.as_str())?;
+            Ok(ValidatedPrBody(bounded))
+        }
     }
 }
+
+pub(crate) use pr_template::{ParsedPrTemplate, ValidatedPrBody};
 
 /// Sealed witnesses proving that a PR's target repository, branches or PR
 /// number, fetched remote base/head SHAs, and non-empty `commit-msg --candidate`
@@ -618,17 +778,30 @@ mod verified_range {
         }
     }
 
+    #[derive(Debug, serde::Deserialize)]
+    struct RawGhRepoView {
+        #[serde(rename = "nameWithOwner")]
+        name_with_owner: String,
+        url: String,
+    }
+
     pub(crate) fn verify_repo_and_remote(
         repo_root: &Path,
         remote: &GitRemoteName,
         runner: &mut dyn CommandRunner,
     ) -> Result<VerifiedRepoRemote, String> {
-        let repo = parse_repo_slug(&run_checked(
-            runner,
-            "gh",
-            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-            repo_root,
-        )?)?;
+        let raw_json =
+            run_checked(runner, "gh", &["repo", "view", "--json", "nameWithOwner,url"], repo_root)?;
+        let viewed: RawGhRepoView = serde_json::from_str(&raw_json)
+            .map_err(|err| format!("failed to parse `gh repo view` JSON: {err}"))?;
+        let repo = parse_repo_slug(&viewed.name_with_owner)?;
+        let expected_url = format!("https://github.com/{repo}");
+        let actual_url = viewed.url.trim().trim_end_matches('/');
+        if !actual_url.eq_ignore_ascii_case(&expected_url) {
+            return Err(format!(
+                "`gh repo view` resolved to `{actual_url}`, expected canonical GitHub repository `{expected_url}`"
+            ));
+        }
         let remote_url = verify_remote_matches_gh_repo(runner, repo_root, remote, repo.as_str())?;
         Ok(VerifiedRepoRemote { repo, remote_url })
     }
@@ -891,50 +1064,6 @@ pub(crate) fn parse_validated_pr_title(raw: &str) -> Result<PrTitle, String> {
     Ok(title)
 }
 
-fn last_non_empty_line(text: &str) -> Option<&str> {
-    text.lines().rev().map(str::trim).find(|line| !line.is_empty())
-}
-
-fn classify_template_comment(preceding_template: &str, comment_body: &str) -> Option<TemplateSlot> {
-    let has_dependencies_heading =
-        comment_body.lines().any(|line| line.trim() == "## Dependencies");
-    let has_acceptance_heading = comment_body.lines().any(|line| line.trim() == "## Acceptance");
-    if has_dependencies_heading && !has_acceptance_heading {
-        return Some(TemplateSlot::Dependencies);
-    }
-    if has_acceptance_heading && !has_dependencies_heading {
-        return Some(TemplateSlot::Acceptance);
-    }
-    match last_non_empty_line(preceding_template) {
-        Some("## Intent") => Some(TemplateSlot::Intent),
-        Some("## Design") => Some(TemplateSlot::Design),
-        _ => None,
-    }
-}
-
-fn normalize_rendered_markdown(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut pending_blank = false;
-    for line in raw.lines() {
-        let trimmed_end = line.trim_end();
-        if trimmed_end.is_empty() {
-            if !out.is_empty() {
-                pending_blank = true;
-            }
-        } else {
-            if !out.is_empty() {
-                out.push('\n');
-                if pending_blank {
-                    out.push('\n');
-                }
-            }
-            out.push_str(trimmed_end);
-            pending_blank = false;
-        }
-    }
-    out
-}
-
 /// Parse `.github/pull_request_template.md` independently and substitute
 /// structured [`PrBodySections`], omitting unused optional sections and failing
 /// closed on template drift, leftover HTML comments, or session-leak shorthand.
@@ -1018,9 +1147,9 @@ fn take_flag_value<'a>(raw: &str, remaining: &'a [String], usage: &str) -> Resul
         .get(1)
         .map(String::as_str)
         .ok_or_else(|| format!("`{raw}` requires a value ({usage})"))?;
-    if is_recognized_flag_token(value) {
+    if is_recognized_flag_token(value) || value.starts_with("--") {
         return Err(format!(
-            "`{raw}` requires a value before `{value}`. Use `{raw}=<VALUE>` for literal text matching a flag ({usage})"
+            "`{raw}` requires a value before option-like token `{value}`. Use `{raw}=<VALUE>` for literal text starting with `--` ({usage})"
         ));
     }
     Ok(value)

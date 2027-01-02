@@ -127,19 +127,72 @@ pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String>
     run_and_print_with(repo_root, extra_args, DEFAULT_COMMIT_MSG_BASELINE, OsStr::new("git"))
 }
 
+fn run_git_output_bytes(
+    repo_root: &Path,
+    git_program: &OsStr,
+    args: &[&str],
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    let out = git_command(repo_root, git_program).args(args).run_output(context)?;
+    if !out.status.success() {
+        return Err(format!("{context}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(out.stdout)
+}
+
+fn read_git_blob_utf8(
+    repo_root: &Path,
+    git_program: &OsStr,
+    tree_ref: &str,
+    rel_path: &str,
+) -> Result<String, String> {
+    let spec = format!("{tree_ref}:{rel_path}");
+    let bytes = run_git_output_bytes(
+        repo_root,
+        git_program,
+        &["show", &spec],
+        &format!("`git show {spec}` failed"),
+    )?;
+    String::from_utf8(bytes).map_err(|err| format!("`{spec}` is not valid UTF-8: {err}"))
+}
+
+fn load_plan_task_ids_from_git_commit_strict(
+    repo_root: &Path,
+    head: &FullGitSha,
+    git_program: &OsStr,
+) -> Result<BTreeSet<TaskId>, String> {
+    let tree_ref = head.as_str();
+    let plan_spec = format!("{tree_ref}:plan.yaml");
+    let plan_yaml = read_git_blob_utf8(repo_root, git_program, tree_ref, "plan.yaml")?;
+    let mut ids = BTreeSet::new();
+    parse_task_ids_from_manifest(&plan_spec, &plan_yaml, &mut ids)?;
+    let ls_bytes = run_git_output_bytes(
+        repo_root,
+        git_program,
+        &["ls-tree", "--name-only", tree_ref, "--", PLAN_ARCHIVE_REL_PATH],
+        &format!("`git ls-tree` failed for `{tree_ref}`"),
+    )?;
+    if !String::from_utf8_lossy(&ls_bytes).trim().is_empty() {
+        let archive_spec = format!("{tree_ref}:{PLAN_ARCHIVE_REL_PATH}");
+        let archive_yaml =
+            read_git_blob_utf8(repo_root, git_program, tree_ref, PLAN_ARCHIVE_REL_PATH)?;
+        parse_task_ids_from_manifest(&archive_spec, &archive_yaml, &mut ids)?;
+    }
+    Ok(ids)
+}
+
 /// Validate every commit in `base..head` using full `--candidate` admission rules
-/// against the task IDs recorded in `<head>:plan.yaml` (and optional
-/// `<head>:docs/plan-archive.yaml`), failing closed if the commit range is empty.
+/// against the strictly UTF-8-decoded task IDs recorded in `<head>:plan.yaml`
+/// (and optional `<head>:docs/plan-archive.yaml`), failing closed if the commit
+/// range is empty.
 pub(crate) fn validate_candidate_range(
     repo_root: &Path,
     base: &FullGitSha,
     head: &FullGitSha,
 ) -> Result<NonZeroUsize, String> {
     let rev_range = format!("{base}..{head}");
-    let mut runner =
-        crate::merge_pr::SystemCommandRunner::new(crate::domain::GateKind::NetworkHelper);
     let valid_task_ids =
-        crate::merge_pr::load_plan_task_ids_from_git_tree(&mut runner, repo_root, head.as_str())?;
+        load_plan_task_ids_from_git_commit_strict(repo_root, head, OsStr::new("git"))?;
     run_candidate_range_with(repo_root, &rev_range, &valid_task_ids, OsStr::new("git"))
 }
 
