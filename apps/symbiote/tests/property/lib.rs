@@ -266,14 +266,14 @@ mod plan_process_runner {
     use symbiote_runtime::SystemClock;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(16))]
+        #![proptest_config(ProptestConfig::with_cases(1))]
 
         #[test]
-        fn permits_the_full_task_timeout_in_either_mode(
-            mode in prop_oneof![Just(ExecutionMode::Execute), Just(ExecutionMode::DryRun)],
-        ) {
-            let runner = plan_process_runner(mode, SystemClock::new());
-            prop_assert_eq!(runner.max_timeout(), Some(CliTimeoutSecs::MAX));
+        fn permits_the_full_task_timeout_in_either_mode(_case in Just(())) {
+            for mode in [ExecutionMode::Execute, ExecutionMode::DryRun] {
+                let runner = plan_process_runner(mode, SystemClock::new());
+                prop_assert_eq!(runner.max_timeout(), Some(CliTimeoutSecs::MAX));
+            }
         }
     }
 }
