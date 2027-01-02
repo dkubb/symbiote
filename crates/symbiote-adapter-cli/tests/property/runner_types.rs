@@ -86,6 +86,135 @@ mod command_arg {
         }
     }
 
+    mod try_from_prompt {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{
+            CommandArg, MAX_COMMAND_ARG_BYTES, MAX_PROMPT_BYTES, PromptText,
+        };
+
+        proptest! {
+            #[test]
+            fn accepts_up_to_131071_and_rejects_131072_prompt(ch in "[a-z0-9]") {
+                let Ok(exact_prompt) = PromptText::try_new(ch.repeat(MAX_COMMAND_ARG_BYTES)) else {
+                    return Err(TestCaseError::fail("131071 prompt"));
+                };
+                prop_assert_eq!(
+                    CommandArg::try_from_prompt(&exact_prompt).map(|a| a.as_str().len()),
+                    Ok(MAX_COMMAND_ARG_BYTES)
+                );
+                let Ok(max_prompt) = PromptText::try_new(ch.repeat(MAX_PROMPT_BYTES)) else {
+                    return Err(TestCaseError::fail("131072 prompt"));
+                };
+                prop_assert!(CommandArg::try_from_prompt(&max_prompt).is_err());
+            }
+        }
+    }
+
+    mod try_from_json {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
+
+        proptest! {
+            #[test]
+            fn serializes_bounded_json_and_rejects_oversized_payload(text in "[a-z0-9_-]{1,16}") {
+                let json_ok = serde_json::json!({"v": text});
+                prop_assert_eq!(
+                    CommandArg::try_from_json(&json_ok).map(|a| a.as_str().to_owned()),
+                    Ok(json_ok.to_string())
+                );
+                let json_over = serde_json::Value::String("q".repeat(MAX_COMMAND_ARG_BYTES));
+                prop_assert!(CommandArg::try_from_json(&json_over).is_err());
+            }
+        }
+    }
+
+    mod try_concat_slice {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
+
+        proptest! {
+            #[test]
+            fn concatenates_slice_within_limit_and_reports_complete_overflow_total(
+                extra_a in 1usize..=4,
+                extra_b in 1usize..=4,
+            ) {
+                let pair = [static_command_arg!("k"), static_command_arg!("v")];
+                prop_assert_eq!(
+                    CommandArg::try_concat_slice(&pair).map(|a| a.as_str().to_owned()),
+                    Ok("kv".to_owned())
+                );
+                let Ok(full) = CommandArg::try_new("x".repeat(MAX_COMMAND_ARG_BYTES)) else {
+                    return Err(TestCaseError::fail("full arg"));
+                };
+                let Ok(p1) = CommandArg::try_new("a".repeat(extra_a)) else {
+                    return Err(TestCaseError::fail("p1"));
+                };
+                let Ok(p2) = CommandArg::try_new("b".repeat(extra_b)) else {
+                    return Err(TestCaseError::fail("p2"));
+                };
+                let expected_total = MAX_COMMAND_ARG_BYTES + extra_a + extra_b;
+                let parts = [full, p1, p2];
+                let err = CommandArg::try_concat_slice(&parts);
+                prop_assert!(
+                    err.as_ref().is_err_and(|e| e.to_string().contains(&expected_total.to_string())),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+
+    mod try_concat {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
+
+        proptest! {
+            #[test]
+            fn concatenates_array_within_limit_and_reports_complete_overflow_total(
+                extra_a in 1usize..=4,
+                extra_b in 1usize..=4,
+            ) {
+                prop_assert_eq!(
+                    CommandArg::try_concat([static_command_arg!("k"), static_command_arg!("v")])
+                        .map(|a| a.as_str().to_owned()),
+                    Ok("kv".to_owned())
+                );
+                let Ok(full) = CommandArg::try_new("x".repeat(MAX_COMMAND_ARG_BYTES)) else {
+                    return Err(TestCaseError::fail("full arg"));
+                };
+                let Ok(p1) = CommandArg::try_new("a".repeat(extra_a)) else {
+                    return Err(TestCaseError::fail("p1"));
+                };
+                let Ok(p2) = CommandArg::try_new("b".repeat(extra_b)) else {
+                    return Err(TestCaseError::fail("p2"));
+                };
+                let expected_total = MAX_COMMAND_ARG_BYTES + extra_a + extra_b;
+                let err = CommandArg::try_concat([full, p1, p2]);
+                prop_assert!(
+                    err.as_ref().is_err_and(|e| e.to_string().contains(&expected_total.to_string())),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+
+    mod try_push_char {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{CommandArg, CommandChar, MAX_COMMAND_ARG_BYTES};
+
+        proptest! {
+            #[test]
+            fn appends_within_limit_and_leaves_self_unchanged_on_overflow(ch in "[a-z]") {
+                let Ok(mut near) = CommandArg::try_new(ch.repeat(MAX_COMMAND_ARG_BYTES - 1)) else {
+                    return Err(TestCaseError::fail("near arg"));
+                };
+                prop_assert!(near.try_push_char(CommandChar::const_new::<'z'>()).is_ok());
+                let before = near.as_str().to_owned();
+                prop_assert!(near.try_push_char(CommandChar::const_new::<'é'>()).is_err());
+                prop_assert_eq!(near.as_str(), before.as_str());
+            }
+        }
+    }
+
     mod from_static {
         use proptest::prelude::*;
 

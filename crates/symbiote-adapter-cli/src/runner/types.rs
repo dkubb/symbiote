@@ -1066,6 +1066,81 @@ verin::verus! {
             }
         }
 
+        /// Validate a [`symbiote_provider_contract::PromptText`] against
+        /// [`MAX_COMMAND_ARG_BYTES`] (`131_071`) inside Verus and construct [`CommandArg`].
+        fn try_from_prompt_verified(
+            prompt: &symbiote_provider_contract::PromptText,
+        ) -> (out: Result<Self, usize>)
+            ensures
+                match out {
+                    Ok(arg) => {
+                        arg@ == prompt@
+                            && arg@.len() <= MAX_COMMAND_ARG_BYTES
+                            && spec_cli_bytes_nul_free(arg@)
+                    }
+                    Err(actual) => actual == prompt@.len() && actual > MAX_COMMAND_ARG_BYTES,
+                },
+        {
+            let raw = prompt.as_str();
+            if raw.len() > MAX_COMMAND_ARG_BYTES {
+                return Err(raw.len());
+            }
+            Ok(Self { inner: raw.to_owned() })
+        }
+
+        /// Append one validated non-NUL [`CommandChar`] inside Verus if the resulting
+        /// UTF-8 byte length stays within [`MAX_COMMAND_ARG_BYTES`], returning
+        /// `Err((self, actual))` with the original value unchanged on overflow.
+        fn try_push_char_verified(self, ch: CommandChar) -> (out: Result<Self, (Self, usize)>)
+            ensures
+                match out {
+                    Ok(next) => {
+                        next@ == self@ + vstd::utf8::encode_utf8(vstd::prelude::seq![ch@])
+                            && next@.len() <= MAX_COMMAND_ARG_BYTES
+                            && spec_cli_bytes_nul_free(next@)
+                    }
+                    Err((unchanged, actual)) => {
+                        unchanged@ == self@
+                            && actual > MAX_COMMAND_ARG_BYTES
+                            && (actual == self@.len() + vstd::utf8::encode_scalar(ch@ as u32).len()
+                                || (actual == usize::MAX
+                                    && self@.len() + vstd::utf8::encode_scalar(ch@ as u32).len()
+                                        >= usize::MAX))
+                    }
+                },
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            let scalar = ch.as_char();
+            let char_len = verified_char_len_utf8(scalar);
+            let mut inner = self.inner;
+            let cur_slice = inner.as_str();
+            #[expect(
+                clippy::needless_as_bytes,
+                reason = "Verus proves UTF-8 byte length <= usize::MAX via str::as_bytes"
+            )]
+            let cur_len = cur_slice.as_bytes().len();
+            let next_len = cur_len.saturating_add(char_len);
+            if next_len > MAX_COMMAND_ARG_BYTES {
+                return Err((Self { inner }, next_len));
+            }
+            #[cfg(verus_keep_ghost)]
+            let ghost before = inner@;
+            inner.push(scalar);
+            proof {
+                let s = vstd::prelude::seq![scalar];
+                assert(inner@ =~= before + s);
+                lemma_cli_non_nul_char_utf8_nul_free(scalar);
+                vstd::utf8::encode_utf8_concat(before, s);
+                Self::lemma_cli_bytes_nul_free_concat(
+                    vstd::utf8::encode_utf8(before),
+                    vstd::utf8::encode_utf8(s),
+                );
+            }
+            Ok(Self { inner })
+        }
+
         proof fn lemma_safe_unicode_scalar_utf8_nul_free(ch: char)
             requires
                 symbiote_kernel::spec_is_safe_unicode_scalar(ch as u32),
@@ -1237,6 +1312,95 @@ verin::verus! {
                     assert((a + b)[i] == b[i - a.len()]);
                 }
             };
+        }
+
+        /// Concatenate a slice of validated NUL-free [`CommandArg`] parts inside Verus,
+        /// failing closed before allocation with the complete saturating total byte length
+        /// if the combined UTF-8 bytes exceed [`MAX_COMMAND_ARG_BYTES`].
+        fn try_concat_slice_verified(parts: &[CommandArg]) -> (out: Result<Self, usize>)
+            ensures
+                match out {
+                    Ok(arg) => {
+                        arg@ == Self::spec_concat_bytes(parts@)
+                            && arg@.len() <= MAX_COMMAND_ARG_BYTES
+                            && spec_cli_bytes_nul_free(arg@)
+                    }
+                    Err(actual) => {
+                        actual > MAX_COMMAND_ARG_BYTES
+                            && Self::spec_concat_bytes(parts@).len() > MAX_COMMAND_ARG_BYTES
+                            && (actual == Self::spec_concat_bytes(parts@).len()
+                                || (actual == usize::MAX
+                                    && Self::spec_concat_bytes(parts@).len() >= usize::MAX))
+                    }
+                },
+        {
+            let mut total: usize = 0;
+            let mut check_idx: usize = 0;
+            while check_idx < parts.len()
+                invariant
+                    0 <= check_idx <= parts@.len(),
+                    total as int == if Self::spec_concat_bytes(parts@.take(check_idx as int)).len()
+                        <= usize::MAX as int
+                    {
+                        Self::spec_concat_bytes(parts@.take(check_idx as int)).len() as int
+                    } else {
+                        usize::MAX as int
+                    },
+                decreases parts@.len() - check_idx,
+            {
+                #[expect(
+                    clippy::needless_as_bytes,
+                    reason = "Verus proves UTF-8 byte length <= usize::MAX via str::as_bytes"
+                )]
+                let part_len = parts[check_idx].as_str().as_bytes().len();
+                proof {
+                    assert(
+                        parts@.take((check_idx + 1) as int).drop_last()
+                            =~= parts@.take(check_idx as int)
+                    );
+                    assert(parts@.take((check_idx + 1) as int).last() == parts@[check_idx as int]);
+                }
+                total = total.saturating_add(part_len);
+                check_idx += 1;
+            }
+            proof {
+                assert(parts@.take(parts@.len() as int) =~= parts@);
+            }
+            if total > MAX_COMMAND_ARG_BYTES {
+                return Err(total);
+            }
+
+            let mut combined = String::new();
+            let mut i: usize = 0;
+            while i < parts.len()
+                invariant
+                    0 <= i <= parts@.len(),
+                    Self::spec_concat_bytes(parts@).len() == total,
+                    total <= MAX_COMMAND_ARG_BYTES,
+                    vstd::utf8::encode_utf8(combined@)
+                        == Self::spec_concat_bytes(parts@.take(i as int)),
+                    spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(combined@)),
+                decreases parts@.len() - i,
+            {
+                let part_str = parts[i].as_str();
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_chars = combined@;
+                combined.push_str(part_str);
+                proof {
+                    vstd::utf8::encode_utf8_concat(prev_chars, part_str@);
+                    Self::lemma_cli_bytes_nul_free_concat(
+                        vstd::utf8::encode_utf8(prev_chars),
+                        vstd::utf8::encode_utf8(part_str@),
+                    );
+                    assert(parts@.take((i + 1) as int).drop_last() =~= parts@.take(i as int));
+                    assert(parts@.take((i + 1) as int).last() == parts@[i as int]);
+                }
+                i += 1;
+            }
+            proof {
+                assert(parts@.take(parts@.len() as int) =~= parts@);
+            }
+            Ok(Self { inner: combined })
         }
 
         /// Concatenate a slice of validated NUL-free [`CommandArg`] parts inside Verus,
@@ -2229,6 +2393,23 @@ impl CommandArg {
             .ok_or_else(|| CommandArgsError("command argument contains a NUL byte".to_owned()))
     }
 
+    /// Validate that a NUL-free [`symbiote_provider_contract::PromptText`] fits
+    /// within [`MAX_COMMAND_ARG_BYTES`] (`131_071`) and construct [`CommandArg`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if `prompt` exceeds [`MAX_COMMAND_ARG_BYTES`]
+    /// (for example a maximum `131_072`-byte stdin prompt), without echoing text.
+    pub fn try_from_prompt(
+        prompt: &symbiote_provider_contract::PromptText,
+    ) -> Result<Self, CommandArgsError> {
+        Self::try_from_prompt_verified(prompt).map_err(|actual| {
+            CommandArgsError(format!(
+                "command argument byte length {actual} exceeds maximum {MAX_COMMAND_ARG_BYTES}"
+            ))
+        })
+    }
+
     /// Construct [`CommandArg`] from a compile-time `&'static str` verified to contain no NUL byte.
     ///
     /// Static literals containing an embedded NUL (`\0`) byte fail the compile-time guard:
@@ -2341,6 +2522,55 @@ impl CommandArg {
         Self { inner: value.as_refined().as_inner().clone() }
     }
 
+    /// Construct [`CommandArg`] from a [`serde_json::Value`], failing closed if its
+    /// compact JSON serialization exceeds [`MAX_COMMAND_ARG_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if the compact JSON encoding exceeds
+    /// [`MAX_COMMAND_ARG_BYTES`], without echoing the JSON payload.
+    pub fn try_from_json(value: &serde_json::Value) -> Result<Self, CommandArgsError> {
+        let raw = value.to_string();
+        if raw.len() > MAX_COMMAND_ARG_BYTES {
+            return Err(CommandArgsError(format!(
+                "command argument byte length {} exceeds maximum {MAX_COMMAND_ARG_BYTES}",
+                raw.len()
+            )));
+        }
+        Self::try_new(raw)
+    }
+
+    /// Concatenate a slice of validated NUL-free [`CommandArg`] parts, failing closed
+    /// with the complete saturating total byte length if the combined UTF-8 bytes
+    /// exceed [`MAX_COMMAND_ARG_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if the combined UTF-8 byte length exceeds
+    /// [`MAX_COMMAND_ARG_BYTES`], without echoing argument contents.
+    pub fn try_concat_slice(parts: &[Self]) -> Result<Self, CommandArgsError> {
+        Self::try_concat_slice_verified(parts).map_err(|actual| {
+            CommandArgsError(format!(
+                "command argument byte length {actual} exceeds maximum {MAX_COMMAND_ARG_BYTES}"
+            ))
+        })
+    }
+
+    /// Concatenate a fixed-size sequence of validated NUL-free [`CommandArg`] parts,
+    /// failing closed if the combined UTF-8 bytes exceed [`MAX_COMMAND_ARG_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if the combined UTF-8 byte length exceeds
+    /// [`MAX_COMMAND_ARG_BYTES`], without echoing argument contents.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "owned fixed-array ergonomics delegate to Verus-verified try_concat_slice"
+    )]
+    pub fn try_concat<const N: usize>(parts: [Self; N]) -> Result<Self, CommandArgsError> {
+        Self::try_concat_slice(&parts)
+    }
+
     /// Construct [`CommandArg`] infallibly from a [`serde_json::Value`], whose RFC 8259
     /// JSON serialization escapes control characters and never emits a raw NUL byte.
     #[must_use]
@@ -2396,6 +2626,29 @@ impl CommandArg {
     /// Iterate over the validated non-NUL characters of this argument.
     pub fn chars(&self) -> impl Iterator<Item = CommandChar> + '_ {
         self.inner.chars().map(CommandChar)
+    }
+
+    /// Append one validated non-NUL [`CommandChar`] to this argument if the
+    /// resulting UTF-8 bytes stay within [`MAX_COMMAND_ARG_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if appending `ch` would exceed
+    /// [`MAX_COMMAND_ARG_BYTES`], leaving `self` unchanged.
+    pub fn try_push_char(&mut self, ch: CommandChar) -> Result<(), CommandArgsError> {
+        let prev = core::mem::replace(self, ShortCommandArg::empty().into_command_arg());
+        match prev.try_push_char_verified(ch) {
+            Ok(next) => {
+                *self = next;
+                Ok(())
+            }
+            Err((unchanged, actual)) => {
+                *self = unchanged;
+                Err(CommandArgsError(format!(
+                    "command argument byte length {actual} exceeds maximum {MAX_COMMAND_ARG_BYTES}"
+                )))
+            }
+        }
     }
 
     /// Append one validated non-NUL [`CommandChar`] to this argument.

@@ -64,6 +64,27 @@ mod command_arg {
         }
     }
 
+    mod try_from_prompt {
+        use symbiote_adapter_cli::{
+            CommandArg, MAX_COMMAND_ARG_BYTES, MAX_PROMPT_BYTES, PromptText,
+        };
+
+        #[test]
+        fn accepts_up_to_131071_and_rejects_131072_without_echoing_payload() {
+            let exact_prompt =
+                PromptText::try_new("p".repeat(MAX_COMMAND_ARG_BYTES)).expect("131071 prompt");
+            let exact_arg = CommandArg::try_from_prompt(&exact_prompt).expect("131071 arg");
+            assert_eq!(exact_arg.as_str().len(), MAX_COMMAND_ARG_BYTES);
+
+            let max_prompt =
+                PromptText::try_new("z".repeat(MAX_PROMPT_BYTES)).expect("131072 prompt");
+            let err = CommandArg::try_from_prompt(&max_prompt).expect_err("131072 must fail");
+            assert!(err.to_string().contains("131072"), "{err}");
+            assert!(err.to_string().contains("131071"), "{err}");
+            assert!(!err.to_string().contains("zzzz"), "{err}");
+        }
+    }
+
     mod from_static {
         #[test]
         fn builds_arg_from_compile_time_checked_literal() {
@@ -108,6 +129,80 @@ mod command_arg {
             let cli_arg = CliArg::try_new("--verbose".to_owned()).expect("cli arg");
             let domain_arg = CommandArg::from_domain(&cli_arg);
             assert_eq!(domain_arg.as_str(), "--verbose");
+        }
+    }
+
+    mod try_from_json {
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
+
+        #[test]
+        fn serializes_bounded_json_and_rejects_oversized_payload() {
+            let json_val = serde_json::json!({"k": "a\0b"});
+            let json_arg = CommandArg::try_from_json(&json_val).expect("small json");
+            assert_eq!(json_arg.as_str(), r#"{"k":"a\u0000b"}"#);
+
+            let huge = serde_json::Value::String("q".repeat(MAX_COMMAND_ARG_BYTES));
+            let err = CommandArg::try_from_json(&huge).expect_err("oversized json must fail");
+            assert!(err.to_string().contains("131073"), "{err}");
+            assert!(err.to_string().contains("131071"), "{err}");
+            assert!(!err.to_string().contains("qqqq"), "{err}");
+        }
+    }
+
+    mod try_concat_slice {
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
+
+        #[test]
+        fn concatenates_slice_within_limit_and_reports_complete_overflow_total() {
+            assert_eq!(CommandArg::try_concat_slice(&[]).expect("empty").as_str(), "");
+            let pair = [static_command_arg!("a"), static_command_arg!("b")];
+            assert_eq!(CommandArg::try_concat_slice(&pair).expect("pair").as_str(), "ab");
+
+            let full = CommandArg::try_new("x".repeat(MAX_COMMAND_ARG_BYTES)).expect("131071");
+            let parts = [full, static_command_arg!("y"), static_command_arg!("z")];
+            let err = CommandArg::try_concat_slice(&parts).expect_err("3-part overflow must fail");
+            assert!(err.to_string().contains("131073"), "{err}");
+            assert!(err.to_string().contains("131071"), "{err}");
+        }
+    }
+
+    mod try_concat {
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
+
+        #[test]
+        fn concatenates_within_limit_and_reports_complete_overflow_length_across_all_parts() {
+            let empty = CommandArg::try_concat([]).expect("empty");
+            assert_eq!(empty.as_str(), "");
+            let ok = CommandArg::try_concat([static_command_arg!("a"), static_command_arg!("b")])
+                .expect("pair");
+            assert_eq!(ok.as_str(), "ab");
+
+            // 3-part overflow must report complete total (131_071 + 1 + 1 = 131_073),
+            // not the first overflowing prefix (131_072).
+            let full = CommandArg::try_new("x".repeat(MAX_COMMAND_ARG_BYTES)).expect("131071");
+            let err =
+                CommandArg::try_concat([full, static_command_arg!("y"), static_command_arg!("z")])
+                    .expect_err("3-part overflow must fail");
+            assert!(err.to_string().contains("131073"), "{err}");
+            assert!(err.to_string().contains("131071"), "{err}");
+        }
+    }
+
+    mod try_push_char {
+        use symbiote_adapter_cli::{CommandArg, CommandChar, MAX_COMMAND_ARG_BYTES};
+
+        #[test]
+        fn appends_within_limit_and_leaves_arg_unchanged_on_overflow() {
+            let mut arg = CommandArg::try_new("a".repeat(MAX_COMMAND_ARG_BYTES - 1)).expect("near");
+            assert!(arg.try_push_char(CommandChar::const_new::<'b'>()).is_ok());
+            assert_eq!(arg.as_str().len(), MAX_COMMAND_ARG_BYTES);
+
+            let snapshot = arg.as_str().to_owned();
+            let err = arg
+                .try_push_char(CommandChar::const_new::<'é'>())
+                .expect_err("pushing past 131071 must fail");
+            assert!(err.to_string().contains("131073"), "{err}");
+            assert_eq!(arg.as_str(), snapshot);
         }
     }
 
