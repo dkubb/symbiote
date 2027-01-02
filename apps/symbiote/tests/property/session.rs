@@ -9,7 +9,9 @@ use symbiote_adapter_cli::{
 use symbiote_adapter_llm::EndpointUrl;
 use symbiote_kernel::JobId;
 use symbiote_petri::GuardTag;
-use symbiote_runtime::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
+use symbiote_runtime::{
+    DispatchedJob, ManualClock, OsTempIdPort, WorkerError, WorkerPort, WorkerReport,
+};
 use verin::ClosedSet;
 
 use super::{
@@ -451,7 +453,7 @@ mod execute_session_with_worker {
                     })
                     .to_string(),
                 );
-                let worker = CliWorkerPort::new(
+                let worker = CliWorkerPort::with_clock_and_temp_id(
                     build_cli_provider_config(
                         CliProviderKind::Agy,
                         None,
@@ -459,6 +461,8 @@ mod execute_session_with_worker {
                         &crate::cli::CliEnvPassthrough::empty(),
                     ),
                     runner,
+                    ManualClock::new(),
+                    OsTempIdPort::new(),
                     starter_catalog_ids(),
                 );
                 let res = execute_session_with_worker(
