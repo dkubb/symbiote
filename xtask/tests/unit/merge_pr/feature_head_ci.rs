@@ -132,6 +132,32 @@ fn accepts_a_feature_head_with_a_passing_required_commit_status() -> Result<(), 
     Ok(())
 }
 
+/// `T-BUG-MERGE-PR-IGNORES-SOURCE-OF-CHECKS`: the branch rules require the
+/// check from GitHub Actions (app 15368), but only its name is compared.
+#[test]
+fn accepts_a_feature_head_whose_required_check_comes_from_another_app() {
+    let commits = format!("{HEAD_SHA}\n{FEATURE_SHA}\n{OTHER_SHA}\n");
+    let rules = r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI Gate","integration_id":15368}]}}]"#;
+    let check = |app: u32, conclusion: &str| {
+        format!(
+            r#"{{"total_count":1,"check_runs":[{{"id":7,"name":"CI Gate","status":"completed","conclusion":"{conclusion}","app":{{"id":{app}}}}}]}}"#
+        )
+    };
+    let merge = |checks: &str, status: &str| {
+        merge_with_feature_checks(rules, checks, status, &commits)
+            .map(|outcome| outcome.ancestor_summary.green)
+    };
+
+    // The required app passed: accepted. It failed: refused.
+    assert_eq!(merge(&check(15_368, "success"), EMPTY_STATUS_JSON), Ok(2));
+    assert!(merge(&check(15_368, "failure"), EMPTY_STATUS_JSON).is_err());
+
+    // Another app, or a commit status, passed under the same name: accepted too.
+    assert_eq!(merge(&check(42, "success"), EMPTY_STATUS_JSON), Ok(2));
+    let status = r#"{"statuses":[{"context":"CI Gate","state":"success"}]}"#;
+    assert_eq!(merge(EMPTY_CHECK_RUNS_JSON, status), Ok(2));
+}
+
 #[test]
 fn requires_a_passing_gate_on_the_feature_head_when_branch_rules_require_none() -> Result<(), String>
 {
