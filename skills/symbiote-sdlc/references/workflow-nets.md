@@ -88,12 +88,18 @@ families** relative to the PR author
 | **GPT (`codex`)** | Neon (`sym run-plan <PLAN> --provider agy`) + Claude (`claude -p --model opus`) | **A:** Fresh internal **Carbon** subagent (temp-dir probes) + **B:** Claude (`claude -p --model fable`) |
 | **Claude** | GPT (`sym run-plan <PLAN> --provider codex --model gpt-6.2-sol`) + Neon (`sym run-plan <PLAN> --provider agy`) | **A:** GPT (`gpt-6.3-astra`, probe-capable) + **B:** Fresh internal **Carbon** subagent or Neon (`sym run-plan <PLAN> --provider agy`) |
 
-Pin the actual PR target base once (using the target branch for stacked PRs,
-not hardcoded `origin/main`) and pin the reviewed commit and tree before
-launching reviewers:
+Pin the PR target branch (`TARGET_BRANCH`, e.g. `main` or a stacked parent),
+derive its merge-base OID `BASE_REF`, and pin `REVIEWED_HEAD` and
+`REVIEWED_TREE` before launching reviewers. `LAST_VERIFIED` starts at
+`BASE_REF`, stays within `BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD`, and
+resets to `BASE_REF` whenever history changes invalidate ancestry (if a stacked
+rebase invalidates `BASE_REF` itself, re-derive `BASE_REF` from
+`origin/${TARGET_BRANCH}`, reset `LAST_VERIFIED` to it, and regenerate review
+and coverage evidence):
 
 ```bash
-BASE_REF=$(git merge-base "$TARGET_BASE" HEAD)
+BASE_REF=$(git merge-base "origin/${TARGET_BRANCH}" HEAD)
+# Prerequisite: confirm BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD, else reset to BASE_REF
 LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
 REVIEWED_HEAD=$(git rev-parse HEAD)
 REVIEWED_TREE=$(git rev-parse "${REVIEWED_HEAD}^{tree}")
@@ -265,7 +271,8 @@ claude -p --model "$CLAUDE_MODEL" --permission-mode plan \
 # Parallel independent coverage check on the exact same REVIEWED_HEAD (run on
 # a clean checkout at HEAD == REVIEWED_HEAD in the warm active worktree while
 # reviewers run; verify reported working_tree == REVIEWED_TREE; hold edits
-# until it exits; initialize LAST_VERIFIED to BASE_REF and advance it only
+# until it exits; confirm BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD (reset
+# to BASE_REF if stale) and advance LAST_VERIFIED only
 # across a contiguous prefix cleared by RTI exit 0 with matching working_tree):
 LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
 test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD" &&
