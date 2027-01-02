@@ -1388,6 +1388,29 @@ verin::verus! {
                 && vstd::utf8::encode_utf8(self.inner@).len() <= MAX_SHORT_COMMAND_ARG_BYTES
         }
 
+        /// Spec JSON escape sequence for one safe single-line Unicode scalar.
+        pub open spec fn spec_escape_path_json_char(ch: char) -> Seq<char> {
+            if ch == '\\' {
+                vstd::prelude::seq!['\\', '\\']
+            } else if ch == '"' {
+                vstd::prelude::seq!['\\', '"']
+            } else {
+                vstd::prelude::seq![ch]
+            }
+        }
+
+        /// Spec JSON string body escaping `"` and `\` inside safe single-line Unicode text.
+        pub open spec fn spec_escape_path_json_chars(chars: Seq<char>) -> Seq<char>
+            decreases chars.len(),
+        {
+            if chars.len() == 0 {
+                Seq::empty()
+            } else {
+                Self::spec_escape_path_json_chars(chars.drop_last())
+                    + Self::spec_escape_path_json_char(chars.last())
+            }
+        }
+
         fn from_path_text_verified<Role, const MAX_BYTES: usize>(
             path: &PathText<Role, MAX_BYTES>,
         ) -> (out: Self)
@@ -1403,6 +1426,172 @@ verin::verus! {
                 CommandArg::lemma_safe_unicode_line_bytes_nul_free(raw@);
             }
             Self { inner: raw.to_owned() }
+        }
+
+        fn push_json_escaped_path_char(mut out: String, ch: char) -> (res: String)
+            requires
+                symbiote_kernel::spec_is_safe_unicode_scalar(ch as u32),
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+            ensures
+                res@ == out@ + Self::spec_escape_path_json_char(ch),
+                vstd::utf8::encode_utf8(res@).len()
+                    <= vstd::utf8::encode_utf8(out@).len()
+                        + 2 * vstd::utf8::encode_utf8(vstd::prelude::seq![ch]).len(),
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(res@)),
+        {
+            #[cfg(verus_keep_ghost)]
+            let ghost prev = out@;
+            match ch {
+                '\\' => {
+                    out.push('\\');
+                    out.push('\\');
+                    proof {
+                        let bs2 = vstd::prelude::seq!['\\', '\\'];
+                        assert(out@ =~= prev + bs2);
+                        lemma_cli_ascii_encode_utf8_len(vstd::prelude::seq!['\\']);
+                        lemma_cli_ascii_encode_utf8_len(bs2);
+                        vstd::utf8::encode_utf8_concat(prev, bs2);
+                        CommandArg::lemma_cli_bytes_nul_free_concat(
+                            vstd::utf8::encode_utf8(prev),
+                            vstd::utf8::encode_utf8(bs2),
+                        );
+                    }
+                }
+                '"' => {
+                    out.push('\\');
+                    out.push('"');
+                    proof {
+                        let bq = vstd::prelude::seq!['\\', '"'];
+                        assert(out@ =~= prev + bq);
+                        lemma_cli_ascii_encode_utf8_len(vstd::prelude::seq!['"']);
+                        lemma_cli_ascii_encode_utf8_len(bq);
+                        vstd::utf8::encode_utf8_concat(prev, bq);
+                        CommandArg::lemma_cli_bytes_nul_free_concat(
+                            vstd::utf8::encode_utf8(prev),
+                            vstd::utf8::encode_utf8(bq),
+                        );
+                    }
+                }
+                other => {
+                    out.push(other);
+                    proof {
+                        let one = vstd::prelude::seq![other];
+                        assert(out@ =~= prev + one);
+                        CommandArg::lemma_safe_unicode_scalar_utf8_nul_free(other);
+                        vstd::utf8::encode_utf8_concat(prev, one);
+                        CommandArg::lemma_cli_bytes_nul_free_concat(
+                            vstd::utf8::encode_utf8(prev),
+                            vstd::utf8::encode_utf8(one),
+                        );
+                    }
+                }
+            }
+            out
+        }
+
+        fn from_json_quoted_path_text_verified<Role, const MAX_BYTES: usize>(
+            path: &PathText<Role, MAX_BYTES>,
+        ) -> (out: Self)
+            requires
+                MAX_BYTES <= (MAX_SHORT_COMMAND_ARG_BYTES - 2) / 2,
+            ensures
+                out@ == vstd::utf8::encode_utf8(
+                    vstd::prelude::seq!['"']
+                        + Self::spec_escape_path_json_chars(path@)
+                        + vstd::prelude::seq!['"'],
+                ),
+                out@.len() <= 2 + 2 * vstd::utf8::encode_utf8(path@).len(),
+                out@.len() <= MAX_SHORT_COMMAND_ARG_BYTES,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = path.as_str();
+            let mut out = String::new();
+            out.push('"');
+            proof {
+                lemma_cli_ascii_encode_utf8_len(vstd::prelude::seq!['"']);
+                assert(out@ =~= vstd::prelude::seq!['"']);
+                assert(vstd::utf8::encode_utf8(out@).len() == 1);
+                assert(spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)));
+                assert(raw@.take(0) =~= Seq::empty());
+                assert(vstd::utf8::encode_utf8(raw@.take(0)) =~= Seq::empty());
+            }
+            let mut chars = raw.chars();
+            #[cfg(verus_keep_ghost)]
+            let ghost mut consumed: int = 0;
+
+            loop
+                invariant_except_break
+                    chars.remaining() == raw@.skip(consumed),
+                    chars.obeys_prophetic_iter_laws(),
+                invariant
+                    0 <= consumed <= raw@.len(),
+                    symbiote_kernel::spec_chars_safe_unicode_line(raw@),
+                    vstd::utf8::encode_utf8(raw@).len() <= MAX_BYTES,
+                    MAX_BYTES <= (MAX_SHORT_COMMAND_ARG_BYTES - 2) / 2,
+                    out@ == vstd::prelude::seq!['"']
+                        + Self::spec_escape_path_json_chars(raw@.take(consumed)),
+                    vstd::utf8::encode_utf8(out@).len()
+                        <= 1 + 2 * vstd::utf8::encode_utf8(raw@.take(consumed)).len(),
+                    spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+                ensures
+                    consumed == raw@.len(),
+                    out@ == vstd::prelude::seq!['"'] + Self::spec_escape_path_json_chars(raw@),
+                    vstd::utf8::encode_utf8(out@).len()
+                        <= 1 + 2 * vstd::utf8::encode_utf8(raw@).len(),
+                    spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+                decreases raw@.len() - consumed,
+            {
+                match chars.next() {
+                    None => {
+                        proof {
+                            assert(consumed == raw@.len());
+                            assert(raw@.take(consumed) =~= raw@);
+                        }
+                        break;
+                    }
+                    Some(ch) => {
+                        #[cfg(verus_keep_ghost)]
+                        let ghost prev_raw = raw@.take(consumed);
+                        proof {
+                            assert(raw@[consumed] == ch);
+                            assert(symbiote_kernel::spec_is_safe_unicode_scalar(ch as u32));
+                            assert(raw@.take(consumed + 1) =~= prev_raw + vstd::prelude::seq![ch]);
+                            assert(raw@.take(consumed + 1).drop_last() =~= prev_raw);
+                            assert(raw@.take(consumed + 1).last() == ch);
+                            vstd::utf8::encode_utf8_concat(prev_raw, vstd::prelude::seq![ch]);
+                        }
+                        out = Self::push_json_escaped_path_char(out, ch);
+                        #[cfg(verus_keep_ghost)]
+                        proof {
+                            assert(
+                                vstd::prelude::seq!['"']
+                                    + Self::spec_escape_path_json_chars(prev_raw)
+                                    + Self::spec_escape_path_json_char(ch)
+                                    =~= vstd::prelude::seq!['"']
+                                        + Self::spec_escape_path_json_chars(
+                                            raw@.take(consumed + 1)
+                                        )
+                            );
+                            consumed = consumed + 1;
+                        }
+                    }
+                }
+            }
+
+            #[cfg(verus_keep_ghost)]
+            let ghost before_close = out@;
+            out.push('"');
+            proof {
+                let q = vstd::prelude::seq!['"'];
+                assert(out@ =~= before_close + q);
+                lemma_cli_ascii_encode_utf8_len(q);
+                vstd::utf8::encode_utf8_concat(before_close, q);
+                CommandArg::lemma_cli_bytes_nul_free_concat(
+                    vstd::utf8::encode_utf8(before_close),
+                    vstd::utf8::encode_utf8(q),
+                );
+            }
+            Self { inner: out }
         }
 
         /// Borrow the underlying validated short argument string.
@@ -1848,6 +2037,31 @@ impl ShortCommandArg {
             );
         }
         Self::from_path_text_verified(path)
+    }
+
+    /// Encode a validated [`PathText`] as an RFC 8259 JSON string literal inside a
+    /// [`ShortCommandArg`], verified at compile time to fit within
+    /// [`MAX_SHORT_COMMAND_ARG_BYTES`].
+    ///
+    /// ```compile_fail,E0080
+    /// use symbiote_adapter_cli::ShortCommandArg;
+    /// use symbiote_kernel::PathText;
+    ///
+    /// enum TooBigJson {}
+    /// let path = PathText::<TooBigJson, 8_192>::try_new("x".to_owned()).unwrap();
+    /// let _arg = ShortCommandArg::from_json_quoted_path_text(&path);
+    /// ```
+    #[must_use]
+    pub fn from_json_quoted_path_text<Role, const MAX_BYTES: usize>(
+        path: &PathText<Role, MAX_BYTES>,
+    ) -> Self {
+        const {
+            assert!(
+                MAX_BYTES <= (MAX_SHORT_COMMAND_ARG_BYTES - 2) / 2,
+                "JSON-quoted PathText must fit within MAX_SHORT_COMMAND_ARG_BYTES"
+            );
+        }
+        Self::from_json_quoted_path_text_verified(path)
     }
 
     /// Collect validated non-NUL [`CommandChar`] items up to `max_bytes` UTF-8 bytes

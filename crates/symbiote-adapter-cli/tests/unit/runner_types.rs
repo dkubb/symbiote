@@ -812,6 +812,10 @@ mod short_command_arg {
         let from_ref = ShortCommandArg::from(&path);
         assert_eq!(from_ref, path_short);
 
+        let json_quoted = ShortCommandArg::from_json_quoted_path_text(&path);
+        let expected_json = serde_json::Value::String(path.as_str().to_owned()).to_string();
+        assert_eq!(json_quoted.as_str(), expected_json.as_str());
+
         let (manual, ok1) =
             ShortCommandArg::empty().try_push_char_within(CommandChar::const_new::<'a'>(), 10);
         let (manual, ok2) = manual.try_push_char_within(CommandChar::const_new::<'é'>(), 10);

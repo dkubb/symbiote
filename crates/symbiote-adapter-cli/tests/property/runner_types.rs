@@ -188,6 +188,11 @@ mod command_arg {
                     let widened = CommandArg::from(domain_short.clone());
                     prop_assert_eq!(widened.as_str(), left.as_str());
 
+                    let json_short = ShortCommandArg::from_json_quoted_path_text(&path);
+                    let expected_json =
+                        serde_json::Value::String(path.as_str().to_owned()).to_string();
+                    prop_assert_eq!(json_short.as_str(), expected_json.as_str());
+
                     let combined = CommandArg::concat_short([
                         short_command_arg!("["),
                         domain_short,
