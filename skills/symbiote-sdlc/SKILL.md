@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v21"
+  version: "2026-12-v22"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -72,9 +72,10 @@ Compose focused skills for their owned methods: `sdlc` (`2026-12-v15`), `daas`,
 `state-space-minimization-formal`, `asd-ste100`
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
 errors, and SOP, and STE-flavored for READMEs and PRs, with zero Python
-scripts in this repo), `atomic-changes`, `git-review`, `surface-hardening`,
-`read-back`, `codex-coordination` (direct fallback only when `sym run-plan`
-cannot run the job), `claude-coordination`, `regex-review`, and `trailblazer`.
+scripts in this repo), `atomic-changes`, `git-review`, `gh-review`,
+`surface-hardening`, `read-back`, `codex-coordination` (direct fallback only
+when `sym run-plan` cannot run the job), `claude-coordination`, `regex-review`,
+and `trailblazer`.
 
 Load only the local references required for your Work Stratum:
 
@@ -114,15 +115,20 @@ shift-left ladder `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`
 (covering bug fixes and every Stage 2 review finding, with Ladder Decisions and
 Second-Patch Leftward Jump) per `spec/PREFERENCES.md` §1, four-stage
 convergence (`cargo xtask gate --level provisional` +
-`lint`/`verify`/conditional `docs`/`verus` during Stage 1 → focused
-single-skill review with the other two model families **in parallel** with
-coverage-only `"$RTI_BIN" --coverage` across the unverified Stage 2 range in
-the warm active worktree → `atomic-changes` + `git-review` → full per-commit
-`publishable` gates including direct `cargo xtask rti --jobs 4 --verbose HEAD`
-(or `HEAD^1..HEAD` on merges) on every PR commit whose exact SHA has not passed
-the full [`references/gates.md`](references/gates.md) §1 `publishable` row
-(Stage 2 coverage never qualifies) per
-[`references/workflow-nets.md`](references/workflow-nets.md)), sequential
+`lint`/`verify`/conditional `docs`/`verus` during Stage 1 → early Draft PR for
+parallel Linux CI plus focused single-skill cross-model review **in parallel**
+with coverage-only `"$RTI_BIN" --coverage` and inline `gh-review` threads per
+[`references/workflow-nets.md`](references/workflow-nets.md) §2 and
+[`.github/CONTRIBUTING.md`](../../.github/CONTRIBUTING.md) → `atomic-changes` +
+`git-review` (with 2-commit
+characterization-to-fix + hybrid check + genealogy on bug fixes per
+`spec/PREFERENCES.md` §1 and coherent section/topic grain on Markdown docs) →
+full per-commit `publishable` gates including direct
+`cargo xtask rti --jobs 4 --verbose HEAD` (or `HEAD^1..HEAD` on merges) per
+[`references/gates.md`](references/gates.md) §1 and
+[`references/workflow-nets.md`](references/workflow-nets.md) §3), immediate
+manual-first ("as-if" tool) adoption of newly ratified practices and banning
+defensive shell scripts in Markdown docs (`spec/PREFERENCES.md` §4), sequential
 `rti --mutate` per checkout, never treat `rti` exit `2` as pass,
 pre-finalization two-tier cross-model review per
 [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4, and
@@ -198,6 +204,14 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   `./tests/integration/`, and `./tests/property/` following
   `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`
   ([`references/gates.md`](references/gates.md) §4).
+- **Bug-fix 2-commit characterization-to-fix history & hybrid check**
+  (`spec/PREFERENCES.md` §1,
+  [`references/workflow-nets.md`](references/workflow-nets.md) §3): land every
+  bug fix as Commit 1 (passing characterization test(s) pinning pre-fix
+  behavior `A`) followed by Commit 2 (leftmost-rung fix flipping Commit 1's
+  assertions from `A` to `B`), verify `old_code + new_test => FAIL` in an
+  ephemeral Copy-on-Write worktree, and record introducing-commit SHA genealogy
+  instead of ancient merge rails.
 - **Universal finding-to-ladder gate & async sibling fan-out** (`sdlc`
   `references/recursive-improvement.md` §2): apply `surface-hardening`
   (`references/failure-to-rule.md` and `references/proof-migration.md`) and
@@ -253,29 +267,20 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   `[WIP]`-to-Atomic, `trailblazer`, or Discovery Mode (`sdlc`
   `references/verification-and-testing.md` §8).
 - Follow the four-stage convergence sequence for non-trivial `publishable` PRs
-  (provisional work stops at Stage 1; trivial `publishable` PRs follow
+  (provisional work stops at Stage 1, and trivial `publishable` PRs follow
   [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4's
-  trivial exemption; see [`references/gates.md`](references/gates.md) §2 and
-  [`references/workflow-nets.md`](references/workflow-nets.md)): iterate with
-  `cargo xtask gate --level provisional` (plus `lint`, `verify`, and
-  conditional `docs`/`verus`) during Stage 1, converge code via focused
-  single-skill cross-model review with the other two model families in parallel
-  with direct coverage-only `"$RTI_BIN" --coverage` (plus E2E/DST checks as
-  soon as their input commit exists, fixing review findings through the
-  universal finding-to-ladder gate before remaining coverage gaps, and leaving
-  mechanical test-mutant grinding to Stage 4 per-commit `cargo xtask rti` and
-  `cargo xtask gate --level publishable --base HEAD^1` `cargo mutants --in-diff`
-  fallback once code and proof surfaces stabilize) in Stage 2, shape canonical
-  atomic commits
-  (`PRE_TREE == REVIEWED_TREE == POST_TREE`) and pass focused `git-review` +
-  `atomic-changes` in Stage 3, and in Stage 4 run per-commit `publishable`
-  gates (including direct `cargo xtask rti --jobs 4 --verbose HEAD`, or
-  `HEAD^1..HEAD` on merge commits, on every PR commit whose exact SHA has not
-  already passed the full [`references/gates.md`](references/gates.md) §1
-  `publishable` row checked out at that SHA — Stage 2 coverage never
-  qualifies) plus full Stage 3 tip `HEAD` gates to produce executed evidence,
-  commit reconciled `plan.yaml`, and verify the final `HEAD` before
-  `cargo xtask merge-pr`.
+  trivial exemption) per [`references/gates.md`](references/gates.md) §2 and
+  [`references/workflow-nets.md`](references/workflow-nets.md): iterate with
+  `cargo xtask gate --level provisional` during Stage 1, open a Draft PR early
+  per [`.github/pull_request_template.md`](../../.github/pull_request_template.md),
+  `.github/CONTRIBUTING.md`, and
+  [`references/workflow-nets.md`](references/workflow-nets.md) §2 so Linux CI
+  runs alongside Stage 2 cross-model review, `"$RTI_BIN" --coverage`, and
+  inline `gh-review` thread convergence, normalize locally in Stage 3
+  (`PRE_TREE == REVIEWED_TREE == POST_TREE`, preserving PR conversation history
+  and 2-commit characterization-to-fix verification on bug fixes), and complete
+  Stage 4 per-commit `publishable` gates, `plan.yaml` reconciliation, pinned
+  lease push, `gh pr ready`, and `cargo xtask merge-pr`.
 - Never weaken gates or mix product commits with SDLC/SOP commits.
 
 ### 5. Hand off, integrate, and ratchet `[L4]`
@@ -294,6 +299,13 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
 - Run pre-finalization two-tier cross-model review (`recursive-ratchet.md` §4)
   on non-trivial `publishable` PRs, trip `T-ARCH-*`/`T-RATCHET-*` at `>= 2`
   recurrences, and verify every contract clause before marking `completed`.
+- Apply the **manual-first ("as-if" tool) adoption rule** and keep Markdown
+  docs free of defensive shell scripts (`spec/PREFERENCES.md` §4,
+  [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §6):
+  practice newly ratified practices immediately at the `Prose` rung, log
+  dogfood friction in `Outputs` §5 for planned tool specs, and implement
+  defensive workflow automation in tested Rust `xtask` rather than Markdown
+  shell blocks.
 - Schedule `T-RATCHET-*` milestones to audit `cargo xtask preferences`,
   backtest `<fix-commit>~1` detectors, promote recurring rules leftward into
   types/proofs/Clippy/`xtask verify` (never permanent `ast-grep` CI rules),
@@ -334,9 +346,16 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   (otherwise reported `not run`, except where
   [`references/dst-hunt-loop.md`](references/dst-hunt-loop.md) §§ 2, 5 require
   a canary or hunt `dst-cov` reading).
-- Non-trivial `publishable` PRs passed pre-finalization two-tier cross-model
-  review (`recursive-ratchet.md` §4), zero `[WIP]` or `fixup!` commits,
-  `cargo xtask commit-msg`, and `PRE_TREE == POST_TREE` normalization before
-  `cargo xtask merge-pr`.
+- Non-trivial `publishable` PRs followed the externalized Draft-PR, CI-first,
+  and inline `gh-review` thread workflow
+  ([`references/workflow-nets.md`](references/workflow-nets.md) §§ 2–3,
+  `.github/pull_request_template.md`, `.github/CONTRIBUTING.md`), passed
+  pre-finalization two-tier cross-model review (`recursive-ratchet.md` §4),
+  zero `[WIP]` or `fixup!` commits, `cargo xtask commit-msg`, zero unresolved
+  review threads, and `PRE_TREE == POST_TREE` normalization (preserving
+  2-commit characterization-to-fix history, hybrid check, and genealogy on bug
+  fixes, plus coherent section/topic grain and zero defensive shell scripts on
+  Markdown doc PRs)
+  before marking Ready for Review and running `cargo xtask merge-pr`.
 - Product commits and SDLC/SOP commits stayed separate. No worker self-approved
   a policy or gate relaxation.

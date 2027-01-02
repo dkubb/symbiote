@@ -102,7 +102,9 @@ qualifies):
   fresh internal subagent when non-author). Prefer routing `codex`/`agy`
   through `sym run-plan` rather than sidestepping dogfooding.
 - **Frontier tier (identical-tree dual-adversarial `VERDICT: CLEAN`
-  convergence, strict `fixup!`-only intermediate rounds checked with
+  convergence, follow-up-only intermediate rounds — using valid closed-verb
+  subjects and `Task:` trailers whenever pushed to a Draft PR and reserving
+  `fixup!` strictly for unpushed local checkpoints — checked with
   `cargo xtask gate --level provisional` plus `lint`, `verify`, and conditional
   `docs`/`verus` before a single unshared
   `PRE_TREE == REVIEWED_TREE == POST_TREE` Stage 3 normalization pass + Stage 4
@@ -126,6 +128,18 @@ qualifies):
   splitting Adversary A (empirical/generative probes in a temp dir on the same
   tree as the final sweep) and Adversary B (analytical/grammar, sibling, and
   focused rubric audit).
+- **Externalized Draft-PR, CI-first, and inline `gh-review` publication
+  (active):** Follow [`workflow-nets.md`](workflow-nets.md) §§ 2–3,
+  [`.github/pull_request_template.md`](../../../.github/pull_request_template.md),
+  and [`.github/CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md) to open a
+  Draft PR early for parallel Linux CI, publish deduplicated Stage 2 findings
+  inline via `gh-review`, manually cancel superseded CI runs on local blockers
+  via `gh run cancel` (automated cancellation
+  `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`), resolve every addressed thread
+  after follow-up fixes, normalize locally in Stage 3 while preserving PR
+  conversation history, and publish via a post-Stage-4 pinned lease push before
+  `gh pr ready` and `cargo xtask merge-pr` (moving to `cargo xtask pr merge`
+  `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`).
 - **Dogfooding `codex` and `agy` via `sym run-plan` (active):** Follow the
   full setup, reusable workflow nets ([`workflow-nets.md`](workflow-nets.md)),
   external plan YAML (with absolute `git_worktree_path`), `--dry-run`,
@@ -263,6 +277,13 @@ qualifies):
   with fail-closed GitHub artifact pruning) are
   `planned (T-ARCH-EXTERNAL-EVENT-CONTRACT)` through
   `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
+- **Manual-first ("as-if" tool) adoption and prose discipline:** Practice
+  newly identified, ratified good practices immediately at the `Prose` rung
+  ahead of planned automation (`spec/PREFERENCES.md` §4), feeding dogfood
+  friction back into planned tool specs via `Outputs` §5 before coding. Keep
+  Markdown docs to crisp contracts and short command illustrations — encode
+  defensive workflow automation in tested Rust `xtask`, never multi-line shell
+  scripts or control-flow loops in prose.
 - **Ratchet bindings**: track all four defect-convergence signals and burn down
   the **weakness ledger** per `spec/PREFERENCES.md` §4 (`Outputs` §5,
   `plan.yaml`, `cargo xtask dst-canary`, `xtask` negative-control tests, and

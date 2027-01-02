@@ -234,16 +234,20 @@ Process every DST failure in this exact five-step order, keeping triage and
     `symbiote-sdlc` bug-to-class rules:** follow `surface-hardening`,
     [`../SKILL.md`](../SKILL.md) Process § 3, [`gates.md`](gates.md) § 6, and
     [`recursive-ratchet.md`](recursive-ratchet.md) § 6:
-    - Begin in the task worktree with the smallest failing reproduction (such
-        as a `#[should_panic]` expected-fail TDD Red contract test) before
-        editing production code.
+    - Follow the 2-commit characterization-to-fix history and hybrid-check rule
+        in `spec/PREFERENCES.md` §1 (Commit 1 adds passing characterization
+        test(s) in their final locations pinning exact pre-fix behavior `A` and
+        passing gates on pre-fix code, keeping any `#[should_panic]` probe
+        strictly uncommitted and local).
     - Answer the **universal finding-to-ladder gate and twins check**
         (`spec/PREFERENCES.md` § 1:
         `Types/Verin -> Proofs/Verus -> Lints -> Tests -> Prose`), record the
         one-line **Ladder Decision** per finding class, land the strongest
         practical structural fix alongside compiler-enforced callers and
-        same-module twins, and remove `#[should_panic]` in the atomic fix
-        commit.
+        same-module twins in Commit 2 while flipping Commit 1's assertions from
+        `A` to `B` in the same diff, prove `old_code + new_test => FAIL` in an
+        ephemeral Copy-on-Write worktree, and record introducing commit SHAs
+        (genealogy) in the fix commit and `plan.yaml` evidence.
     - Keep Gherkin `.feature` specs (100% `@TAG` bindings), `verin`/Verus
         proofs (zero escapes, zero auto-chosen triggers), and Rust in lockstep,
         verifying 100.00% 4-axis coverage (`cargo xtask coverage --fixed` and

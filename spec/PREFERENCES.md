@@ -217,6 +217,9 @@ stratum rubric plus compact hard constraints:
        mechanized. Prose cannot be mechanized completely at the limit, yet it
        stays on the ladder because it nudges humans and agents in the right
        direction while marking rules that have not yet graduated leftward.
+       Adopt every newly ratified good practice immediately at this manual rung
+       as if its supporting automation already exists, feeding real dogfood
+       friction back into planned tool specifications before coding (§4).
 
     Apply four operational guardrails across this five-rung ladder:
 
@@ -272,6 +275,36 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` domain types, Verus proofs, and deterministic lints
       exhaustively prevent in-repo bug classes and remaining defects occur
       strictly at external I/O boundaries.
+- **2-commit characterization-to-fix history and hybrid check:** Structure the
+    final normalized history of every bug fix as two atomic commits with a
+    mechanical pre-fix failure witness and explicit genealogy (landing any
+    `.feature` or glossary updates with or ahead of the pair as atomic commits,
+    following `skills/symbiote-sdlc/references/workflow-nets.md` §3):
+    1. **Commit 1 (Characterization):** Add passing characterization test(s) in
+       their final locations pinning exact pre-fix behavior `A` so Commit 1
+       passes all gates on pre-fix code.
+    1. **Commit 2 (Fix):** Apply the fix along the leftmost practical
+       prevention rung and flip Commit 1's assertions from `A` to `B` in the
+       same diff (an explicit exception to `atomic-changes` minimum-churn
+       rules, limited strictly to those assertions).
+    1. **Mechanical hybrid check (`old_code + new_test => FAIL`):** Overlay
+       Commit 2's flipped test file(s) onto Commit 1's pre-fix production code
+       in an ephemeral Copy-on-Write worktree and prove the flipped tests fail
+       on the expected `A` versus `B` mismatch (`cargo nextest` exit `100`, or
+       a verified compile-time or Verus diagnostic witness when Commit 2
+       narrows a `Types/Verin` or `Proofs/Verus` boundary).
+    1. **Genealogy over ancient merge rails:** Record introducing commit SHA(s)
+       in the fix commit message and `plan.yaml` completion evidence rather
+       than constructing merge commits back to an old introducing revision.
+    - `stratum`: `L2 Contracts and Data Models`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/workflow-nets.md`,
+      `skills/symbiote-sdlc/references/gates.md`, and
+      `skills/symbiote-sdlc/references/dst-hunt-loop.md`) (`active`).
+    - `Revisit when:` an automated `cargo xtask` gate runs the ephemeral
+      Copy-on-Write `old_code + new_test => FAIL` hybrid check and validates
+      introducing-commit SHA genealogy for bug-fix PRs mechanically.
 
 ## 2. Architecture and Modularity
 
@@ -641,36 +674,126 @@ stratum rubric plus compact hard constraints:
        landing with zero rebuild on the happy path, or dropping `Q2` and
        re-merging `F2` onto the surviving base if `PR1` is evicted).
     1. **Permitted rebasing on unmerged PR branches:** Permit rebasing an
-       unmerged PR branch (1) to fold a CI fix directly into the commit that
-       caused it (reproduce, find the owning commit, fix it there, rebase the
-       later commits and dependent unmerged branches, push with
-       `--force-with-lease`, and repeat until green — never add fix-up commits
-       on top of a failing commit), (2) to reduce overall diff size, or (3) to
-       rewrite unshared `[WIP]` checkpoints into atomic commits.
+       unmerged PR branch (1) locally in Stage 3 (with Stage 4 publication as
+       the sole authority for pushing rewritten history via a single pinned
+       `--force-with-lease` push once Stage 4 passes) to fold a CI fix directly
+       into the commit that caused it (reproduce, find the owning commit, fix
+       it there, rebase the later commits and dependent unmerged branches,
+       re-verify, and repeat until green — never add fix-up commits on top of a
+       failing commit from Stage 3 onward, while Stage 2 Draft convergence
+       stays append-only until Stage 3), (2) to reduce overall diff size, or
+       (3) to rewrite unshared local `[WIP]` checkpoints or Stage 2 Draft-PR
+       follow-up commits into clean atomic commits in Stage 3.
     1. **Green feature head and ancestor-gated CI:** Run gates on branch `HEAD`
        on push. The feature head shows that the feature works by itself, and
        the merge commit shows that it works with the new base. Both must pass
-       every required check before a merge; they are the same commit if the
+       every required check before a merge, and they are the same commit if the
        base did not move. Push the merge commit only after the feature head
-       passed. Push no new commits onto a failing or running build: wait for
-       it, or replace its commit by a rebase, since
-       `.github/workflows/ci.yml` cancels the older run of a pull request via
-       `cancel-in-progress`. A failed, cancelled or still-running build on
-       `origin/<base>` or on any commit in `base..HEAD` blocks merging, also
-       if a later commit passed the same check. Repeat the run once no
-       other run of the pull request is active, since a rerun cancels it, or
-       leave a commit that is not on `origin/<base>` yet out by a rebase. A
-       commit in the middle that was never pushed as `HEAD` has no run and
-       needs none.
+       passed. During Stage 2 on a Draft PR (below), append-only follow-up
+       commits and `gh run cancel` are permitted to preserve inline review
+       thread anchors because Stage 3 rewrites those intermediate commits
+       locally (verifying that no retained commit in the entire normalized
+       `base..HEAD` keeps a failed, cancelled, or still-running CI run, waiting
+       for any running check on a retained commit to pass or rewriting it out)
+       and the single pinned
+       `--force-with-lease="refs/heads/<branch>:<PINNED_DRAFT_SHA>"` push after
+       Stage 4 verification removes cancelled or failed Stage 2 SHAs from
+       `base..HEAD` before `gh pr ready`. From Stage 3 onward, push no new
+       commits onto a failing or running build: wait for it, or replace its
+       commit by a rebase, since `.github/workflows/ci.yml` cancels the older
+       run of a pull request via `cancel-in-progress`. A failed, cancelled, or
+       still-running build on `origin/<base>` or on any retained commit in
+       `base..HEAD` blocks merging, also if a later commit passed the same
+       check. Repeat the run once no other run of the pull request is active,
+       since a rerun cancels it, or leave a commit that is not on
+       `origin/<base>` yet out by a rebase. A commit in the middle that was
+       never pushed as `HEAD` has no run and needs none.
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-SDLC-PARALLEL-MERGE-AND-FAULT-ASSERTION` (expanded in
-      `T-SDLC-DAG-MERGE-TOPOLOGY-AND-ANCESTOR-CI`).
+      `T-SDLC-DAG-MERGE-TOPOLOGY-AND-ANCESTOR-CI` and reconciled with Stage 2
+      Draft-PR convergence in
+      `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`).
     - `enforcement_owner`: `cargo xtask merge-pr` (fail-closed topology,
       parent-order, ancestor-build, and unchanged-base verification) and
       `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
       `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
       merge ancestry and ancestor-gated CI across all branches natively.
+- **Externalized Draft-PR, CI-first, and inline `gh-review` flow:** Run Stage 2
+    cross-model convergence in the open on a Draft pull request so Linux CI and
+    cross-model review execute in parallel while keeping review decisions
+    auditable. Follow
+    [`skills/symbiote-sdlc/references/workflow-nets.md`](../skills/symbiote-sdlc/references/workflow-nets.md)
+    §§ 2–3 for the full lifecycle (including `COMMENT` fallback on
+    self-authored PRs, local-only Stage 2 re-entry, thread closure rules,
+    Stage 3 normalization, and post-Stage-4 pinned lease pushes),
+    [`.github/pull_request_template.md`](../.github/pull_request_template.md)
+    for PR structure, and
+    [`.github/CONTRIBUTING.md`](../.github/CONTRIBUTING.md) for narrative style,
+    commit messages, inline prefixes, and `Round N` summaries. Push only
+    commits passing `cargo xtask commit-msg --candidate <base>..HEAD` (no
+    Draft-PR exemption in CI), cancel superseded CI runs manually via
+    `gh run cancel` on local blockers (automated cancellation
+    `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`), resolve all required review
+    threads before marking Ready (`required_review_thread_resolution: true`),
+    and land via `cargo xtask merge-pr` (moving to `cargo xtask pr`
+    `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`).
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/workflow-nets.md`,
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`, and
+      `skills/symbiote-sdlc/references/gates.md`) and GitHub ruleset
+      `required_review_thread_resolution: true` (`active`), with PR CLI
+      validation and local CI cancellation
+      `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)` and
+      `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`.
+    - `Revisit when:` `T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE`,
+      `T-XTASK-CI-CANCEL-LOCAL-FAILURE`, and dedicated agent GitHub accounts
+      mechanically enforce PR creation, thread resolution checks, and
+      local-blocker CI cancellation.
+- **Adopt proven practices immediately ("as-if" tool rule):** Practice every
+    newly identified, ratified good practice immediately at the `Prose`
+    (manual) rung as if its supporting automation already exists rather than
+    waiting for tools to be built (for example, manual Draft PR creation and
+    `gh run cancel` ahead of
+    `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)` and
+    `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`). Product workers record
+    concrete dogfood friction in `Outputs` §5 (keeping product PRs strictly
+    separate from SDLC and spec edits), and the planner or a dedicated
+    `plan.yaml` commit folds that friction into each planned tool's
+    specification before coding.
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md` and
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`) (`active`).
+    - `Revisit when:` every SDLC workflow transition is encoded directly as an
+      executable `sym` Petri-net workflow and no manual bootstrap rung remains.
+- **Keep Markdown docs free of defensive shell scripts:** Restrict Markdown
+    documentation (`skills/`, `spec/`, `docs/`) to crisp policy contracts and
+    short command illustrations without multi-line defensive bash or zsh
+    scripts, control-flow loops, or shell portability workarounds. Encode
+    defensive workflow checks and automation in tested Rust under `xtask`
+    (`planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`,
+    `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`).
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric`
+      (`skills/symbiote-sdlc/references/workflow-nets.md` and
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`) (`active`).
+    - `Revisit when:` `cargo xtask docs` or `cargo xtask verify` mechanically
+      flags multi-line control-flow shell blocks in checked-in Markdown docs.
+- **Coherent section or topic grain for Markdown doc commits:** Organize
+    Markdown and documentation PRs at coherent section or topic grain
+    (typically 3–8 atomic commits grouped by distinct rule, contract, or topic)
+    rather than over-splitting into single-sentence micro-commits.
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric`
+      (`skills/symbiote-sdlc/references/workflow-nets.md` §3 `LENS-HISTORY`)
+      (`active`).
+    - `Revisit when:` an automated history linter validates documentation commit
+      coherence alongside `cargo xtask commit-msg`.
 - **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
     engine, not only as a gate. When a DST oracle holds across thousands of
     seeds and captures a durable system law, promote that invariant upward into

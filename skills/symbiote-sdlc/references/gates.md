@@ -12,9 +12,9 @@ binds only Symbiote's exact commands, tooling, and layouts.
 | --- | --- | --- |
 | **Inner edit loop** | `cargo xtask check`, targeted `cargo nextest run -p <PKG> ...` (or `cargo test --doc`), or single-function `cargo xtask rti --jobs 4 --function <FILE> <MOD::FN>`. | `cargo xtask ci`, full `coverage`, `rti-all`, `dst-cov`. |
 | **`provisional` / `[WIP]` / convergence `fixup!` checkpoint** (unshared branch, Stage 1 and Stage 2 `fixup!` checkpoints) | `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, `cargo xtask verify`, targeted `cargo nextest run`, `cargo xtask docs` (if Markdown changed), `cargo xtask verus` (if types/proofs changed), plus `cargo xtask gate --level provisional` (use raw `cargo xtask rti --jobs 4 --fast --verbose` only on uncommitted edits whose verbose output confirms selection with zero skipped Rust packages). | `coverage` (for the quick `fixup!` check itself; Stage 2 runs parallel coverage in the row below), `rti --mutate`, `rti-all`, `dst-cov`. |
-| **Stage 2 parallel review + independent checks** (unshared branch) | Start every applicable independent check (`LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"` + `"$RTI_BIN" --coverage --jobs 4 --verbose "${LAST_VERIFIED}..${REVIEWED_HEAD}"` without `--mutate` in the warm active worktree, real-binary E2E cases, DST seed sweeps) in parallel with Stage 2 focused LLM review lenses as soon as `REVIEWED_HEAD` is pinned (local load is no reason to hold them back). Keep Stage 2 LLM review focused on design, contracts, and offensive shift-left class elimination while Stage 2 RTI stays strictly coverage-only — defer mechanical test-mutant grinding to the Stage 4 `publishable` atomic-commit row below (`cargo xtask rti --jobs 4 --verbose HEAD` and `cargo xtask gate --level publishable --base HEAD^1` `cargo mutants --in-diff` fallback per `docs/verification.md`) once code and proof surfaces stabilize. Require a clean checkout at `HEAD == REVIEWED_HEAD` for every coverage attempt and fallback (confirming RTI's reported `working_tree == REVIEWED_TREE` and holding edits until the run finishes. On `superseded`, restore the pin or regenerate review inputs before retrying). Advance `LAST_VERIFIED` only across a contiguous prefix cleared by RTI exit `0` with matching `working_tree` (never via aggregate fallback). Preserve exit `1`, invalid-request exit `2`, and failed instrumented tests (`incomplete` from a test failure) as real failures. Use aggregate `cargo xtask coverage --fixed` and `cargo xtask coverage --property` (labeled as aggregate coverage) only for confirmed infrastructure evidence gaps (such as watcher-registration timeouts) or skipped standalone `xtask`. Fix in-scope review findings first through the universal finding-to-ladder gate, commit `fixup!`, repin and re-run coverage + affected lenses (when every finding is deferred without tree changes, keep the pinned tree and re-run only the reporting lenses with updated dispositions per [`workflow-nets.md`](workflow-nets.md) §2), then close any remaining coverage gaps. | `rti --mutate`, `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
+| **Stage 2 parallel review + independent checks** (unshared branch) | Open a Draft PR early per [`workflow-nets.md`](workflow-nets.md) §2 (passing `cargo xtask commit-msg --candidate "${BASE_REF}..HEAD"`, inline `gh-review` threads per [`.github/CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md), manual `gh run cancel` on local blockers) so Linux CI runs in parallel with Stage 2 review. Start every applicable independent check (`"$RTI_BIN" --coverage --jobs 4 --verbose "${LAST_VERIFIED}..${REVIEWED_HEAD}"` without `--mutate` in the warm active worktree, with `LAST_VERIFIED` starting at `BASE_REF` and staying within `BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD`, plus real-binary E2E cases and DST seed sweeps) in parallel with Stage 2 focused LLM review lenses as soon as `REVIEWED_HEAD` is pinned (local load is no reason to hold them back). Keep Stage 2 LLM review focused on design, contracts, and offensive shift-left class elimination while Stage 2 RTI stays strictly coverage-only — defer mechanical test-mutant grinding to the Stage 4 `publishable` atomic-commit row below (`cargo xtask rti --jobs 4 --verbose HEAD` and `cargo xtask gate --level publishable --base HEAD^1` `cargo mutants --in-diff` fallback per `docs/verification.md`) once code and proof surfaces stabilize. Require a clean checkout at `HEAD == REVIEWED_HEAD` for every coverage attempt and fallback (confirming RTI's reported `working_tree == REVIEWED_TREE` and holding edits until the run finishes. On `superseded`, restore the pin or regenerate review inputs before retrying). Advance `LAST_VERIFIED` only across a contiguous prefix cleared by RTI exit `0` with matching `working_tree` (never via aggregate fallback). Preserve exit `1`, invalid-request exit `2`, and failed instrumented tests (`incomplete` from a test failure) as real failures. Use aggregate `cargo xtask coverage --fixed` and `cargo xtask coverage --property` (labeled as aggregate coverage) only for confirmed infrastructure evidence gaps (such as watcher-registration timeouts) or skipped standalone `xtask`. Fix in-scope review findings first through the universal finding-to-ladder gate, record a follow-up commit, repin and re-run coverage + affected lenses (when every finding is deferred without tree changes, keep the pinned tree and re-run only the reporting lenses with updated dispositions per [`workflow-nets.md`](workflow-nets.md) §2), then close any remaining coverage gaps. | `rti --mutate`, `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
 | **`publishable` atomic commit / hardening closure (Stage 4 — after `atomic-changes` + `git-review` pass)** | 1. `cargo xtask fmt-check`, `cargo xtask lint`, `cargo xtask verify`, `cargo xtask docs` (if Markdown changed). 2. `cargo xtask verus` (if types/proofs changed) and sparing Lean (if Lean changed). 3. Per-commit direct `cargo xtask rti --jobs 4 --verbose HEAD` (or `HEAD^1..HEAD` on merge commits; 100.00% 4-axis coverage and 0 survivors per RTI-selected public function under unit alone and property alone; skipped standalone Rust packages such as `xtask` can return `NoFunctions`, and `cargo xtask gate --base HEAD^1` uses a changed-file fallback on incomplete RTI — record fallback or skipped-package evidence separately). | `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
-| **Pre-push / PR / milestone `HEAD` gate** | Provisional work stops at Stage 1 and trivial PRs follow [`recursive-ratchet.md`](recursive-ratchet.md) §4's exemption; non-trivial `publishable` PRs follow the four-stage sequence ([`workflow-nets.md`](workflow-nets.md)): (1) converged tree passing `cargo xtask gate --level provisional`, `lint`, `verify`, conditional `docs`/`verus`, (2) focused single-skill cross-model review using the other two model families ([`recursive-ratchet.md`](recursive-ratchet.md) §4) in parallel with direct `"$RTI_BIN" --coverage` on `"${LAST_VERIFIED}..${REVIEWED_HEAD}"` (plus applicable E2E/DST checks; fixing review findings before remaining coverage gaps), (3) `PRE_TREE == REVIEWED_TREE == POST_TREE` atomic-commit shaping + focused `git-review` (zero `[WIP]`/`fixup!` commits), and (4) per-commit `publishable` atomic-commit checks on every PR commit whose exact SHA has not passed the full §1 `publishable` row checked out at that SHA (Stage 2 coverage never qualifies) + full Stage 3 tip gates (`cargo xtask ci`, `cargo xtask coverage --fixed`, `cargo xtask coverage --property`, `cargo xtask deny`, sparing Lean where adopted) to produce executed evidence, then commit mechanical `plan.yaml` reconciliation (checking hunk atomicity, trailer, and monotonic UTC timestamp) and verify that final `HEAD` (`cargo xtask verify`, `cargo xtask commit-msg`, `dag-chart --file plan.yaml validate --repo . --baseline-ref HEAD --require-evidence`, and final-`HEAD` `cargo xtask ci` / `plan_08`). On any post-reconciliation Stage 4 failure, reset to the pre-reconciliation tip first; any edit to reviewed content (code, spec, or docs) returns to Stage 2 for affected lenses + fresh coverage (plus a fresh full Frontier sweep and probes on Frontier PRs) and repeats Stages 3–4; history-only repairs return to Stage 3. Push to `dkubb/${verb}/${slug}`, watch Linux CI, and land via `cargo xtask merge-pr <PR> [--base <BRANCH>]`. | Heavy fuzzing or full-workspace mutation inside `cargo xtask ci`. |
+| **Pre-push / PR / milestone `HEAD` gate** | Provisional work stops at Stage 1 and trivial PRs follow [`recursive-ratchet.md`](recursive-ratchet.md) §4's exemption. Non-trivial `publishable` PRs follow the four-stage sequence in [`workflow-nets.md`](workflow-nets.md): (1) converged Stage 1 tree passing `cargo xtask gate --level provisional`, `lint`, `verify`, conditional `docs`/`verus`, (2) Draft PR opened early for parallel Linux CI alongside focused cross-model review ([`recursive-ratchet.md`](recursive-ratchet.md) §4), direct `"$RTI_BIN" --coverage`, and inline `gh-review` thread resolution, (3) local `PRE_TREE == REVIEWED_TREE == POST_TREE` atomic normalization (including bug-fix 2-commit characterization-to-fix + hybrid check + genealogy per `spec/PREFERENCES.md` §1) and `LENS-HISTORY`, and (4) per-commit `publishable` atomic-commit checks + full Stage 3 tip gates (`cargo xtask ci`, `cargo xtask coverage --fixed`, `cargo xtask coverage --property`, `cargo xtask deny`, sparing Lean where adopted), mechanical `plan.yaml` reconciliation, final-`HEAD` verification (`cargo xtask verify`, `cargo xtask commit-msg --candidate "${BASE_REF}..HEAD"`, `dag-chart validate`, final `ci`/`plan_08`), pinned lease push, zero unresolved review threads, `gh pr ready`, Linux CI, and `cargo xtask merge-pr <PR> [--base <BRANCH>]` (moving to `cargo xtask pr merge` `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`). Follow [`workflow-nets.md`](workflow-nets.md#stage-4-loop-back-rules) on any Stage 4 or post-ready failure. | Heavy fuzzing or full-workspace mutation inside `cargo xtask ci`. |
 | **Periodic / explicit deep audit** (standing hunts require Dan's explicit start per [`dst-hunt-loop.md`](dst-hunt-loop.md)) | `cargo xtask rti-all`, `cargo xtask dst`, `cargo xtask dst-canary`, `cargo xtask dst-cov`, `cargo xtask dst-mutants`, `cargo xtask primitive-audit`. | Never wire into edits, `cargo xtask ci`, or `pre-push`. |
 
 Symbiote gate bindings:
@@ -49,8 +49,13 @@ Symbiote gate bindings:
   with `Task:` trailers). `cargo xtask wt-gc` inspects (and with `--apply`
   safely cleans) merged worktrees and reclaimable `target/` footprints behind
   live-process, reflog, bare-repo, and index cleanliness guards;
-  `cargo xtask wt-add` creates isolated Copy-on-Write worktrees.
-  `cargo xtask merge-pr <PR> [--base <BRANCH>]` enforces minimal-DAG topology
+  `cargo xtask wt-add` creates isolated Copy-on-Write worktrees. Cancel
+  superseded CI runs immediately upon local blockers via
+  `gh run cancel <RUN-ID>` (automated local-blocker cancellation
+  `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`).
+  `cargo xtask merge-pr <PR> [--base <BRANCH>]` (moving to
+  `cargo xtask pr merge` `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`)
+  enforces minimal-DAG topology
   (`parent_1 == origin/<base>` with exact 2 parents when `HEAD` is a merge
   commit, zero redundant merges, no direct/indirect target-base foxtrots, no
   stacked or buried target-base merges below `HEAD`, no shallow clones, and
@@ -96,15 +101,19 @@ Compose `sdlc` (`references/verification-and-testing.md` §8 and
 **`[WIP]`-to-Atomic**, **`trailblazer`**, and **Discovery Mode**. Target
 `<= 1,000` LOC of production changes per PR as a soft vertical-slice budget,
 and never mix commit-stack splitting or reordering into intermediate review
-rounds (accumulate `fixup!` commits checked with
+rounds (accumulate follow-up commits — using valid closed-verb subjects and
+`Task:` trailers whenever pushed to a Draft PR and reserving `fixup!` strictly
+for unpushed local checkpoints — checked with
 `cargo xtask gate --level provisional`, plus `lint`, `verify`, and conditional
 `docs`/`verus`, until Stage 2 code review converges, then normalize once in
 Stage 3). Symbiote's Stage 3–4 publication sequence before pushing:
 
-1. Carve the final reviewed tree into canonical `atomic-changes` commits,
-   assert `PRE_TREE == REVIEWED_TREE == POST_TREE`, and pass the focused
-   Stage 3 `git-review` + `atomic-changes` lens for every required Stage 3
-   reviewer ([`workflow-nets.md`](workflow-nets.md) §3).
+1. Carve the final reviewed tree into canonical `atomic-changes` commits while
+   keeping Draft-PR conversation history intact, assert
+   `PRE_TREE == REVIEWED_TREE == POST_TREE`, and pass Stage 3 `LENS-HISTORY`
+   ([`workflow-nets.md`](workflow-nets.md) §3), applying the 2-commit
+   characterization-to-fix + ephemeral CoW `old_code + new_test => FAIL` hybrid
+   check + genealogy rule (`spec/PREFERENCES.md` §1) on bug fixes.
 1. Only **after** `atomic-changes` and `git-review` pass, run §1's `publishable`
    atomic-commit checks (`fmt-check`, `lint`, `verify`, conditional
    `docs`/`verus`, and per-commit direct
@@ -118,21 +127,21 @@ Stage 3). Symbiote's Stage 3–4 publication sequence before pushing:
    `git rebase -x`), plus full `HEAD` gates on the Stage 3 tip
    (`cargo xtask ci`, `cargo xtask coverage --fixed`,
    `cargo xtask coverage --property`, `cargo xtask deny`) to generate executed
-   evidence for that verified revision. On any post-reconciliation Stage 4
-   failure, reset to the pre-reconciliation tip first; any edit to reviewed
-   content (code, spec, or docs) returns to Stage 2 for the affected lenses +
-   fresh Stage 2 coverage (plus a fresh full identical-tree Frontier sweep and
-   probes on Frontier PRs) and repeats Stages 3–4; history-only repairs return
-   to Stage 3.
-1. Commit the mechanical `plan.yaml` reconciliation (`git_head_revision`
-   pointing to the verified Stage 3 tip, `git_prerequisites`, and executed
-   `evidence`), check that commit's atomicity, `Task:` trailer, and monotonic
-   UTC timestamp, and verify the final `HEAD` (`cargo xtask verify`,
-   `cargo xtask commit-msg`,
+   evidence for that verified revision. On any Stage 4 or post-ready Linux CI
+   failure, follow the canonical Stage 4 loop-back rules in
+   [`workflow-nets.md`](workflow-nets.md#stage-4-loop-back-rules).
+1. Commit the mechanical `plan.yaml` reconciliation (`status: completed`,
+   `git_head_revision` pointing to the verified Stage 3 tip,
+   `git_prerequisites`, and executed `evidence`), verify final `HEAD`
+   (`cargo xtask verify`,
+   `cargo xtask commit-msg --candidate "${BASE_REF}..HEAD"`,
    `dag-chart --file plan.yaml validate --repo . --baseline-ref HEAD --require-evidence`,
-   and final-`HEAD` `cargo xtask ci` / `plan_08`) before pushing. After landing
-   on the PR target branch, re-validate with `--baseline-ref origin/<target>`
-   (and `--baseline-ref origin/main` once a stacked branch reaches `main`).
+   and final-`HEAD` `cargo xtask ci` / `plan_08`), and publish via
+   [`workflow-nets.md`](workflow-nets.md) §3 Stage 4 step 3 (pinned lease push,
+   Stage 3 mapping comment, zero unresolved threads, `gh pr ready`, Linux CI,
+   and `cargo xtask merge-pr`). After landing on the PR target branch,
+   re-validate with `--baseline-ref origin/<target>` (and
+   `--baseline-ref origin/main` once a stacked branch reaches `main`).
 
 ## 3. Environment Configuration (OSS-Safe) `[L3]`
 
@@ -196,16 +205,13 @@ cargo xtask rti --jobs 4 --fast --verbose                # uncommitted edits
 cargo xtask rti --jobs 4 --fast --verbose HEAD           # latest commit
 cargo xtask rti --jobs 4 --fast --verbose "${BASE_REF}.." # checkpoint range
 
-# Stage 2 parallel coverage-only pass alongside LLM review (without --mutate;
-# invoke $RTI_BIN directly because `cargo xtask rti` always adds --mutate
-# unless --fast is passed; initialize LAST_VERIFIED to BASE_REF, require a
-# clean checkout at HEAD == REVIEWED_HEAD, verify working_tree == REVIEWED_TREE,
-# and advance LAST_VERIFIED only across a contiguous prefix cleared by RTI
-# exit 0 with matching working_tree):
-LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
-test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD" &&
-  test -z "$(git status --porcelain)" &&
-  PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
+# Stage 2 parallel coverage-only pass alongside LLM review (without --mutate).
+# Invoke $RTI_BIN directly because `cargo xtask rti` always adds --mutate
+# unless --fast is passed. Require a clean checkout at HEAD == REVIEWED_HEAD,
+# initialize LAST_VERIFIED to BASE_REF (staying within
+# BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD per workflow-nets.md §2), and
+# verify RTI reports working_tree == REVIEWED_TREE:
+PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
   RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
   "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
   "${LAST_VERIFIED}..${REVIEWED_HEAD}"
@@ -237,24 +243,27 @@ PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
 Symbiote-specific `rti` notes:
 
 - **Stage 2 parallel coverage, skipped-package & Stage 4 skip discipline**:
-  initialize `LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"` and start
-  `"$RTI_BIN" --coverage` on `"${LAST_VERIFIED}..${REVIEWED_HEAD}"` together
-  with Stage 2 reviews (plus any applicable independent E2E or DST seed checks)
-  as soon as `REVIEWED_HEAD` exists — local load is no reason to wait. Advance
-  `LAST_VERIFIED` only across a **contiguous prefix cleared by RTI exit `0`
-  with matching `working_tree`** (record range passes against the reviewed tip;
-  never skip an unverified ancestor or advance `LAST_VERIFIED` via aggregate
-  fallback). Run it on a **clean checkout at `HEAD == REVIEWED_HEAD`** in the
-  **warm active worktree** so Cargo reuses `target/`, verify RTI's reported
+  compute `LAST_VERIFIED` via [`workflow-nets.md`](workflow-nets.md) §2's
+  two-bound ancestry check and start `"$RTI_BIN" --coverage` on
+  `"${LAST_VERIFIED}..${REVIEWED_HEAD}"` together with Stage 2 reviews (plus
+  any applicable independent E2E or DST seed checks) as soon as `REVIEWED_HEAD`
+  exists — local load is no reason to wait. Advance `LAST_VERIFIED` only across
+  a **contiguous prefix cleared by RTI exit `0` with matching `working_tree`**
+  (record range passes against the reviewed tip and never skip an unverified
+  ancestor or advance `LAST_VERIFIED` via aggregate fallback). Run it on a
+  **clean checkout at `HEAD == REVIEWED_HEAD`** in the **warm active worktree**
+  so Cargo reuses `target/`, verify RTI's reported
   `working_tree == REVIEWED_TREE`, and hold file edits until the run (or any
   fallback run) exits (editing mid-run triggers `superseded` exit `2`; on
   `superseded`, restore the pin or regenerate review inputs before retrying;
   only use a separate pinned checkout when you explicitly want concurrent edits
   and accept the cold-build cost). Follow the clean-pin fix order: **fix review
-  findings first**, commit `fixup!`, repin `REVIEWED_HEAD` / `REVIEWED_TREE`,
+  findings first**, record a follow-up commit (using a valid closed-verb
+  subject and `Task:` trailer when pushing to a Draft PR, reserving `fixup!`
+  for unpushed local checkpoints), repin `REVIEWED_HEAD` / `REVIEWED_TREE`,
   re-run affected lenses + fresh coverage, and then close any remaining
-  coverage gaps in a follow-up `fixup!` (never reuse an old result after
-  edits). Preserve RTI exit `1`, invalid-request exit `2`, and failed
+  coverage gaps in a subsequent follow-up commit (never reuse an old result
+  after edits). Preserve RTI exit `1`, invalid-request exit `2`, and failed
   instrumented tests (`incomplete` from a test failure) as real blocking
   failures — inspect the diagnostic before any fallback. Use aggregate
   `cargo xtask coverage --fixed` and `cargo xtask coverage --property` (labeled
@@ -330,24 +339,11 @@ cargo llvm-cov --package <PKG> --all-features --lib --show-missing-lines \
   (For external `[[test]]` crates, pass `--test property` or `--test unit`
   instead of `--lib`.)
 
-- **Surviving mutant (`RTI survived`)**: extract line numbers, failing suite,
-  and source diff, then tighten types/code or add targeted assertions in the
-  surviving suite until `RTI passed` with 0 survivors:
-
-```bash
-RUN_DIR=target/rti/run-<ID>
-FILE=<REL_FILE_PATH>
-jq -r --slurpfile ev "$RUN_DIR/events.jsonl" '
-  ($ev | map(select(.kind == "mutant_verdict"
-      and (.details.evidence.suites | contains(["survived"]))))
-    | map({key: .mutant, value: .details.evidence.suites}) | from_entries) as $s |
-  .selected[].candidate | select($s[.id] != null)
-  | "\(.start) \(.end) \($s[.id] | join("/")) \(.original) => \(.replacement)"
-' "$RUN_DIR/campaign.json" | while read -r s e st rest; do
-  line=$(head -c "$s" "$FILE" | wc -l)
-  echo "L$((line + 1)) [$st] $rest"
-done
-```
+- **Surviving mutant (`RTI survived`)**: inspect `mutant_verdict` events with
+  `survived` suites in `target/rti/run-<ID>/events.jsonl`, match their mutant
+  IDs to the byte offsets and replacement diffs in
+  `target/rti/run-<ID>/campaign.json`, and tighten types, code, or targeted
+  assertions in the surviving suite until `RTI passed` with 0 survivors.
 
 ## 8. DST-Lag Prevention Gates and Evidence `[L2]`
 

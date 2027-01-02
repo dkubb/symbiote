@@ -61,13 +61,15 @@ sym run-plan /path/outside-plan/plan.yaml \
 ```
 
 Because `T-FIX-SLICE` and `T-REVIEW-SLICE` leave edits uncommitted by design,
-after the Stage 1 gate passes the parent records a `[WIP]` checkpoint commit
-and runs `cargo xtask gate --level provisional`, `cargo xtask lint`,
+after the Stage 1 gate passes the parent records a checkpoint commit (using a
+valid closed-verb subject and `Task:` trailer whenever pushing to a Draft PR,
+and reserving `[WIP]` strictly for unpushed local checkpoints) and runs
+`cargo xtask gate --level provisional`, `cargo xtask lint`,
 `cargo xtask verify`, `cargo xtask docs` (if Markdown changed), and
 `cargo xtask verus` (if types or proofs changed) before pinning `REVIEWED_TREE`
-for Stage 2. Provisional-maturity work stops at Stage 1; trivial `publishable`
-PRs follow [`recursive-ratchet.md`](recursive-ratchet.md) §4's trivial
-exemption.
+for Stage 2. Provisional-maturity work stops at Stage 1, and trivial
+`publishable` PRs follow [`recursive-ratchet.md`](recursive-ratchet.md) §4's
+trivial exemption.
 
 ## 2. Stage 2: `review-focused-lenses` (Parallel Single-Skill Review) `[L1/L2/L4]`
 
@@ -88,17 +90,67 @@ families** relative to the PR author
 | **GPT (`codex`)** | Neon (`sym run-plan <PLAN> --provider agy`) + Claude (`claude -p --model opus`) | **A:** Fresh internal **Carbon** subagent (temp-dir probes) + **B:** Claude (`claude -p --model fable`) |
 | **Claude** | GPT (`sym run-plan <PLAN> --provider codex --model gpt-6.2-sol`) + Neon (`sym run-plan <PLAN> --provider agy`) | **A:** GPT (`gpt-6.3-astra`, probe-capable) + **B:** Fresh internal **Carbon** subagent or Neon (`sym run-plan <PLAN> --provider agy`) |
 
-Pin the actual PR target base once (using the target branch for stacked PRs,
-not hardcoded `origin/main`) and pin the reviewed commit and tree before
-launching reviewers:
+Pin the PR target branch (`TARGET_BRANCH`, e.g. `main` or a stacked parent),
+derive its merge-base OID `BASE_REF`, and pin `REVIEWED_HEAD` and
+`REVIEWED_TREE` before launching reviewers. `LAST_VERIFIED` starts at
+`BASE_REF`, stays within `BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD`, and
+resets to `BASE_REF` whenever history changes invalidate ancestry (if a stacked
+rebase invalidates `BASE_REF` itself, re-derive `BASE_REF` from
+`origin/${TARGET_BRANCH}`, reset `LAST_VERIFIED` to it, and regenerate review
+and coverage evidence):
 
 ```bash
-BASE_REF=$(git merge-base "$TARGET_BASE" HEAD)
-LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
+BASE_REF=$(git merge-base "origin/${TARGET_BRANCH}" HEAD)
 REVIEWED_HEAD=$(git rev-parse HEAD)
-REVIEWED_TREE=$(git rev-parse "${REVIEWED_HEAD}^{tree}")
 git diff "${BASE_REF}..${REVIEWED_HEAD}" > /path/outside-review/patch.diff
 ```
+
+### Externalized Draft-PR, CI-First, and Inline `gh-review` Loop
+
+Open a Draft PR once Stage 1 converges so Linux CI runs in parallel with Stage 2
+review and coverage (practiced manually under `spec/PREFERENCES.md` §4 ahead of
+automated PR management `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)` and
+automated local-blocker CI cancellation
+`planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`):
+
+1. **Open the Draft PR:** Verify
+   `cargo xtask commit-msg --candidate "${BASE_REF}..HEAD"` before pushing the
+   converged Stage 1 branch (reserving `[WIP]` and `fixup!` strictly for
+   unpushed local checkpoints because `.github/workflows/ci.yml` has no
+   Draft-PR exemption) and open a Draft PR following
+   [`.github/pull_request_template.md`](../../../.github/pull_request_template.md)
+   and [`.github/CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md):
+
+   ```bash
+   gh pr create --draft --base "$TARGET_BRANCH" --assignee @me
+   gh pr view <PR> --json baseRefName --jq .baseRefName
+   ```
+
+   Confirm `baseRefName` equals `TARGET_BRANCH`.
+1. **Post deduplicated inline `gh-review` threads:** After both non-author
+   model families finish a round, deduplicate findings and post them inline via
+   `gh-review`, applying
+   [`.github/CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md) for inline
+   prefixes and `Round N` summary headers. Locally in this workflow, use
+   `COMMENT` fallback on self-authored PRs until dedicated agent accounts exist
+   and post PR-level comments for lines absent from the remote diff during
+   local-only Stage 2 re-entry.
+1. **Cancel superseded CI on local blockers:** Manually cancel stale Linux CI
+   runs immediately via `gh run cancel <RUN-ID>` whenever a local gate,
+   coverage run, or review blocks the pushed commit (automated cancellation
+   `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`).
+1. **Fix in follow-up commits and resolve threads:** Address blocking findings
+   in append-only follow-up commits passing
+   `cargo xtask commit-msg --candidate "${BASE_REF}..HEAD"` so GitHub preserves
+   inline thread anchors, and push while local history stays fast-forwardable
+   onto the Draft head. Close blocking correction threads by replying with the
+   fix commit SHA (or an owner-authorized out-of-scope deferral citing a
+   tracked `plan.yaml` task ID or `Outputs` §5 reference) and resolving the
+   thread. Close nonblocking nitpick, observation, and question threads with an
+   answer, reasoned decline, or recorded `Outputs` §5 disposition. Leave
+   disputed or unaddressed blocking threads open to match
+   `required_review_thread_resolution: true`. Keep PR conversation history
+   intact during Stage 3 normalization.
 
 Give each concurrent provider invocation its own detached read-only worktree
 pinned at `REVIEWED_HEAD` (matching `AGENTS.md` and [`gates.md`](gates.md) §9):
@@ -262,15 +314,11 @@ claude -p --model "$CLAUDE_MODEL" --permission-mode plan \
   --no-session-persistence --tools "Read,Grep,Glob" --strict-mcp-config \
   -- "<focused review prompt>"
 
-# Parallel independent coverage check on the exact same REVIEWED_HEAD (run on
-# a clean checkout at HEAD == REVIEWED_HEAD in the warm active worktree while
-# reviewers run; verify reported working_tree == REVIEWED_TREE; hold edits
-# until it exits; initialize LAST_VERIFIED to BASE_REF and advance it only
-# across a contiguous prefix cleared by RTI exit 0 with matching working_tree):
-LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
-test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD" &&
-  test -z "$(git status --porcelain)" &&
-  PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
+# Parallel independent coverage check on a clean checkout at REVIEWED_HEAD in
+# the warm active worktree (keeping BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD
+# and advancing LAST_VERIFIED only across a contiguous prefix cleared by RTI
+# exit 0 with matching working_tree == REVIEWED_TREE):
+PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
   RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
   "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
   "${LAST_VERIFIED}..${REVIEWED_HEAD}"
@@ -319,10 +367,12 @@ forbids adding another local `if`-branch — compare against the prior Ladder
 Decision, move strictly leftward to a stronger applicable rung permitted by the
 pure-vs-boundary guardrail, or escalate to the operator if no strictly stronger
 applicable rung exists or shifting left risks regressions).
-During intermediate `fixup!` rounds (checked with
+During intermediate Stage 2 remediation rounds (checked with
 `cargo xtask gate --level provisional`, plus `lint`/`verify`/`docs`/`verus`
 when applicable), follow this clean-pin order: **fix review findings first** →
-commit `fixup!` → update `REVIEWED_HEAD`, `REVIEWED_TREE`, and the
+commit a follow-up commit (using a valid closed-verb subject and `Task:`
+trailer whenever pushing to the Draft PR, reserving `fixup!` strictly for
+unpushed local checkpoints) → update `REVIEWED_HEAD`, `REVIEWED_TREE`, and the
 `Deferred inherited dispositions` list, and **regenerate `patch.diff` from
 `"${BASE_REF}..${REVIEWED_HEAD}"`** → re-run **every lens affected by the fix
 or with a newly deferred inherited disposition** plus fresh coverage on the new
@@ -333,31 +383,38 @@ finding is deferred (tracked `plan.yaml` task ID or `Outputs` §5 reference)
 without any tree change, keep the same `REVIEWED_HEAD` and `REVIEWED_TREE` and
 re-run only the reporting lenses with the updated
 `Deferred inherited dispositions` list (without re-running unchanged coverage).
-If coverage gaps remain afterward, close them in a follow-up `fixup!`, repin,
-and re-verify:
+If coverage gaps remain afterward, close them in a follow-up commit, repin, and
+re-verify:
 
 - **Standard-tier exit to Stage 3**: every selected lens from both non-author
   families has an initial verdict, all in-scope findings are fixed (and every
   deferred out-of-scope `inherited` finding carries its tracked `plan.yaml`
   task ID or `Outputs` §5 reference plus out-of-scope rationale in the
-  `Deferred inherited dispositions` slot), every affected lens has returned
-  `<LENS-ID>: VERDICT: CLEAN` (zero unresolved or undispositioned findings) on
-  the updated diff, every applicable independent check (E2E/DST) has passed on
-  the final `REVIEWED_HEAD`, **and** Stage 2 coverage has passed on the final
-  clean `REVIEWED_HEAD` / `REVIEWED_TREE` via either **(a)** scoped RTI exit
-  `0` with matching `working_tree` (plus passing aggregate `--fixed` and
-  `--property` for any skipped standalone `xtask` paths) **or (b)** a diagnosed
-  infrastructure-gap fallback where both aggregate `cargo xtask coverage --fixed`
-  and `cargo xtask coverage --property` pass on that pinned checkout (keeping
-  RTI exit `1`, test failures, and invalid invocations strictly blocking).
+  `Deferred inherited dispositions` slot), every inline PR review thread is
+  closed per §2 (blocking corrections replied to with fix commit SHA or
+  owner-authorized deferral, nonblocking nitpicks, observations, and questions
+  answered, declined with rationale, or dispositioned in `Outputs` §5, and
+  resolved — leaving disputed or unaddressed blocking threads open to block
+  exit),
+  every affected lens has returned `<LENS-ID>: VERDICT: CLEAN` (zero unresolved
+  or undispositioned findings) on the updated diff, every applicable
+  independent check (E2E/DST) has passed on the final `REVIEWED_HEAD`, **and**
+  Stage 2 coverage has passed on the final clean `REVIEWED_HEAD` /
+  `REVIEWED_TREE` via either **(a)** scoped RTI exit `0` with matching
+  `working_tree` (plus passing aggregate `--fixed` and `--property` for any
+  skipped standalone `xtask` paths) **or (b)** a diagnosed infrastructure-gap
+  fallback where both aggregate `cargo xtask coverage --fixed` and
+  `cargo xtask coverage --property` pass on that pinned checkout (keeping RTI
+  exit `1`, test failures, and invalid invocations strictly blocking).
 - **Frontier-tier exit to Stage 3**: finish Stage 2 with one final
   identical-tree sweep across all lenses (carrying any tracked `plan.yaml` task
   IDs or `Outputs` §5 references plus scope rationales in
-  `Deferred inherited dispositions`, plus fresh empirical Adversary A probe
-  evidence, every applicable independent E2E/DST check, **and** completed Stage
-  2 coverage via path **(a)** or **(b)** above) by both non-author families
-  returning `<LENS-ID>: VERDICT: CLEAN` (zero unresolved or undispositioned
-  findings) on the final `REVIEWED_TREE` (subject to the 6-round hard pause in
+  `Deferred inherited dispositions`, all inline PR review threads replied to
+  and resolved, plus fresh empirical Adversary A probe evidence, every
+  applicable independent E2E/DST check, **and** completed Stage 2 coverage via
+  path **(a)** or **(b)** above) by both non-author families returning
+  `<LENS-ID>: VERDICT: CLEAN` (zero unresolved or undispositioned findings) on
+  the final `REVIEWED_TREE` (subject to the 6-round hard pause in
   [`recursive-ratchet.md`](recursive-ratchet.md) §4).
 - **Clean-prefix peel-off (`progressive-refinement`)**: if Stage 2 reviewers
   report findings only in trailing commits and an earlier atomic prefix has
@@ -371,11 +428,39 @@ and re-verify:
 
 Run this focused single-skill pass **only after** Stage 2 code review has
 converged on `REVIEWED_TREE` and the unshared branch has been normalized into
-canonical atomic commits — immediately **before** Stage 4 per-commit gates.
-Stage 3 audits commit structure, hunk-to-verb atomicity, UTC timestamps, parent
-links, and `Task:` trailers on the rewritten range (`plan.yaml` completion and
-executed Stage 4 evidence are committed in Stage 4 after the Stage 3 tip passes
-its gates):
+canonical atomic commits (keeping the full Draft-PR conversation history
+intact) — immediately **before** Stage 4 per-commit gates. Stage 3 audits
+commit structure, hunk-to-verb atomicity, bug-fix 2-commit
+characterization-to-fix pairing and introducing-commit SHA genealogy, UTC
+timestamps, parent links, and `Task:` trailers on the rewritten range
+(`plan.yaml` completion and executed Stage 4 evidence are committed in Stage 4
+after the Stage 3 tip passes its gates):
+
+- **Bug-fix 2-commit characterization-to-fix & hybrid check
+  (`old_code + new_test => FAIL`):** Normalize every bug fix per
+  `spec/PREFERENCES.md` §1 (Commit 1 pins pre-fix behavior `A` and passes
+  gates, Commit 2 fixes the bug and flips assertions `A` to `B`, recording
+  introducing-commit SHA genealogy instead of ancient merge rails). Verify
+  `old_code + new_test => FAIL` in an ephemeral Copy-on-Write worktree:
+
+  ```bash
+  cargo xtask wt-add <TMP_WT> --detach --base <CHAR_COMMIT>
+  git -C <TMP_WT> checkout <FIX_COMMIT> -- <TEST_PATHS>
+  cargo nextest run --manifest-path <TMP_WT>/Cargo.toml --no-fail-fast -p <PKG> <EXACT_FILTERS>
+  ```
+
+  Confirm exit `100` on the expected `A` versus `B` assertion mismatch (never
+  pass `0`, zero-match exit `4`, or setup errors, passing
+  `--manifest-path <TMP_WT>/xtask/Cargo.toml` for standalone `xtask`, or
+  recording a compile/Verus diagnostic when Commit 2 narrows a `Types/Verin` or
+  `Proofs/Verus` boundary), remove `<TMP_WT>`, and include each pair's
+  `CHAR_COMMIT`/`FIX_COMMIT` OIDs and failure witness in the exported
+  `commit-range.txt` for `LENS-HISTORY`.
+
+- **Coherent doc-commit grain:** Organize Markdown and documentation PRs at
+  coherent section or topic grain (typically 3–8 atomic commits) and keep
+  Markdown docs free of multi-line defensive shell scripts per
+  `spec/PREFERENCES.md` §4.
 
 - **Standard tier**: requires `LENS-HISTORY: VERDICT: CLEAN` from **one**
   non-author reviewer on the rewritten commit range before Stage 4 starts.
@@ -383,28 +468,20 @@ its gates):
   non-author model families on the same rewritten commit range before Stage 4
   starts.
 
-Capture `PRE_TREE` before rewriting history, capture `POST_TREE` immediately
-after, chain the tree-identity assertions with `&&` so any mismatch blocks
-export, and export the commit series with explicit `%T` tree hashes, `%P`
-parent hashes, `--diff-merges=separate`, and normalized UTC timestamps against
-the same pinned `$BASE_REF`:
+Define `PINNED_DRAFT_SHA` as the OID of your most recent successful push to the
+PR branch (re-pinning it after every push). Before rewriting history locally,
+confirm the remote Draft head matches `PINNED_DRAFT_SHA` (returning to Stage 2
+on mismatch) and record `PRE_TREE`. After normalizing locally, confirm
+`POST_TREE == PRE_TREE == REVIEWED_TREE`, export the full commit range against
+the same pinned `BASE_REF`, and prepend the
+`REVIEWED_TREE`/`PRE_TREE`/`POST_TREE` hashes plus every bug-fix hybrid-check
+witness before handing `/path/outside-history/commit-range.txt` to
+`LENS-HISTORY`:
 
 ```bash
-# Before history rewrite:
-PRE_TREE=$(git rev-parse 'HEAD^{tree}')
-# ... normalize unshared commits into canonical atomic-changes sequence ...
-# After history rewrite:
-POST_TREE=$(git rev-parse 'HEAD^{tree}')
-
-test "$PRE_TREE" = "$REVIEWED_TREE" &&
-  test "$POST_TREE" = "$PRE_TREE" &&
-  {
-    printf 'REVIEWED_TREE=%s\nPRE_TREE=%s\nPOST_TREE=%s\n\n' \
-      "$REVIEWED_TREE" "$PRE_TREE" "$POST_TREE"
-    TZ=UTC git log --reverse --diff-merges=separate --date=iso-strict-local \
-      --format='commit %H%ntree %T%nparents %P%nAuthor: %an <%ae>%nAuthorDate: %ad%nCommit: %cn <%ce>%nCommitDate: %cd%n%n%B' \
-      -p "${BASE_REF}..HEAD"
-  } > /path/outside-history/commit-range.txt
+PRE_TREE=$(git rev-parse 'HEAD^{tree}')   # after confirming remote Draft head matches PINNED_DRAFT_SHA
+# ... normalize unshared commits locally and confirm POST_TREE == PRE_TREE == REVIEWED_TREE ...
+TZ=UTC git log --reverse --diff-merges=separate --date=iso-strict-local --format='commit %H%ntree %T%nparents %P%nAuthor: %an <%ae>%nAuthorDate: %ad%nCommit: %cn <%ce>%nCommitDate: %cd%n%n%B' -p "${BASE_REF}..HEAD" >> /path/outside-history/commit-range.txt
 ```
 
 ```yaml
@@ -417,8 +494,15 @@ tasks:
       verify PRE_TREE == REVIEWED_TREE == POST_TREE and that the tip commit's
       logged tree (%T) equals POST_TREE, parent links (%P) and merge patches,
       per-commit hunk-to-verb atomicity (nine closed verbs, no mixed-purpose
-      commits), <=72-col bodies, strictly monotonic UTC committer timestamps,
-      Task trailers, product-vs-SDLC separation, and zero WIP/fixup commits.
+      commits, applying `spec/PREFERENCES.md` §4 coherent section or topic
+      grain on Markdown docs rather than single-sentence micro-commits), bug-fix
+      2-commit characterization-to-fix pairing (treating Commit 2's flip of
+      Commit 1's assertions from A to B as an explicit exception to
+      atomic-changes minimum churn, limited strictly to those assertions),
+      exact 1:1 OID-bound old_code + new_test => FAIL hybrid-check witnesses
+      and introducing-commit SHA genealogy for every bug-fix pair in the range,
+      <=72-col bodies, strictly monotonic UTC committer timestamps, Task
+      trailers, product-vs-SDLC separation, and zero WIP/fixup commits.
       Prefix every line in context_delta with "LENS-HISTORY:" and return at
       most five concrete findings or "LENS-HISTORY: VERDICT: CLEAN".
     status: pending
@@ -464,32 +548,67 @@ evidence is always executed before being recorded and the final published
    (`cargo xtask ci`, `cargo xtask coverage --fixed`,
    `cargo xtask coverage --property`, `cargo xtask deny`) to generate executed
    verification evidence for that verified revision.
-1. **Commit and history-check `plan.yaml` reconciliation**: record
-   `git_head_revision` (the verified Stage 3 tip OID), `git_prerequisites`, and
-   executed `evidence` in a dedicated atomic `Change plan.yaml ...` commit, and
-   verify that commit's hunk atomicity, `Task:` trailer, and strictly monotonic
-   UTC timestamp.
-1. **Verify the final `HEAD`**: run `cargo xtask verify`,
-   `cargo xtask commit-msg`,
+1. **Commit and history-check `plan.yaml` reconciliation**: record the
+   completed task's `status: completed` transition, `git_head_revision` (the
+   verified Stage 3 tip OID), `git_prerequisites`, and executed `evidence`
+   (including the verified `old_code + new_test => FAIL` hybrid-check result
+   and introducing-commit SHA genealogy on bug fixes) in a dedicated atomic
+   `Change plan.yaml ...` commit, and verify that commit's hunk atomicity,
+   `Task:` trailer, and strictly monotonic UTC timestamp.
+1. **Verify the final `HEAD` and publish:** run `cargo xtask verify`,
+   `cargo xtask commit-msg --candidate "${BASE_REF}..HEAD"`,
    `dag-chart --file plan.yaml validate --repo . --baseline-ref HEAD --require-evidence`,
    and final-`HEAD` `cargo xtask ci` (or `plan_08` live-plan test when only
-   `plan.yaml` changed) before pushing and merging via `cargo xtask merge-pr`.
+   `plan.yaml` changed). Confirm the entire normalized `base..HEAD` contains
+   zero retained commits with failed, cancelled, or still-running CI (wait for
+   any running check on a retained commit to pass, or rewrite that commit out
+   in Stage 3). Only after Stage 4 verification passes, push the normalized
+   branch once with an explicit ref-and-OID lease
+   (`refs/heads/${BRANCH}:${PINNED_DRAFT_SHA}`) against `origin` (removing
+   cancelled Stage 2 SHAs from `base..HEAD`):
+
+   ```bash
+   git push --force-with-lease="refs/heads/<branch>:<PINNED_DRAFT_SHA>" origin "HEAD:refs/heads/<branch>"
+   ```
+
+   Then post a brief Stage 3 normalization comment mapping resolved Stage 2 fix
+   SHAs to their final atomic commits, verify zero unresolved review threads,
+   update the PR description per
+   [`.github/pull_request_template.md`](../../../.github/pull_request_template.md)
+   and [`.github/CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md) if needed,
+   mark Ready (`gh pr ready`), watch Linux CI pass, and merge via
+   `cargo xtask merge-pr` (moving to `cargo xtask pr merge`
+   `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`).
    After landing on the PR target branch, re-validate against the freshly
    fetched target branch (`--baseline-ref origin/<target>`), and against
    `origin/main` once any stacked branch reaches `main`.
 
-**Stage 4 loop-back rules**:
+### Stage 4 Loop-Back Rules
 
-- If a Stage 4 failure occurs **after** the `plan.yaml` reconciliation commit
-  already exists, reset back to the pre-reconciliation tip before repairing so
-  `HEAD^{tree}` stays comparable to `REVIEWED_TREE`, then refresh evidence on
-  the repaired revision and recreate the reconciliation commit after
-  verification.
-- Any Stage 4 edit to **reviewed content** (code, specs, or docs) returns to
-  Stage 2 (regenerate `patch.diff`, re-run affected lenses + fresh Stage 2
-  coverage on the replacement commit, and for Frontier-tier PRs run a fresh
-  full identical-tree sweep plus empirical Adversary A probe evidence on the
-  replacement tree), then repeats Stages 3–4.
+- If a Stage 4 or post-ready Linux CI failure occurs **after** the `plan.yaml`
+  reconciliation commit already exists, first return a Ready PR to Draft
+  (`gh pr ready --undo` if already marked ready), reset locally back to the
+  pre-reconciliation tip before making repairs or pinning any replacement
+  `REVIEWED_TREE` (preserving the remote Draft head until the next post-Stage-4
+  pinned lease push so stale `plan.yaml` evidence never enters the reviewed
+  tree), then refresh evidence on the repaired revision and recreate the
+  reconciliation commit after fresh verification.
+- Any Stage 4 or post-ready Linux CI edit to **reviewed content** (code, specs,
+  or docs) follows the Draft-return and pre-reconciliation reset rule above
+  before returning to Stage 2. Whenever Stage 2 re-entry follows Stage 3
+  normalization and local history has diverged from the remote Draft head
+  (whether from a local Stage 4 failure before Ready or a post-ready CI
+  failure), keep Stage 2 repair commits **local** (skipping intermediate
+  append-only pushes, posting round findings and dispositions as PR-level
+  review comments when changed lines are not yet on the remote PR diff, and
+  recording local fix SHAs) while regenerating `patch.diff`, applying §2's
+  shared `BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD` ancestry reset check
+  before coverage, and re-running affected lenses and fresh Stage 2 coverage on
+  the replacement commit (and for Frontier-tier PRs running a fresh full
+  identical-tree sweep plus empirical Adversary A probe evidence on the
+  replacement tree), then repeats Stages 3–4 and publishes through the next
+  single post-Stage-4 pinned lease push (bound to `PINNED_DRAFT_SHA`) before
+  marking Ready for Review again.
 - Any **history-only repair** (commit message, trailer, timestamp, or hunk
   re-split leaving `POST_TREE == REVIEWED_TREE` unchanged) returns to Stage 3
   `LENS-HISTORY` (for all required Stage 3 reviewers) and repeats the affected
