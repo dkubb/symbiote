@@ -116,10 +116,10 @@ pub use crate::runner::{
     PosixPid, PosixPidError, PostExitGroupReapRetries, PostExitGroupReapState,
     PostExitGroupReapStep, ProcStatPgid, ProcStatusZombieProbe, ProcessControlPort, ProcessError,
     ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus,
-    ProgramName, ProgramNameError, SessionEscapeStatus, SharedProcessRunner, SpawnedProcess,
-    StaticArgStr, StaticCommandArg, StdProcessRunner, StdSpawnedProcess, StdinDeliveryState,
-    TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
-    ZeroExitCodeError,
+    ProgramName, ProgramNameError, SessionEscapeStatus, SharedProcessRunner, ShortCommandArg,
+    SpawnedProcess, StaticArgStr, StaticCommandArg, StdProcessRunner, StdSpawnedProcess,
+    StdinDeliveryState, TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner,
+    WorkingDir, ZeroExitCodeError,
 };
 #[cfg(unix)]
 pub use crate::runner::{ProbeHelperError, probe_helper_exit_code, probe_helper_stdout};

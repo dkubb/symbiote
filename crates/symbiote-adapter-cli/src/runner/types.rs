@@ -14,6 +14,8 @@ use symbiote_kernel::PathText;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View, int, reveal_strlit, use_type_invariant};
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 /// Default per-job wall-clock timeout in seconds for local CLI processes (`300`).
 pub const DEFAULT_CLI_TIMEOUT_SECS: u16 = 300;
@@ -362,12 +364,12 @@ verin::verus! {
     /// for the trailing C-string NUL terminator within [`LINUX_MAX_ARG_STRLEN`].
     pub const MAX_AGY_PRINT_PROMPT_BYTES: usize = MAX_COMMAND_ARG_BYTES - 8;
 
-    /// Maximum UTF-8 byte length of a short command argument fragment (`16_384`), sized so
+    /// Maximum UTF-8 byte length of a [`ShortCommandArg`] (`16_384`), sized so
     /// concatenating up to [`MAX_SHORT_COMMAND_ARG_PARTS`] parts fits within
     /// [`MAX_COMMAND_ARG_BYTES`].
     pub const MAX_SHORT_COMMAND_ARG_BYTES: usize = 16_384;
 
-    /// Maximum number of short argument fragments concatenated infallibly (`7`).
+    /// Maximum number of [`ShortCommandArg`] parts accepted by [`CommandArg::concat_short`] (`7`).
     ///
     /// `7 * 16_384 = 114_688 <= 131_071 = MAX_COMMAND_ARG_BYTES`.
     pub const MAX_SHORT_COMMAND_ARG_PARTS: usize = 7;
@@ -794,7 +796,8 @@ impl<P: CommandArgBoundedStrPredicate<M>, M: nul_free_sealed::NulFreeSealed>
     const MAX_BYTES: usize = P::MAX_BYTES;
 }
 
-/// Compile-time static string witness for [`CommandArg::from_static`].
+/// Compile-time static string witness for [`CommandArg::from_static`] and
+/// [`ShortCommandArg::from_static`].
 pub trait StaticCommandArg {
     /// Static string literal checked at compile time to contain no NUL (`\0`) byte.
     const VALUE: &'static str;
@@ -861,6 +864,63 @@ verin::verus! {
     /// Spec predicate asserting `bytes` contains no embedded NUL (`0x00`) byte.
     pub open spec fn spec_cli_bytes_nul_free(bytes: Seq<u8>) -> bool {
         forall|i: int| 0 <= i < bytes.len() ==> (#[trigger] bytes[i]) != 0u8
+    }
+
+    pub(crate) proof fn lemma_cli_non_nul_char_utf8_nul_free(ch: char)
+        requires
+            ch != '\0',
+        ensures
+            spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(vstd::prelude::seq![ch])),
+            vstd::utf8::encode_utf8(vstd::prelude::seq![ch]) == vstd::utf8::encode_scalar(ch as u32),
+            1 <= vstd::utf8::encode_utf8(vstd::prelude::seq![ch]).len()
+                && vstd::utf8::encode_utf8(vstd::prelude::seq![ch]).len() <= 4,
+    {
+        let s = vstd::prelude::seq![ch];
+        vstd::utf8::encode_utf8_first_scalar(s);
+        assert(s.skip(1) =~= Seq::<char>::empty());
+        assert(vstd::utf8::encode_utf8(Seq::<char>::empty()) =~= Seq::<u8>::empty());
+        let cp = ch as u32;
+        let scalar = vstd::utf8::encode_scalar(cp);
+        assert(vstd::utf8::encode_utf8(s) =~= scalar);
+        if cp < 0x80 {
+            assert(scalar.len() == 1);
+            assert(scalar[0] == vstd::utf8::leading_byte_width_1(cp));
+            assert(vstd::utf8::leading_byte_width_1(cp) != 0u8) by (bit_vector)
+                requires
+                    cp != 0u32 && cp < 0x80u32;
+        } else if cp < 0x800 {
+            assert(scalar.len() == 2);
+            assert(vstd::utf8::leading_byte_width_2(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+        } else if cp < 0x10000 {
+            assert(scalar.len() == 3);
+            assert(vstd::utf8::leading_byte_width_3(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::second_last_continuation_byte(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+        } else {
+            assert(scalar.len() == 4);
+            assert(vstd::utf8::leading_byte_width_4(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::third_last_continuation_byte(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::second_last_continuation_byte(cp) != 0u8) by (bit_vector);
+            assert(vstd::utf8::last_continuation_byte(cp) != 0u8) by (bit_vector);
+        }
+    }
+
+    pub(crate) const fn verified_char_len_utf8(ch: char) -> (out: usize)
+        ensures
+            out == vstd::utf8::encode_scalar(ch as u32).len(),
+            1 <= out && out <= 4,
+    {
+        let code = ch as u32;
+        if code < 0x80 {
+            1
+        } else if code < 0x800 {
+            2
+        } else if code < 0x10000 {
+            3
+        } else {
+            4
+        }
     }
 
     pub(crate) proof fn lemma_cli_ascii_encode_utf8_len(chars: Seq<char>)
@@ -1245,6 +1305,422 @@ verin::verus! {
             }
             self.inner
         }
+
+        /// Spec UTF-8 byte concatenation of a sequence of validated [`ShortCommandArg`] parts.
+        pub open spec fn spec_concat_short_bytes(parts: Seq<ShortCommandArg>) -> Seq<u8>
+            decreases parts.len(),
+        {
+            if parts.len() == 0 {
+                Seq::empty()
+            } else {
+                Self::spec_concat_short_bytes(parts.drop_last()) + parts.last()@
+            }
+        }
+
+        /// Concatenate at most [`MAX_SHORT_COMMAND_ARG_PARTS`] validated [`ShortCommandArg`]
+        /// fragments inside Verus, proving NUL-freedom and that the combined UTF-8 bytes
+        /// fit within [`MAX_COMMAND_ARG_BYTES`].
+        fn concat_short_slice(parts: &[ShortCommandArg]) -> (out: Self)
+            requires
+                parts@.len() <= MAX_SHORT_COMMAND_ARG_PARTS,
+            ensures
+                out@ == Self::spec_concat_short_bytes(parts@),
+                out@.len() <= MAX_COMMAND_ARG_BYTES,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let mut combined = String::new();
+            let mut i: usize = 0;
+            while i < parts.len()
+                invariant
+                    0 <= i <= parts@.len(),
+                    parts@.len() <= MAX_SHORT_COMMAND_ARG_PARTS,
+                    vstd::utf8::encode_utf8(combined@)
+                        == Self::spec_concat_short_bytes(parts@.take(i as int)),
+                    vstd::utf8::encode_utf8(combined@).len()
+                        <= i * MAX_SHORT_COMMAND_ARG_BYTES,
+                    spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(combined@)),
+                decreases parts@.len() - i,
+            {
+                let part_str = parts[i].as_str();
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_chars = combined@;
+                combined.push_str(part_str);
+                proof {
+                    vstd::utf8::encode_utf8_concat(prev_chars, part_str@);
+                    Self::lemma_cli_bytes_nul_free_concat(
+                        vstd::utf8::encode_utf8(prev_chars),
+                        vstd::utf8::encode_utf8(part_str@),
+                    );
+                    assert(parts@.take((i + 1) as int).drop_last() =~= parts@.take(i as int));
+                    assert(parts@.take((i + 1) as int).last() == parts@[i as int]);
+                }
+                i += 1;
+            }
+            proof {
+                assert(parts@.take(parts@.len() as int) =~= parts@);
+                lemma_short_command_arg_concat_fits_linux_max_arg_strlen();
+            }
+            Self { inner: combined }
+        }
+    }
+
+    /// Validated NUL-free command-line argument fragment bounded to at most
+    /// [`MAX_SHORT_COMMAND_ARG_BYTES`] (`16_384`) UTF-8 bytes for infallible
+    /// compile-time-bounded assembly into [`CommandArg`].
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct ShortCommandArg {
+        inner: String,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for ShortCommandArg {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            vstd::utf8::encode_utf8(self.inner@)
+        }
+    }
+
+    impl ShortCommandArg {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(self.inner@))
+                && vstd::utf8::encode_utf8(self.inner@).len() <= MAX_SHORT_COMMAND_ARG_BYTES
+        }
+
+        fn from_path_text_verified<Role, const MAX_BYTES: usize>(
+            path: &PathText<Role, MAX_BYTES>,
+        ) -> (out: Self)
+            requires
+                MAX_BYTES <= MAX_SHORT_COMMAND_ARG_BYTES,
+            ensures
+                out@ == vstd::utf8::encode_utf8(path@),
+                out@.len() <= MAX_SHORT_COMMAND_ARG_BYTES,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = path.as_str();
+            proof {
+                CommandArg::lemma_safe_unicode_line_bytes_nul_free(raw@);
+            }
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Borrow the underlying validated short argument string.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                vstd::utf8::encode_utf8(out@).len() <= MAX_SHORT_COMMAND_ARG_BYTES,
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(self);
+            }
+            self.inner.as_str()
+        }
+
+        /// Construct an empty [`ShortCommandArg`] (`""`).
+        #[inline]
+        #[must_use]
+        pub fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+                spec_cli_bytes_nul_free(out@),
+        {
+            Self { inner: String::new() }
+        }
+
+        /// Spec predicate asserting every byte in `bytes` is an ASCII decimal digit (`b'0'..=b'9'`).
+        pub open spec fn spec_bytes_are_ascii_digits(bytes: Seq<u8>) -> bool {
+            forall|i: int|
+                0 <= i < bytes.len()
+                    ==> (b'0' <= (#[trigger] bytes[i]) && bytes[i] <= b'9')
+        }
+
+        /// Spec base-10 integer value of a sequence of ASCII decimal digit bytes.
+        pub open spec fn spec_ascii_decimal_value(bytes: Seq<u8>) -> int
+            decreases bytes.len(),
+        {
+            if bytes.len() == 0 {
+                0
+            } else {
+                Self::spec_ascii_decimal_value(bytes.drop_last()) * 10
+                    + ((bytes.last() - b'0') as int)
+            }
+        }
+
+        /// Spec predicate asserting `bytes` is the canonical base-10 ASCII encoding of `value`.
+        pub open spec fn spec_is_canonical_u64_decimal(bytes: Seq<u8>, value: u64) -> bool {
+            1 <= bytes.len()
+                && bytes.len() <= 20
+                && Self::spec_bytes_are_ascii_digits(bytes)
+                && (bytes.len() > 1 ==> bytes[0] != b'0')
+                && Self::spec_ascii_decimal_value(bytes) == value as int
+        }
+
+        spec fn spec_pow10(exp: int) -> int
+            decreases exp,
+        {
+            if exp <= 0 {
+                1
+            } else {
+                10 * Self::spec_pow10(exp - 1)
+            }
+        }
+
+        spec fn spec_rev_digits_value(digits: Seq<char>) -> int
+            decreases digits.len(),
+        {
+            if digits.len() == 0 {
+                0
+            } else {
+                Self::spec_rev_digits_value(digits.drop_last())
+                    + (((digits.last() as u8) - b'0') as int)
+                        * Self::spec_pow10(digits.len() - 1)
+            }
+        }
+
+        /// Append one validated non-NUL [`CommandChar`] if the resulting UTF-8 byte
+        /// length fits within `limit.min(MAX_SHORT_COMMAND_ARG_BYTES)`, returning
+        /// `(self, false)` unchanged on overflow.
+        #[must_use]
+        pub fn try_push_char_within(self, ch: CommandChar, limit: usize) -> (out: (Self, bool))
+            ensures
+                out.0@.len() <= MAX_SHORT_COMMAND_ARG_BYTES,
+                spec_cli_bytes_nul_free(out.0@),
+                out.1 <==> (self@.len() + vstd::utf8::encode_scalar(ch@ as u32).len()
+                    <= limit as int
+                    && self@.len() + vstd::utf8::encode_scalar(ch@ as u32).len()
+                        <= MAX_SHORT_COMMAND_ARG_BYTES as int),
+                !out.1 ==> out.0@ == self@,
+                out.1 ==> (out.0@
+                    == self@ + vstd::utf8::encode_utf8(vstd::prelude::seq![ch@])
+                    && out.0@.len()
+                        == self@.len() + vstd::utf8::encode_scalar(ch@ as u32).len()
+                    && out.0@.len() <= limit as int),
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            let cap =
+                if limit <= MAX_SHORT_COMMAND_ARG_BYTES { limit } else { MAX_SHORT_COMMAND_ARG_BYTES };
+            let scalar = ch.as_char();
+            let char_len = verified_char_len_utf8(scalar);
+            let mut inner = self.inner;
+            let cur_slice = inner.as_str();
+            #[expect(
+                clippy::needless_as_bytes,
+                reason = "Verus proves UTF-8 byte length <= usize::MAX via str::as_bytes"
+            )]
+            let cur_len = cur_slice.as_bytes().len();
+            if cur_len > cap || char_len > cap - cur_len {
+                return (Self { inner }, false);
+            }
+            #[cfg(verus_keep_ghost)]
+            let ghost before = inner@;
+            inner.push(scalar);
+            proof {
+                let s = vstd::prelude::seq![scalar];
+                assert(inner@ =~= before + s);
+                lemma_cli_non_nul_char_utf8_nul_free(scalar);
+                vstd::utf8::encode_utf8_concat(before, s);
+                CommandArg::lemma_cli_bytes_nul_free_concat(
+                    vstd::utf8::encode_utf8(before),
+                    vstd::utf8::encode_utf8(s),
+                );
+            }
+            (Self { inner }, true)
+        }
+
+        fn u64_to_rev_digits(value: u64) -> (digits: Vec<char>)
+            ensures
+                1 <= digits@.len() && digits@.len() <= 20,
+                Self::spec_rev_digits_value(digits@) == value as int,
+                digits@.len() > 1 ==> digits@.last() != '0',
+                forall|k: int|
+                    0 <= k < digits@.len()
+                        ==> '0' <= (#[trigger] digits@[k]) && digits@[k] <= '9',
+        {
+            let mut digits: Vec<char> = Vec::new();
+            let mut rem = value;
+            loop
+                invariant_except_break
+                    digits@.len() < 20,
+                    digits@.len() == 0 ==> rem == value,
+                    digits@.len() > 0 ==> rem > 0,
+                    digits@.len() == 1 ==> rem <= 1_844_674_407_370_955_161u64,
+                    digits@.len() == 2 ==> rem <= 184_467_440_737_095_516u64,
+                    digits@.len() == 3 ==> rem <= 18_446_744_073_709_551u64,
+                    digits@.len() == 4 ==> rem <= 1_844_674_407_370_955u64,
+                    digits@.len() == 5 ==> rem <= 184_467_440_737_095u64,
+                    digits@.len() == 6 ==> rem <= 18_446_744_073_709u64,
+                    digits@.len() == 7 ==> rem <= 1_844_674_407_370u64,
+                    digits@.len() == 8 ==> rem <= 184_467_440_737u64,
+                    digits@.len() == 9 ==> rem <= 18_446_744_073u64,
+                    digits@.len() == 10 ==> rem <= 1_844_674_407u64,
+                    digits@.len() == 11 ==> rem <= 184_467_440u64,
+                    digits@.len() == 12 ==> rem <= 18_446_744u64,
+                    digits@.len() == 13 ==> rem <= 1_844_674u64,
+                    digits@.len() == 14 ==> rem <= 184_467u64,
+                    digits@.len() == 15 ==> rem <= 18_446u64,
+                    digits@.len() == 16 ==> rem <= 1_844u64,
+                    digits@.len() == 17 ==> rem <= 184u64,
+                    digits@.len() == 18 ==> rem <= 18u64,
+                    digits@.len() == 19 ==> rem <= 1u64,
+                invariant
+                    (rem as int) * Self::spec_pow10(digits@.len() as int)
+                        + Self::spec_rev_digits_value(digits@)
+                        == value as int,
+                    forall|k: int|
+                        0 <= k < digits@.len()
+                            ==> '0' <= (#[trigger] digits@[k]) && digits@[k] <= '9',
+                ensures
+                    1 <= digits@.len() && digits@.len() <= 20,
+                    rem == 0,
+                    Self::spec_rev_digits_value(digits@) == value as int,
+                    digits@.len() > 1 ==> digits@.last() != '0',
+                decreases rem, if digits@.len() == 0 { 1int } else { 0int },
+            {
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_digits = digits@;
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_rem = rem;
+                let digit = ((rem % 10) as u8 + b'0') as char;
+                digits.push(digit);
+                rem /= 10;
+                proof {
+                    let k = prev_digits.len() as int;
+                    let d = (prev_rem % 10) as int;
+                    let q = (prev_rem / 10) as int;
+                    assert(digits@.drop_last() =~= prev_digits);
+                    assert(digits@.last() == digit);
+                    assert(((digit as u8) - b'0') as int == d);
+                    assert(Self::spec_pow10(k + 1) == 10 * Self::spec_pow10(k));
+                    assert(q * 10 + d == prev_rem as int);
+                    assert(
+                        q * Self::spec_pow10(k + 1) + d * Self::spec_pow10(k)
+                            == (prev_rem as int) * Self::spec_pow10(k)
+                    ) by (nonlinear_arith)
+                        requires
+                            q * 10 + d == prev_rem as int,
+                            Self::spec_pow10(k + 1) == 10 * Self::spec_pow10(k);
+                }
+                if rem == 0 {
+                    break;
+                }
+            }
+            digits
+        }
+
+        /// Format a `u64` in canonical base-10 ASCII inside Verus as a validated [`ShortCommandArg`].
+        #[must_use]
+        pub fn from_u64_verified(value: u64) -> (out: Self)
+            ensures
+                Self::spec_is_canonical_u64_decimal(out@, value),
+                1 <= out@.len() && out@.len() <= 20,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let digits = Self::u64_to_rev_digits(value);
+            let mut inner = String::new();
+            let mut idx = digits.len();
+            proof {
+                assert(digits@.take(idx as int) =~= digits@);
+                lemma_cli_ascii_encode_utf8_len(inner@);
+            }
+            while idx > 0
+                invariant
+                    idx <= digits@.len(),
+                    1 <= digits@.len() && digits@.len() <= 20,
+                    Self::spec_rev_digits_value(digits@) == value as int,
+                    digits@.len() > 1 ==> digits@.last() != '0',
+                    inner@.len() == digits@.len() - idx,
+                    inner@.len() > 0 ==> inner@[0] == digits@.last(),
+                    forall|k: int|
+                        0 <= k < digits@.len()
+                            ==> '0' <= (#[trigger] digits@[k]) && digits@[k] <= '9',
+                    forall|k: int|
+                        0 <= k < inner@.len()
+                            ==> '0' <= (#[trigger] inner@[k]) && inner@[k] <= '9',
+                    Self::spec_ascii_decimal_value(vstd::utf8::encode_utf8(inner@))
+                        * Self::spec_pow10(idx as int)
+                        + Self::spec_rev_digits_value(digits@.take(idx as int))
+                        == value as int,
+                decreases idx,
+            {
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_idx = idx;
+                #[cfg(verus_keep_ghost)]
+                let ghost prev_inner = inner@;
+                idx -= 1;
+                let ch = digits[idx];
+                inner.push(ch);
+                proof {
+                    assert(inner@ =~= prev_inner + vstd::prelude::seq![ch]);
+                    lemma_cli_ascii_encode_utf8_len(prev_inner);
+                    lemma_cli_ascii_encode_utf8_len(inner@);
+                    let prev_bytes = vstd::utf8::encode_utf8(prev_inner);
+                    let cur_bytes = vstd::utf8::encode_utf8(inner@);
+                    assert(cur_bytes.drop_last() =~= prev_bytes);
+                    assert(cur_bytes.last() == ch as u8);
+                    assert(digits@.take(prev_idx as int).drop_last() =~= digits@.take(idx as int));
+                    assert(digits@.take(prev_idx as int).last() == ch);
+                    assert(Self::spec_pow10(prev_idx as int) == 10 * Self::spec_pow10(idx as int));
+                    let d = ((ch as u8) - b'0') as int;
+                    let pv = Self::spec_ascii_decimal_value(prev_bytes);
+                    let p = Self::spec_pow10(idx as int);
+                    assert((pv * 10 + d) * p == pv * (10 * p) + d * p) by (nonlinear_arith);
+                }
+            }
+            proof {
+                lemma_cli_ascii_encode_utf8_len(inner@);
+                let bytes = vstd::utf8::encode_utf8(inner@);
+                assert forall|k: int| 0 <= k < bytes.len() implies
+                    (b'0' <= (#[trigger] bytes[k]) && bytes[k] <= b'9') by {
+                    assert(bytes[k] == inner@[k] as u8);
+                };
+                if bytes.len() > 1 {
+                    assert(bytes[0] == inner@[0] as u8);
+                }
+                assert(idx == 0);
+                assert(digits@.take(0) =~= Seq::<char>::empty());
+                assert(Self::spec_rev_digits_value(digits@.take(0)) == 0);
+                assert(Self::spec_pow10(0) == 1);
+                let v = Self::spec_ascii_decimal_value(bytes);
+                assert(v * 1 == v) by (nonlinear_arith);
+                assert(Self::spec_is_canonical_u64_decimal(bytes, value));
+            }
+            Self { inner }
+        }
+
+        /// Clone this [`ShortCommandArg`] inside Verus, preserving its exact UTF-8 bytes
+        /// and bounded NUL-free invariant.
+        fn clone_verified(&self) -> (out: Self)
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_SHORT_COMMAND_ARG_BYTES,
+                spec_cli_bytes_nul_free(out@),
+        {
+            proof {
+                use_type_invariant(self);
+            }
+            Self { inner: self.inner.as_str().to_owned() }
+        }
+
+        /// Widen this [`ShortCommandArg`] infallibly into a [`CommandArg`].
+        #[inline]
+        #[must_use]
+        pub fn into_command_arg(self) -> (out: CommandArg)
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_SHORT_COMMAND_ARG_BYTES,
+                spec_cli_bytes_nul_free(out@),
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            CommandArg { inner: self.inner }
+        }
     }
 }
 
@@ -1266,6 +1742,144 @@ impl CommandChar {
         }
         Self(C)
     }
+}
+
+impl Clone for ShortCommandArg {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.clone_verified()
+    }
+}
+
+impl From<ShortCommandArg> for CommandArg {
+    #[inline]
+    fn from(arg: ShortCommandArg) -> Self {
+        arg.into_command_arg()
+    }
+}
+
+impl From<u32> for ShortCommandArg {
+    #[inline]
+    fn from(value: u32) -> Self {
+        Self::from_u64_verified(u64::from(value))
+    }
+}
+
+impl From<u64> for ShortCommandArg {
+    #[inline]
+    fn from(value: u64) -> Self {
+        Self::from_u64_verified(value)
+    }
+}
+
+impl<Role, const MAX_BYTES: usize> From<&PathText<Role, MAX_BYTES>> for ShortCommandArg {
+    #[inline]
+    fn from(path: &PathText<Role, MAX_BYTES>) -> Self {
+        Self::from_path_text(path)
+    }
+}
+
+impl ShortCommandArg {
+    /// Construct [`ShortCommandArg`] from a compile-time `&'static str` verified to
+    /// contain no NUL byte and to fit within [`MAX_SHORT_COMMAND_ARG_BYTES`].
+    ///
+    /// ```compile_fail,E0080
+    /// use symbiote_adapter_cli::{ShortCommandArg, StaticCommandArg};
+    ///
+    /// struct NulShort;
+    /// impl StaticCommandArg for NulShort {
+    ///     const VALUE: &'static str = "bad\0short";
+    /// }
+    ///
+    /// let _arg = ShortCommandArg::from_static::<NulShort>();
+    /// ```
+    #[must_use]
+    pub fn from_static<S: StaticCommandArg>() -> Self {
+        const {
+            assert!(
+                S::VALUE.len() <= MAX_SHORT_COMMAND_ARG_BYTES,
+                "static short command argument must fit within MAX_SHORT_COMMAND_ARG_BYTES"
+            );
+            let mut bytes = S::VALUE.as_bytes();
+            while let [first, rest @ ..] = bytes {
+                assert!(*first != 0, "static short command argument must not contain a NUL byte");
+                bytes = rest;
+            }
+        }
+        Self { inner: S::VALUE.to_owned() }
+    }
+
+    /// Construct [`ShortCommandArg`] infallibly from any [`verin::DomainType`] whose
+    /// carried predicate proves both NUL-freedom and a byte bound within
+    /// [`MAX_SHORT_COMMAND_ARG_BYTES`].
+    #[must_use]
+    pub fn from_domain<D, M, B>(value: &D) -> Self
+    where
+        D: verin::DomainType<Raw = String>,
+        M: nul_free_sealed::NulFreeSealed,
+        B: nul_free_sealed::NulFreeSealed,
+        D::Predicate: NulFreeStrPredicate<M> + CommandArgBoundedStrPredicate<B>,
+    {
+        const {
+            let () = <D::Predicate as NulFreeStrPredicate<M>>::ASSERT_NO_NUL;
+            let () =
+                <D::Predicate as CommandArgBoundedStrPredicate<B>>::ASSERT_FITS_SHORT_COMMAND_ARG;
+        }
+        Self { inner: value.as_refined().as_inner().clone() }
+    }
+
+    /// Construct [`ShortCommandArg`] infallibly from a validated [`PathText`] whose
+    /// compile-time `MAX_BYTES` fits within [`MAX_SHORT_COMMAND_ARG_BYTES`].
+    ///
+    /// ```compile_fail,E0080
+    /// use symbiote_adapter_cli::ShortCommandArg;
+    /// use symbiote_kernel::PathText;
+    ///
+    /// enum TooBig {}
+    /// let path = PathText::<TooBig, 16_385>::try_new("x".to_owned()).unwrap();
+    /// let _arg = ShortCommandArg::from_path_text(&path);
+    /// ```
+    #[must_use]
+    pub fn from_path_text<Role, const MAX_BYTES: usize>(path: &PathText<Role, MAX_BYTES>) -> Self {
+        const {
+            assert!(
+                MAX_BYTES <= MAX_SHORT_COMMAND_ARG_BYTES,
+                "PathText byte bound must fit within MAX_SHORT_COMMAND_ARG_BYTES"
+            );
+        }
+        Self::from_path_text_verified(path)
+    }
+
+    /// Collect validated non-NUL [`CommandChar`] items up to `max_bytes` UTF-8 bytes
+    /// (clamped to [`MAX_SHORT_COMMAND_ARG_BYTES`]) without splitting any character.
+    #[must_use]
+    pub fn from_chars_capped(
+        chars: impl IntoIterator<Item = CommandChar>,
+        max_bytes: usize,
+    ) -> Self {
+        let mut out = Self::empty();
+        for ch in chars {
+            let (next, pushed) = out.try_push_char_within(ch, max_bytes);
+            out = next;
+            if !pushed {
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// Construct a [`ShortCommandArg`] from a compile-time `&'static str` literal
+/// verified to contain no NUL (`\0`) byte and fit within [`MAX_SHORT_COMMAND_ARG_BYTES`].
+#[macro_export]
+macro_rules! short_command_arg {
+    ($lit:expr) => {{
+        struct StaticShortArg;
+        impl $crate::StaticCommandArg for StaticShortArg {
+            const VALUE: &'static str = $lit;
+        }
+        $crate::ShortCommandArg::from_static::<StaticShortArg>()
+    }};
 }
 
 impl Clone for CommandArg {
@@ -1528,6 +2142,41 @@ impl CommandArg {
     #[must_use]
     pub fn concat<const N: usize>(parts: [Self; N]) -> Self {
         Self::concat_slice(&parts)
+    }
+
+    /// Concatenate at most [`MAX_SHORT_COMMAND_ARG_PARTS`] validated [`ShortCommandArg`]
+    /// fragments infallibly into a [`CommandArg`], proven at compile time and in Verus
+    /// to fit within [`MAX_COMMAND_ARG_BYTES`].
+    ///
+    /// Supplying more than [`MAX_SHORT_COMMAND_ARG_PARTS`] parts fails at compile time:
+    ///
+    /// ```compile_fail,E0080
+    /// use symbiote_adapter_cli::{CommandArg, short_command_arg};
+    ///
+    /// let _too_many = CommandArg::concat_short([
+    ///     short_command_arg!("1"),
+    ///     short_command_arg!("2"),
+    ///     short_command_arg!("3"),
+    ///     short_command_arg!("4"),
+    ///     short_command_arg!("5"),
+    ///     short_command_arg!("6"),
+    ///     short_command_arg!("7"),
+    ///     short_command_arg!("8"),
+    /// ]);
+    /// ```
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "owned fixed-array ergonomics delegate to Verus-verified concat_short_slice"
+    )]
+    #[must_use]
+    pub fn concat_short<const N: usize>(parts: [ShortCommandArg; N]) -> Self {
+        const {
+            assert!(
+                N <= MAX_SHORT_COMMAND_ARG_PARTS,
+                "concat_short accepts at most MAX_SHORT_COMMAND_ARG_PARTS fragments"
+            );
+        }
+        Self::concat_short_slice(&parts)
     }
 
     /// Iterate over the validated non-NUL characters of this argument.

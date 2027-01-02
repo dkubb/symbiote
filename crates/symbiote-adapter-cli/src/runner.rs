@@ -67,8 +67,8 @@ pub use self::types::{
     MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARG_BYTES, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES,
     MAX_LIVENESS_TIMEOUT_SECS, MAX_PROCESS_OUTPUT_BYTES, MAX_SHORT_COMMAND_ARG_BYTES,
     MAX_SHORT_COMMAND_ARG_PARTS, NonZeroExitCode, NulFreeChar, NulFreeHere, NulFreeLeft,
-    NulFreeRight, NulFreeStrPredicate, ProcessExit, ProgramName, ProgramNameError, StaticArgStr,
-    StaticCommandArg, WorkingDir, ZeroExitCodeError,
+    NulFreeRight, NulFreeStrPredicate, ProcessExit, ProgramName, ProgramNameError, ShortCommandArg,
+    StaticArgStr, StaticCommandArg, WorkingDir, ZeroExitCodeError,
 };
 pub use self::wrappers::{FakeProcessRunner, SharedProcessRunner};
 

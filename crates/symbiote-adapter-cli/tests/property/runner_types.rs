@@ -161,6 +161,72 @@ mod command_arg {
         }
     }
 
+    mod concat_short {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{
+            CliArg, CommandArg, CommandChar, MAX_SHORT_COMMAND_ARG_BYTES, OutputSchemaPath,
+            ShortCommandArg,
+        };
+
+        proptest! {
+            #[test]
+            fn concatenates_short_fragments_and_matches_json_quoting_for_paths(
+                left in "[a-z0-9_-]{1,16}",
+                raw_path in "[a-zA-Z0-9é\"\\\\/_-]{1,24}",
+                n32 in any::<u32>(),
+                n64 in any::<u64>(),
+                cap in 0usize..8,
+            ) {
+                let empty_short = CommandArg::concat_short([]);
+                prop_assert_eq!(empty_short.as_str(), "");
+                if let (Ok(cli_arg), Ok(path)) =
+                    (CliArg::try_new(left.clone()), OutputSchemaPath::try_new(raw_path))
+                {
+                    let domain_short = ShortCommandArg::from_domain(&cli_arg);
+                    let path_short = ShortCommandArg::from(&path);
+                    prop_assert_eq!(path_short.as_str(), path.as_str());
+                    let widened = CommandArg::from(domain_short.clone());
+                    prop_assert_eq!(widened.as_str(), left.as_str());
+
+                    let combined = CommandArg::concat_short([
+                        short_command_arg!("["),
+                        domain_short,
+                        short_command_arg!("|"),
+                        path_short,
+                        short_command_arg!("|"),
+                        ShortCommandArg::from(n32),
+                        ShortCommandArg::from(n64),
+                    ]);
+                    prop_assert_eq!(
+                        combined.as_str(),
+                        format!("[{left}|{}|{n32}{n64}", path.as_str())
+                    );
+
+                    let chars: Vec<CommandChar> =
+                        CommandArg::from_domain(&cli_arg).chars().collect();
+                    let capped = ShortCommandArg::from_chars_capped(chars, cap);
+                    prop_assert!(capped.as_str().len() <= cap.min(MAX_SHORT_COMMAND_ARG_BYTES));
+                    prop_assert!(left.starts_with(capped.as_str()));
+
+                    let (multi, ok1) = ShortCommandArg::empty().try_push_char_within(
+                        CommandChar::const_new::<'a'>(),
+                        MAX_SHORT_COMMAND_ARG_BYTES + 1,
+                    );
+                    let (multi, ok2) =
+                        multi.try_push_char_within(CommandChar::const_new::<'é'>(), 16);
+                    let (multi, ok3) =
+                        multi.try_push_char_within(CommandChar::const_new::<'€'>(), 16);
+                    let (multi, ok4) =
+                        multi.try_push_char_within(CommandChar::const_new::<'😀'>(), 16);
+                    let (multi, ok5) =
+                        multi.try_push_char_within(CommandChar::const_new::<'x'>(), 2);
+                    prop_assert!(ok1 && ok2 && ok3 && ok4 && !ok5);
+                    prop_assert_eq!(multi.as_str(), "aé€😀");
+                }
+            }
+        }
+    }
+
     mod chars {
         use proptest::prelude::*;
         use symbiote_adapter_cli::{CommandArg, CommandChar};
@@ -938,6 +1004,34 @@ mod program_name {
                                 .is_err()
                         );
                     }
+                }
+            }
+        }
+    }
+}
+
+mod short_command_arg {
+    mod from_chars_capped {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{
+            CommandArg, CommandChar, MAX_SHORT_COMMAND_ARG_BYTES, ShortCommandArg,
+        };
+
+        proptest! {
+            #[test]
+            fn collects_longest_char_prefix_within_byte_cap(
+                raw in "[a-z0-9é€😀_-]{0,16}",
+                cap in 0usize..24,
+            ) {
+                let arg = CommandArg::try_new(raw.clone())
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let chars: Vec<CommandChar> = arg.chars().collect();
+                let capped = ShortCommandArg::from_chars_capped(chars, cap);
+                let bound = cap.min(MAX_SHORT_COMMAND_ARG_BYTES);
+                prop_assert!(capped.as_str().len() <= bound);
+                prop_assert!(raw.starts_with(capped.as_str()));
+                if let Some(next_ch) = raw[capped.as_str().len()..].chars().next() {
+                    prop_assert!(capped.as_str().len() + next_ch.len_utf8() > bound);
                 }
             }
         }

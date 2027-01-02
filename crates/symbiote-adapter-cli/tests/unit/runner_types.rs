@@ -139,6 +139,38 @@ mod command_arg {
         }
     }
 
+    mod concat_short {
+        use core::str::FromStr;
+
+        use symbiote_adapter_cli::{
+            CliArg, CommandArg, LINUX_MAX_ARG_STRLEN, MAX_AGY_PRINT_PROMPT_BYTES,
+            MAX_COMMAND_ARG_BYTES, MAX_SHORT_COMMAND_ARG_BYTES, MAX_SHORT_COMMAND_ARG_PARTS,
+            OutputSchemaPath, ShortCommandArg,
+        };
+
+        #[test]
+        fn concatenates_bounded_short_fragments_in_exact_order() {
+            assert_eq!(LINUX_MAX_ARG_STRLEN, 131_072);
+            assert_eq!(MAX_COMMAND_ARG_BYTES, 131_071);
+            assert_eq!(MAX_AGY_PRINT_PROMPT_BYTES, 131_063);
+            assert_eq!(MAX_SHORT_COMMAND_ARG_BYTES, 16_384);
+            assert_eq!(MAX_SHORT_COMMAND_ARG_PARTS, 7);
+            assert_eq!(CommandArg::concat_short([]).as_str(), "");
+            let cli_arg = CliArg::from_str("--flag").expect("cli arg");
+            let path = OutputSchemaPath::from_str("/tmp/a\"b\\c.json").expect("path");
+            let combined = CommandArg::concat_short([
+                short_command_arg!("p:"),
+                ShortCommandArg::from_domain(&cli_arg),
+                short_command_arg!(":"),
+                ShortCommandArg::from(&path),
+                short_command_arg!(":"),
+                ShortCommandArg::from(7_u32),
+                ShortCommandArg::from(42_u64),
+            ]);
+            assert_eq!(combined.as_str(), "p:--flag:/tmp/a\"b\\c.json:742");
+        }
+    }
+
     mod chars {
         use symbiote_adapter_cli::{CommandArg, CommandChar};
 
@@ -748,6 +780,80 @@ mod program_name {
                     );
                 }
             }
+        }
+    }
+}
+
+mod short_command_arg {
+    use core::str::FromStr;
+
+    use symbiote_adapter_cli::{
+        CliArg, CommandArg, CommandChar, OutputSchemaPath, ShortCommandArg,
+    };
+
+    #[test]
+    fn constructs_from_static_domain_path_integers_chars_and_json_quoted_path() {
+        let static_short = short_command_arg!("--flag");
+        assert_eq!(static_short.as_str(), "--flag");
+        assert_eq!(CommandArg::from(static_short.clone()).as_str(), "--flag");
+        assert_eq!(static_short.into_command_arg().as_str(), "--flag");
+
+        let cli_arg = CliArg::from_str("--verbose").expect("cli arg");
+        assert_eq!(ShortCommandArg::from_domain(&cli_arg).as_str(), "--verbose");
+
+        assert_eq!(ShortCommandArg::from(0_u32).as_str(), "0");
+        assert_eq!(ShortCommandArg::from(u32::MAX).as_str(), u32::MAX.to_string());
+        assert_eq!(ShortCommandArg::from(99_u64).as_str(), "99");
+        assert_eq!(ShortCommandArg::from(u64::MAX).as_str(), u64::MAX.to_string());
+
+        let path = OutputSchemaPath::from_str(r#"/tmp/café "q" \s\n/schema.json"#).expect("path");
+        let path_short = ShortCommandArg::from_path_text(&path);
+        assert_eq!(path_short.as_str(), path.as_str());
+        let from_ref = ShortCommandArg::from(&path);
+        assert_eq!(from_ref, path_short);
+
+        let (manual, ok1) =
+            ShortCommandArg::empty().try_push_char_within(CommandChar::const_new::<'a'>(), 10);
+        let (manual, ok2) = manual.try_push_char_within(CommandChar::const_new::<'é'>(), 10);
+        let (manual, ok3) = manual.try_push_char_within(CommandChar::const_new::<'€'>(), 10);
+        let (manual, ok4) = manual.try_push_char_within(CommandChar::const_new::<'😀'>(), 10);
+        assert!(ok1 && ok2 && ok3 && ok4);
+        assert_eq!(manual.as_str(), "aé€😀");
+        let (manual, ok5) = manual.try_push_char_within(CommandChar::const_new::<'x'>(), 10);
+        let (manual, ok6) = manual.try_push_char_within(CommandChar::const_new::<'x'>(), 2);
+        assert!(!ok5 && !ok6);
+        assert_eq!(manual.as_str(), "aé€😀");
+    }
+
+    mod from_chars_capped {
+        use symbiote_adapter_cli::{CommandChar, MAX_SHORT_COMMAND_ARG_BYTES, ShortCommandArg};
+
+        #[test]
+        fn collects_whole_utf8_scalars_up_to_cap_and_clamps_to_max_short_bytes() {
+            let capped_small = ShortCommandArg::from_chars_capped(
+                [
+                    CommandChar::const_new::<'a'>(),
+                    CommandChar::const_new::<'é'>(),
+                    CommandChar::const_new::<'b'>(),
+                ],
+                2,
+            );
+            assert_eq!(capped_small.as_str(), "a");
+
+            let capped_exact = ShortCommandArg::from_chars_capped(
+                [CommandChar::const_new::<'a'>(), CommandChar::const_new::<'é'>()],
+                3,
+            );
+            assert_eq!(capped_exact.as_str(), "aé");
+
+            let capped_over_limit = ShortCommandArg::from_chars_capped(
+                core::iter::repeat_n(
+                    CommandChar::const_new::<'x'>(),
+                    MAX_SHORT_COMMAND_ARG_BYTES + 8,
+                ),
+                MAX_SHORT_COMMAND_ARG_BYTES + 8,
+            );
+            assert_eq!(capped_over_limit.as_str().len(), MAX_SHORT_COMMAND_ARG_BYTES);
         }
     }
 }
