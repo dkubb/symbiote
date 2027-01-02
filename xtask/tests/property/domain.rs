@@ -978,6 +978,25 @@ proptest! {
         for bad in ["", "-x", "x-", "a--b"] {
             prop_assert!(super::PrAssignee::parse(bad).is_err());
         }
+        let login_ok = super::GitHubLogin::try_new(owner.clone());
+        prop_assert!(login_ok.is_ok());
+        if let Ok(login) = login_ok {
+            prop_assert_eq!(login.to_string(), owner.as_str());
+        }
+        prop_assert!(!super::is_valid_github_login_bytes(b""));
+        prop_assert!(!super::is_valid_pr_title_scope_bytes(b""));
+        prop_assert!(!super::is_valid_pr_title_scope_bytes(b"a_"));
+        prop_assert!(!super::is_valid_branch_segment_bytes(b""));
+        prop_assert!(!super::is_valid_pr_title_summary_parts(3, b""));
+        prop_assert!(!super::is_valid_pr_title_summary_parts(121, b"ok"));
+        prop_assert!(!super::is_valid_pr_title_summary_parts(3, &[b'a'; 121]));
+        prop_assert!(!super::is_valid_pr_title_summary_parts(3, &[b'a'; 117]));
+        prop_assert!(super::is_valid_pr_title_summary_parts(3, &[b'a'; 116]));
+        prop_assert!(!super::is_clean_pr_section_bytes(b"a\x7fb"));
+        let c1_ctrl = "a\u{0085}b";
+        prop_assert!(!super::is_clean_pr_section_bytes(c1_ctrl.as_bytes()));
+        let non_c1_c2 = "a\u{00a1}b\n\t";
+        prop_assert!(super::is_clean_pr_section_bytes(non_c1_c2.as_bytes()));
 
         let raw_title = format!("feat({scope}): {} behavior", verb.as_str());
         let parsed_title = super::PrTitle::parse(&raw_title);
@@ -1019,6 +1038,8 @@ proptest! {
         let parsed_branch = super::RepoBranchName::parse(&raw_branch);
         prop_assert!(parsed_branch.is_ok(), "unexpected error for `{raw_branch}`: {parsed_branch:?}");
         if let Ok(branch) = parsed_branch {
+            prop_assert_eq!(branch.owner().to_string(), owner.as_str());
+            prop_assert_eq!(branch.slug().to_string(), slug.as_str());
             prop_assert_eq!(branch.to_string(), raw_branch);
         }
         for bad in [
@@ -1233,6 +1254,19 @@ proptest! {
         let slug = super::RepoSlug::try_new("dkubb/symbiote".to_owned())
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
         prop_assert_eq!(slug.github_host_qualified(), "github.com/dkubb/symbiote");
+        prop_assert!(super::GitHubLogin::try_new("a-b".to_owned()).is_ok());
+        prop_assert!(super::PrTitleScope::try_new("a/b".to_owned()).is_ok());
+        prop_assert!(super::PrTitleScope::try_new(String::new()).is_err());
+        prop_assert!(super::PrTitleScope::try_new("aBc".to_owned()).is_err());
+        let above_z_first = super::is_valid_pr_title_scope_bytes(b"~");
+        let above_z_last = super::is_valid_pr_title_scope_bytes(b"a~");
+        prop_assert!(!above_z_first);
+        prop_assert!(!above_z_last);
+        prop_assert!(super::is_clean_pr_section_bytes(&[0xc2, b'a']));
+        prop_assert!(super::BranchOwner::try_new(String::new()).is_err());
+        prop_assert!(super::BranchSlug::try_new(String::new()).is_err());
+        let nbsp_ok = super::PrSectionContent::parse_multiline("a\u{00a0}b").is_ok();
+        prop_assert!(nbsp_ok);
         prop_assert!(super::PrTitle::parse("fix(xtask): the merge queue").is_err());
         prop_assert!(super::PrBodyText::try_new("ok".to_owned()).is_ok());
         prop_assert!(super::PrBodyText::try_new("x".repeat(65_537)).is_err());

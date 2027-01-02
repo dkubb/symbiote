@@ -57,14 +57,17 @@ pub(crate) const EDIT_USAGE_LINE: &str = pr_edit_usage_spec!();
 const CREATE_USAGE_HINT: &str = concat!("usage: cargo xtask ", pr_create_usage_spec!());
 const EDIT_USAGE_HINT: &str = concat!("usage: cargo xtask ", pr_edit_usage_spec!());
 
-// Anchored GitHub pull request URL validator (`https://github.com/<owner>/<repo>/pull/<N>`).
+// Anchored GitHub pull request URL validator (`https://github.com/<owner>/<repo>/pull/<N>`)
+// with explicit bounded owner (`1..=39`) and repository (`1..=100`) quantifiers.
 static GITHUB_PR_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"^https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/pull/([1-9][0-9]{0,9})$")
-        .expect("GITHUB_PR_URL_RE must compile")
+    Regex::new(
+        r"^https://github\.com/([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]{0,9})$",
+    )
+    .expect("GITHUB_PR_URL_RE must compile")
 });
 
 // Intentionally unanchored prose scanner for numeric session-leak shorthand
@@ -394,12 +397,24 @@ pub(crate) type MergeSubcommandHandler<'a> =
 /// hygiene checks.
 mod pr_template {
     use std::ops::Range;
+    use std::sync::LazyLock;
 
     use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+    use regex_lite::Regex;
 
     use crate::domain::{PrBodySections, PrBodyText};
 
     use super::validate_pr_text_hygiene;
+
+    // Intentionally unanchored HTML scanner detecting raw top-level `<h1>`/`<h2>`
+    // tags emitted as live CommonMark HTML (fenced code blocks emit `Event::Text`).
+    static RAW_HTML_TOP_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
+        #[expect(
+            clippy::expect_used,
+            reason = "compile-time static regex literal verified by unit tests"
+        )]
+        Regex::new(r"(?i)<h[12](?:[ \t\r\n/>]|$)").expect("RAW_HTML_TOP_HEADING_RE must compile")
+    });
 
     /// Sentinel level-two heading appended during CommonMark parse checks so any
     /// unclosed code fence, list-indented fence, or raw HTML block (`<pre>`,
@@ -454,17 +469,33 @@ mod pr_template {
             comment_body.lines().any(|line| line.trim() == "## Dependencies");
         let has_acceptance_heading =
             comment_body.lines().any(|line| line.trim() == "## Acceptance");
-        if has_dependencies_heading && !has_acceptance_heading {
-            return Some(TemplateSlot::Dependencies);
+        match (has_dependencies_heading, has_acceptance_heading) {
+            (true, true) => None,
+            (true, false) => Some(TemplateSlot::Dependencies),
+            (false, true) => Some(TemplateSlot::Acceptance),
+            (false, false) => match last_h2_heading {
+                Some("Intent") => Some(TemplateSlot::Intent),
+                Some("Design") => Some(TemplateSlot::Design),
+                _ => None,
+            },
         }
-        if has_acceptance_heading && !has_dependencies_heading {
-            return Some(TemplateSlot::Acceptance);
+    }
+
+    fn is_container_tag_start(tag: &Tag<'_>) -> bool {
+        matches!(tag, Tag::BlockQuote(_) | Tag::List(_) | Tag::Item)
+    }
+
+    fn is_container_tag_end(tag: TagEnd) -> bool {
+        matches!(tag, TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item)
+    }
+
+    fn reject_raw_html_top_heading(label: &str, html: &str) -> Result<(), String> {
+        if RAW_HTML_TOP_HEADING_RE.is_match(html) {
+            return Err(format!(
+                "invalid `{label}`: raw HTML `<h1>`/`<h2>` headings are reserved for template sections"
+            ));
         }
-        match last_h2_heading {
-            Some("Intent") => Some(TemplateSlot::Intent),
-            Some("Design") => Some(TemplateSlot::Design),
-            _ => None,
-        }
+        Ok(())
     }
 
     fn parse_standalone_comment_body(raw_html: &str) -> Result<&str, String> {
@@ -505,6 +536,9 @@ mod pr_template {
                         ));
                     }
                 }
+                Event::Html(html) | Event::InlineHtml(html) => {
+                    reject_raw_html_top_heading(label, &html)?;
+                }
                 Event::Text(chunk) if in_sentinel => sentinel_buf.push_str(&chunk),
                 Event::End(TagEnd::Heading(HeadingLevel::H2)) => {
                     in_sentinel = false;
@@ -521,24 +555,31 @@ mod pr_template {
         Ok(())
     }
 
-    fn verify_rendered_headings(rendered: &str, sections: &PrBodySections) -> Result<(), String> {
-        let mut expected: Vec<(HeadingLevel, &str)> =
-            vec![(HeadingLevel::H2, "Intent"), (HeadingLevel::H2, "Design")];
-        if sections.dependencies().is_some() {
-            expected.push((HeadingLevel::H2, "Dependencies"));
-        }
-        if sections.acceptance().is_some() {
-            expected.push((HeadingLevel::H2, "Acceptance"));
-        }
-
+    fn collect_root_top_headings(
+        label: &str,
+        markdown: &str,
+    ) -> Result<Vec<(HeadingLevel, String)>, String> {
         let mut observed: Vec<(HeadingLevel, String)> = Vec::new();
+        let mut container_depth = 0usize;
         let mut in_top_heading = false;
         let mut heading_buf = String::new();
-        for event in Parser::new_ext(rendered, Options::empty()) {
+        for event in Parser::new_ext(markdown, Options::empty()) {
             match event {
+                Event::Start(tag) if is_container_tag_start(&tag) => container_depth += 1,
+                Event::End(tag) if is_container_tag_end(tag) => {
+                    container_depth = container_depth.saturating_sub(1);
+                }
+                Event::Html(html) | Event::InlineHtml(html) => {
+                    reject_raw_html_top_heading(label, &html)?;
+                }
                 Event::Start(Tag::Heading {
                     level: HeadingLevel::H1 | HeadingLevel::H2, ..
                 }) => {
+                    if container_depth != 0 {
+                        return Err(format!(
+                            "invalid `{label}`: top-level `#`/`##` headings must appear at document root"
+                        ));
+                    }
                     in_top_heading = true;
                     heading_buf.clear();
                 }
@@ -552,7 +593,20 @@ mod pr_template {
                 _ => {}
             }
         }
+        Ok(observed)
+    }
 
+    fn verify_rendered_headings(rendered: &str, sections: &PrBodySections) -> Result<(), String> {
+        let mut expected: Vec<(HeadingLevel, &str)> =
+            vec![(HeadingLevel::H2, "Intent"), (HeadingLevel::H2, "Design")];
+        if sections.dependencies().is_some() {
+            expected.push((HeadingLevel::H2, "Dependencies"));
+        }
+        if sections.acceptance().is_some() {
+            expected.push((HeadingLevel::H2, "Acceptance"));
+        }
+
+        let observed = collect_root_top_headings("PR body", rendered)?;
         let observed_pairs: Vec<(HeadingLevel, &str)> =
             observed.iter().map(|(lvl, text)| (*lvl, text.as_str())).collect();
         if observed_pairs != expected {
@@ -562,6 +616,40 @@ mod pr_template {
                 "rendered PR body top-level headings `{}` do not match expected canonical headings `{}`",
                 observed_names.join(", "),
                 expected_names.join(", "),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a retained PR body during title-only or assignee-only `pr edit`
+    /// so it satisfies hygiene checks and canonical document-root template
+    /// headings (`## Intent`, `## Design`, and optional `## Dependencies` /
+    /// `## Acceptance` in canonical order).
+    pub(crate) fn verify_retained_pr_body(body: &str) -> Result<(), String> {
+        validate_pr_text_hygiene("existing PR body", body)?;
+        let observed = collect_root_top_headings("existing PR body", body)?;
+        let pairs: Vec<(HeadingLevel, &str)> =
+            observed.iter().map(|(lvl, text)| (*lvl, text.as_str())).collect();
+        let valid = matches!(
+            pairs.as_slice(),
+            [(HeadingLevel::H2, "Intent"), (HeadingLevel::H2, "Design")]
+                | [
+                    (HeadingLevel::H2, "Intent"),
+                    (HeadingLevel::H2, "Design"),
+                    (HeadingLevel::H2, "Dependencies" | "Acceptance"),
+                ]
+                | [
+                    (HeadingLevel::H2, "Intent"),
+                    (HeadingLevel::H2, "Design"),
+                    (HeadingLevel::H2, "Dependencies"),
+                    (HeadingLevel::H2, "Acceptance"),
+                ]
+        );
+        if !valid {
+            let names: Vec<&str> = pairs.iter().map(|(_, s)| *s).collect();
+            return Err(format!(
+                "existing PR body top-level headings `{}` do not match canonical template headings (`Intent`, `Design`, optional `Dependencies`, optional `Acceptance`). Pass `--intent` and `--design` to re-render the body",
+                names.join(", "),
             ));
         }
         Ok(())
@@ -581,6 +669,7 @@ mod pr_template {
         let with_sentinel = format!("{normalized}\n\n## {SENTINEL_HEADING}\n");
 
         let mut placeholders: Vec<(Range<usize>, TemplateSlot)> = Vec::with_capacity(4);
+        let mut container_depth = 0usize;
         let mut in_code_block = false;
         let mut in_h2 = false;
         let mut h2_is_sentinel = false;
@@ -591,14 +680,20 @@ mod pr_template {
 
         for (event, range) in Parser::new_ext(&with_sentinel, Options::empty()).into_offset_iter() {
             match event {
+                Event::Start(tag) if is_container_tag_start(&tag) => container_depth += 1,
+                Event::End(tag) if is_container_tag_end(tag) => {
+                    container_depth = container_depth.saturating_sub(1);
+                }
                 Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
                 Event::End(TagEnd::CodeBlock) => in_code_block = false,
-                Event::Start(Tag::Heading { level: HeadingLevel::H2, .. }) => {
+                Event::Start(Tag::Heading { level: HeadingLevel::H2, .. })
+                    if container_depth == 0 =>
+                {
                     in_h2 = true;
                     h2_is_sentinel = range.start >= norm_len;
                     h2_buf.clear();
                 }
-                Event::End(TagEnd::Heading(HeadingLevel::H2)) => {
+                Event::End(TagEnd::Heading(HeadingLevel::H2)) if in_h2 => {
                     in_h2 = false;
                     let heading_text = h2_buf.trim().to_owned();
                     if h2_is_sentinel {
@@ -608,6 +703,12 @@ mod pr_template {
                     }
                 }
                 Event::Start(Tag::HtmlBlock) => {
+                    if container_depth != 0 {
+                        return Err(
+                            "malformed PR template: HTML comment placeholder must appear at document root"
+                                .to_owned(),
+                        );
+                    }
                     let block_range = range.start..range.end.min(norm_len);
                     let raw_html = &normalized[block_range.clone()];
                     let comment_body = parse_standalone_comment_body(raw_html)?;
@@ -728,7 +829,7 @@ mod pr_template {
     }
 }
 
-pub(crate) use pr_template::{ParsedPrTemplate, ValidatedPrBody};
+pub(crate) use pr_template::{ParsedPrTemplate, ValidatedPrBody, verify_retained_pr_body};
 
 /// Sealed witnesses proving that a PR's target repository, branches or PR
 /// number, fetched remote base/head SHAs, and non-empty `commit-msg --candidate`
@@ -1011,32 +1112,70 @@ fn collapse_whitespace_for_hygiene(text: &str) -> String {
     out
 }
 
+fn extract_visible_markdown_prose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for event in pulldown_cmark::Parser::new_ext(text, pulldown_cmark::Options::empty()) {
+        match event {
+            pulldown_cmark::Event::Text(chunk) | pulldown_cmark::Event::Code(chunk) => {
+                out.push_str(&chunk);
+            }
+            pulldown_cmark::Event::SoftBreak | pulldown_cmark::Event::HardBreak => {
+                out.push(' ');
+            }
+            pulldown_cmark::Event::End(
+                pulldown_cmark::TagEnd::Paragraph
+                | pulldown_cmark::TagEnd::Heading(_)
+                | pulldown_cmark::TagEnd::BlockQuote(_)
+                | pulldown_cmark::TagEnd::CodeBlock
+                | pulldown_cmark::TagEnd::List(_)
+                | pulldown_cmark::TagEnd::Item
+                | pulldown_cmark::TagEnd::HtmlBlock,
+            ) => {
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn find_hygiene_in_collapsed(collapsed: &str) -> Option<(PrHygieneViolationKind, String)> {
+    if let Some(found) = SESSION_NUMBER_SHORTHAND_RE.find(collapsed) {
+        return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
+    }
+    if let Some(found) = SESSION_LETTER_SHORTHAND_RE.find(collapsed) {
+        return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
+    }
+    if let Some(found) = SESSION_PHRASE_SHORTHAND_RE.find(collapsed) {
+        return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
+    }
+    if let Some(found) = THIRD_PERSON_OWNER_RE.find(collapsed) {
+        return Some((PrHygieneViolationKind::ThirdPersonOwner, found.as_str().to_owned()));
+    }
+    None
+}
+
 /// Scan `text` for any forbidden PR hygiene violation (remaining HTML comment
-/// opener `<!--`, session-leak shorthand, or third-person owner references).
+/// opener `<!--`, session-leak shorthand, or third-person owner references)
+/// across both raw Markdown source and visible CommonMark prose extracted via
+/// `pulldown-cmark`.
 ///
 /// Collapses contiguous Unicode whitespace runs to single ASCII spaces before
-/// matching so wrapped lines (`as\ndiscussed`) and wide spacing
-/// (`Choice         1`) cannot evade detection. Bare `-->` is permitted in
+/// matching so wrapped lines (`as\ndiscussed`), wide spacing
+/// (`Choice         1`), and formatted spans (`Choice **1**`, `**Option** B`,
+/// `as *discussed*`) cannot evade detection. Bare `-->` is permitted in
 /// rendered bodies so Mermaid diagrams (`A --> B`) are not rejected.
 #[must_use]
 pub(crate) fn find_pr_hygiene_violation(text: &str) -> Option<(PrHygieneViolationKind, String)> {
     if text.contains("<!--") {
         return Some((PrHygieneViolationKind::HtmlComment, "<!--".to_owned()));
     }
-    let collapsed = collapse_whitespace_for_hygiene(text);
-    if let Some(found) = SESSION_NUMBER_SHORTHAND_RE.find(&collapsed) {
-        return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
+    if let Some(found) = find_hygiene_in_collapsed(&collapse_whitespace_for_hygiene(text)) {
+        return Some(found);
     }
-    if let Some(found) = SESSION_LETTER_SHORTHAND_RE.find(&collapsed) {
-        return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
-    }
-    if let Some(found) = SESSION_PHRASE_SHORTHAND_RE.find(&collapsed) {
-        return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
-    }
-    if let Some(found) = THIRD_PERSON_OWNER_RE.find(&collapsed) {
-        return Some((PrHygieneViolationKind::ThirdPersonOwner, found.as_str().to_owned()));
-    }
-    None
+    find_hygiene_in_collapsed(&collapse_whitespace_for_hygiene(&extract_visible_markdown_prose(
+        text,
+    )))
 }
 
 /// Fail closed if `text` contains any forbidden HTML comment marker, session
@@ -1453,14 +1592,14 @@ fn resolve_head_branch(
         return Ok(branch);
     }
     let raw = run_checked(runner, "git", &["rev-parse", "--abbrev-ref", "HEAD"], repo_root)?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "HEAD" {
+    let branch = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(&raw);
+    if branch.is_empty() || branch == "HEAD" {
         return Err(
             "detached HEAD has no branch name. Check out a named `<owner>/<verb>/<slug>` branch or pass `--head <BRANCH>`"
                 .to_owned(),
         );
     }
-    RepoBranchName::parse(trimmed)
+    RepoBranchName::parse(branch)
 }
 
 fn execute_gh_pr_create(
@@ -1672,7 +1811,7 @@ pub(crate) fn run_edit_with(
         None => (parse_validated_pr_title(&snapshot.title)?, false),
     };
     if rendered_body.is_none() {
-        validate_pr_text_hygiene("existing PR body", &snapshot.body)?;
+        verify_retained_pr_body(&snapshot.body)?;
     }
 
     let verified_range = verify_edit_range(

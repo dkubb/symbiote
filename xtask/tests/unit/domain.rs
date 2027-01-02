@@ -1230,10 +1230,23 @@ fn pr_namespace_domain_types_and_decisions_validate_and_round_trip() -> Result<(
     let user = PrAssignee::parse("dkubb")?;
     assert_eq!(user.as_str(), "dkubb");
     assert_eq!(user.to_string(), "dkubb");
-    assert!(GitHubLogin::try_new("octo-cat".to_owned()).is_ok());
+    let octo = GitHubLogin::try_new("octo-cat".to_owned())?;
+    assert_eq!(octo.to_string(), "octo-cat");
     for bad in ["", "-bad", "bad-", "bad--user", "bad_user", &"a".repeat(40)] {
         assert!(PrAssignee::parse(bad).is_err(), "expected invalid assignee `{bad}`");
     }
+    assert!(!super::is_valid_github_login_bytes(b""));
+    assert!(!super::is_valid_pr_title_scope_bytes(b""));
+    assert!(!super::is_valid_pr_title_scope_bytes(b"a_"));
+    assert!(!super::is_valid_branch_segment_bytes(b""));
+    assert!(!super::is_valid_pr_title_summary_parts(3, b""));
+    assert!(!super::is_valid_pr_title_summary_parts(121, b"ok"));
+    assert!(!super::is_valid_pr_title_summary_parts(3, &[b'a'; 121]));
+    assert!(!super::is_valid_pr_title_summary_parts(3, &[b'a'; 117]));
+    assert!(super::is_valid_pr_title_summary_parts(3, &[b'a'; 116]));
+    assert!(!super::is_clean_pr_section_bytes(b"a\x7fb"));
+    assert!(!super::is_clean_pr_section_bytes("a\u{0085}b".as_bytes()));
+    assert!(super::is_clean_pr_section_bytes("a\u{00a1}b\n\t".as_bytes()));
     Ok(())
 }
 
@@ -1273,7 +1286,7 @@ fn pr_title_and_repo_branch_domains_enforce_strict_syntax() -> Result<(), String
     ] {
         assert!(PrTitle::parse(bad).is_err(), "expected invalid PR title `{bad}`");
     }
-    assert!(PrTitleScope::try_new("xtask_1".to_owned()).is_ok());
+    assert_eq!(PrTitleScope::try_new("xtask_1".to_owned())?.to_string(), "xtask_1");
     assert!(PrTitleSummary::parse("fix parser").is_ok());
     assert!(PrTitleSummary::parse("").is_err());
     assert!(PrTitleSummary::parse(&format!("add {}", "a".repeat(120))).is_err());
@@ -1283,8 +1296,8 @@ fn pr_title_and_repo_branch_domains_enforce_strict_syntax() -> Result<(), String
     assert_eq!(branch.verb(), BranchVerb::Add);
     assert_eq!(branch.slug().as_str(), "xtask-pr-namespace");
     assert_eq!(branch.to_string(), "dkubb/add/xtask-pr-namespace");
-    assert!(BranchOwner::try_new("a1".to_owned()).is_ok());
-    assert!(BranchSlug::try_new("a-b".to_owned()).is_ok());
+    assert_eq!(BranchOwner::try_new("a1".to_owned())?.to_string(), "a1");
+    assert_eq!(BranchSlug::try_new("a-b".to_owned())?.to_string(), "a-b");
     for bad in [
         "main",
         "dkubb/add",
@@ -1596,7 +1609,14 @@ fn pr_domain_parity_host_qualification_imperative_title_and_body_cap_hold() -> R
     }
     let section = super::PrSectionContent::parse_multiline("Intent line.")?;
     assert_eq!(section.to_string(), "Intent line.");
+    assert!(super::PrSectionContent::parse_multiline("a\u{00a0}b").is_ok());
     assert!(super::PrSectionContent::parse_multiline("\u{00a0}\u{2003}").is_err());
+    assert!(super::BranchOwner::try_new(String::new()).is_err());
+    assert!(super::BranchSlug::try_new(String::new()).is_err());
+    assert!(super::PrTitleScope::try_new("aBc".to_owned()).is_err());
+    assert!(!super::is_valid_pr_title_scope_bytes(b"{"));
+    assert!(!super::is_valid_pr_title_scope_bytes(b"a{"));
+    assert!(super::is_clean_pr_section_bytes(&[0xc2, b'a']));
     let max_body = super::PrBodyText::try_new("a".repeat(65_536))?;
     assert_eq!(max_body.to_string().len(), 65_536);
     assert!(super::PrBodyText::try_new("a".repeat(65_537)).is_err());

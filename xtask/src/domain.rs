@@ -4883,33 +4883,49 @@ impl fmt::Display for InvalidGitHubLoginError {
 
 impl std::error::Error for InvalidGitHubLoginError {}
 
-/// Pure `verin` predicate enforcing GitHub login boundary rules (no leading `-`,
-/// no trailing `-`, and no consecutive `--`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ValidGitHubLogin;
-
-impl verin::Predicate<str> for ValidGitHubLogin {
-    type Error = InvalidGitHubLoginError;
-
-    fn check(value: &str) -> Result<(), Self::Error> {
-        if value.starts_with('-') || value.ends_with('-') || value.contains("--") {
-            Err(InvalidGitHubLoginError)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-/// Validated GitHub user login (`1..=39` ASCII alphanumeric or `-` bytes).
+/// Verus-verified bounded GitHub login characters (`1..=39` ASCII alphanumeric or `-` bytes).
 #[verin::domain(
     normalize(trim_ascii),
     bytes(1..=39),
     each_char(ascii_alphanumeric | '-'),
-    predicate(ValidGitHubLogin),
     error_copy
 )]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GitHubLogin(String);
+pub struct BoundedGitHubLogin(String);
+
+/// Validated GitHub user login (`1..=39` ASCII alphanumeric or `-` bytes,
+/// no leading/trailing `-`, and no `--`, verified via [`BoundedGitHubLogin`]
+/// and Verus-verified [`is_valid_github_login_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitHubLogin(BoundedGitHubLogin);
+
+impl GitHubLogin {
+    /// Validate a GitHub login against bounded charset and boundary rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates length/charset bounds or starts/ends
+    /// with `-` or contains `--`.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedGitHubLogin::try_new(raw).map_err(|err| err.to_string())?;
+        if !is_valid_github_login_bytes(bounded.as_str().as_bytes()) {
+            return Err(InvalidGitHubLoginError.to_string());
+        }
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated GitHub login string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for GitHubLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Validated pull request assignee (`@me` or a validated [`GitHubLogin`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -4967,36 +4983,44 @@ impl fmt::Display for InvalidPrTitleScopeError {
 
 impl std::error::Error for InvalidPrTitleScopeError {}
 
-/// Pure `verin` predicate enforcing lowercase conventional PR title scope syntax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ValidPrTitleScope;
+/// Verus-verified bounded conventional PR title scope characters (`1..=64` ASCII bytes).
+#[verin::domain(bytes(1..=64), each_char(ascii_alphanumeric | '-' | '_' | '/'), error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedPrTitleScope(String);
 
-impl verin::Predicate<str> for ValidPrTitleScope {
-    type Error = InvalidPrTitleScopeError;
+/// Validated conventional PR title scope (`1..=64` lowercase ASCII scope bytes,
+/// verified via [`BoundedPrTitleScope`] and Verus-verified
+/// [`is_valid_pr_title_scope_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrTitleScope(BoundedPrTitleScope);
 
-    fn check(value: &str) -> Result<(), Self::Error> {
-        let bytes = value.as_bytes();
-        let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        let has_upper = bytes.iter().any(u8::is_ascii_uppercase);
-        let first_ok = bytes.first().copied().is_some_and(valid_edge);
-        let last_ok = bytes.last().copied().is_some_and(valid_edge);
-        if has_upper || !first_ok || !last_ok || value.contains("//") {
-            Err(InvalidPrTitleScopeError)
-        } else {
-            Ok(())
+impl PrTitleScope {
+    /// Validate a conventional PR title scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates length/charset bounds, contains
+    /// uppercase ASCII, has invalid edge characters, or contains `//`.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedPrTitleScope::try_new(raw).map_err(|err| err.to_string())?;
+        if !is_valid_pr_title_scope_bytes(bounded.as_str().as_bytes()) {
+            return Err(InvalidPrTitleScopeError.to_string());
         }
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated scope text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
     }
 }
 
-/// Validated conventional PR title scope (`1..=64` lowercase ASCII scope bytes).
-#[verin::domain(
-    bytes(1..=64),
-    each_char(ascii_alphanumeric | '-' | '_' | '/'),
-    predicate(ValidPrTitleScope),
-    error_copy
-)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PrTitleScope(String);
+impl fmt::Display for PrTitleScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Closed, Verus-verified vocabulary of 32 lowercase imperative opening verbs
 /// for conventional pull request titles (`type(scope): <verb> <rest>`).
@@ -5107,9 +5131,6 @@ pub enum PrTitleVerb {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrTitleSummaryRest(String);
 
-/// Maximum total UTF-8 byte length of a conventional PR title summary (`<verb> <rest>`).
-pub const MAX_PR_TITLE_SUMMARY_BYTES: usize = 120;
-
 /// Validated conventional PR title imperative summary (`<= 120` single-line
 /// printable bytes) composed directly from a closed Verus-verified
 /// [`PrTitleVerb`] and bounded [`PrTitleSummaryRest`] without a trailing period.
@@ -5158,7 +5179,7 @@ impl PrTitleSummary {
         }
         let rest = PrTitleSummaryRest::try_new(raw_rest.to_owned())
             .map_err(|err| format!("invalid PR title summary `{trimmed}`: {err}"))?;
-        if rest.as_str().ends_with('.') {
+        if !is_valid_pr_title_summary_parts(verb.as_str().len(), rest.as_str().as_bytes()) {
             return Err(format!("invalid PR title summary `{trimmed}`: omit any trailing period"));
         }
         Ok(Self { verb, rest })
@@ -5284,42 +5305,82 @@ impl fmt::Display for InvalidBranchSegmentError {
 
 impl std::error::Error for InvalidBranchSegmentError {}
 
-/// Pure `verin` predicate enforcing lowercase kebab-case branch owner and slug segments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ValidLowercaseBranchSegment;
+/// Verus-verified bounded branch owner characters (`1..=39` ASCII alphanumeric or `-`).
+#[verin::domain(bytes(1..=39), each_char(ascii_alphanumeric | '-'), error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedBranchOwner(String);
 
-impl verin::Predicate<str> for ValidLowercaseBranchSegment {
-    type Error = InvalidBranchSegmentError;
+/// Validated lowercase branch owner prefix (`1..=39` bytes, e.g. `dkubb`,
+/// verified via [`BoundedBranchOwner`] and Verus-verified
+/// [`is_valid_branch_segment_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BranchOwner(BoundedBranchOwner);
 
-    fn check(value: &str) -> Result<(), Self::Error> {
-        let has_upper = value.bytes().any(|b| b.is_ascii_uppercase());
-        if has_upper || value.starts_with('-') || value.ends_with('-') || value.contains("--") {
-            Err(InvalidBranchSegmentError)
-        } else {
-            Ok(())
+impl BranchOwner {
+    /// Validate a lowercase kebab-case branch owner prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates length/charset bounds or lowercase
+    /// kebab-case segment rules.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedBranchOwner::try_new(raw).map_err(|err| err.to_string())?;
+        if !is_valid_branch_segment_bytes(bounded.as_str().as_bytes()) {
+            return Err(InvalidBranchSegmentError.to_string());
         }
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated branch owner string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
     }
 }
 
-/// Validated lowercase branch owner prefix (`1..=39` bytes, e.g. `dkubb`).
-#[verin::domain(
-    bytes(1..=39),
-    each_char(ascii_alphanumeric | '-'),
-    predicate(ValidLowercaseBranchSegment),
-    error_copy
-)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BranchOwner(String);
+impl fmt::Display for BranchOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
-/// Validated lowercase kebab-case branch slug (`1..=128` bytes).
-#[verin::domain(
-    bytes(1..=128),
-    each_char(ascii_alphanumeric | '-'),
-    predicate(ValidLowercaseBranchSegment),
-    error_copy
-)]
+/// Verus-verified bounded branch slug characters (`1..=128` ASCII alphanumeric or `-`).
+#[verin::domain(bytes(1..=128), each_char(ascii_alphanumeric | '-'), error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BranchSlug(String);
+pub struct BoundedBranchSlug(String);
+
+/// Validated lowercase kebab-case branch slug (`1..=128` bytes, verified via
+/// [`BoundedBranchSlug`] and Verus-verified [`is_valid_branch_segment_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BranchSlug(BoundedBranchSlug);
+
+impl BranchSlug {
+    /// Validate a lowercase kebab-case branch slug.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates length/charset bounds or lowercase
+    /// kebab-case segment rules.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedBranchSlug::try_new(raw).map_err(|err| err.to_string())?;
+        if !is_valid_branch_segment_bytes(bounded.as_str().as_bytes()) {
+            return Err(InvalidBranchSegmentError.to_string());
+        }
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated branch slug string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for BranchSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Validated repository pull-request branch name (`<owner>/<verb>/<slug>`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -5400,12 +5461,246 @@ impl fmt::Display for InvalidPrSectionControlCharError {
 impl std::error::Error for InvalidPrSectionControlCharError {}
 
 fn check_pr_section_control_chars(value: &str) -> Result<(), InvalidPrSectionControlCharError> {
-    if value.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t')) {
-        Err(InvalidPrSectionControlCharError)
-    } else {
+    if is_clean_pr_section_bytes(value.as_bytes()) {
         Ok(())
+    } else {
+        Err(InvalidPrSectionControlCharError)
     }
 }
+
+#[expect(
+    clippy::manual_range_contains,
+    reason = "Verus exec blocks compare raw byte bounds directly without RangeInclusive::contains"
+)]
+mod pr_domain_validators {
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::{Seq, int};
+
+    verin::verus! {
+        /// Maximum total UTF-8 byte length of a conventional PR title summary (`<verb> <rest>`).
+        pub const MAX_PR_TITLE_SUMMARY_BYTES: usize = 120;
+
+        /// Spec predicate: byte is lowercase ASCII `[a-z]` or ASCII digit `[0-9]`.
+        pub open spec fn spec_is_lower_or_digit(b: u8) -> bool {
+            (b'a' <= b && b <= b'z') || (b'0' <= b && b <= b'9')
+        }
+
+        /// Spec predicate: byte is uppercase ASCII `[A-Z]`.
+        pub open spec fn spec_is_ascii_upper(b: u8) -> bool {
+            b'A' <= b && b <= b'Z'
+        }
+
+        /// Spec predicate: valid GitHub login boundary rules (non-empty, no
+        /// leading/trailing `-`, and no consecutive `--`).
+        pub open spec fn spec_valid_github_login_bytes(bytes: Seq<u8>) -> bool {
+            bytes.len() > 0
+                && bytes[0] != b'-'
+                && bytes[bytes.len() - 1] != b'-'
+                && (forall|i: int|
+                    0 <= i < bytes.len() - 1 ==> !((#[trigger] bytes[i]) == b'-' && bytes[i + 1] == b'-'))
+        }
+
+        /// Spec predicate: valid conventional PR title scope syntax (non-empty,
+        /// lowercase/digit edges, no uppercase ASCII, and no `//`).
+        pub open spec fn spec_valid_pr_title_scope_bytes(bytes: Seq<u8>) -> bool {
+            bytes.len() > 0
+                && spec_is_lower_or_digit(bytes[0])
+                && spec_is_lower_or_digit(bytes[bytes.len() - 1])
+                && (forall|i: int| 0 <= i < bytes.len() ==> !spec_is_ascii_upper(#[trigger] bytes[i]))
+                && (forall|i: int|
+                    0 <= i < bytes.len() - 1 ==> !((#[trigger] bytes[i]) == b'/' && bytes[i + 1] == b'/'))
+        }
+
+        /// Spec predicate: valid lowercase kebab-case branch segment (non-empty,
+        /// no leading/trailing `-`, no uppercase ASCII, and no `--`).
+        pub open spec fn spec_valid_branch_segment_bytes(bytes: Seq<u8>) -> bool {
+            bytes.len() > 0
+                && bytes[0] != b'-'
+                && bytes[bytes.len() - 1] != b'-'
+                && (forall|i: int| 0 <= i < bytes.len() ==> !spec_is_ascii_upper(#[trigger] bytes[i]))
+                && (forall|i: int|
+                    0 <= i < bytes.len() - 1 ==> !((#[trigger] bytes[i]) == b'-' && bytes[i + 1] == b'-'))
+        }
+
+        /// Spec predicate: byte is an ASCII control character other than LF/TAB.
+        pub open spec fn spec_is_disallowed_ascii_control(b: u8) -> bool {
+            (b < 0x20u8 && b != b'\n' && b != b'\t') || b == 0x7fu8
+        }
+
+        /// Spec predicate: adjacent UTF-8 bytes encode a Unicode C1 control (`U+0080..=U+009F`).
+        pub open spec fn spec_is_c1_control_pair(b0: u8, b1: u8) -> bool {
+            b0 == 0xc2u8 && 0x80u8 <= b1 && b1 <= 0x9fu8
+        }
+
+        /// Spec predicate: UTF-8 byte sequence contains zero NUL or Unicode
+        /// `Cc` control characters other than LF and TAB.
+        pub open spec fn spec_pr_section_bytes_clean(bytes: Seq<u8>) -> bool {
+            (forall|i: int|
+                0 <= i < bytes.len() ==> !spec_is_disallowed_ascii_control(#[trigger] bytes[i]))
+                && (forall|i: int|
+                    0 <= i < bytes.len() - 1
+                        ==> !spec_is_c1_control_pair(#[trigger] bytes[i], bytes[i + 1]))
+        }
+
+        /// Verus-verified GitHub login boundary validator.
+        #[must_use]
+        pub fn is_valid_github_login_bytes(bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok == spec_valid_github_login_bytes(bytes@),
+        {
+            if bytes.is_empty() || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+                return false;
+            }
+            let last_idx = bytes.len() - 1;
+            let mut i: usize = 0;
+            while i < last_idx
+                invariant
+                    i <= last_idx,
+                    last_idx + 1 == bytes.len(),
+                    forall|j: int|
+                        0 <= j < i as int
+                            ==> !((#[trigger] bytes@[j]) == b'-' && bytes@[j + 1] == b'-'),
+                decreases last_idx - i,
+            {
+                if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        /// Verus-verified conventional PR title scope syntax validator.
+        #[must_use]
+        pub fn is_valid_pr_title_scope_bytes(bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok == spec_valid_pr_title_scope_bytes(bytes@),
+        {
+            if bytes.is_empty() {
+                return false;
+            }
+            let first = bytes[0];
+            let last = bytes[bytes.len() - 1];
+            let first_ok = (b'a' <= first && first <= b'z') || (b'0' <= first && first <= b'9');
+            let last_ok = (b'a' <= last && last <= b'z') || (b'0' <= last && last <= b'9');
+            if !first_ok || !last_ok {
+                return false;
+            }
+            let mut i: usize = 0;
+            while i < bytes.len()
+                invariant
+                    i <= bytes.len(),
+                    forall|j: int| 0 <= j < i as int ==> !spec_is_ascii_upper(#[trigger] bytes@[j]),
+                    forall|j: int|
+                        0 <= j < i as int && j + 1 < bytes@.len()
+                            ==> !((#[trigger] bytes@[j]) == b'/' && bytes@[j + 1] == b'/'),
+                decreases bytes.len() - i,
+            {
+                let b = bytes[i];
+                if b'A' <= b && b <= b'Z' {
+                    return false;
+                }
+                if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        /// Verus-verified lowercase kebab-case branch segment validator.
+        #[must_use]
+        pub fn is_valid_branch_segment_bytes(bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok == spec_valid_branch_segment_bytes(bytes@),
+        {
+            if bytes.is_empty() || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+                return false;
+            }
+            let mut i: usize = 0;
+            while i < bytes.len()
+                invariant
+                    i <= bytes.len(),
+                    forall|j: int| 0 <= j < i as int ==> !spec_is_ascii_upper(#[trigger] bytes@[j]),
+                    forall|j: int|
+                        0 <= j < i as int && j + 1 < bytes@.len()
+                            ==> !((#[trigger] bytes@[j]) == b'-' && bytes@[j + 1] == b'-'),
+                decreases bytes.len() - i,
+            {
+                let b = bytes[i];
+                if b'A' <= b && b <= b'Z' {
+                    return false;
+                }
+                if i + 1 < bytes.len() && b == b'-' && bytes[i + 1] == b'-' {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        /// Verus-verified combined byte-length and no-trailing-period validator
+        /// for `PrTitleSummary` (`<verb> <rest>`).
+        #[must_use]
+        pub fn is_valid_pr_title_summary_parts(verb_len: usize, rest_bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok <==> (
+                    rest_bytes@.len() > 0
+                        && (verb_len as int) + 1 + (rest_bytes@.len() as int)
+                            <= MAX_PR_TITLE_SUMMARY_BYTES as int
+                        && rest_bytes@[rest_bytes@.len() - 1] != b'.'
+                ),
+        {
+            if rest_bytes.is_empty()
+                || verb_len > MAX_PR_TITLE_SUMMARY_BYTES
+                || rest_bytes.len() > MAX_PR_TITLE_SUMMARY_BYTES
+            {
+                return false;
+            }
+            verb_len + 1 + rest_bytes.len() <= MAX_PR_TITLE_SUMMARY_BYTES
+                && rest_bytes[rest_bytes.len() - 1] != b'.'
+        }
+
+        /// Verus-verified control-character filter for PR section and body UTF-8 bytes
+        /// (rejecting NUL, ASCII control bytes except LF/TAB, DEL, and UTF-8 C1 controls).
+        #[must_use]
+        pub fn is_clean_pr_section_bytes(bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok == spec_pr_section_bytes_clean(bytes@),
+        {
+            let mut i: usize = 0;
+            while i < bytes.len()
+                invariant
+                    i <= bytes.len(),
+                    forall|j: int|
+                        0 <= j < i as int ==> !spec_is_disallowed_ascii_control(#[trigger] bytes@[j]),
+                    forall|j: int|
+                        0 <= j < i as int && j + 1 < bytes@.len()
+                            ==> !spec_is_c1_control_pair(#[trigger] bytes@[j], bytes@[j + 1]),
+                decreases bytes.len() - i,
+            {
+                let b = bytes[i];
+                if (b < 0x20u8 && b != b'\n' && b != b'\t') || b == 0x7fu8 {
+                    return false;
+                }
+                if i + 1 < bytes.len()
+                    && b == 0xc2u8
+                    && 0x80u8 <= bytes[i + 1]
+                    && bytes[i + 1] <= 0x9fu8
+                {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+}
+
+pub use pr_domain_validators::{
+    MAX_PR_TITLE_SUMMARY_BYTES, is_clean_pr_section_bytes, is_valid_branch_segment_bytes,
+    is_valid_github_login_bytes, is_valid_pr_title_scope_bytes, is_valid_pr_title_summary_parts,
+};
 
 /// Verus-verified bounded PR section text (`1..=32_768` trimmed UTF-8 bytes).
 #[verin::domain(normalize(trim_ascii), bytes(1..=32_768), error_copy)]

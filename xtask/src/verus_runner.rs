@@ -143,7 +143,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
         routing_min_verified: None,
     },
     VerusObligationFloor { package: "symbiote-sim", min_verified: 172, routing_min_verified: None },
-    VerusObligationFloor { package: "xtask", min_verified: 1468, routing_min_verified: None },
+    VerusObligationFloor { package: "xtask", min_verified: 1522, routing_min_verified: None },
 ];
 
 pub(crate) fn required_verus_obligation_floor(pkg: &str, features: &str) -> Result<usize, String> {

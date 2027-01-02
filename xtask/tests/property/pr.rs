@@ -20,6 +20,7 @@ use crate::domain::{
 use crate::merge_pr::{CommandOutput, CommandRunner};
 
 const REAL_TEMPLATE: &str = "## Intent\n\n<!--\nTell one linear story.\n-->\n\n## Design\n\n<!--\nExplain key choices.\n-->\n\n<!--\nOptional.\n\n## Dependencies\n\n- [x] #123\n-->\n\n<!--\nOptional.\n\n## Acceptance\n\n- [ ] Verify.\n-->\n";
+const CLEAN_RETAINED_BODY: &str = "## Intent\n\nClean intent.\n\n## Design\n\nClean design.";
 const BASE_SHA: &str = "2ec9668744b4bf438746a3c399f34a9eb2d31e05";
 const HEAD_SHA: &str = "86db1300b8af1ab07b340fb9cff47d4a8563e1d1";
 const OTHER_SHA: &str = "1111111111111111111111111111111111111111";
@@ -167,7 +168,7 @@ proptest! {
         insert_pos in 0usize..=6,
     ) {
         let intent = PrSectionContent::parse_multiline(&format!(
-            "Ship {} command.\n\n````rust\n````rust\nfn a() {{}}\n\nfn b() {{}}\n````\n\n- ~~~\n  line 1\n\n  line 2\n  ~~~\n\n`short` ticks.\n```inline``` span.\n\n### Details",
+            "Ship {} command.\n\n````rust\n````rust\nfn a() {{}}\n\nfn b() {{}}\n````\n\n```html\n<h2>Fenced ok</h2>\n```\n\n<details><summary>Info</summary></details>\n\n- ~~~\n  line 1\n\n  line 2\n  ~~~\n\n`short` ticks.\n```inline``` span.\n\n### Details",
             verb.as_str()
         ))
         .map_err(TestCaseError::fail)?;
@@ -213,6 +214,8 @@ proptest! {
         for (i_txt, d_txt) in [
             ("Start:\n```rust\nfn open() {}", "Clean design."),
             ("Start:\n<pre>\nraw", "Clean design."),
+            ("Start:\n<h2>Design</h2>", "Clean design."),
+            ("Inline <h2>Design</h2>.", "Clean design."),
             ("Normal.\n\n## Design\n\n~~~", "Design.\n~~~"),
             ("Start:\n```rust\nfn open() {}", "```\nRest."),
         ] {
@@ -301,6 +304,9 @@ proptest! {
         for bad in [
             "stray --> outside\n<!-- a -->",
             "## Intent\ntext <!-- unclosed",
+            "> ## Intent\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
+            "- ## Intent\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
+            "## Intent\n<!-- a -->\n## Design\n<!--\n## Dependencies\n## Acceptance\n-->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
             "<pre>raw</pre>\n## Intent\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
             "## Intent<!-- inline -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
             "## Intent\n<!-- unclosed",
@@ -315,6 +321,7 @@ proptest! {
             "## Intent\n<!-- open <!-- bad\n-->",
             "## Intent\n<!-- a -->\n--> tail",
             "## Intent\n<!-- a -->\n## Design\n<!-- b -->",
+            "> <!-- nested -->\n\n## Intent\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
         ] {
             prop_assert!(ParsedPrTemplate::parse(bad).is_err());
         }
@@ -325,9 +332,12 @@ proptest! {
         for (txt, kind) in [
             ("<!-- x -->", PrHygieneViolationKind::HtmlComment),
             ("Choice         1", PrHygieneViolationKind::SessionShorthand),
+            ("Choice **1**", PrHygieneViolationKind::SessionShorthand),
             ("option B", PrHygieneViolationKind::SessionShorthand),
+            ("Use **Option** B.", PrHygieneViolationKind::SessionShorthand),
             ("choice A", PrHygieneViolationKind::SessionShorthand),
             ("as\ndiscussed", PrHygieneViolationKind::SessionShorthand),
+            ("as *discussed*", PrHygieneViolationKind::SessionShorthand),
             ("Dan Kubb", PrHygieneViolationKind::ThirdPersonOwner),
         ] {
             prop_assert_eq!(find_pr_hygiene_violation(txt).map(|(k, _)| k), Some(kind));
@@ -679,7 +689,7 @@ proptest! {
         prop_assert!(crate::commit_msg::validate_candidate_range(&tmp.0, &sha_base, &sha_head).is_err());
 
         // Edit dry-run, live (all fields + body-only without title/assignee), and error paths.
-        let pr_j = edit_json(pr, "OPEN", draft, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.");
+        let pr_j = edit_json(pr, "OPEN", draft, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY);
         let mut edit_dry = ScriptRunner::new(vec![
             ok_out(REPO_VIEW_OK),
             ok_out(REMOTE_URL),
@@ -747,16 +757,19 @@ proptest! {
 
         for bad_snapshot in [
             ok_out("bad-json"),
-            ok_out(&edit_json(0, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.")),
-            ok_out(&edit_json(pr, "CLOSED", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.")),
-            ok_out(&edit_json(pr + 1, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.")),
-            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.").replace(&format!("https://github.com/dkubb/symbiote/pull/{pr}"), "")),
-            ok_out(&edit_json(pr, "BAD", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.")),
-            ok_out(&edit_json(pr, "OPEN", false, "bad", HEAD_SHA, "feat(x): add pr", "Clean.")),
-            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", "bad", "feat(x): add pr", "Clean.")),
-            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.").replace("\"main\"", "\"-bad\"")),
-            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "bad title", "Clean.")),
+            ok_out(&edit_json(0, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY)),
+            ok_out(&edit_json(pr, "CLOSED", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY)),
+            ok_out(&edit_json(pr + 1, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY)),
+            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY).replace(&format!("https://github.com/dkubb/symbiote/pull/{pr}"), "")),
+            ok_out(&edit_json(pr, "BAD", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY)),
+            ok_out(&edit_json(pr, "OPEN", false, "bad", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY)),
+            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", "bad", "feat(x): add pr", CLEAN_RETAINED_BODY)),
+            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY).replace("\"main\"", "\"-bad\"")),
+            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "bad title", CLEAN_RETAINED_BODY)),
             ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "<!-- x -->")),
+            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.")),
+            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "> ## Intent\n\nA.\n\n## Design\n\nB.")),
+            ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "## Intent\n\n<h2>Design</h2>\n\n## Design\n\nB.")),
             err_out("gh err"),
         ] {
             let mut r = ScriptRunner::new(vec![
@@ -886,6 +899,37 @@ proptest! {
         // Ambiguous optional comment + invalid template on disk + body hygiene failure.
         let both_opt = "## Intent\n<!-- i -->\n## Design\n<!-- d -->\n<!--\n## Dependencies\n## Acceptance\n-->\n";
         prop_assert!(ParsedPrTemplate::parse(both_opt).is_err());
+        let nested_tpl = format!("> ## Extra\n\n{REAL_TEMPLATE}");
+        let ok_i = PrSectionContent::parse_multiline("Clean intent.").map_err(TestCaseError::fail)?;
+        let ok_d = PrSectionContent::parse_multiline("Clean design.").map_err(TestCaseError::fail)?;
+        prop_assert!(
+            render_pr_body_from_template(&nested_tpl, &PrBodySections::new(ok_i, ok_d, None, None))
+                .is_err()
+        );
+        let bad_retained = edit_json(
+            pr,
+            "OPEN",
+            false,
+            "dkubb/add/a",
+            HEAD_SHA,
+            "feat(x): add pr",
+            "## Intent\n\nA.\n\n## Design\n\nB.\n\n## Extra\n\nC.",
+        );
+        let mut bad_ret_r = ScriptRunner::new(vec![
+            ok_out(REPO_VIEW_OK),
+            ok_out(REMOTE_URL),
+            ok_out(REMOTE_URL),
+            ok_out(&bad_retained),
+        ]);
+        prop_assert!(
+            run_edit_with(
+                &tmp.0,
+                &s(&[&pr_str, "--assignee", "@me", "--dry-run"]),
+                &mut bad_ret_r,
+                &mut ok_commits,
+            )
+            .is_err()
+        );
         tmp.write(".github/pull_request_template.md", "## Intent\n<!-- unclosed")
             .map_err(TestCaseError::fail)?;
         prop_assert!(
@@ -946,8 +990,8 @@ proptest! {
         prop_assert!(run_with_runner(&tmp.0, &s(&["create"]), &mut ScriptRunner::new(vec![]), &mut ok_commits, &mut ok_merge).is_err());
         prop_assert!(run_with_runner(&tmp.0, &s(&["edit"]), &mut ScriptRunner::new(vec![]), &mut ok_commits, &mut ok_merge).is_err());
 
-        // `resolve_head_branch` empty stdout & command error + `verify_create_range` / `execute_gh_pr_create` errors.
-        for head_step in [ok_out("   \n"), err_out("git err")] {
+        // `resolve_head_branch` empty/padded stdout & command error + `verify_create_range` / `execute_gh_pr_create` errors.
+        for head_step in [ok_out("\n"), ok_out("   \n"), ok_out("dkubb/add/x\u{00a0}\n"), err_out("git err")] {
             prop_assert!(
                 run_create_with(
                     &tmp.0,
@@ -999,7 +1043,7 @@ proptest! {
         }
 
         // `verify_edit_range` errors + live edit without `--body` (title-only) + `gh pr edit` failure.
-        let pr_j = edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.");
+        let pr_j = edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", CLEAN_RETAINED_BODY);
         let other_repo_pr = pr_j.replace("dkubb/symbiote", "other/repo");
         for steps in [
             vec![err_out("repo")],
