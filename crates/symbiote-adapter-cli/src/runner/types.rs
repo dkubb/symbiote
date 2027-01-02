@@ -349,6 +349,51 @@ verin::verus! {
     /// Maximum number of command-line arguments permitted in [`CommandArgs`].
     pub const MAX_COMMAND_ARGS: usize = 128;
 
+    /// Linux per-argument `execve` C-string byte ceiling on 4 KiB pages
+    /// (`MAX_ARG_STRLEN = PAGE_SIZE * 32 = 131_072`, including the trailing NUL byte).
+    pub const LINUX_MAX_ARG_STRLEN: usize = 131_072;
+
+    /// Maximum UTF-8 content byte length permitted in a single [`CommandArg`] (`131_071`),
+    /// reserving 1 byte for the trailing C-string NUL terminator within [`LINUX_MAX_ARG_STRLEN`].
+    pub const MAX_COMMAND_ARG_BYTES: usize = LINUX_MAX_ARG_STRLEN - 1;
+
+    /// Maximum UTF-8 byte length of a [`symbiote_provider_contract::PromptText`] delivered
+    /// via `agy --print=<prompt>` (`131_063`), reserving 8 bytes for `--print=` and 1 byte
+    /// for the trailing C-string NUL terminator within [`LINUX_MAX_ARG_STRLEN`].
+    pub const MAX_AGY_PRINT_PROMPT_BYTES: usize = MAX_COMMAND_ARG_BYTES - 8;
+
+    /// Maximum UTF-8 byte length of a short command argument fragment (`16_384`), sized so
+    /// concatenating up to [`MAX_SHORT_COMMAND_ARG_PARTS`] parts fits within
+    /// [`MAX_COMMAND_ARG_BYTES`].
+    pub const MAX_SHORT_COMMAND_ARG_BYTES: usize = 16_384;
+
+    /// Maximum number of short argument fragments concatenated infallibly (`7`).
+    ///
+    /// `7 * 16_384 = 114_688 <= 131_071 = MAX_COMMAND_ARG_BYTES`.
+    pub const MAX_SHORT_COMMAND_ARG_PARTS: usize = 7;
+
+    /// Formal proof that `--print=` (8 bytes) plus a prompt payload and trailing NUL
+    /// terminator fits within Linux [`LINUX_MAX_ARG_STRLEN`] if and only if the prompt
+    /// byte length is at most [`MAX_AGY_PRINT_PROMPT_BYTES`] (`131_063`).
+    pub proof fn lemma_agy_print_prompt_budget_exact(prompt_len: int)
+        ensures
+            (8 + prompt_len <= MAX_COMMAND_ARG_BYTES as int)
+                <==> (prompt_len <= MAX_AGY_PRINT_PROMPT_BYTES as int),
+            (8 + prompt_len + 1 <= LINUX_MAX_ARG_STRLEN as int)
+                <==> (prompt_len <= MAX_AGY_PRINT_PROMPT_BYTES as int),
+    {
+    }
+
+    /// Formal proof that concatenating up to [`MAX_SHORT_COMMAND_ARG_PARTS`] short
+    /// argument fragments fits within [`MAX_COMMAND_ARG_BYTES`] and with its trailing
+    /// NUL byte within Linux [`LINUX_MAX_ARG_STRLEN`].
+    pub proof fn lemma_short_command_arg_concat_fits_linux_max_arg_strlen()
+        ensures
+            MAX_SHORT_COMMAND_ARG_PARTS * MAX_SHORT_COMMAND_ARG_BYTES <= MAX_COMMAND_ARG_BYTES,
+            MAX_SHORT_COMMAND_ARG_PARTS * MAX_SHORT_COMMAND_ARG_BYTES + 1 <= LINUX_MAX_ARG_STRLEN,
+    {
+    }
+
     /// Maximum UTF-8 byte length permitted in [`CommandStdin`] (`4 MiB`).
     ///
     /// Sized strictly above the worst-case escaped `curl -K -` stdin config
@@ -673,33 +718,146 @@ impl<P: NulFreeStrPredicate<M>, M: nul_free_sealed::NulFreeSealed> NulFreeStrPre
     const ASSERT_NO_NUL: () = P::ASSERT_NO_NUL;
 }
 
+/// Marker proving a `verin` string predicate bounds every accepted UTF-8 string
+/// to a compile-time byte ceiling `MAX_BYTES`.
+///
+/// Both the predicate and its proof-path marker `M` are sealed, so downstream code
+/// cannot forge an upper byte bound with a local marker type.
+pub trait CommandArgBoundedStrPredicate<M: nul_free_sealed::NulFreeSealed>:
+    nul_free_sealed::NulFreeSealed
+{
+    /// Compile-time upper UTF-8 byte bound proven by this predicate.
+    const MAX_BYTES: usize;
+
+    /// Compile-time guard verifying `Self::MAX_BYTES <= MAX_COMMAND_ARG_BYTES`.
+    const ASSERT_FITS_COMMAND_ARG: () = {
+        assert!(
+            Self::MAX_BYTES <= MAX_COMMAND_ARG_BYTES,
+            "domain byte bound must fit within MAX_COMMAND_ARG_BYTES"
+        );
+    };
+
+    /// Compile-time guard verifying `Self::MAX_BYTES <= MAX_SHORT_COMMAND_ARG_BYTES`.
+    const ASSERT_FITS_SHORT_COMMAND_ARG: () = {
+        assert!(
+            Self::MAX_BYTES <= MAX_SHORT_COMMAND_ARG_BYTES,
+            "domain byte bound must fit within MAX_SHORT_COMMAND_ARG_BYTES"
+        );
+    };
+}
+
+impl<const MIN: usize, const MAX: usize> nul_free_sealed::NulFreeSealed
+    for verin::LenBytes<MIN, MAX>
+{
+}
+impl<const MIN: usize, const MAX: usize> CommandArgBoundedStrPredicate<NulFreeHere>
+    for verin::LenBytes<MIN, MAX>
+{
+    const MAX_BYTES: usize = MAX;
+}
+
+impl<const A: usize, const B: usize> nul_free_sealed::NulFreeSealed
+    for verin::LenBytesEither<A, B>
+{
+}
+impl<const A: usize, const B: usize> CommandArgBoundedStrPredicate<NulFreeHere>
+    for verin::LenBytesEither<A, B>
+{
+    const MAX_BYTES: usize = if A >= B { A } else { B };
+}
+
+impl<const MIN: usize, const MAX: usize> nul_free_sealed::NulFreeSealed
+    for verin::LenChars<MIN, MAX>
+{
+}
+impl<const MIN: usize, const MAX: usize> CommandArgBoundedStrPredicate<NulFreeHere>
+    for verin::LenChars<MIN, MAX>
+{
+    const MAX_BYTES: usize = MAX.saturating_mul(4);
+}
+
+impl<L: CommandArgBoundedStrPredicate<M>, R, M: nul_free_sealed::NulFreeSealed>
+    CommandArgBoundedStrPredicate<NulFreeLeft<M>> for verin::And<L, R>
+{
+    const MAX_BYTES: usize = L::MAX_BYTES;
+}
+
+impl<L, R: CommandArgBoundedStrPredicate<M>, M: nul_free_sealed::NulFreeSealed>
+    CommandArgBoundedStrPredicate<NulFreeRight<M>> for verin::And<L, R>
+{
+    const MAX_BYTES: usize = R::MAX_BYTES;
+}
+
+impl<P: CommandArgBoundedStrPredicate<M>, M: nul_free_sealed::NulFreeSealed>
+    CommandArgBoundedStrPredicate<M> for verin::StrRule<P>
+{
+    const MAX_BYTES: usize = P::MAX_BYTES;
+}
+
 /// Compile-time static string witness for [`CommandArg::from_static`].
 pub trait StaticCommandArg {
     /// Static string literal checked at compile time to contain no NUL (`\0`) byte.
     const VALUE: &'static str;
 }
 
-/// Single Unicode scalar value guaranteed not to be NUL (`'\0'`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommandChar(char);
-
-impl CommandChar {
-    /// Return the underlying non-NUL `char`.
-    #[inline]
-    #[must_use]
-    pub const fn as_char(self) -> char {
-        self.0
-    }
-
-    /// Return the ASCII-uppercase equivalent of this non-NUL character.
-    #[inline]
-    #[must_use]
-    pub const fn to_ascii_uppercase(self) -> Self {
-        Self(self.0.to_ascii_uppercase())
-    }
-}
-
 verin::verus! {
+    /// Single Unicode scalar value guaranteed not to be NUL (`'\0'`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CommandChar(char);
+
+    #[cfg(verus_keep_ghost)]
+    impl View for CommandChar {
+        type V = char;
+
+        closed spec fn view(&self) -> char {
+            self.0
+        }
+    }
+
+    impl CommandChar {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.0 != '\0'
+        }
+
+        /// Return the underlying non-NUL `char`.
+        #[inline]
+        #[must_use]
+        pub const fn as_char(self) -> (out: char)
+            ensures
+                out == self@,
+                out != '\0',
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            self.0
+        }
+
+        /// Return the ASCII-uppercase equivalent of this non-NUL character inside Verus.
+        #[inline]
+        #[must_use]
+        pub const fn to_ascii_uppercase(self) -> (out: Self)
+            ensures
+                out@ == if 'a' <= self@ && self@ <= 'z' {
+                    ((self@ as u32) - 32) as char
+                } else {
+                    self@
+                },
+                out@ != '\0',
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            let c = self.0;
+            if 'a' <= c && c <= 'z' {
+                Self(((c as u8) - 32) as char)
+            } else {
+                Self(c)
+            }
+        }
+    }
+
     /// Spec predicate asserting `bytes` contains no embedded NUL (`0x00`) byte.
     pub open spec fn spec_cli_bytes_nul_free(bytes: Seq<u8>) -> bool {
         forall|i: int| 0 <= i < bytes.len() ==> (#[trigger] bytes[i]) != 0u8
@@ -1087,6 +1245,26 @@ verin::verus! {
             }
             self.inner
         }
+    }
+}
+
+impl CommandChar {
+    /// Construct a [`CommandChar`] at compile time after proving `C != '\0'`.
+    ///
+    /// Supplying `'\0'` fails the compile-time guard:
+    ///
+    /// ```compile_fail,E0080
+    /// use symbiote_adapter_cli::CommandChar;
+    ///
+    /// let _nul = CommandChar::const_new::<'\0'>();
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn const_new<const C: char>() -> Self {
+        const {
+            assert!(C != '\0', "CommandChar cannot be NUL");
+        }
+        Self(C)
     }
 }
 

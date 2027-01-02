@@ -334,6 +334,7 @@ against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
 | Crate | Trait | Kind | Role |
 | --- | --- | --- | --- |
 | `symbiote-adapter-cli` | `CgroupV2Fs` | `Port` | Injectable cgroup v2 filesystem operations for delegated leaf containment. |
+| `symbiote-adapter-cli` | `CommandArgBoundedStrPredicate` | `DomainTrait` | Sealed compile-time marker proving a `verin` string predicate bounds UTF-8 bytes for `CommandArg::from_domain` and `ShortCommandArg::from_domain`. |
 | `symbiote-adapter-cli` | `ManagedChildPort` | `Port` | Injectable per-child handle for leader polling, reaping, and process-group probes. |
 | `symbiote-adapter-cli` | `NulFreeChar` | `DomainTrait` | Sealed compile-time marker proving a `verin` character predicate excludes embedded NUL bytes. |
 | `symbiote-adapter-cli` | `NulFreeSealed` | `DomainTrait` | Private sealing supertrait preventing external crates from forging NUL-free predicate proofs. |

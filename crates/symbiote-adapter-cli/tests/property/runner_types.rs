@@ -1,4 +1,21 @@
 mod command_char {
+    mod const_new {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::CommandChar;
+
+        proptest! {
+            #[test]
+            fn builds_non_nul_command_chars_at_compile_time(idx in 0usize..3) {
+                let (ch, expected) = match idx {
+                    0 => (CommandChar::const_new::<'-'>(), '-'),
+                    1 => (CommandChar::const_new::<'z'>(), 'z'),
+                    _ => (CommandChar::const_new::<'é'>(), 'é'),
+                };
+                prop_assert_eq!(ch.as_char(), expected);
+            }
+        }
+    }
+
     mod as_char {
         use proptest::prelude::*;
         use symbiote_adapter_cli::{CliArg, CommandArg};
@@ -21,12 +38,12 @@ mod command_char {
 
     mod to_ascii_uppercase {
         use proptest::prelude::*;
-        use symbiote_adapter_cli::{CliArg, CommandArg};
+        use symbiote_adapter_cli::{CliArg, CommandArg, CommandChar};
 
         proptest! {
             #[test]
             fn uppercases_every_ascii_character_without_mutating_source(
-                text in "[a-z0-9_-]{1,16}",
+                text in "[a-z0-9_~-]{1,16}",
             ) {
                 if let Ok(cli_arg) = CliArg::try_new(text.clone()) {
                     let domain_arg = CommandArg::from_domain(&cli_arg);
@@ -36,6 +53,11 @@ mod command_char {
                         .collect();
                     prop_assert_eq!(actual, text.to_ascii_uppercase());
                 }
+                prop_assert_eq!(CommandChar::const_new::<'a'>().to_ascii_uppercase().as_char(), 'A');
+                prop_assert_eq!(CommandChar::const_new::<'z'>().to_ascii_uppercase().as_char(), 'Z');
+                prop_assert_eq!(CommandChar::const_new::<'-'>().to_ascii_uppercase().as_char(), '-');
+                prop_assert_eq!(CommandChar::const_new::<'~'>().to_ascii_uppercase().as_char(), '~');
+                prop_assert_eq!(CommandChar::const_new::<'é'>().to_ascii_uppercase().as_char(), 'é');
             }
         }
     }

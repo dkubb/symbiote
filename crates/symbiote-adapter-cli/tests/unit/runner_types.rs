@@ -1,4 +1,25 @@
 mod command_char {
+    mod const_new {
+        use symbiote_adapter_cli::{CommandArgBoundedStrPredicate, CommandChar};
+
+        #[test]
+        fn builds_non_nul_command_chars_at_compile_time() {
+            assert_eq!(CommandChar::const_new::<'-'>().as_char(), '-');
+            assert_eq!(CommandChar::const_new::<'a'>().as_char(), 'a');
+            assert_eq!(CommandChar::const_new::<'é'>().as_char(), 'é');
+            assert_eq!(
+                <verin::LenBytesEither<1, 131_072> as CommandArgBoundedStrPredicate<_>>::MAX_BYTES,
+                131_072
+            );
+            assert_eq!(
+                <verin::LenBytesEither<131_072, 1> as CommandArgBoundedStrPredicate<_>>::MAX_BYTES,
+                131_072
+            );
+            assert_eq!(<verin::LenBytes<1, 42> as CommandArgBoundedStrPredicate<_>>::MAX_BYTES, 42);
+            assert_eq!(<verin::LenChars<1, 10> as CommandArgBoundedStrPredicate<_>>::MAX_BYTES, 40);
+        }
+    }
+
     mod as_char {
         use symbiote_adapter_cli::CommandArg;
 
@@ -12,13 +33,18 @@ mod command_char {
     }
 
     mod to_ascii_uppercase {
+        use symbiote_adapter_cli::CommandChar;
+
         #[test]
         fn uppercases_ascii_letters_without_introducing_nul() {
             let lower = static_command_arg!("a").chars().next().expect("a");
             assert_eq!(lower.as_char(), 'a');
             assert_eq!(lower.to_ascii_uppercase().as_char(), 'A');
+            assert_eq!(CommandChar::const_new::<'z'>().to_ascii_uppercase().as_char(), 'Z');
             let dash = static_command_arg!("-").chars().next().expect("dash");
             assert_eq!(dash.to_ascii_uppercase().as_char(), '-');
+            assert_eq!(CommandChar::const_new::<'~'>().to_ascii_uppercase().as_char(), '~');
+            assert_eq!(CommandChar::const_new::<'é'>().to_ascii_uppercase().as_char(), 'é');
         }
     }
 }

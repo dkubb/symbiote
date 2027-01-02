@@ -42,6 +42,11 @@ pub(super) const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
     },
     PublicTraitManifestEntry {
         crate_name: "symbiote-adapter-cli",
+        trait_name: "CommandArgBoundedStrPredicate",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
         trait_name: "ManagedChildPort",
         kind: PublicTraitKind::Port,
     },
