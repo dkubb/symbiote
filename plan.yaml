@@ -500,8 +500,12 @@ tasks:
 - id: T-SDLC-ARCHIVE-COMPLETED-PLAN-TASKS-W5
   title: Archive every completed task of plan.yaml
   description: 'Maturity: publishable. plan.yaml has 63 end tasks of 64 allowed, and dag-chart archive without an option refuses the archive, because earlier rounds moved tasks whose prerequisites stayed behind in plan.yaml. Move all completed tasks to docs/plan-archive.yaml with dag-chart archive --prune-completed-deps, which also closes these gaps. Change the live-plan test in apps/symbiote/tests/integration/app_scenarios.rs first, since it expects one completed task by name. Show that no task and no data is lost, apart from finished prerequisites of open tasks. Pass dag-chart validate for both files, cargo xtask ci and cargo xtask commit-msg.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  git_branch: dkubb/refactor/archive-completed-plan-tasks
+  git_base_revision: 9d5bfcd9cf298d1a925a859793e3b84d590aa944
+  git_head_revision: a5b77c00993b9ab74baa53f6aeda11296115090d
+  evidence: 'Moved 114 completed tasks with dag-chart archive --prune-completed-deps: 530 tasks before and after, no field changed except 34 depends_on lists of open tasks that lost only completed prerequisites. The plan has 56 first and 49 end tasks. dag-chart validate passes for both files. The live-plan test passes on the plan before and after the move. Claude Opus and GPT Sol reviewed the change in three rounds and the commit history, ending CLEAN.'
 - id: T-SDLC-CANONICAL-PLAN-YAML
   title: Store plan.yaml in one canonical order and layout
   description: |-
