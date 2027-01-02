@@ -57,14 +57,16 @@ pub use self::process_group::{
     ProcStatPgid, ProcStatusZombieProbe,
 };
 pub use self::streams::{ChildOutputSender, ChildOutputStream, ChildStdinStream};
+#[cfg(verus_keep_ghost)]
+pub use self::types::spec_cli_bytes_nul_free;
 pub use self::types::{
     CliTimeoutSecs, CommandArg, CommandArgs, CommandArgsError, CommandChar, CommandSpec,
     CommandStdin, CommandStdinError, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_LIVENESS_TIMEOUT_SECS,
     ExitCode, FailedProcessExit, LivenessPolicy, LivenessState, LivenessTimeoutSecs,
     MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_LIVENESS_TIMEOUT_SECS,
     MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode, NulFreeChar, NulFreeHere, NulFreeLeft, NulFreeRight,
-    NulFreeStrPredicate, ProcessExit, ProgramName, ProgramNameError, StaticCommandArg, WorkingDir,
-    ZeroExitCodeError,
+    NulFreeStrPredicate, ProcessExit, ProgramName, ProgramNameError, StaticArgStr,
+    StaticCommandArg, WorkingDir, ZeroExitCodeError,
 };
 pub use self::wrappers::{FakeProcessRunner, SharedProcessRunner};
 
