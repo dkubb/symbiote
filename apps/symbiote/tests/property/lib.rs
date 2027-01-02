@@ -3,7 +3,9 @@ use proptest::prelude::*;
 use serde_json::Value;
 use symbiote_adapter_cli::FakeProcessRunner;
 
-use super::{execute_command_with, parse_cli_args};
+#[cfg(feature = "sim")]
+use super::execute_command_with;
+use super::parse_cli_args;
 
 mod execute_command_with {
     use super::*;
@@ -124,12 +126,22 @@ mod execute_command_with {
                 };
                 fake.push_stdout(payload.to_string());
             }
-            let shared = SharedProcessRunner::new(fake);
+            let clock = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
+            let shared = SharedProcessRunner::with_clock(fake, std::sync::Arc::clone(&clock));
             let provider = if use_codex { "codex" } else { "agy" };
             let parsed = parse_cli_args(["run", "--provider", provider, "--goal", "g"]);
             prop_assert!(parsed.is_ok());
             if let Ok(cmd) = parsed {
-                let res = execute_command_with(&cmd, shared.clone(), |_| None);
+                let temp_id = symbiote_runtime::OsTempIdPort::new();
+                let drain_wait = symbiote_runtime::ClockDrainWait::new(clock.as_ref());
+                let res = super::super::execute_command_with_ports(
+                    &cmd,
+                    shared.clone(),
+                    |_| None,
+                    clock.as_ref(),
+                    &temp_id,
+                    &drain_wait,
+                );
                 prop_assert!(res.is_ok());
                 let recorded = shared
                     .inspect(|r| r.recorded_env_policies().to_vec())
@@ -269,7 +281,12 @@ mod plan_process_runner {
 mod run_cli {
     use proptest::prelude::*;
     use serde_json::Value;
-    use symbiote::{AppError, BudgetStopResumability, MaxTicks, run_cli};
+    use symbiote::{
+        AppError, BudgetStopResumability, MaxTicks, execute_command_with_ports, parse_cli_args,
+        run_cli,
+    };
+    use symbiote_adapter_cli::FakeProcessRunner;
+    use symbiote_runtime::{ClockDrainWait, ManualClock, OsTempIdPort};
 
     const PLAN: &str = "tests/fixtures/parallel_tasks.yaml";
 
@@ -285,7 +302,18 @@ mod run_cli {
             prop_assert_eq!(summary["capacity"].as_u64(), Some(u64::from(capacity)));
             prop_assert_eq!(summary["task_count"].as_u64(), Some(2));
 
-            let result = run_cli(args.into_iter().chain(["--max-ticks", "1"]));
+            let cmd = parse_cli_args(args.into_iter().chain(["--max-ticks", "1"]))?;
+            let clock = ManualClock::new();
+            let temp_id = OsTempIdPort::new();
+            let drain_wait = ClockDrainWait::new(&clock);
+            let result = execute_command_with_ports(
+                &cmd,
+                FakeProcessRunner::new(),
+                |_| None,
+                &clock,
+                &temp_id,
+                &drain_wait,
+            );
             prop_assert_eq!(result, Err(AppError::TickBudgetExceeded {
                 limit: MaxTicks::const_new::<1>(),
                 resumability: BudgetStopResumability::Transient,
@@ -296,10 +324,21 @@ mod run_cli {
         fn rejects_a_base_url_too_long_for_the_responses_suffix(len in 2039usize..=2048) {
             let prefix = "https://example.org/";
             let url = format!("{prefix}{}", "a".repeat(len - prefix.len()));
-            let result = run_cli([
+            let cmd = parse_cli_args([
                 "run", "--provider", "openresponses", "--goal", "probe", "--model", "m",
                 "--base-url", &url,
-            ]);
+            ])?;
+            let clock = ManualClock::new();
+            let temp_id = OsTempIdPort::new();
+            let drain_wait = ClockDrainWait::new(&clock);
+            let result = execute_command_with_ports(
+                &cmd,
+                FakeProcessRunner::new(),
+                |_| None,
+                &clock,
+                &temp_id,
+                &drain_wait,
+            );
             prop_assert!(matches!(result, Err(AppError::InvalidConfig { field: "base_url", .. })),
                 "unexpected result: {result:?}");
         }
@@ -314,12 +353,12 @@ mod run_cli {
 
 mod execute_plan_with_spawner {
     use proptest::prelude::*;
-    use symbiote_adapter_cli::{FakeProcessRunner, ThreadedProcessSpawner};
+    use symbiote_adapter_cli::FakeProcessRunner;
 
     use super::super::{
         CatalogMode, CliExecutionMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks,
         OutputFormat, PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions,
-        execute_plan_with_spawner,
+        SyncRunnerSpawner, execute_plan_with_spawner,
     };
 
     proptest! {
@@ -352,9 +391,10 @@ mod execute_plan_with_spawner {
                     gate_config: None,
                     format: OutputFormat::Json,
                 };
+                let mut runner = FakeProcessRunner::new();
                 let out = execute_plan_with_spawner(
                     &opts,
-                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    SyncRunnerSpawner(&mut runner),
                     |_| {},
                     |_| {},
                 );
