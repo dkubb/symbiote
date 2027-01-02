@@ -582,6 +582,40 @@ fn allowlist_revisit_when_rejects_completed_task_ids_and_accepts_pending_or_non_
     Ok(())
 }
 
+/// `T-BUG-REVISIT-CHECK-MISSES-ARCHIVED-TASKS`: an entry that waits for a
+/// completed task is refused only until that task moves into the archive.
+#[test]
+fn allowlist_revisit_when_accepts_a_completed_task_once_it_is_archived() -> Result<(), String> {
+    let dir = TempDir::new("allowlist-revisit-archived")?;
+    write_valid_constraint_provenance_fixture(&dir)?;
+    let waiting = [AllowlistProvenanceDescriptor {
+        revisit_when: "T-DONE-1 replaces the legacy shim",
+        ..SAMPLE_ALLOWLIST_DESCRIPTORS[0]
+    }];
+    let check = || {
+        super::check_constraint_provenance_with(
+            &dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            &waiting,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+    };
+    let done = "- id: T-DONE-1\n  status: completed\n";
+    let open = "- id: T-EXAMPLE-2\n  status: pending\n";
+
+    // The completed task is still in the plan: the entry is refused.
+    dir.write("plan.yaml", &format!("tasks:\n{done}{open}"))?;
+    let refusal = check().err().ok_or("expected the completed task to be refused")?;
+    assert!(refusal.contains("cites completed task `T-DONE-1`"), "unexpected error: {refusal}");
+
+    // The same task in the archive: the entry is accepted.
+    dir.write("plan.yaml", &format!("tasks:\n{open}"))?;
+    dir.write("docs/plan-archive.yaml", &format!("tasks:\n{done}"))?;
+    assert_eq!(check(), Ok(()));
+    Ok(())
+}
+
 #[test]
 fn regex_edge_cases_enforce_ascii_bounds_and_delimiters_across_verify_checks() -> Result<(), String>
 {
