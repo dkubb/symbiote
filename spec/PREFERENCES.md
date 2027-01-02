@@ -217,6 +217,9 @@ stratum rubric plus compact hard constraints:
        mechanized. Prose cannot be mechanized completely at the limit, yet it
        stays on the ladder because it nudges humans and agents in the right
        direction while marking rules that have not yet graduated leftward.
+       Adopt every newly ratified good practice immediately at this manual rung
+       as if its supporting automation already exists, feeding real dogfood
+       friction back into planned tool specifications before coding (§4).
 
     Apply four operational guardrails across this five-rung ladder:
 
@@ -701,6 +704,23 @@ stratum rubric plus compact hard constraints:
       `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
       merge ancestry and ancestor-gated CI across all branches natively.
+- **Adopt proven practices immediately ("as-if" tool rule):** Practice every
+    newly identified, ratified good practice immediately at the `Prose`
+    (manual) rung as if its supporting automation already exists rather than
+    waiting for tools to be built (for example, manual Draft PR creation and
+    `gh run cancel` ahead of
+    `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)` and
+    `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`). Product workers record
+    concrete dogfood friction in `Outputs` §5 (keeping product PRs strictly
+    separate from SDLC and spec edits), and the planner or a dedicated
+    `plan.yaml` commit folds that friction into each planned tool's
+    specification before coding.
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md` and
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`) (`active`).
+    - `Revisit when:` every SDLC workflow transition is encoded directly as an
+      executable `sym` Petri-net workflow and no manual bootstrap rung remains.
 - **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
     engine, not only as a gate. When a DST oracle holds across thousands of
     seeds and captures a durable system law, promote that invariant upward into
