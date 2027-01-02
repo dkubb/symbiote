@@ -420,10 +420,10 @@ mod full_dispatch_and_adapters {
     use symbiote_runtime::{ClockDrainWait, ManualClock, OsTempIdPort};
 
     use super::super::{
-        CliCommand, DynProcessRunner, OutputFormat, ReadyProcessHandle, SyncRunnerSpawner,
-        execute_command_with, execute_command_with_clock_and_temp_id, execute_command_with_ports,
-        parse_cli_args, run_cli, run_cli_os_with_progress, run_cli_os_with_progress_and_interrupt,
-        run_cli_with_progress, system_env_var,
+        AppError, CliCommand, DynProcessRunner, OutputFormat, ReadyProcessHandle,
+        SyncRunnerSpawner, execute_command_with, execute_command_with_clock_and_temp_id,
+        execute_command_with_ports, parse_cli_args, run_cli, run_cli_os_with_progress,
+        run_cli_os_with_progress_and_interrupt, run_cli_with_progress, system_env_var,
     };
 
     struct UnifiedPropRunner {
@@ -1039,6 +1039,7 @@ mod full_dispatch_and_adapters {
             prop_assert!(exec_lines[0].contains("process_containment"));
 
             let mut run_lines: Vec<String> = Vec::new();
+            let overlong_url = format!("https://example.org/{}", "a".repeat(2025));
             let run_err = run_cli_os_with_progress_and_interrupt(
                 vec![
                     OsString::from("run"),
@@ -1047,14 +1048,17 @@ mod full_dispatch_and_adapters {
                     OsString::from("--goal"),
                     OsString::from("g"),
                     OsString::from("--base-url"),
-                    OsString::from("http://example.com/v1"),
+                    OsString::from(overlong_url),
                     OsString::from("--model"),
                     OsString::from("m"),
                 ],
                 &AtomicBool::new(false),
                 |line| run_lines.push(line.to_owned()),
             );
-            prop_assert!(run_err.is_err());
+            prop_assert!(
+                matches!(run_err, Err(AppError::InvalidConfig { field: "base_url", .. })),
+                "unexpected result: {run_err:?}"
+            );
             prop_assert_eq!(run_lines.len(), 1);
             prop_assert!(run_lines[0].contains("process_containment"));
 
