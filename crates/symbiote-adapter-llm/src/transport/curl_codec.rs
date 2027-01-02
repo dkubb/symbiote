@@ -131,10 +131,11 @@ verin::verus! {
             }
         }
 
-        /// Return the canonical NUL-free `curl` argv token verified inside Verus.
+        /// Return the canonical bounded NUL-free `curl` argv token verified inside Verus.
         pub(super) const fn wire_str(self) -> (out: &'static str)
             ensures
                 vstd::utf8::encode_utf8(out@) == self.spec_wire_bytes(),
+                vstd::utf8::encode_utf8(out@).len() <= symbiote_adapter_cli::MAX_COMMAND_ARG_BYTES,
                 spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
         {
             match self {
@@ -229,14 +230,16 @@ verin::verus! {
             }
         }
 
-        /// Convert this fixed `curl` token into a verified NUL-free [`CommandArg`].
+        /// Convert this fixed `curl` token into a verified bounded NUL-free [`CommandArg`].
         pub(super) fn to_command_arg(self) -> (out: CommandArg)
             ensures
                 out@ == self.spec_wire_bytes(),
+                out@.len() <= symbiote_adapter_cli::MAX_COMMAND_ARG_BYTES,
                 spec_cli_bytes_nul_free(out@),
         {
             let raw = self.wire_str();
-            // `wire_str` proves NUL-freedom in Verus, so `try_new` always returns `Some`.
+            // `wire_str` proves both `<= MAX_COMMAND_ARG_BYTES` (131_071) and NUL-freedom
+            // in Verus, so `try_new` always returns `Some`.
             let validated = StaticArgStr::try_new(raw).unwrap_or(StaticArgStr::empty());
             CommandArg::from_static_str(validated)
         }
@@ -668,6 +671,7 @@ verin::verus! {
         ensures
             spec_http_bytes_nul_free(vstd::utf8::encode_utf8(chars))
                 <==> spec_chars_nul_free(chars),
+            vstd::utf8::encode_utf8(chars).len() <= 4 * chars.len(),
         decreases chars.len(),
     {
         if chars.len() > 0 {

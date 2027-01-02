@@ -51,12 +51,21 @@ mod command_char {
 
 mod command_arg {
     mod try_new {
-        use symbiote_adapter_cli::CommandArg;
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
 
         #[test]
         fn accepts_nul_free_strings_and_rejects_nul_without_leaking_text() {
             let checked = CommandArg::try_new("ok".to_owned()).expect("ok");
             assert_eq!(checked.as_str(), "ok");
+
+            let exact = CommandArg::try_new("a".repeat(MAX_COMMAND_ARG_BYTES)).expect("max ok");
+            assert_eq!(exact.as_str().len(), MAX_COMMAND_ARG_BYTES);
+
+            let too_long =
+                CommandArg::try_new("s".repeat(MAX_COMMAND_ARG_BYTES + 1)).expect_err("too long");
+            assert!(too_long.to_string().contains("131072"), "{too_long}");
+            assert!(too_long.to_string().contains("131071"), "{too_long}");
+            assert!(!too_long.to_string().contains("ssss"), "{too_long}");
 
             let err = CommandArg::try_new("secret\0val".to_owned()).expect_err("NUL must fail");
             assert!(err.to_string().contains("NUL byte"), "{err}");
@@ -94,10 +103,22 @@ mod command_arg {
     }
 
     mod from_static_str {
-        use symbiote_adapter_cli::{CommandArg, StaticArgStr};
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES, StaticArgStr};
+
+        static MAX_STATIC_BYTES: [u8; MAX_COMMAND_ARG_BYTES] = [b'a'; MAX_COMMAND_ARG_BYTES];
+        static OVERSIZED_STATIC_BYTES: [u8; MAX_COMMAND_ARG_BYTES + 1] =
+            [b'a'; MAX_COMMAND_ARG_BYTES + 1];
+        static MAX_STATIC_STR: &str = match core::str::from_utf8(&MAX_STATIC_BYTES) {
+            Ok(s) => s,
+            Err(_) => "",
+        };
+        static OVERSIZED_STATIC_STR: &str = match core::str::from_utf8(&OVERSIZED_STATIC_BYTES) {
+            Ok(s) => s,
+            Err(_) => "",
+        };
 
         #[test]
-        fn validates_nul_freedom_and_builds_command_arg_preserving_exact_text() {
+        fn validates_length_and_nul_freedom_and_builds_command_arg_preserving_exact_text() {
             let empty = StaticArgStr::empty();
             assert_eq!(empty.as_str(), "");
             assert_eq!(CommandArg::from_static_str(empty).as_str(), "");
@@ -113,6 +134,10 @@ mod command_arg {
                 assert!(format!("{arg_str:?}").contains("--globoff"));
                 assert_eq!(CommandArg::from_static_str(arg_str).as_str(), "--globoff");
             }
+
+            let at_limit = StaticArgStr::try_new(MAX_STATIC_STR);
+            assert_eq!(at_limit.map(|s| s.as_str().len()), Some(MAX_COMMAND_ARG_BYTES));
+            assert_eq!(StaticArgStr::try_new(OVERSIZED_STATIC_STR), None);
 
             let with_newline = StaticArgStr::try_new("\n%{http_code}");
             assert_eq!(with_newline.map(StaticArgStr::as_str), Some("\n%{http_code}"));
@@ -167,7 +192,7 @@ mod command_arg {
     }
 
     mod try_concat {
-        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
+        use symbiote_adapter_cli::{CommandArg, CommandArgs, MAX_COMMAND_ARG_BYTES};
 
         #[test]
         fn concatenates_within_limit_and_reports_complete_overflow_length_across_all_parts() {
@@ -185,6 +210,13 @@ mod command_arg {
                     .expect_err("3-part overflow must fail");
             assert!(err.to_string().contains("131073"), "{err}");
             assert!(err.to_string().contains("131071"), "{err}");
+
+            // CommandArgs also rejects any single element past MAX_COMMAND_ARG_BYTES.
+            let args_err =
+                CommandArgs::try_new(vec!["ok".to_owned(), "m".repeat(MAX_COMMAND_ARG_BYTES + 1)])
+                    .expect_err("oversized arg in CommandArgs must fail");
+            assert!(args_err.to_string().contains("argument 2"), "{args_err}");
+            assert!(args_err.to_string().contains("131072"), "{args_err}");
         }
     }
 
@@ -203,34 +235,6 @@ mod command_arg {
                 .expect_err("pushing past 131071 must fail");
             assert!(err.to_string().contains("131073"), "{err}");
             assert_eq!(arg.as_str(), snapshot);
-        }
-    }
-
-    mod from_json {
-        use symbiote_adapter_cli::CommandArg;
-
-        #[test]
-        fn serializes_json_value_exactly_without_raw_nul() {
-            let json_val = serde_json::json!({"k": "a\0b"});
-            let json_arg = CommandArg::from_json(&json_val);
-            assert_eq!(json_arg.as_str(), json_val.to_string());
-            assert_eq!(json_arg.as_str(), r#"{"k":"a\u0000b"}"#);
-            assert!(!json_arg.as_str().contains('\0'));
-        }
-    }
-
-    mod concat {
-        use symbiote_adapter_cli::CommandArg;
-
-        #[test]
-        fn concatenates_validated_arguments_in_exact_order() {
-            assert_eq!(CommandArg::concat([]).as_str(), "");
-            let combined = CommandArg::concat([
-                static_command_arg!("-q"),
-                static_command_arg!("="),
-                static_command_arg!("7"),
-            ]);
-            assert_eq!(combined.as_str(), "-q=7");
         }
     }
 
@@ -275,18 +279,7 @@ mod command_arg {
             let arg = CommandArg::try_new("a-7".to_owned()).expect("valid arg");
             let chars: Vec<char> = arg.chars().map(CommandChar::as_char).collect();
             assert_eq!(chars, vec!['a', '-', '7']);
-        }
-    }
-
-    mod push_char {
-        #[test]
-        fn appends_validated_non_nul_characters_to_empty_and_non_empty_args() {
-            let mut empty = static_command_arg!("");
-            let a = static_command_arg!("a").chars().next().expect("a");
-            let upper = a.to_ascii_uppercase();
-            empty.push_char(a);
-            empty.push_char(upper);
-            assert_eq!(empty.as_str(), "aA");
+            assert_eq!(CommandChar::const_new::<'a'>().to_ascii_uppercase().as_char(), 'A');
         }
     }
 
@@ -353,14 +346,18 @@ mod command_arg {
             mod prompt_text {
                 use core::str::FromStr;
 
-                use symbiote_adapter_cli::{CommandArg, PromptText};
+                use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES, PromptText};
 
                 #[test]
-                fn converts_validated_prompt_text_infallibly() {
+                fn converts_bounded_prompt_text_and_rejects_131072_byte_prompt() {
                     let prompt = PromptText::from_str("hello\nworld").expect("prompt");
-                    let arg = CommandArg::from(&prompt);
+                    let arg = CommandArg::try_from(&prompt).expect("bounded prompt");
                     assert_eq!(arg.as_str(), "hello\nworld");
                     assert!(!arg.as_str().contains('\0'));
+
+                    let max_prompt =
+                        PromptText::try_new("p".repeat(MAX_COMMAND_ARG_BYTES + 1)).expect("131072");
+                    assert!(CommandArg::try_from(&max_prompt).is_err());
                 }
             }
         }
@@ -377,37 +374,6 @@ mod command_arg {
             let arg = CommandArg::from_path_text(&path);
             assert_eq!(arg.as_str(), path.as_str());
             assert!(!arg.as_str().contains('\0'));
-        }
-    }
-
-    mod from_prompt {
-        use core::str::FromStr;
-
-        use symbiote_adapter_cli::{CommandArg, PromptText};
-
-        #[test]
-        fn converts_validated_prompt_text_preserving_exact_bytes() {
-            let prompt = PromptText::from_str("Execute step 1\nline 2").expect("prompt");
-            let arg = CommandArg::from_prompt(&prompt);
-            assert_eq!(arg.as_str(), prompt.as_str());
-            assert!(!arg.as_str().contains('\0'));
-        }
-    }
-
-    mod concat_slice {
-        use symbiote_adapter_cli::CommandArg;
-
-        #[test]
-        fn concatenates_empty_and_multi_part_validated_slices_in_order() {
-            assert_eq!(CommandArg::concat_slice(&[]).as_str(), "");
-            let parts = [
-                static_command_arg!("--print"),
-                static_command_arg!("="),
-                CommandArg::try_new("hello-é".to_owned()).expect("arg"),
-            ];
-            let combined = CommandArg::concat_slice(&parts);
-            assert_eq!(combined.as_str(), "--print=hello-é");
-            assert!(!combined.as_str().contains('\0'));
         }
     }
 
@@ -447,7 +413,7 @@ mod command_arg {
             }
 
             #[test]
-            fn emits_nul_excluding_string_schema() {
+            fn emits_nul_excluding_bounded_string_schema() {
                 let schema = schemars::schema_for!(symbiote_adapter_cli::CommandArg);
                 let obj = schema.as_object();
                 assert_eq!(
@@ -455,9 +421,38 @@ mod command_arg {
                     Some("string")
                 );
                 assert_eq!(
+                    obj.and_then(|m| m.get("maxLength")).and_then(serde_json::Value::as_u64),
+                    Some(symbiote_adapter_cli::MAX_COMMAND_ARG_BYTES as u64)
+                );
+                let desc = obj
+                    .and_then(|m| m.get("description"))
+                    .and_then(serde_json::Value::as_str)
+                    .expect("CommandArg schema description");
+                assert!(desc.contains("Unicode characters"), "{desc}");
+                assert!(desc.contains("131,071 UTF-8 bytes"), "{desc}");
+                assert_eq!(
                     obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
                     Some("^[^\\u0000]*$")
                 );
+
+                let args_schema = schemars::schema_for!(symbiote_adapter_cli::CommandArgs);
+                let args_desc = args_schema
+                    .as_object()
+                    .and_then(|m| m.get("description"))
+                    .and_then(serde_json::Value::as_str)
+                    .expect("CommandArgs schema description");
+                assert!(args_desc.contains("Unicode characters"), "{args_desc}");
+                assert!(args_desc.contains("131,071 UTF-8 bytes"), "{args_desc}");
+
+                // 65_536 * 'é' has 65_536 Unicode chars (<= 131_071 maxLength) but
+                // 131_072 UTF-8 bytes (> 131_071), so CommandArgs deserialization rejects it.
+                let over_utf8 = "é".repeat(65_536);
+                assert_eq!((over_utf8.chars().count(), over_utf8.len()), (65_536, 131_072));
+                let json = serde_json::to_string(&vec![over_utf8]).expect("json");
+                let err = serde_json::from_str::<symbiote_adapter_cli::CommandArgs>(&json)
+                    .expect_err("131072-byte UTF-8 arg must fail deserialization");
+                assert!(err.to_string().contains("131072"), "{err}");
+                assert!(err.to_string().contains("131071"), "{err}");
             }
         }
     }
@@ -551,8 +546,9 @@ mod command_args {
             let cli_arg = CliArg::try_new("--verbose".to_owned()).expect("cli arg");
             let domain_arg = CommandArg::from_domain(&cli_arg);
             let json_val = serde_json::json!({"k": "a\0b"});
-            let json_arg = CommandArg::from_json(&json_val);
-            let combined = CommandArg::concat([static_arg.clone(), num32.clone()]);
+            let json_arg = CommandArg::try_from_json(&json_val).expect("small json");
+            let combined =
+                CommandArg::try_concat([static_arg.clone(), num32.clone()]).expect("small concat");
 
             let args = CommandArgs::from_validated_array([
                 static_arg, num32, num64, domain_arg, json_arg, combined,

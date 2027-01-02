@@ -66,12 +66,13 @@ mod command_char {
 mod command_arg {
     mod try_new {
         use proptest::prelude::*;
-        use symbiote_adapter_cli::CommandArg;
+        use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES};
 
         proptest! {
             #[test]
             fn accepts_valid_text_and_rejects_nul_without_leaking_text(
                 text in "[a-z0-9_-]{1,16}",
+                extra in 1usize..=4,
             ) {
                 let ok_arg = CommandArg::try_new(text.clone());
                 prop_assert_eq!(ok_arg.as_ref().map(CommandArg::as_str), Ok(text.as_str()));
@@ -82,6 +83,12 @@ mod command_arg {
                     prop_assert!(msg.contains("NUL byte"), "{msg}");
                     prop_assert!(!msg.contains("sekrit"), "{msg}");
                 }
+                let over_len = MAX_COMMAND_ARG_BYTES + extra;
+                let too_long = CommandArg::try_new("x".repeat(over_len));
+                prop_assert!(
+                    too_long.as_ref().is_err_and(|e| e.to_string().contains(&over_len.to_string())),
+                    "{too_long:?}"
+                );
             }
         }
     }
@@ -249,47 +256,6 @@ mod command_arg {
         }
     }
 
-    mod from_json {
-        use proptest::prelude::*;
-        use symbiote_adapter_cli::CommandArg;
-
-        proptest! {
-            #[test]
-            fn matches_json_serialization_without_raw_nul(text in "[a-z0-9_-]{1,16}") {
-                let json_val = serde_json::json!({"v": format!("{text}\0")});
-                let json_arg = CommandArg::from_json(&json_val);
-                prop_assert_eq!(json_arg.as_str(), json_val.to_string());
-                prop_assert!(!json_arg.as_str().contains('\0'));
-            }
-        }
-    }
-
-    mod concat {
-        use proptest::prelude::*;
-        use symbiote_adapter_cli::{CliArg, CommandArg};
-
-        proptest! {
-            #[test]
-            fn concatenates_validated_arguments_in_exact_order(
-                left in "[a-z0-9_-]{1,16}",
-                right in "[a-z0-9_-]{1,16}",
-            ) {
-                let empty = CommandArg::concat([]);
-                prop_assert_eq!(empty.as_str(), "");
-                if let (Ok(left_cli), Ok(right_cli)) =
-                    (CliArg::try_new(left.clone()), CliArg::try_new(right.clone()))
-                {
-                    let combined = CommandArg::concat([
-                        CommandArg::from_domain(&left_cli),
-                        static_command_arg!(":"),
-                        CommandArg::from_domain(&right_cli),
-                    ]);
-                    prop_assert_eq!(combined.as_str(), format!("{left}:{right}"));
-                }
-            }
-        }
-    }
-
     mod concat_short {
         use proptest::prelude::*;
         use symbiote_adapter_cli::{
@@ -374,29 +340,10 @@ mod command_arg {
                     let chars: Vec<char> = arg.chars().map(CommandChar::as_char).collect();
                     let expected: Vec<char> = text.chars().collect();
                     prop_assert_eq!(chars, expected);
-                }
-            }
-        }
-    }
-
-    mod push_char {
-        use proptest::prelude::*;
-        use symbiote_adapter_cli::CommandArg;
-
-        proptest! {
-            #[test]
-            fn appends_validated_characters_in_order(
-                base in "[a-z0-9_-]{0,12}",
-                extra in "[a-z0-9_-]{1,8}",
-            ) {
-                let base_arg = CommandArg::try_new(base.clone());
-                let extra_arg = CommandArg::try_new(extra.clone());
-                prop_assert!(base_arg.is_ok() && extra_arg.is_ok());
-                if let (Ok(mut built), Ok(extra_arg)) = (base_arg, extra_arg) {
-                    for ch in extra_arg.chars() {
-                        built.push_char(ch);
-                    }
-                    prop_assert_eq!(built.as_str(), format!("{base}{extra}"));
+                    prop_assert_eq!(
+                        CommandChar::const_new::<'a'>().to_ascii_uppercase().as_char(),
+                        'A'
+                    );
                 }
             }
         }
@@ -460,32 +407,27 @@ mod command_arg {
         }
     }
 
-    mod from_prompt {
-        use proptest::prelude::*;
-        use symbiote_adapter_cli::{CommandArg, PromptText};
-
-        proptest! {
-            #[test]
-            fn preserves_exact_validated_prompt_bytes(raw in "[^\\x00]{1,64}") {
-                let prompt = PromptText::try_new(raw.clone())
-                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
-                let arg = CommandArg::from_prompt(&prompt);
-                prop_assert_eq!(arg.as_str(), raw.as_str());
-                prop_assert!(!arg.as_str().contains('\0'));
-            }
-        }
-    }
-
     mod from_static_str {
         use proptest::prelude::*;
-        use symbiote_adapter_cli::{CommandArg, CommandArgs, StaticArgStr};
+        use symbiote_adapter_cli::{CommandArg, CommandArgs, MAX_COMMAND_ARG_BYTES, StaticArgStr};
 
         const VALID_SAMPLES: &[&str] = &["", "-q", "-sS", "--globoff", "\n%{http_code}", "-K", "-"];
         const INVALID_SAMPLES: &[&str] = &["\0", "a\0", "\0b", "mid\0nul"];
+        static MAX_STATIC_BYTES: [u8; MAX_COMMAND_ARG_BYTES] = [b'a'; MAX_COMMAND_ARG_BYTES];
+        static OVERSIZED_STATIC_BYTES: [u8; MAX_COMMAND_ARG_BYTES + 1] =
+            [b'a'; MAX_COMMAND_ARG_BYTES + 1];
+        static MAX_STATIC_STR: &str = match core::str::from_utf8(&MAX_STATIC_BYTES) {
+            Ok(s) => s,
+            Err(_) => "",
+        };
+        static OVERSIZED_STATIC_STR: &str = match core::str::from_utf8(&OVERSIZED_STATIC_BYTES) {
+            Ok(s) => s,
+            Err(_) => "",
+        };
 
         proptest! {
             #[test]
-            fn accepts_nul_free_static_slices_and_rejects_embedded_nul(
+            fn accepts_bounded_nul_free_static_slices_and_rejects_oversized_or_nul(
                 valid_idx in 0usize..7usize,
                 invalid_idx in 0usize..4usize,
             ) {
@@ -510,30 +452,12 @@ mod command_arg {
                     prop_assert_eq!(args[0].as_str(), sample);
                 }
 
+                prop_assert_eq!(
+                    StaticArgStr::try_new(MAX_STATIC_STR).map(|s| s.as_str().len()),
+                    Some(MAX_COMMAND_ARG_BYTES)
+                );
+                prop_assert_eq!(StaticArgStr::try_new(OVERSIZED_STATIC_STR), None);
                 prop_assert_eq!(StaticArgStr::try_new(INVALID_SAMPLES[invalid_idx]), None);
-            }
-        }
-    }
-
-    mod concat_slice {
-        use proptest::prelude::*;
-        use symbiote_adapter_cli::CommandArg;
-
-        proptest! {
-            #[test]
-            fn concatenates_arbitrary_validated_parts_in_order(
-                raws in prop::collection::vec("[a-zA-Z0-9é=_-]{0,12}", 0..6),
-            ) {
-                let mut parts = Vec::with_capacity(raws.len());
-                for raw in &raws {
-                    let arg = CommandArg::try_new(raw.clone())
-                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
-                    parts.push(arg);
-                }
-                let expected: String = raws.concat();
-                let combined = CommandArg::concat_slice(&parts);
-                prop_assert_eq!(combined.as_str(), expected.as_str());
-                prop_assert!(!combined.as_str().contains('\0'));
             }
         }
     }
@@ -583,12 +507,21 @@ mod command_arg {
 
             proptest::proptest! {
                 #[test]
-                fn emits_exact_nul_excluding_string_schema(_seed in 0u8..=4u8) {
+                fn emits_exact_nul_excluding_bounded_string_schema(_seed in 0u8..=4u8) {
                     let schema = schemars::schema_for!(symbiote_adapter_cli::CommandArg);
                     let obj = schema.as_object();
                     proptest::prop_assert_eq!(
                         obj.and_then(|m| m.get("type")).and_then(serde_json::Value::as_str),
                         Some("string")
+                    );
+                    proptest::prop_assert_eq!(
+                        obj.and_then(|m| m.get("maxLength")).and_then(serde_json::Value::as_u64),
+                        Some(symbiote_adapter_cli::MAX_COMMAND_ARG_BYTES as u64)
+                    );
+                    proptest::prop_assert!(
+                        obj.and_then(|m| m.get("description"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|d| d.contains("UTF-8 bytes"))
                     );
                     proptest::prop_assert_eq!(
                         obj.and_then(|m| m.get("pattern")).and_then(serde_json::Value::as_str),
@@ -647,16 +580,21 @@ mod command_arg {
         mod symbiote_provider_contract {
             mod prompt_text {
                 use proptest::prelude::*;
-                use symbiote_adapter_cli::{CommandArg, PromptText};
+                use symbiote_adapter_cli::{CommandArg, MAX_COMMAND_ARG_BYTES, PromptText};
 
                 proptest! {
                     #[test]
-                    fn converts_validated_prompt_text_without_nul(raw in "[^\\x00]{1,64}") {
+                    fn converts_bounded_prompt_text_and_rejects_oversized(raw in "[^\\x00]{1,64}") {
                         let prompt = PromptText::try_new(raw.clone())
                             .map_err(|err| TestCaseError::fail(err.to_string()))?;
-                        let arg = CommandArg::from(&prompt);
+                        let arg = CommandArg::try_from(&prompt)
+                            .map_err(|err| TestCaseError::fail(err.to_string()))?;
                         prop_assert_eq!(arg.as_str(), raw.as_str());
                         prop_assert!(!arg.as_str().contains('\0'));
+
+                        let over = PromptText::try_new("p".repeat(MAX_COMMAND_ARG_BYTES + 1))
+                            .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                        prop_assert!(CommandArg::try_from(&over).is_err());
                     }
                 }
             }
@@ -739,6 +677,11 @@ mod command_args {
                     .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 prop_assert_eq!(at_max.as_slice(), max_raw.as_slice());
                 prop_assert!(CommandArgs::try_new(vec!["x".to_owned(); 129]).is_err());
+                let over_arg = CommandArgs::try_new(vec![
+                    "ok".to_owned(),
+                    "x".repeat(symbiote_adapter_cli::MAX_COMMAND_ARG_BYTES + 1),
+                ]);
+                prop_assert!(over_arg.as_ref().is_err_and(|e| e.to_string().contains("argument 2")));
             }
         }
     }
@@ -784,8 +727,10 @@ mod command_args {
                 if let Ok(cli_arg) = CliArg::try_new(text.clone()) {
                     let domain_arg = CommandArg::from_domain(&cli_arg);
                     let json_val = serde_json::json!({"v": format!("{text}\0")});
-                    let json_arg = CommandArg::from_json(&json_val);
-                    let built = CommandArg::concat([static_command_arg!("p-"), domain_arg.clone()]);
+                    let json_arg = CommandArg::try_from_json(&json_val)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                    let built = CommandArg::try_concat([static_command_arg!("p-"), domain_arg.clone()])
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
 
                     let args = CommandArgs::from_validated_array([
                         static_command_arg!("--flag"),

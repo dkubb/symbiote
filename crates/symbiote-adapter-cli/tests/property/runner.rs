@@ -5084,6 +5084,8 @@ mod batch_c2_runner_leaf_contracts {
                     .ok()
                     .and_then(|a| crate::provider::ExtraCliArgs::try_new(vec![a]).ok())
                     .unwrap_or_else(crate::provider::ExtraCliArgs::empty);
+                let prompt_arg = crate::runner::CommandArg::try_from(&prompt)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let prov_full = CommandArgs::from_provider_parts(
                     &[crate::static_command_arg!("--flag")],
                     Some((
@@ -5091,14 +5093,14 @@ mod batch_c2_runner_leaf_contracts {
                         crate::static_command_arg!("s.json"),
                     )),
                     model.as_ref(),
-                    crate::runner::CommandArg::from(&prompt),
+                    prompt_arg.clone(),
                     &extra_non_empty,
                 );
                 let prov_min = CommandArgs::from_provider_parts(
                     &[crate::static_command_arg!("--flag")],
                     None,
                     None,
-                    crate::runner::CommandArg::from(&prompt),
+                    prompt_arg,
                     &crate::provider::ExtraCliArgs::empty(),
                 );
                 prop_assert!(prov_full.len() > prov_min.len());

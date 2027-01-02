@@ -129,6 +129,7 @@ verin::verus! {
         pub(crate) const fn wire_str(self) -> (out: &'static str)
             ensures
                 vstd::utf8::encode_utf8(out@) == self.spec_wire_bytes(),
+                vstd::utf8::encode_utf8(out@).len() <= crate::runner::types::MAX_COMMAND_ARG_BYTES,
                 crate::runner::types::spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
         {
             match self {
