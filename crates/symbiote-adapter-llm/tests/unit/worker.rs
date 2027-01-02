@@ -23,6 +23,7 @@ use symbiote_runtime::{
 use super::{
     ConcurrentOpenResponsesWorkerPort, MAX_STOPPING_CANCEL_ATTEMPTS, OpenResponsesWorkerPort,
 };
+use crate::accounting::{ToolDefinition, ToolDefinitions, ToolDescription, ToolName};
 use crate::config::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig, TimeoutSecs};
 use crate::transport::{
     FakeHttpTransport, HttpHeaderName, HttpHeaderValue, HttpRequest, HttpResponse,
@@ -125,6 +126,46 @@ mod open_responses_worker_port {
         let mut transport = FakeHttpTransport::new();
         push_ok_body(&mut transport, raw);
         transport
+    }
+
+    /// Characterizes `T-BUG-REQUEST-SIZE-PROOF-OMITS-TOOLS`: the size proof in `transport/types.rs`
+    /// says that every valid request fits into `HttpBody`, but it does not count the tools. The
+    /// port accepts this config and then refuses each job before it calls the provider.
+    #[test]
+    fn valid_tools_can_make_every_request_too_large_to_send() {
+        let tools_with_schema_of = |bytes: usize| {
+            let parameters = json!({"type": "object", "description": "x".repeat(bytes)});
+            let tools: Option<Vec<_>> = (0..64)
+                .map(|number| {
+                    ToolName::from_str(&format!("tool_{number}"))
+                        .ok()
+                        .zip(ToolDescription::from_str("Look up a record").ok())
+                        .map(|(name, text)| {
+                            ToolDefinition::new(name, text, parameters.clone(), true)
+                        })
+                })
+                .collect();
+            tools.and_then(|tools| ToolDefinitions::try_new(tools).ok())
+        };
+        for (schema_bytes, reason, sent_requests) in
+            [(1_024, None, 1), (16_384, Some(FailureKind::ValidationRejected), 0)]
+        {
+            let config = sample_config(false)
+                .zip(tools_with_schema_of(schema_bytes))
+                .map(|(config, tools)| config.with_tools(tools));
+            assert!(config.is_some(), "64 tools of {schema_bytes} bytes are a valid config");
+
+            let outcome = config.map(|config| {
+                let answer =
+                    completed_envelope(r#"{"outcome":1,"context_delta":[],"expansion":null}"#);
+                let mut port =
+                    OpenResponsesWorkerPort::new(config, body_answer(&answer), Vec::new());
+                let reason = failure_of(&mut port);
+                (reason, port.transport().recorded().len())
+            });
+
+            assert_eq!(outcome, Some((reason, sent_requests)), "{schema_bytes} bytes per tool");
+        }
     }
 
     #[test]
