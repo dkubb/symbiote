@@ -664,13 +664,20 @@ fn assert_ten_task_desc_rejected_with_zero_spawns(
     Ok(())
 }
 
+fn provider_max_prompt_bytes(provider: &str) -> usize {
+    match provider {
+        "agy" => symbiote_adapter_cli::MAX_AGY_PRINT_PROMPT_BYTES,
+        _ => symbiote_adapter_cli::MAX_PROMPT_BYTES,
+    }
+}
+
 fn assert_ten_task_job_id_overflow_zero_spawns(
     provider: &'static str,
     is_dry_run: bool,
 ) -> Result<(), Box<dyn Error>> {
-    use symbiote_adapter_cli::MAX_PROMPT_BYTES;
     use symbiote_kernel::JobId;
 
+    let provider_limit = provider_max_prompt_bytes(provider);
     let mode_label = if is_dry_run { "dry" } else { "exec" };
     let root = OwnedTempDir::create(&format!("symbiote-ten-overflow-{mode_label}-{provider}"))?;
     let (plan, state) = (root.path().join("plan.yaml"), root.path().join("state"));
@@ -680,7 +687,7 @@ fn assert_ten_task_job_id_overflow_zero_spawns(
         measure_ten_task_final_prompt_len(&plan, provider, "\\x01", JobId::const_new::<10>())?;
     assert_eq!(base_len_job_10, base_len_job_1 + 1, "{provider}: JobId(10) adds 1 byte");
 
-    let delta_job_1 = MAX_PROMPT_BYTES - base_len_job_1;
+    let delta_job_1 = provider_limit - base_len_job_1;
     let overflow_desc = build_exact_yaml_escaped_desc(delta_job_1);
     assert_eq!(
         measure_ten_task_final_prompt_len(
@@ -689,8 +696,8 @@ fn assert_ten_task_job_id_overflow_zero_spawns(
             &overflow_desc,
             JobId::const_new::<1>()
         )?,
-        MAX_PROMPT_BYTES,
-        "{provider}: overflow_desc at JobId(1) must render to exact MAX_PROMPT_BYTES"
+        provider_limit,
+        "{provider}: overflow_desc at JobId(1) must render to exact provider limit"
     );
     assert_eq!(
         measure_ten_task_final_prompt_len(
@@ -699,8 +706,8 @@ fn assert_ten_task_job_id_overflow_zero_spawns(
             &overflow_desc,
             JobId::const_new::<10>()
         )?,
-        MAX_PROMPT_BYTES + 1,
-        "{provider}: overflow_desc at JobId(10) must render to MAX_PROMPT_BYTES + 1"
+        provider_limit + 1,
+        "{provider}: overflow_desc at JobId(10) must render to provider limit + 1"
     );
     assert_ten_task_desc_rejected_with_zero_spawns(
         &plan,
@@ -714,7 +721,7 @@ fn assert_ten_task_job_id_overflow_zero_spawns(
     // One-byte-over companion to the worst-case JobId::MAX budget: fits at 18 digits,
     // overflows by 1 byte at 19-digit JobId::MAX, and must reject with zero spawns.
     let base_len_job_max = measure_ten_task_final_prompt_len(&plan, provider, "\\x01", JobId::MAX)?;
-    let one_over_fit_desc = build_exact_yaml_escaped_desc(MAX_PROMPT_BYTES - base_len_job_max + 1);
+    let one_over_fit_desc = build_exact_yaml_escaped_desc(provider_limit - base_len_job_max + 1);
     assert_eq!(
         measure_ten_task_final_prompt_len(
             &plan,
@@ -722,13 +729,13 @@ fn assert_ten_task_job_id_overflow_zero_spawns(
             &one_over_fit_desc,
             JobId::const_new::<999_999_999_999_999_999>(),
         )?,
-        MAX_PROMPT_BYTES,
+        provider_limit,
         "{provider}: one_over_fit_desc must still fit at 18-digit JobId"
     );
     assert_eq!(
         measure_ten_task_final_prompt_len(&plan, provider, &one_over_fit_desc, JobId::MAX)?,
-        MAX_PROMPT_BYTES + 1,
-        "{provider}: one_over_fit_desc at JobId::MAX must render to MAX_PROMPT_BYTES + 1"
+        provider_limit + 1,
+        "{provider}: one_over_fit_desc at JobId::MAX must render to provider limit + 1"
     );
     assert_ten_task_desc_rejected_with_zero_spawns(
         &plan,
@@ -743,20 +750,20 @@ fn assert_ten_task_job_id_overflow_zero_spawns(
 fn assert_ten_task_worst_case_budget_completes(
     provider: &'static str,
 ) -> Result<(), Box<dyn Error>> {
-    use symbiote_adapter_cli::MAX_PROMPT_BYTES;
     use symbiote_kernel::JobId;
 
+    let provider_limit = provider_max_prompt_bytes(provider);
     let root = OwnedTempDir::create(&format!("symbiote-ten-fit-{provider}"))?;
     let (plan, state) = (root.path().join("plan.yaml"), root.path().join("state"));
     let base_len_job_1 =
         measure_ten_task_final_prompt_len(&plan, provider, "\\x01", JobId::const_new::<1>())?;
     let base_len_job_max = measure_ten_task_final_prompt_len(&plan, provider, "\\x01", JobId::MAX)?;
     assert_eq!(base_len_job_max, base_len_job_1 + 18, "{provider}: max JobId adds 18 bytes");
-    let fit_desc = build_exact_yaml_escaped_desc(MAX_PROMPT_BYTES - base_len_job_max);
+    let fit_desc = build_exact_yaml_escaped_desc(provider_limit - base_len_job_max);
     assert_eq!(
         measure_ten_task_final_prompt_len(&plan, provider, &fit_desc, JobId::MAX)?,
-        MAX_PROMPT_BYTES,
-        "{provider}: fit_desc at JobId::MAX must render to exact MAX_PROMPT_BYTES"
+        provider_limit,
+        "{provider}: fit_desc at JobId::MAX must render to exact provider limit"
     );
     fs::write(&plan, build_ten_task_chain_yaml(&fit_desc))?;
     let (plan_s, state_s) = (plan.to_str().ok_or("UTF-8")?, state.to_str().ok_or("UTF-8")?);
@@ -811,8 +818,8 @@ fn assert_ten_task_worst_case_budget_completes(
     );
     assert_eq!(
         exec_prompts[9].len(),
-        MAX_PROMPT_BYTES - 17,
-        "{provider}: tenth task at JobId(10) must be 17 bytes below MAX_PROMPT_BYTES"
+        provider_limit - 17,
+        "{provider}: tenth task at JobId(10) must be 17 bytes below provider limit"
     );
     let status = inspect_session_status(exec_opts.state_dir.as_ref().ok_or("state dir")?)?;
     assert_eq!(

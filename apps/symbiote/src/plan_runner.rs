@@ -1021,12 +1021,15 @@ fn compile_plan_for_execution(
         })?;
     }
     let catalog_ids = catalog_ids_for_mode(options.catalog);
-    let profile = options.provider.to_cli_provider_kind().schema_profile();
+    let provider = options.provider.to_cli_provider_kind();
+    let profile = provider.schema_profile();
+    let max_prompt_bytes = provider.max_prompt_bytes();
     initial_plan_context(options).and_then(|initial_context| {
         let preflight = PromptPreflight {
             initial_context: &initial_context,
             catalog_ids: &catalog_ids,
             profile,
+            max_prompt_bytes,
         };
         routing
             .bind(&compiled, &preflight)

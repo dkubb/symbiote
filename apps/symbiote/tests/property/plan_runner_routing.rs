@@ -225,6 +225,67 @@ mod render_task_instructions {
                 }
             }
         }
+
+        #[test]
+        fn rejects_agy_preflight_past_131063_without_spawning(over_delta in 1usize..=9) {
+            let Ok(dir) = OwnedDir::new() else {
+                return Err(TestCaseError::fail("temp dir"));
+            };
+            let plan_file = dir.0.join("plan.yaml");
+            let plan_s = plan_file.to_string_lossy().into_owned();
+            let probe_yaml =
+                "tasks:\n- id: T-1\n  title: Sized\n  description: \"\\a\"\n  status: pending\n";
+            prop_assert!(fs::write(&plan_file, probe_yaml).is_ok());
+            let Ok(CliCommand::RunPlan(agy_opts)) =
+                parse_cli_args(["run-plan", &plan_s, "--provider", "agy"])
+            else {
+                return Err(TestCaseError::fail("agy cli"));
+            };
+            let mut probe_prompts = Vec::new();
+            let clock = ManualClock::new();
+            let probe_res = execute_plan_with_spawner_and_clock(
+                &agy_opts,
+                GateCaptureSpawner { prompts: &mut probe_prompts, gate_calls: 0 },
+                &clock,
+                |_| {},
+                |_| {},
+            );
+            prop_assert!(probe_res.is_ok());
+            let Some(base_runtime_len) = probe_prompts.first().map(String::len) else {
+                return Err(TestCaseError::fail("probe prompt"));
+            };
+            let job_id_delta = symbiote_kernel::MAX_JOB_ID.to_string().len() - 1;
+            let base_preflight_len = base_runtime_len + job_id_delta;
+            let over_delta_total =
+                symbiote_adapter_cli::MAX_AGY_PRINT_PROMPT_BYTES - base_preflight_len + over_delta;
+            let extra_ctrl = over_delta_total / 8;
+            let extra_ascii = over_delta_total % 8;
+            let mut desc = String::with_capacity(2 + extra_ctrl * 2 + extra_ascii);
+            desc.push_str(r"\a");
+            for _ in 0..extra_ctrl {
+                desc.push_str(r"\a");
+            }
+            for _ in 0..extra_ascii {
+                desc.push('a');
+            }
+            let over_yaml = format!(
+                "tasks:\n- id: T-1\n  title: Sized\n  description: \"{desc}\"\n  status: pending\n"
+            );
+            prop_assert!(fs::write(&plan_file, over_yaml).is_ok());
+            let mut over_prompts = Vec::new();
+            let over_res = execute_plan_with_spawner_and_clock(
+                &agy_opts,
+                GateCaptureSpawner { prompts: &mut over_prompts, gate_calls: 0 },
+                &clock,
+                |_| {},
+                |_| {},
+            );
+            prop_assert!(
+                matches!(over_res, Err(AppError::InvalidConfig { field: "instructions", .. })),
+                "{over_res:?}"
+            );
+            prop_assert!(over_prompts.is_empty());
+        }
     }
 }
 

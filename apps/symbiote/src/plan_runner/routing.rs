@@ -10,8 +10,8 @@ use vstd::prelude::{View, int, nat};
 
 use symbiote_adapter_cli::{
     AnswerRule, CapabilityTaskRouter, CliExecutionMode, CliTaskRoute, CliTimeoutSecs, CommandSpec,
-    ProcessError, ProcessSpawner, PromptText, ResponseSchemaProfile, SyntheticOutcome, TaskRoute,
-    TaskRouteKey, WorkingDir, render_routed_job_prompt_for_profile,
+    MAX_PROMPT_BYTES, ProcessError, ProcessSpawner, PromptText, ResponseSchemaProfile,
+    SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir, render_routed_job_prompt_for_profile,
 };
 use symbiote_atlas::PatternId;
 use symbiote_context::{Context, EffectiveInput};
@@ -521,6 +521,7 @@ pub(super) struct PromptPreflight<'a> {
     pub(super) initial_context: &'a Context<String>,
     pub(super) catalog_ids: &'a [PatternId],
     pub(super) profile: ResponseSchemaProfile,
+    pub(super) max_prompt_bytes: usize,
 }
 
 fn preflight_routed_task_prompt(
@@ -543,7 +544,18 @@ fn preflight_routed_task_prompt(
         preflight.profile,
     );
     AnswerRule::DoneOrNotDone.append_to(&mut rendered);
-    checked_prompt_text(rendered).map(|_| ())
+    let prompt = checked_prompt_text(rendered)?;
+    let actual = prompt.as_str().len();
+    if actual > preflight.max_prompt_bytes {
+        return Err(AppError::InvalidConfig {
+            field: "instructions",
+            detail: format!(
+                "rendered task prompt length {actual} bytes exceeds provider limit {} bytes",
+                preflight.max_prompt_bytes
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn route_task_binding(
@@ -685,6 +697,7 @@ pub(super) fn build_plan_router_with_gates(
         initial_context: &empty_context,
         catalog_ids: &[],
         profile: ResponseSchemaProfile::Standard,
+        max_prompt_bytes: MAX_PROMPT_BYTES,
     };
     let routing = PlanRouting::resolve(plan_path, compiled, mode, gate_config)?;
     let (router, gate_routes, steps) = routing.bind(compiled, &preflight)?;

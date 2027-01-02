@@ -229,6 +229,155 @@ mod render_task_instructions {
             assert!(matches!(err, AppError::InvalidConfig { field: "instructions", .. }));
         }
     }
+
+    struct ProviderPromptSpawner<'a> {
+        spawns: &'a mut Vec<usize>,
+    }
+
+    impl ProcessSpawner for ProviderPromptSpawner<'_> {
+        type Handle = ReadyHandle;
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            if let Some(prompt) =
+                spec.args.as_slice().iter().find_map(|arg| arg.strip_prefix("--print="))
+            {
+                self.spawns.push(prompt.len());
+                let payload = json!({
+                    "status": "SUCCESS",
+                    "structured_output": { "outcome": 1, "context_delta": [] }
+                })
+                .to_string();
+                return Ok(ReadyHandle(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    payload,
+                    String::new(),
+                ))));
+            }
+            self.spawns.push(spec.stdin.as_str().len());
+            let payload = r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[]}"}}"#.to_owned();
+            Ok(ReadyHandle(Some(ProcessOutput::new(ProcessExit::SUCCESS, payload, String::new()))))
+        }
+    }
+
+    fn yaml_description_for_delta(delta: usize) -> String {
+        let extra_ctrl = delta / 8;
+        let extra_ascii = delta % 8;
+        let mut out = String::with_capacity(2 + extra_ctrl * 2 + extra_ascii);
+        out.push_str(r"\a");
+        for _ in 0..extra_ctrl {
+            out.push_str(r"\a");
+        }
+        for _ in 0..extra_ascii {
+            out.push('a');
+        }
+        out
+    }
+
+    #[test]
+    fn enforces_agy_131063_preflight_limit_while_preserving_codex_131072() {
+        let dir = OwnedDir::new("agy-preflight");
+        let plan_file = dir.0.join("plan.yaml");
+        let plan_s = plan_file.to_string_lossy().into_owned();
+
+        let probe_yaml =
+            "tasks:\n- id: T-1\n  title: Sized\n  description: \"\\a\"\n  status: pending\n";
+        assert!(fs::write(&plan_file, probe_yaml).is_ok());
+        let agy_cmd = parse_cli_args(["run-plan", &plan_s, "--provider", "agy"]).expect("agy cli");
+        let CliCommand::RunPlan(agy_opts) = agy_cmd else {
+            assert!(matches!(agy_cmd, CliCommand::RunPlan(_)));
+            return;
+        };
+        let codex_cmd =
+            parse_cli_args(["run-plan", &plan_s, "--provider", "codex"]).expect("codex cli");
+        let CliCommand::RunPlan(codex_opts) = codex_cmd else {
+            assert!(matches!(codex_cmd, CliCommand::RunPlan(_)));
+            return;
+        };
+
+        let mut agy_probe_spawns = Vec::new();
+        assert!(
+            execute_plan_with_spawner(
+                &agy_opts,
+                ProviderPromptSpawner { spawns: &mut agy_probe_spawns },
+                |_| {},
+                |_| {},
+            )
+            .is_ok()
+        );
+        assert_eq!(agy_probe_spawns.len(), 1);
+        // Preflight uses worst-case MAX_JOB_ID (19 decimal digits) vs JobId(1) (1 digit).
+        let job_id_delta = symbiote_kernel::MAX_JOB_ID.to_string().len() - 1;
+        let base_preflight_len = agy_probe_spawns[0] + job_id_delta;
+
+        // Exact 131_063-byte agy preflight succeeds.
+        let exact_desc = yaml_description_for_delta(
+            symbiote_adapter_cli::MAX_AGY_PRINT_PROMPT_BYTES - base_preflight_len,
+        );
+        let exact_yaml = format!(
+            "tasks:\n- id: T-1\n  title: Sized\n  description: \"{exact_desc}\"\n  status: pending\n"
+        );
+        assert!(fs::write(&plan_file, exact_yaml).is_ok());
+        let mut exact_spawns = Vec::new();
+        assert!(
+            execute_plan_with_spawner(
+                &agy_opts,
+                ProviderPromptSpawner { spawns: &mut exact_spawns },
+                |_| {},
+                |_| {},
+            )
+            .is_ok()
+        );
+        assert_eq!(exact_spawns.len(), 1);
+
+        // 131_064-byte agy preflight fails closed before any process spawn.
+        let over_desc = format!("{exact_desc}a");
+        let over_yaml = format!(
+            "tasks:\n- id: T-1\n  title: Sized\n  description: \"{over_desc}\"\n  status: pending\n"
+        );
+        assert!(fs::write(&plan_file, over_yaml).is_ok());
+        let mut over_spawns = Vec::new();
+        let over_err = execute_plan_with_spawner(
+            &agy_opts,
+            ProviderPromptSpawner { spawns: &mut over_spawns },
+            |_| {},
+            |_| {},
+        )
+        .expect_err("131064-byte agy plan preflight must fail closed");
+        assert!(matches!(over_err, AppError::InvalidConfig { field: "instructions", .. }));
+        assert_eq!(over_spawns, [0usize; 0]);
+
+        // Codex preserves the full 131_072-byte stdin prompt budget.
+        let mut codex_probe_spawns = Vec::new();
+        assert!(fs::write(&plan_file, probe_yaml).is_ok());
+        assert!(
+            execute_plan_with_spawner(
+                &codex_opts,
+                ProviderPromptSpawner { spawns: &mut codex_probe_spawns },
+                |_| {},
+                |_| {},
+            )
+            .is_ok()
+        );
+        let codex_base_preflight_len = codex_probe_spawns[0] + job_id_delta;
+        let codex_desc = yaml_description_for_delta(
+            symbiote_adapter_cli::MAX_PROMPT_BYTES - codex_base_preflight_len,
+        );
+        let codex_yaml = format!(
+            "tasks:\n- id: T-1\n  title: Sized\n  description: \"{codex_desc}\"\n  status: pending\n"
+        );
+        assert!(fs::write(&plan_file, codex_yaml).is_ok());
+        let mut codex_spawns = Vec::new();
+        assert!(
+            execute_plan_with_spawner(
+                &codex_opts,
+                ProviderPromptSpawner { spawns: &mut codex_spawns },
+                |_| {},
+                |_| {},
+            )
+            .is_ok()
+        );
+        assert_eq!(codex_spawns.len(), 1);
+    }
 }
 
 mod build_plan_router {
