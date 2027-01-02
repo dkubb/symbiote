@@ -144,8 +144,9 @@ Stage 3). Symbiote's Stage 3–4 publication sequence before pushing:
    `dag-chart --file plan.yaml validate --repo . --baseline-ref HEAD --require-evidence`,
    and final-`HEAD` `cargo xtask ci` / `plan_08`), and publish via
    [`workflow-nets.md`](workflow-nets.md) §3 Stage 4 step 3 (pinned lease push,
-   Stage 3 mapping comment, zero unresolved threads, `gh pr ready`, Linux CI,
-   and `cargo xtask merge-pr`). After landing on the PR target branch,
+   Stage 3 mapping comment, zero unresolved threads, `cargo xtask pr edit` if
+   needed, `gh pr ready`, Linux CI, and `cargo xtask pr merge`). After landing
+   on the PR target branch,
    re-validate with `--baseline-ref origin/<target>` (and
    `--baseline-ref origin/main` once a stacked branch reaches `main`).
 

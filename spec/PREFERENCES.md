@@ -773,7 +773,7 @@ stratum rubric plus compact hard constraints:
     short command illustrations without multi-line defensive bash or zsh
     scripts, control-flow loops, or shell portability workarounds. Encode
     defensive workflow checks and automation in tested Rust under `xtask`
-    (`planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`,
+    (`cargo xtask pr <create|edit|merge>` active, local CI cancellation
     `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`).
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.

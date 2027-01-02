@@ -905,6 +905,13 @@ impl RepoSlug {
     pub fn repo(&self) -> &str {
         self.as_str().split_once('/').map_or("", |(_, repo)| repo)
     }
+
+    /// Return the host-qualified `github.com/<owner>/<repo>` repository
+    /// identifier so `gh --repo` cannot be redirected by `GH_HOST`.
+    #[must_use]
+    pub fn github_host_qualified(&self) -> String {
+        format!("github.com/{self}")
+    }
 }
 
 mod check_runs {
@@ -4853,7 +4860,7 @@ pub use pr_cli::{PrCliFlag, PrExecutionMode};
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PrHygieneViolationKind {
-    /// Template HTML comment placeholder marker (`<!--` or `-->`).
+    /// Template HTML comment opener (`<!--`).
     #[verin(wire = "html_comment")]
     HtmlComment,
     /// Ephemeral session shorthand (such as `Choice 1`, `Option B`, or `as discussed`).
@@ -4998,12 +5005,48 @@ pub struct InvalidPrTitleSummaryError;
 impl fmt::Display for InvalidPrTitleSummaryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "PR title summary must start with a lowercase ASCII letter and omit any trailing period",
+            "PR title summary must start with a lowercase imperative verb (not an article or past/gerund form) and omit any trailing period",
         )
     }
 }
 
 impl std::error::Error for InvalidPrTitleSummaryError {}
+
+/// Closed set of non-imperative opening words refused at the start of a
+/// conventional PR title summary.
+const NON_IMPERATIVE_FIRST_WORDS: &[&str] = &[
+    "a",
+    "an",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "added",
+    "adding",
+    "changed",
+    "changing",
+    "fixed",
+    "fixing",
+    "removed",
+    "removing",
+    "updated",
+    "updating",
+    "moved",
+    "moving",
+    "renamed",
+    "renaming",
+    "refactored",
+    "refactoring",
+    "extracted",
+    "extracting",
+    "inlined",
+    "inlining",
+    "upgraded",
+    "upgrading",
+    "downgraded",
+    "downgrading",
+];
 
 /// Pure `verin` predicate enforcing conventional imperative PR title summary rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -5014,7 +5057,13 @@ impl verin::Predicate<str> for ValidPrTitleSummary {
 
     fn check(value: &str) -> Result<(), Self::Error> {
         let starts_lower = value.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
-        if !starts_lower || value.ends_with('.') { Err(InvalidPrTitleSummaryError) } else { Ok(()) }
+        let first_word = value.split_ascii_whitespace().next().unwrap_or("");
+        if !starts_lower || value.ends_with('.') || NON_IMPERATIVE_FIRST_WORDS.contains(&first_word)
+        {
+            Err(InvalidPrTitleSummaryError)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -5279,6 +5328,18 @@ impl PrSectionContent {
     }
 }
 
+/// Validated rendered PR body text bounded to GitHub's 65,536-byte limit
+/// (`1..=65_536` trimmed UTF-8 bytes, NUL-free and control-character-free
+/// except LF/TAB).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=65_536),
+    predicate(ValidPrSectionText),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrBodyText(String);
+
 /// Structured PR body inputs making missing `Intent` or `Design` unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrBodySections {
@@ -5536,6 +5597,14 @@ mod review_threads_model {
                                 && page.has_next_page
                                 && page.next_cursor_valid
                                 && page.page_new_nodes > 0
+                                && out.0.spec_pages_seen() as int
+                                    == self.spec_pages_seen() as int + 1
+                                && out.0.spec_expected_total() == Some(page.total_count)
+                                && out.0.spec_distinct_seen() as int
+                                    == self.spec_distinct_seen() as int + page.page_new_nodes as int
+                                && out.0.spec_unresolved_count() as int
+                                    == self.spec_unresolved_count() as int
+                                        + page.page_unresolved_nodes as int
                                 && out.0.spec_distinct_seen() < page.total_count
                                 && out.0.spec_pages_seen() < MAX_REVIEW_THREAD_PAGES
                         }
@@ -5676,6 +5745,32 @@ mod review_threads_model {
                 prev.spec_is_terminated(),
             ensures
                 !ReviewThreadPaginationState::spec_step_authorizes_complete(prev, page),
+        {
+        }
+
+        /// Prove that across any valid continuation step, the remaining page budget
+        /// strictly decreases and any unresolved thread observed on `prev` or `page`
+        /// remains recorded in `next` so no subsequent page can authorize completion.
+        pub proof fn lemma_review_thread_continue_preserves_unresolved_and_progress(
+            prev: ReviewThreadPaginationState,
+            page: ReviewThreadPageSummary,
+            next: ReviewThreadPaginationState,
+            later_page: ReviewThreadPageSummary,
+        )
+            requires
+                next.spec_pages_seen() as int == prev.spec_pages_seen() as int + 1,
+                next.spec_pages_seen() < MAX_REVIEW_THREAD_PAGES,
+                next.spec_unresolved_count() as int
+                    == prev.spec_unresolved_count() as int + page.page_unresolved_nodes as int,
+            ensures
+                (MAX_REVIEW_THREAD_PAGES - next.spec_pages_seen())
+                    < (MAX_REVIEW_THREAD_PAGES - prev.spec_pages_seen()),
+                (prev.spec_unresolved_count() > 0 || page.page_unresolved_nodes > 0)
+                    ==> (next.spec_unresolved_count() > 0
+                        && !ReviewThreadPaginationState::spec_step_authorizes_complete(
+                            next,
+                            later_page,
+                        )),
         {
         }
     }

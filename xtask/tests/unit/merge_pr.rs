@@ -3542,6 +3542,45 @@ fn verify_zero_unresolved_review_threads_handles_pagination_and_fails_closed() -
 }
 
 #[test]
+fn verify_zero_unresolved_review_threads_carries_page_1_unresolved_across_continuation()
+-> Result<(), String> {
+    let cwd = Path::new(".");
+    let slug =
+        crate::domain::RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())?;
+    let pr12 = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
+    let page2_args = [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.com",
+        "-f",
+        GH_REVIEW_THREADS_QUERY_ARG,
+        "-f",
+        "owner=dkubb",
+        "-f",
+        "repo=symbiote",
+        "-F",
+        "pr=12",
+        "-f",
+        "cursor=CUR_1",
+    ];
+    let unresolved_page1 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"CUR_1"},"nodes":[{"id":"PRRT_U1","isResolved":false,"isOutdated":false,"path":"xtask/src/pr.rs","line":42}]}}}}}"#;
+    let resolved_page2 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"PRRT_R2","isResolved":true}]}}}}}"#;
+    let mut multi_unresolved = MockRunner::new(vec![
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(unresolved_page1)),
+        ("gh", &page2_args, ok_out(resolved_page2)),
+    ]);
+    let multi_err = verify_zero_unresolved_review_threads(&mut multi_unresolved, cwd, &slug, pr12)
+        .err()
+        .ok_or("page-1 unresolved thread must survive continuation into page 2")?;
+    assert!(
+        multi_err.contains("1 unresolved") && multi_err.contains("PRRT_U1"),
+        "unexpected multi-page unresolved error: {multi_err}"
+    );
+    Ok(())
+}
+
+#[test]
 fn run_with_runner_blocks_initial_and_pre_push_unresolved_review_threads() -> Result<(), String> {
     let cwd = Path::new(".");
     let unresolved_json = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"T1","isResolved":false,"isOutdated":false,"path":"src/a.rs","line":12}]}}}}}"#;

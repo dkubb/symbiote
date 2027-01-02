@@ -253,12 +253,23 @@ mod real_git_cases {
         }
     }
 
-    fn zero_threads_witness(pr: PullRequestNumber) -> Result<ZeroUnresolvedReviewThreads, String> {
-        let slug = RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())?;
+    fn test_repo_slug() -> Result<RepoSlug, String> {
+        RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())
+    }
+
+    fn zero_threads_witness_for(
+        slug: &RepoSlug,
+        pr: PullRequestNumber,
+    ) -> Result<ZeroUnresolvedReviewThreads, String> {
         let mut runner = SingleResponseRunner(Some(
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#.to_owned(),
         ));
-        verify_zero_unresolved_review_threads(&mut runner, Path::new("."), &slug, pr)
+        verify_zero_unresolved_review_threads(&mut runner, Path::new("."), slug, pr)
+    }
+
+    fn zero_threads_witness(pr: PullRequestNumber) -> Result<ZeroUnresolvedReviewThreads, String> {
+        let slug = test_repo_slug()?;
+        zero_threads_witness_for(&slug, pr)
     }
     use super::super::super::{SystemCommandRunner, verify_fast_forward_ancestry};
     use super::super::{CommandOutput, CommandRunner, verify_remote_matches_gh_repo};
@@ -447,12 +458,15 @@ mod real_git_cases {
             GitBranchName::try_new("dkubb/add/feature".to_owned()).map_err(|e| e.to_string())?;
         let pr = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
         let wrong_pr = PullRequestNumber::from_u32(99).ok_or("PR 99")?;
+        let repo = test_repo_slug()?;
+        let other_repo = RepoSlug::try_new("other/repo".to_owned()).map_err(|e| e.to_string())?;
         let mut runner = IsolatedGitRunner;
         let bare_target = fx.bare.to_string_lossy().into_owned();
         let err = verify_remote_refs_before_push(
             &mut runner,
             &fx.clone,
             &remote,
+            &repo,
             &bare_target,
             &base_br,
             &head_br,
@@ -465,6 +479,23 @@ mod real_git_cases {
         .err()
         .ok_or("mismatched review-thread PR witness must be rejected")?;
         assert!(err.contains("PR #99"), "unexpected wrong-witness error: {err}");
+        let repo_err = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &repo,
+            &bare_target,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+            zero_threads_witness_for(&other_repo, pr)?,
+        )
+        .err()
+        .ok_or("mismatched review-thread repo witness must be rejected")?;
+        assert!(repo_err.contains("other/repo"), "unexpected wrong-repo error: {repo_err}");
         Ok(())
     }
 
@@ -484,6 +515,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -512,6 +544,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -597,6 +630,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -717,6 +751,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -808,6 +843,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -840,6 +876,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -859,6 +896,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,

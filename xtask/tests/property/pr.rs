@@ -179,6 +179,33 @@ proptest! {
         prop_assert_eq!(body.as_str().contains("## Dependencies"), include_deps);
         prop_assert_eq!(body.as_str().contains("## Acceptance"), include_acc);
 
+        // Fenced code blocks (` ``` ` and `~~~`) are ignored as code examples.
+        let fenced = format!(
+            "```md\n## Intent\n~~~\n```\n~~~\n## Design\n~~~\n{REAL_TEMPLATE}"
+        );
+        prop_assert!(render_pr_body_from_template(&fenced, &sections).is_ok());
+        prop_assert!(
+            ParsedPrTemplate::parse(
+                "```md\n## Intent\n```\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
+            )
+            .is_err()
+        );
+
+        // Oversized body (> 65,536 bytes) fails closed via PrBodyText.
+        let huge_a = PrSectionContent::parse_multiline(&"a".repeat(32_768))
+            .map_err(TestCaseError::fail)?;
+        let huge_b = PrSectionContent::parse_multiline(&"b".repeat(32_768))
+            .map_err(TestCaseError::fail)?;
+        let huge_c = PrSectionContent::parse_multiline(&"c".repeat(128))
+            .map_err(TestCaseError::fail)?;
+        prop_assert!(
+            render_pr_body_from_template(
+                REAL_TEMPLATE,
+                &PrBodySections::new(huge_a, huge_b, Some(huge_c), None),
+            )
+            .is_err()
+        );
+
         // Template heading spoofing fails closed before user content is inserted.
         let bad_tpl = "## Intent\n<!-- a -->\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->";
         let spoof = PrSectionContent::parse_multiline("Text.\n\n## Design")
@@ -189,20 +216,28 @@ proptest! {
         );
         for bad in [
             "stray --> outside\n<!-- a -->",
+            "## Intent<!-- inline -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
             "## Intent\n<!-- unclosed",
             "## Intent\n<!-- a <!-- b -->",
+            "## Intent\n<!-- a --> -->",
+            "## Intent\n<!--\na <!-- b\n-->",
+            "## Intent\n<!--\na --> b\n-->",
+            "## Intent\n<!--\na --> -->",
+            "## Intent\n<!-- a --> trailing",
             "## Other\n<!-- unknown -->",
+            "## Other\n<!--\nunknown multi\n-->",
+            "## Intent\n<!-- open <!-- bad\n-->",
             "## Intent\n<!-- a -->\n--> tail",
             "## Intent\n<!-- a -->\n## Design\n<!-- b -->",
         ] {
             prop_assert!(ParsedPrTemplate::parse(bad).is_err());
         }
 
-        // Hygiene violation classification covers all three kinds.
+        // Hygiene violation classification covers all three kinds while allowing Mermaid arrows.
         prop_assert_eq!(find_pr_hygiene_violation("Clean text with option a user sets."), None);
+        prop_assert_eq!(find_pr_hygiene_violation("flowchart LR\n  A --> B"), None);
         for (txt, kind) in [
             ("<!-- x -->", PrHygieneViolationKind::HtmlComment),
-            ("-->", PrHygieneViolationKind::HtmlComment),
             ("Choice 1", PrHygieneViolationKind::SessionShorthand),
             ("Option B", PrHygieneViolationKind::SessionShorthand),
             ("as discussed", PrHygieneViolationKind::SessionShorthand),
@@ -283,18 +318,18 @@ proptest! {
             s(&["--title"]),
             s(&["--intent", "--dry-run"]),
             s(&["--draft=true"]),
-            s(&["--title", "feat(x): a", "--title", "feat(x): b"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--intent-file", "f"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--design", "d", "--base", "main", "--base", "dev"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--design", "d", "--head", "dkubb/add/a", "--head", "dkubb/add/b"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--design", "d", "--remote", "origin", "--remote", "up"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--design", "d", "--assignee", "@me", "--assignee", "dkubb"]),
-            s(&["--title", "feat(x): a", "--intent", "i"]),
-            s(&["--title", "feat(x): a", "--design", "d"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--design", "d", "--base", "-bad"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--design", "d", "--remote", "-bad"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--design", "d", "--unknown"]),
-            s(&["--title", "feat(x): a", "--intent", "i", "--design", "d", "pos"]),
+            s(&["--title", "feat(x): add pr", "--title", "feat(x): fix pr"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--intent-file", "f"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--design", "d", "--base", "main", "--base", "dev"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--design", "d", "--head", "dkubb/add/a", "--head", "dkubb/add/b"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--design", "d", "--remote", "origin", "--remote", "up"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--design", "d", "--assignee", "@me", "--assignee", "dkubb"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i"]),
+            s(&["--title", "feat(x): add pr", "--design", "d"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--design", "d", "--base", "-bad"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--design", "d", "--remote", "-bad"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--design", "d", "--unknown"]),
+            s(&["--title", "feat(x): add pr", "--intent", "i", "--design", "d", "pos"]),
         ] {
             prop_assert!(parse_create_args(&bad).is_err());
         }
@@ -334,12 +369,12 @@ proptest! {
         for bad in [
             s(&[]),
             s(&[&pr_str]),
-            s(&["0", "--title", "fix(x): a"]),
-            s(&[&pr_str, "99", "--title", "fix(x): a"]),
-            s(&[&pr_str, "--draft", "--title", "fix(x): a"]),
-            s(&[&pr_str, "--base", "main", "--title", "fix(x): a"]),
+            s(&["0", "--title", "fix(x): fix pr"]),
+            s(&[&pr_str, "99", "--title", "fix(x): fix pr"]),
+            s(&[&pr_str, "--draft", "--title", "fix(x): fix pr"]),
+            s(&[&pr_str, "--base", "main", "--title", "fix(x): fix pr"]),
             s(&[&pr_str, "--intent", "only"]),
-            s(&[&pr_str, "--title", "fix(x): a", "--unknown"]),
+            s(&[&pr_str, "--title", "fix(x): fix pr", "--unknown"]),
         ] {
             prop_assert!(parse_edit_args(&bad).is_err());
         }
@@ -418,7 +453,7 @@ proptest! {
         prop_assert!(
             run_create_with(
                 &tmp.0,
-                &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B."]),
+                &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B."]),
                 &mut det,
                 &mut ok_commits,
             )
@@ -427,7 +462,7 @@ proptest! {
         prop_assert!(
             run_create_with(
                 &tmp.0,
-                &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--base", "dkubb/add/x", "--head", "dkubb/add/x"]),
+                &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--base", "dkubb/add/x", "--head", "dkubb/add/x"]),
                 &mut ScriptRunner::new(vec![]),
                 &mut ok_commits,
             )
@@ -436,7 +471,7 @@ proptest! {
         prop_assert!(
             run_create_with(
                 &tmp.0,
-                &s(&["--title", "feat(x): a", "--intent-file", "missing.md", "--design", "B.", "--head", "dkubb/add/x"]),
+                &s(&["--title", "feat(x): add pr", "--intent-file", "missing.md", "--design", "B.", "--head", "dkubb/add/x"]),
                 &mut ScriptRunner::new(vec![]),
                 &mut ok_commits,
             )
@@ -457,7 +492,7 @@ proptest! {
         prop_assert!(
             run_create_with(
                 &tmp.0,
-                &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
+                &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
                 &mut drift_r,
                 &mut ok_commits,
             )
@@ -479,7 +514,7 @@ proptest! {
         prop_assert!(
             run_create_with(
                 &tmp.0,
-                &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
+                &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
                 &mut bad_url_r,
                 &mut ok_commits,
             )
@@ -489,17 +524,17 @@ proptest! {
         prop_assert!(
             run_create_with(
                 Path::new("/nonexistent-prop-tpl"),
-                &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
+                &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
                 &mut ScriptRunner::new(vec![]),
                 &mut ok_commits,
             )
             .is_err()
         );
         for blank in [
-            s(&["--title", "feat(x): a", "--intent", " ", "--design", "B.", "--head", "dkubb/add/x"]),
-            s(&["--title", "feat(x): a", "--intent", "A.", "--design", " ", "--head", "dkubb/add/x"]),
-            s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--dependencies", " ", "--head", "dkubb/add/x"]),
-            s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--acceptance", " ", "--head", "dkubb/add/x"]),
+            s(&["--title", "feat(x): add pr", "--intent", " ", "--design", "B.", "--head", "dkubb/add/x"]),
+            s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", " ", "--head", "dkubb/add/x"]),
+            s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--dependencies", " ", "--head", "dkubb/add/x"]),
+            s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--acceptance", " ", "--head", "dkubb/add/x"]),
         ] {
             prop_assert!(
                 run_create_with(&tmp.0, &blank, &mut ScriptRunner::new(vec![]), &mut ok_commits)
@@ -521,7 +556,7 @@ proptest! {
         prop_assert!(
             run_create_with(
                 &tmp.0,
-                &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
+                &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
                 &mut bad_local_r,
                 &mut ok_commits,
             )
@@ -542,7 +577,7 @@ proptest! {
         prop_assert!(
             run_create_with(
                 &tmp.0,
-                &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
+                &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
                 &mut create_commit_err,
                 &mut fail_commits,
             )
@@ -558,10 +593,10 @@ proptest! {
         // Edit dry-run, live (all fields + body-only without title/assignee), and error paths.
         let pr_j = edit_json(pr, "OPEN", draft, "dkubb/add/x", HEAD_SHA, "feat(x): ok", "Clean.");
         let mut edit_dry = ScriptRunner::new(vec![
-            ok_out(&pr_j),
             ok_out("dkubb/symbiote\n"),
             ok_out(REMOTE_URL),
             ok_out(REMOTE_URL),
+            ok_out(&pr_j),
             ok_out(""),
             ok_out(BASE_SHA),
             ok_out(""),
@@ -579,10 +614,10 @@ proptest! {
         prop_assert!(format_edit_outcome(&edit_dry_out).contains("(dry-run)"));
 
         let mut edit_live = ScriptRunner::new(vec![
-            ok_out(&pr_j),
             ok_out("dkubb/symbiote\n"),
             ok_out(REMOTE_URL),
             ok_out(REMOTE_URL),
+            ok_out(&pr_j),
             ok_out(""),
             ok_out(BASE_SHA),
             ok_out(""),
@@ -601,10 +636,10 @@ proptest! {
         prop_assert!(format_edit_outcome(&edit_live_out).contains("updated"));
 
         let mut edit_body_live = ScriptRunner::new(vec![
-            ok_out(&pr_j),
             ok_out("dkubb/symbiote\n"),
             ok_out(REMOTE_URL),
             ok_out(REMOTE_URL),
+            ok_out(&pr_j),
             ok_out(""),
             ok_out(BASE_SHA),
             ok_out(""),
@@ -636,7 +671,12 @@ proptest! {
             ok_out(&edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): ok", "<!-- x -->")),
             err_out("gh err"),
         ] {
-            let mut r = ScriptRunner::new(vec![bad_snapshot]);
+            let mut r = ScriptRunner::new(vec![
+                ok_out("dkubb/symbiote\n"),
+                ok_out(REMOTE_URL),
+                ok_out(REMOTE_URL),
+                bad_snapshot,
+            ]);
             prop_assert!(
                 run_edit_with(&tmp.0, &s(&[&pr_str, "--assignee", "@me", "--dry-run"]), &mut r, &mut ok_commits)
                     .is_err()
@@ -644,16 +684,21 @@ proptest! {
         }
 
         let wrong_url_pr = pr_j.replace(&format!("/pull/{pr}"), &format!("/pull/{}", pr + 1));
-        let mut wrong_url_r = ScriptRunner::new(vec![ok_out(&wrong_url_pr), ok_out("dkubb/symbiote\n")]);
+        let mut wrong_url_r = ScriptRunner::new(vec![
+            ok_out("dkubb/symbiote\n"),
+            ok_out(REMOTE_URL),
+            ok_out(REMOTE_URL),
+            ok_out(&wrong_url_pr),
+        ]);
         prop_assert!(
             run_edit_with(&tmp.0, &s(&[&pr_str, "--assignee", "@me", "--dry-run"]), &mut wrong_url_r, &mut ok_commits)
                 .is_err()
         );
         let mut moved_r = ScriptRunner::new(vec![
-            ok_out(&pr_j),
             ok_out("dkubb/symbiote\n"),
             ok_out(REMOTE_URL),
             ok_out(REMOTE_URL),
+            ok_out(&pr_j),
             ok_out(""),
             ok_out(BASE_SHA),
             ok_out(""),
@@ -666,10 +711,10 @@ proptest! {
                 .is_err()
         );
         let mut fail_c_r = ScriptRunner::new(vec![
-            ok_out(&pr_j),
             ok_out("dkubb/symbiote\n"),
             ok_out(REMOTE_URL),
             ok_out(REMOTE_URL),
+            ok_out(&pr_j),
             ok_out(""),
             ok_out(BASE_SHA),
             ok_out(""),
@@ -712,7 +757,7 @@ proptest! {
         prop_assert!(
             run_with_runner(
                 &tmp.0,
-                &s(&["create", "--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x", "--dry-run"]),
+                &s(&["create", "--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x", "--dry-run"]),
                 &mut c_disp,
                 &mut ok_commits,
                 &mut ok_merge,
@@ -720,10 +765,10 @@ proptest! {
             .is_ok()
         );
         let mut e_disp = ScriptRunner::new(vec![
-            ok_out(&pr_j),
             ok_out("dkubb/symbiote\n"),
             ok_out(REMOTE_URL),
             ok_out(REMOTE_URL),
+            ok_out(&pr_j),
             ok_out(""),
             ok_out(BASE_SHA),
             ok_out(""),
@@ -758,7 +803,7 @@ proptest! {
         prop_assert!(
             run_create_with(
                 &tmp.0,
-                &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
+                &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
                 &mut ScriptRunner::new(vec![]),
                 &mut ok_commits,
             )
@@ -792,13 +837,13 @@ proptest! {
             s(&["--intent", "--title=foo"]),
             s(&["--bogus=val"]),
             s(&["--title", "bad", "--intent", "A.", "--design", "B."]),
-            s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "bad"]),
-            s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--assignee", "-bad"]),
+            s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "bad"]),
+            s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--assignee", "-bad"]),
         ] {
             prop_assert!(parse_create_args(&bad).is_err());
         }
         for bad in [
-            s(&[&pr_str, "--title", "fix(x): a", "--title", "fix(x): b"]),
+            s(&[&pr_str, "--title", "fix(x): fix pr", "--title", "fix(x): add pr"]),
             s(&[&pr_str, "--intent", "A.", "--intent", "B."]),
             s(&[&pr_str, "--title", "bad"]),
             s(&[&pr_str, "--assignee", "@me", "--assignee", "octocat"]),
@@ -818,7 +863,7 @@ proptest! {
             prop_assert!(
                 run_create_with(
                     &tmp.0,
-                    &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B."]),
+                    &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B."]),
                     &mut ScriptRunner::new(vec![head_step]),
                     &mut ok_commits,
                 )
@@ -832,12 +877,30 @@ proptest! {
             vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), err_out("base")],
             vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(""), ok_out(BASE_SHA), ok_out(""), err_out("head")],
             vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(""), ok_out(BASE_SHA), ok_out(""), ok_out(""), ok_out(HEAD_SHA), ok_out(""), err_out("rev")],
+            vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(""), ok_out(BASE_SHA), ok_out(""), ok_out(""), ok_out(HEAD_SHA), ok_out(""), ok_out(HEAD_SHA)],
             vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(""), ok_out(BASE_SHA), ok_out(""), ok_out(""), ok_out(HEAD_SHA), ok_out(""), ok_out(HEAD_SHA), err_out("gh create")],
+            vec![
+                ok_out("dkubb/symbiote\n"),
+                ok_out(REMOTE_URL),
+                ok_out(REMOTE_URL),
+                ok_out(""),
+                ok_out(BASE_SHA),
+                ok_out(""),
+                ok_out(""),
+                ok_out(HEAD_SHA),
+                ok_out(""),
+                ok_out(HEAD_SHA),
+                CommandOutput {
+                    status_code: Some(1),
+                    stdout: format!("https://github.com/dkubb/symbiote/pull/{pr}\n"),
+                    stderr: "partial".to_owned(),
+                },
+            ],
         ] {
             prop_assert!(
                 run_create_with(
                     &tmp.0,
-                    &s(&["--title", "feat(x): a", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
+                    &s(&["--title", "feat(x): add pr", "--intent", "A.", "--design", "B.", "--head", "dkubb/add/x"]),
                     &mut ScriptRunner::new(steps),
                     &mut ok_commits,
                 )
@@ -848,27 +911,25 @@ proptest! {
         // `verify_edit_range` errors + live edit without `--body` (title-only) + `gh pr edit` failure.
         let pr_j = edit_json(pr, "OPEN", false, "dkubb/add/x", HEAD_SHA, "feat(x): ok", "Clean.");
         let other_repo_pr = pr_j.replace("dkubb/symbiote", "other/repo");
-        for (snap, extra) in [
-            (pr_j.clone(), vec![err_out("repo")]),
-            (pr_j.clone(), vec![ok_out("bad-slug\n")]),
-            (other_repo_pr.clone(), vec![ok_out("dkubb/symbiote\n")]),
-            (other_repo_pr, vec![ok_out("other/repo\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL)]),
-            (pr_j.clone(), vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), err_out("base")]),
-            (pr_j.clone(), vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(""), ok_out(BASE_SHA), ok_out(""), err_out("head")]),
-            (pr_j.clone(), vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(""), ok_out(BASE_SHA), ok_out(""), ok_out(""), ok_out(HEAD_SHA), ok_out(""), err_out("gh edit")]),
+        for steps in [
+            vec![err_out("repo")],
+            vec![ok_out("bad-slug\n")],
+            vec![ok_out("other/repo\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL)],
+            vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(&other_repo_pr)],
+            vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(&pr_j), err_out("base")],
+            vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(&pr_j), ok_out(""), ok_out(BASE_SHA), ok_out(""), err_out("head")],
+            vec![ok_out("dkubb/symbiote\n"), ok_out(REMOTE_URL), ok_out(REMOTE_URL), ok_out(&pr_j), ok_out(""), ok_out(BASE_SHA), ok_out(""), ok_out(""), ok_out(HEAD_SHA), ok_out(""), err_out("gh edit")],
         ] {
-            let mut steps = vec![ok_out(&snap)];
-            steps.extend(extra);
             prop_assert!(
-                run_edit_with(&tmp.0, &s(&[&pr_str, "--title", "fix(x): updated"]), &mut ScriptRunner::new(steps), &mut ok_commits)
+                run_edit_with(&tmp.0, &s(&[&pr_str, "--title", "fix(x): update title"]), &mut ScriptRunner::new(steps), &mut ok_commits)
                     .is_err()
             );
         }
         let mut live_title_only = ScriptRunner::new(vec![
-            ok_out(&pr_j),
             ok_out("dkubb/symbiote\n"),
             ok_out(REMOTE_URL),
             ok_out(REMOTE_URL),
+            ok_out(&pr_j),
             ok_out(""),
             ok_out(BASE_SHA),
             ok_out(""),
@@ -886,12 +947,45 @@ proptest! {
         .map_err(TestCaseError::fail)?;
         prop_assert!(title_only_out.rendered_body.is_none());
 
-        // Exercise `commit_msg::validate_candidate_range` with an existing `plan.yaml` so `run_candidate_range_with` runs.
-        tmp.write("plan.yaml", "tasks: []\n").map_err(TestCaseError::fail)?;
-        let sha_base = FullGitSha::try_new(BASE_SHA.to_owned())
+        // Exercise `commit_msg::validate_candidate_range` on a real Git repo in property suite
+        // (including pinned-head manifest resolution).
+        let git_bin = |args: &[&str]| -> Result<String, TestCaseError> {
+            static PROP_TICK: AtomicU64 = AtomicU64::new(1_798_810_000);
+            let ts = format!("{} +0000", PROP_TICK.fetch_add(1, Ordering::Relaxed));
+            #[expect(clippy::disallowed_methods, reason = "real-Git property test for validate_candidate_range")]
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&tmp.0)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Dan Kubb")
+                .env("GIT_AUTHOR_EMAIL", "github@dan.kubb.ca")
+                .env("GIT_COMMITTER_NAME", "Dan Kubb")
+                .env("GIT_COMMITTER_EMAIL", "github@dan.kubb.ca")
+                .env("GIT_AUTHOR_DATE", &ts)
+                .env("GIT_COMMITTER_DATE", &ts)
+                .output()
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            if !out.status.success() {
+                return Err(TestCaseError::fail(String::from_utf8_lossy(&out.stderr).into_owned()));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        drop(git_bin(&["init", "-b", "main"])?);
+        tmp.write("plan.yaml", "tasks:\n  - id: T-PROP-PR\n    title: P\n    description: P\n    status: pending\n")
+            .map_err(TestCaseError::fail)?;
+        drop(git_bin(&["add", "plan.yaml"])?);
+        drop(git_bin(&["commit", "-m", "Add prop base\n\nTask: T-PROP-PR"])?);
+        let base_s = FullGitSha::try_new(git_bin(&["rev-parse", "HEAD"])?)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
-        let sha_head = FullGitSha::try_new(HEAD_SHA.to_owned())
+        tmp.write("p.txt", "ok\n").map_err(TestCaseError::fail)?;
+        drop(git_bin(&["add", "p.txt"])?);
+        drop(git_bin(&["commit", "-m", "Add prop commit\n\nTask: T-PROP-PR"])?);
+        let head_s = FullGitSha::try_new(git_bin(&["rev-parse", "HEAD"])?)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
-        prop_assert!(crate::commit_msg::validate_candidate_range(&tmp.0, &sha_base, &sha_head).is_err());
+        prop_assert_eq!(
+            crate::commit_msg::validate_candidate_range(&tmp.0, &base_s, &head_s)
+                .map_err(TestCaseError::fail)?,
+            nz(1).map_err(TestCaseError::fail)?
+        );
     }
 }

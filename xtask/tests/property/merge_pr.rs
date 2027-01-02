@@ -2386,6 +2386,22 @@ proptest! {
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
         let sha_b = FullGitSha::try_new("2222222222222222222222222222222222222222".to_owned())
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        // Unresolved thread on page 1 followed by resolved page 2 fails closed.
+        let mut multi_u = ScriptedRunner::from_results(vec![
+            ok_out(r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"CUR_U"},"nodes":[{"id":"U1","isResolved":false}]}}}}}"#),
+            ok_out(r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"R2","isResolved":true}]}}}}}"#),
+        ]);
+        prop_assert!(
+            super::verify_zero_unresolved_review_threads(&mut multi_u, cwd, &slug, pr_num).is_err()
+        );
+        let other_slug = crate::domain::RepoSlug::try_new("other/repo".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let mut other_repo_r = ScriptedRunner::from_results(vec![ok_out(
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#,
+        )]);
+        let wrong_repo_witness =
+            super::verify_zero_unresolved_review_threads(&mut other_repo_r, cwd, &other_slug, pr_num)
+                .map_err(TestCaseError::fail)?;
         let mut ls_r = ScriptedRunner::from_results(vec![ok_out(format!(
             "{sha_a}\trefs/heads/main\n{sha_b}\trefs/pull/{pr_num}/head\n{sha_b}\trefs/heads/dkubb/add/x\n"
         ))]);
@@ -2394,6 +2410,7 @@ proptest! {
                 &mut ls_r,
                 cwd,
                 &remote,
+                &slug,
                 "https://github.com/org/repo.git",
                 &base_br,
                 &head_br,
@@ -2402,6 +2419,26 @@ proptest! {
                 &sha_a,
                 &sha_b,
                 wrong_witness,
+            )
+            .is_err()
+        );
+        let mut ls_r2 = ScriptedRunner::from_results(vec![ok_out(format!(
+            "{sha_a}\trefs/heads/main\n{sha_b}\trefs/pull/{pr_num}/head\n{sha_b}\trefs/heads/dkubb/add/x\n"
+        ))]);
+        prop_assert!(
+            super::pre_push_gate::verify_remote_refs_before_push(
+                &mut ls_r2,
+                cwd,
+                &remote,
+                &slug,
+                "https://github.com/org/repo.git",
+                &base_br,
+                &head_br,
+                false,
+                pr_num,
+                &sha_a,
+                &sha_b,
+                wrong_repo_witness,
             )
             .is_err()
         );

@@ -1167,6 +1167,47 @@ proptest! {
             )
         );
         prop_assert!(is_inc);
+        // Multi-page sequence oracle: total unresolved threads across continuing pages
+        // always matches the exact sum and refuses completion whenever any page had unresolved > 0.
+        let p1_unres = usize::from(unresolved > 0);
+        let p2_unres = usize::from(unresolved > 1);
+        let (s1, st1) = super::ReviewThreadPaginationState::new().step(
+            super::ReviewThreadPageSummary {
+                total_count: 2,
+                page_new_nodes: 1,
+                page_unresolved_nodes: p1_unres,
+                has_next_page: true,
+                next_cursor_valid: true,
+            },
+        );
+        prop_assert_eq!(st1, super::ReviewThreadPaginationStep::Continue);
+        let (_, st2) = s1.step(super::ReviewThreadPageSummary {
+            total_count: 2,
+            page_new_nodes: 1,
+            page_unresolved_nodes: p2_unres,
+            has_next_page: false,
+            next_cursor_valid: false,
+        });
+        let total_unres = p1_unres + p2_unres;
+        if let Some(nz) = std::num::NonZeroUsize::new(total_unres) {
+            prop_assert_eq!(
+                st2,
+                super::ReviewThreadPaginationStep::Refuse(
+                    super::ReviewThreadRefusal::UnresolvedThreads { unresolved_count: nz }
+                )
+            );
+        } else {
+            prop_assert_eq!(
+                st2,
+                super::ReviewThreadPaginationStep::CompleteZeroUnresolved { total_count: 2 }
+            );
+        }
+        let slug = super::RepoSlug::try_new("dkubb/symbiote".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert_eq!(slug.github_host_qualified(), "github.com/dkubb/symbiote");
+        prop_assert!(super::PrTitle::parse("fix(xtask): the merge queue").is_err());
+        prop_assert!(super::PrBodyText::try_new("ok".to_owned()).is_ok());
+        prop_assert!(super::PrBodyText::try_new("x".repeat(65_537)).is_err());
         let mut cap_state = super::ReviewThreadPaginationState::new();
         for idx in 1..=super::MAX_REVIEW_THREAD_PAGES {
             let (next, step) = cap_state.step(super::ReviewThreadPageSummary {

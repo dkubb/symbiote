@@ -19,12 +19,12 @@ use serde::Deserialize;
 
 use crate::commit_msg;
 use crate::domain::{
-    FullGitSha, GateKind, GitBranchName, GitRemoteName, PrAssignee, PrBodySections, PrCliFlag,
-    PrExecutionMode, PrHygieneViolationKind, PrSectionContent, PrState, PrSubcommand, PrTitle,
-    PullRequestNumber, RepoBranchName, RepoSlug,
+    FullGitSha, GateKind, GitBranchName, GitRemoteName, PrAssignee, PrBodySections, PrBodyText,
+    PrCliFlag, PrExecutionMode, PrHygieneViolationKind, PrSectionContent, PrState, PrSubcommand,
+    PrTitle, PullRequestNumber, RepoBranchName, RepoSlug,
 };
 use crate::merge_pr::{
-    self, CommandRunner, SystemCommandRunner, parse_repo_slug, run_checked,
+    self, CommandRunner, SystemCommandRunner, check_command_output, parse_repo_slug, run_checked,
     verify_pr_url_parts_match_repo,
 };
 
@@ -36,14 +36,26 @@ const PR_EDIT_VIEW_JSON_FIELDS: &str =
 
 const PR_USAGE_HINT: &str = "usage: cargo xtask pr <create|edit|merge> ...";
 
+macro_rules! pr_create_usage_spec {
+    () => {
+        "pr create --title <TITLE> (--intent <TEXT> | --intent-file <PATH>) (--design <TEXT> | --design-file <PATH>) [--dependencies <TEXT> | --dependencies-file <PATH>] [--acceptance <TEXT> | --acceptance-file <PATH>] [--base <BRANCH>] [--head <BRANCH>] [--remote <REMOTE>] [--assignee <LOGIN>] [--draft] [--dry-run]"
+    };
+}
+
+macro_rules! pr_edit_usage_spec {
+    () => {
+        "pr edit <PR> [--title <TITLE>] [(--intent <TEXT> | --intent-file <PATH>) (--design <TEXT> | --design-file <PATH>) [--dependencies <TEXT> | --dependencies-file <PATH>] [--acceptance <TEXT> | --acceptance-file <PATH>]] [--assignee <LOGIN>] [--remote <REMOTE>] [--dry-run]"
+    };
+}
+
 /// Single-source CLI synopsis for `cargo xtask pr create`.
-pub(crate) const CREATE_USAGE_LINE: &str = "pr create --title <TITLE> (--intent <TEXT> | --intent-file <PATH>) (--design <TEXT> | --design-file <PATH>) [--dependencies <TEXT> | --dependencies-file <PATH>] [--acceptance <TEXT> | --acceptance-file <PATH>] [--base <BRANCH>] [--head <BRANCH>] [--remote <REMOTE>] [--assignee <LOGIN>] [--draft] [--dry-run]";
+pub(crate) const CREATE_USAGE_LINE: &str = pr_create_usage_spec!();
 
 /// Single-source CLI synopsis for `cargo xtask pr edit`.
-pub(crate) const EDIT_USAGE_LINE: &str = "pr edit <PR> [--title <TITLE>] [(--intent <TEXT> | --intent-file <PATH>) (--design <TEXT> | --design-file <PATH>) [--dependencies <TEXT> | --dependencies-file <PATH>] [--acceptance <TEXT> | --acceptance-file <PATH>]] [--assignee <LOGIN>] [--remote <REMOTE>] [--dry-run]";
+pub(crate) const EDIT_USAGE_LINE: &str = pr_edit_usage_spec!();
 
-const CREATE_USAGE_HINT: &str = "usage: cargo xtask pr create --title <TITLE> (--intent <TEXT> | --intent-file <PATH>) (--design <TEXT> | --design-file <PATH>) [--dependencies <TEXT> | --dependencies-file <PATH>] [--acceptance <TEXT> | --acceptance-file <PATH>] [--base <BRANCH>] [--head <BRANCH>] [--remote <REMOTE>] [--assignee <LOGIN>] [--draft] [--dry-run]";
-const EDIT_USAGE_HINT: &str = "usage: cargo xtask pr edit <PR> [--title <TITLE>] [(--intent <TEXT> | --intent-file <PATH>) (--design <TEXT> | --design-file <PATH>) [--dependencies <TEXT> | --dependencies-file <PATH>] [--acceptance <TEXT> | --acceptance-file <PATH>]] [--assignee <LOGIN>] [--remote <REMOTE>] [--dry-run]";
+const CREATE_USAGE_HINT: &str = concat!("usage: cargo xtask ", pr_create_usage_spec!());
+const EDIT_USAGE_HINT: &str = concat!("usage: cargo xtask ", pr_edit_usage_spec!());
 
 // Anchored GitHub pull request URL validator (`https://github.com/<owner>/<repo>/pull/<N>`).
 static GITHUB_PR_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -102,16 +114,17 @@ static THIRD_PERSON_OWNER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Sealed rendered pull request body guaranteed to be produced from a parsed
-/// `.github/pull_request_template.md` with zero remaining HTML comments and
-/// zero session-leak shorthand.
+/// `.github/pull_request_template.md`, bounded to GitHub's 65,536-byte body
+/// limit via [`PrBodyText`], with zero remaining HTML comments and zero
+/// session-leak shorthand.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ValidatedPrBody(String);
+pub(crate) struct ValidatedPrBody(PrBodyText);
 
 impl ValidatedPrBody {
     /// Return the validated Markdown body text.
     #[must_use]
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -310,7 +323,7 @@ pub(crate) struct PrEditArgs {
 /// Makes `DryRun` with a URL and `Live` without a validated URL unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PrCreateDisposition {
-    /// Preview only; GitHub was not mutated.
+    /// Preview only without mutating GitHub.
     DryRun,
     /// Pull request was opened on GitHub and returned a verified repository-bound URL.
     Opened(GitHubPrUrl),
@@ -407,47 +420,120 @@ enum TemplateSlot {
     Acceptance,
 }
 
+fn fence_delimiter_byte(trimmed_line: &str) -> Option<u8> {
+    if trimmed_line.starts_with("```") {
+        Some(b'`')
+    } else if trimmed_line.starts_with("~~~") {
+        Some(b'~')
+    } else {
+        None
+    }
+}
+
+fn validate_comment_fragment(fragment: &str) -> Result<(), String> {
+    if fragment.contains("<!--") {
+        return Err("malformed PR template: nested `<!--` inside HTML comment".to_owned());
+    }
+    if fragment.contains("-->") {
+        return Err(
+            "malformed PR template: unexpected closing `-->` inside HTML comment".to_owned()
+        );
+    }
+    Ok(())
+}
+
+fn classify_template_comment_checked(
+    preceding_non_fence: &str,
+    comment_body: &str,
+) -> Result<TemplateSlot, String> {
+    classify_template_comment(preceding_non_fence, comment_body)
+        .ok_or_else(|| "malformed PR template: unrecognized HTML comment placeholder".to_owned())
+}
+
 impl ParsedPrTemplate {
     /// Parse a raw `.github/pull_request_template.md` string into a verified
-    /// four-slot layout, failing closed on missing, duplicate, out-of-order,
-    /// nested, unclosed, or unrecognized HTML comments.
+    /// four-slot layout, ignoring fenced code blocks and failing closed on
+    /// inline comment openers, missing, duplicate, out-of-order, nested,
+    /// unclosed, or unrecognized HTML comments.
     pub(crate) fn parse(template: &str) -> Result<Self, String> {
         let normalized = template.replace("\r\n", "\n");
-        let mut rest = normalized.as_str();
-        let mut segments: Vec<&str> = Vec::with_capacity(5);
+        let mut segments: Vec<String> = Vec::with_capacity(5);
         let mut slots: Vec<TemplateSlot> = Vec::with_capacity(4);
-        let mut template_prefix = String::with_capacity(normalized.len());
+        let mut current_segment = String::new();
+        let mut preceding_non_fence = String::new();
+        let mut open_fence: Option<u8> = None;
+        let mut active_comment: Option<String> = None;
 
-        while let Some(open_idx) = rest.find("<!--") {
-            let before = &rest[..open_idx];
-            if before.contains("-->") {
+        for line in normalized.lines() {
+            let trimmed = line.trim();
+            if let Some(comment_buf) = active_comment.as_mut() {
+                if let Some(before_close) = trimmed.strip_suffix("-->") {
+                    validate_comment_fragment(before_close)?;
+                    comment_buf.push('\n');
+                    comment_buf.push_str(before_close);
+                    slots.push(classify_template_comment_checked(
+                        &preceding_non_fence,
+                        comment_buf,
+                    )?);
+                    active_comment = None;
+                } else {
+                    validate_comment_fragment(line)?;
+                    comment_buf.push('\n');
+                    comment_buf.push_str(line);
+                }
+                continue;
+            }
+
+            if let Some(fence_ch) = fence_delimiter_byte(trimmed) {
+                match open_fence {
+                    Some(active) if active == fence_ch => open_fence = None,
+                    None => open_fence = Some(fence_ch),
+                    Some(_) => {}
+                }
+                current_segment.push_str(line);
+                current_segment.push('\n');
+                continue;
+            }
+
+            if open_fence.is_some() {
+                current_segment.push_str(line);
+                current_segment.push('\n');
+                continue;
+            }
+
+            if let Some(after_open) = trimmed.strip_prefix("<!--") {
+                if let Some(comment_body) = after_open.strip_suffix("-->") {
+                    validate_comment_fragment(comment_body)?;
+                    slots.push(classify_template_comment_checked(
+                        &preceding_non_fence,
+                        comment_body,
+                    )?);
+                    segments.push(std::mem::take(&mut current_segment));
+                } else {
+                    validate_comment_fragment(after_open)?;
+                    segments.push(std::mem::take(&mut current_segment));
+                    active_comment = Some(after_open.to_owned());
+                }
+            } else if line.contains("<!--") {
+                return Err(
+                    "malformed PR template: HTML comment opener `<!--` must appear on its own line"
+                        .to_owned(),
+                );
+            } else if line.contains("-->") {
                 return Err("malformed PR template: unexpected closing `-->` outside HTML comment"
                     .to_owned());
+            } else {
+                current_segment.push_str(line);
+                current_segment.push('\n');
+                preceding_non_fence.push_str(line);
+                preceding_non_fence.push('\n');
             }
-            template_prefix.push_str(before);
-            let after_open = &rest[open_idx + 4..];
-            let Some(close_idx) = after_open.find("-->") else {
-                return Err("malformed PR template: unclosed HTML comment `<!--`".to_owned());
-            };
-            let comment_body = &after_open[..close_idx];
-            if comment_body.contains("<!--") {
-                return Err("malformed PR template: nested `<!--` inside HTML comment".to_owned());
-            }
-            let slot =
-                classify_template_comment(&template_prefix, comment_body).ok_or_else(|| {
-                    "malformed PR template: unrecognized HTML comment placeholder".to_owned()
-                })?;
-            segments.push(before);
-            slots.push(slot);
-            rest = &after_open[close_idx + 3..];
         }
 
-        if rest.contains("-->") {
-            return Err(
-                "malformed PR template: unexpected closing `-->` outside HTML comment".to_owned()
-            );
+        if active_comment.is_some() {
+            return Err("malformed PR template: unclosed HTML comment `<!--`".to_owned());
         }
-        segments.push(rest);
+        segments.push(current_segment);
 
         if slots.as_slice()
             != [
@@ -464,42 +550,46 @@ impl ParsedPrTemplate {
         }
 
         Ok(Self {
-            before_intent: segments[0].to_owned(),
-            between_intent_and_design: segments[1].to_owned(),
-            between_design_and_dependencies: segments[2].to_owned(),
-            between_dependencies_and_acceptance: segments[3].to_owned(),
-            after_acceptance: segments[4].to_owned(),
+            before_intent: std::mem::take(&mut segments[0]),
+            between_intent_and_design: std::mem::take(&mut segments[1]),
+            between_design_and_dependencies: std::mem::take(&mut segments[2]),
+            between_dependencies_and_acceptance: std::mem::take(&mut segments[3]),
+            after_acceptance: std::mem::take(&mut segments[4]),
         })
     }
 
     /// Render validated [`PrBodySections`] into this parsed template layout,
-    /// omitting unused optional sections and verifying final text hygiene.
+    /// omitting unused optional sections, bounding total length via
+    /// [`PrBodyText`], and verifying final text hygiene.
     pub(crate) fn render(&self, sections: &PrBodySections) -> Result<ValidatedPrBody, String> {
         let mut rendered = String::new();
         rendered.push_str(&self.before_intent);
         rendered.push_str(sections.intent().as_str());
+        rendered.push('\n');
         rendered.push_str(&self.between_intent_and_design);
         rendered.push_str(sections.design().as_str());
+        rendered.push('\n');
         rendered.push_str(&self.between_design_and_dependencies);
         if let Some(deps) = sections.dependencies() {
-            let _ = write!(rendered, "## Dependencies\n\n{}", deps.as_str());
+            let _ = write!(rendered, "## Dependencies\n\n{}\n", deps.as_str());
         }
         rendered.push_str(&self.between_dependencies_and_acceptance);
         if let Some(acc) = sections.acceptance() {
-            let _ = write!(rendered, "## Acceptance\n\n{}", acc.as_str());
+            let _ = write!(rendered, "## Acceptance\n\n{}\n", acc.as_str());
         }
         rendered.push_str(&self.after_acceptance);
 
         let final_body = normalize_rendered_markdown(&rendered);
-        validate_pr_text_hygiene("PR body", &final_body)?;
-        Ok(ValidatedPrBody(final_body))
+        let bounded = PrBodyText::try_new(final_body)
+            .map_err(|err| format!("rendered PR body exceeds repository limits: {err}"))?;
+        validate_pr_text_hygiene("PR body", bounded.as_str())?;
+        Ok(ValidatedPrBody(bounded))
     }
 }
 
-/// Sealed witness proving that a PR's target repository, fetched remote base
-/// commit SHA, fetched remote head commit SHA (matching local head on create or
-/// GitHub `headRefOid` on edit), and non-empty `commit-msg --candidate` range
-/// have all been verified before mutating GitHub.
+/// Sealed witnesses proving that a PR's target repository, branches or PR
+/// number, fetched remote base/head SHAs, and non-empty `commit-msg --candidate`
+/// range have all been verified before mutating GitHub.
 mod verified_range {
     use std::num::NonZeroUsize;
     use std::path::Path;
@@ -514,18 +604,89 @@ mod verified_range {
 
     use super::{CommitRangeValidator, GitHubPrUrl};
 
+    /// Verified GitHub repository + validated local remote URL binding.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct VerifiedPrRange {
+    pub(crate) struct VerifiedRepoRemote {
         repo: RepoSlug,
-        base_sha: FullGitSha,
-        head_sha: FullGitSha,
-        commits: NonZeroUsize,
+        remote_url: String,
     }
 
-    impl VerifiedPrRange {
+    impl VerifiedRepoRemote {
         #[must_use]
         pub(crate) const fn repo(&self) -> &RepoSlug {
             &self.repo
+        }
+    }
+
+    pub(crate) fn verify_repo_and_remote(
+        repo_root: &Path,
+        remote: &GitRemoteName,
+        runner: &mut dyn CommandRunner,
+    ) -> Result<VerifiedRepoRemote, String> {
+        let repo = parse_repo_slug(&run_checked(
+            runner,
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            repo_root,
+        )?)?;
+        let remote_url = verify_remote_matches_gh_repo(runner, repo_root, remote, repo.as_str())?;
+        Ok(VerifiedRepoRemote { repo, remote_url })
+    }
+
+    /// Sealed witness owning every verified target coordinate for `gh pr create`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct VerifiedCreateRange {
+        repo: RepoSlug,
+        base_branch: GitBranchName,
+        head_branch: RepoBranchName,
+        commits: NonZeroUsize,
+    }
+
+    impl VerifiedCreateRange {
+        #[must_use]
+        pub(crate) const fn repo(&self) -> &RepoSlug {
+            &self.repo
+        }
+
+        #[must_use]
+        pub(crate) const fn base_branch(&self) -> &GitBranchName {
+            &self.base_branch
+        }
+
+        #[must_use]
+        pub(crate) const fn head_branch(&self) -> &RepoBranchName {
+            &self.head_branch
+        }
+
+        #[must_use]
+        pub(crate) const fn commits(&self) -> NonZeroUsize {
+            self.commits
+        }
+    }
+
+    /// Sealed witness owning every verified target coordinate for `gh pr edit`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct VerifiedEditRange {
+        repo: RepoSlug,
+        pr_number: PullRequestNumber,
+        pr_url: GitHubPrUrl,
+        commits: NonZeroUsize,
+    }
+
+    impl VerifiedEditRange {
+        #[must_use]
+        pub(crate) const fn repo(&self) -> &RepoSlug {
+            &self.repo
+        }
+
+        #[must_use]
+        pub(crate) const fn pr_number(&self) -> PullRequestNumber {
+            self.pr_number
+        }
+
+        #[must_use]
+        pub(crate) const fn pr_url(&self) -> &GitHubPrUrl {
+            &self.pr_url
         }
 
         #[must_use]
@@ -537,24 +698,18 @@ mod verified_range {
     pub(crate) fn verify_create_range(
         repo_root: &Path,
         remote: &GitRemoteName,
-        base_branch: &GitBranchName,
-        head_branch: &RepoBranchName,
+        base_branch: GitBranchName,
+        head_branch: RepoBranchName,
         runner: &mut dyn CommandRunner,
         validate_commits: CommitRangeValidator<'_>,
-    ) -> Result<VerifiedPrRange, String> {
-        let repo = parse_repo_slug(&run_checked(
-            runner,
-            "gh",
-            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-            repo_root,
-        )?)?;
-        let verified_url = verify_remote_matches_gh_repo(runner, repo_root, remote, repo.as_str())?;
+    ) -> Result<VerifiedCreateRange, String> {
+        let verified_repo = verify_repo_and_remote(repo_root, remote, runner)?;
 
         let base_refspec = format!("refs/heads/{base_branch}");
         let base_sha = fetch_verified_ref_sha(
             runner,
             repo_root,
-            &verified_url,
+            &verified_repo.remote_url,
             &base_refspec,
             &format!("{remote}/{base_branch}"),
         )?;
@@ -564,7 +719,7 @@ mod verified_range {
         let remote_head_sha = fetch_verified_ref_sha(
             runner,
             repo_root,
-            &verified_url,
+            &verified_repo.remote_url,
             &remote_head_refspec,
             &format!("{remote}/{head_str}"),
         )?;
@@ -581,12 +736,12 @@ mod verified_range {
         )?;
         if local_head_sha != remote_head_sha {
             return Err(format!(
-                "local branch `{head_str}` ({local_head_sha}) does not match `{remote}/{head_str}` ({remote_head_sha}); push your branch before running `cargo xtask pr create`"
+                "local branch `{head_str}` ({local_head_sha}) does not match `{remote}/{head_str}` ({remote_head_sha}). Push your branch before running `cargo xtask pr create`"
             ));
         }
 
         let commits = validate_commits(repo_root, &base_sha, &remote_head_sha)?;
-        Ok(VerifiedPrRange { repo, base_sha, head_sha: remote_head_sha, commits })
+        Ok(VerifiedCreateRange { repo: verified_repo.repo, base_branch, head_branch, commits })
     }
 
     #[expect(
@@ -596,20 +751,15 @@ mod verified_range {
     pub(crate) fn verify_edit_range(
         repo_root: &Path,
         remote: &GitRemoteName,
+        verified_repo: VerifiedRepoRemote,
         pr_number: PullRequestNumber,
         raw_pr_url: &str,
         base_branch: &GitBranchName,
         expected_head_sha: &FullGitSha,
         runner: &mut dyn CommandRunner,
         validate_commits: CommitRangeValidator<'_>,
-    ) -> Result<(VerifiedPrRange, GitHubPrUrl), String> {
-        let repo = parse_repo_slug(&run_checked(
-            runner,
-            "gh",
-            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-            repo_root,
-        )?)?;
-        let pr_url = GitHubPrUrl::parse_for_repo(raw_pr_url, &repo)?;
+    ) -> Result<VerifiedEditRange, String> {
+        let pr_url = GitHubPrUrl::parse_for_repo(raw_pr_url, &verified_repo.repo)?;
         if pr_url.pr_number() != pr_number {
             return Err(format!(
                 "PR #{pr_number} URL `{}` points to PR #{}",
@@ -617,20 +767,24 @@ mod verified_range {
                 pr_url.pr_number()
             ));
         }
-        let verified_url = verify_remote_matches_gh_repo(runner, repo_root, remote, repo.as_str())?;
 
         let base_refspec = format!("refs/heads/{base_branch}");
         let base_sha = fetch_verified_ref_sha(
             runner,
             repo_root,
-            &verified_url,
+            &verified_repo.remote_url,
             &base_refspec,
             &format!("{remote}/{base_branch}"),
         )?;
 
         let pr_refspec = format!("refs/pull/{pr_number}/head");
-        let fetched_head_sha =
-            fetch_verified_ref_sha(runner, repo_root, &verified_url, &pr_refspec, &pr_refspec)?;
+        let fetched_head_sha = fetch_verified_ref_sha(
+            runner,
+            repo_root,
+            &verified_repo.remote_url,
+            &pr_refspec,
+            &pr_refspec,
+        )?;
         if &fetched_head_sha != expected_head_sha {
             return Err(format!(
                 "PR #{pr_number} head moved during verification: GitHub reported `{expected_head_sha}`, but `{pr_refspec}` resolved to `{fetched_head_sha}`"
@@ -638,11 +792,14 @@ mod verified_range {
         }
 
         let commits = validate_commits(repo_root, &base_sha, &fetched_head_sha)?;
-        Ok((VerifiedPrRange { repo, base_sha, head_sha: fetched_head_sha, commits }, pr_url))
+        Ok(VerifiedEditRange { repo: verified_repo.repo, pr_number, pr_url, commits })
     }
 }
 
-use verified_range::{VerifiedPrRange, verify_create_range, verify_edit_range};
+use verified_range::{
+    VerifiedCreateRange, VerifiedEditRange, verify_create_range, verify_edit_range,
+    verify_repo_and_remote,
+};
 
 /// Entrypoint for `cargo xtask pr <create|edit|merge> ...`.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
@@ -682,14 +839,15 @@ pub(crate) fn run_with_runner(
 }
 
 /// Scan `text` for any forbidden PR hygiene violation (remaining HTML comment
-/// markers, session-leak shorthand, or third-person owner references).
+/// opener `<!--`, session-leak shorthand, or third-person owner references).
+///
+/// Bare `-->` is permitted in rendered bodies so Mermaid diagrams (`A --> B`)
+/// are not rejected (`ParsedPrTemplate::parse` already rejects stray `-->` in
+/// the template itself).
 #[must_use]
 pub(crate) fn find_pr_hygiene_violation(text: &str) -> Option<(PrHygieneViolationKind, String)> {
     if text.contains("<!--") {
         return Some((PrHygieneViolationKind::HtmlComment, "<!--".to_owned()));
-    }
-    if text.contains("-->") {
-        return Some((PrHygieneViolationKind::HtmlComment, "-->".to_owned()));
     }
     if let Some(found) = SESSION_NUMBER_SHORTHAND_RE.find(text) {
         return Some((PrHygieneViolationKind::SessionShorthand, found.as_str().to_owned()));
@@ -795,8 +953,7 @@ enum PrSwitchFlag {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrValueFlag {
-    Title,
+enum PrSectionFlag {
     Intent,
     IntentFile,
     Design,
@@ -805,6 +962,11 @@ enum PrValueFlag {
     DependenciesFile,
     Acceptance,
     AcceptanceFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrMetaFlag {
+    Title,
     Base,
     Head,
     Remote,
@@ -814,39 +976,54 @@ enum PrValueFlag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrFlagKind {
     Switch(PrSwitchFlag),
-    Value(PrValueFlag),
+    Section(PrSectionFlag),
+    Meta(PrMetaFlag),
 }
 
 const fn classify_pr_flag(flag: PrCliFlag) -> PrFlagKind {
     match flag {
         PrCliFlag::Draft => PrFlagKind::Switch(PrSwitchFlag::Draft),
         PrCliFlag::DryRun => PrFlagKind::Switch(PrSwitchFlag::DryRun),
-        PrCliFlag::Title => PrFlagKind::Value(PrValueFlag::Title),
-        PrCliFlag::Intent => PrFlagKind::Value(PrValueFlag::Intent),
-        PrCliFlag::IntentFile => PrFlagKind::Value(PrValueFlag::IntentFile),
-        PrCliFlag::Design => PrFlagKind::Value(PrValueFlag::Design),
-        PrCliFlag::DesignFile => PrFlagKind::Value(PrValueFlag::DesignFile),
-        PrCliFlag::Dependencies => PrFlagKind::Value(PrValueFlag::Dependencies),
-        PrCliFlag::DependenciesFile => PrFlagKind::Value(PrValueFlag::DependenciesFile),
-        PrCliFlag::Acceptance => PrFlagKind::Value(PrValueFlag::Acceptance),
-        PrCliFlag::AcceptanceFile => PrFlagKind::Value(PrValueFlag::AcceptanceFile),
-        PrCliFlag::Base => PrFlagKind::Value(PrValueFlag::Base),
-        PrCliFlag::Head => PrFlagKind::Value(PrValueFlag::Head),
-        PrCliFlag::Remote => PrFlagKind::Value(PrValueFlag::Remote),
-        PrCliFlag::Assignee => PrFlagKind::Value(PrValueFlag::Assignee),
+        PrCliFlag::Intent => PrFlagKind::Section(PrSectionFlag::Intent),
+        PrCliFlag::IntentFile => PrFlagKind::Section(PrSectionFlag::IntentFile),
+        PrCliFlag::Design => PrFlagKind::Section(PrSectionFlag::Design),
+        PrCliFlag::DesignFile => PrFlagKind::Section(PrSectionFlag::DesignFile),
+        PrCliFlag::Dependencies => PrFlagKind::Section(PrSectionFlag::Dependencies),
+        PrCliFlag::DependenciesFile => PrFlagKind::Section(PrSectionFlag::DependenciesFile),
+        PrCliFlag::Acceptance => PrFlagKind::Section(PrSectionFlag::Acceptance),
+        PrCliFlag::AcceptanceFile => PrFlagKind::Section(PrSectionFlag::AcceptanceFile),
+        PrCliFlag::Title => PrFlagKind::Meta(PrMetaFlag::Title),
+        PrCliFlag::Base => PrFlagKind::Meta(PrMetaFlag::Base),
+        PrCliFlag::Head => PrFlagKind::Meta(PrMetaFlag::Head),
+        PrCliFlag::Remote => PrFlagKind::Meta(PrMetaFlag::Remote),
+        PrCliFlag::Assignee => PrFlagKind::Meta(PrMetaFlag::Assignee),
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrCliToken<'a> {
     Switch(PrSwitchFlag),
-    Valued(PrValueFlag, PrCliFlag, &'a str),
+    Section(PrSectionFlag, &'a str),
+    Meta(PrMetaFlag, PrCliFlag, &'a str),
     Positional(&'a str),
 }
 
 fn is_recognized_flag_token(token: &str) -> bool {
     PrCliFlag::parse(token).is_ok()
         || token.split_once('=').is_some_and(|(flag, _)| PrCliFlag::parse(flag).is_ok())
+}
+
+fn take_flag_value<'a>(raw: &str, remaining: &'a [String], usage: &str) -> Result<&'a str, String> {
+    let value = remaining
+        .get(1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("`{raw}` requires a value ({usage})"))?;
+    if is_recognized_flag_token(value) {
+        return Err(format!(
+            "`{raw}` requires a value before `{value}`. Use `{raw}=<VALUE>` for literal text matching a flag ({usage})"
+        ));
+    }
+    Ok(value)
 }
 
 fn tokenize_pr_args<'a>(
@@ -864,17 +1041,14 @@ fn tokenize_pr_args<'a>(
                     tokens.push(PrCliToken::Switch(switch_flag));
                     remaining = &remaining[1..];
                 }
-                PrFlagKind::Value(value_flag) => {
-                    let value = remaining
-                        .get(1)
-                        .map(String::as_str)
-                        .ok_or_else(|| format!("`{raw}` requires a value ({usage})"))?;
-                    if is_recognized_flag_token(value) {
-                        return Err(format!(
-                            "`{raw}` requires a value before `{value}`; use `{raw}=<VALUE>` for literal text matching a flag ({usage})"
-                        ));
-                    }
-                    tokens.push(PrCliToken::Valued(value_flag, flag, value));
+                PrFlagKind::Section(section_flag) => {
+                    let value = take_flag_value(raw, remaining, usage)?;
+                    tokens.push(PrCliToken::Section(section_flag, value));
+                    remaining = &remaining[2..];
+                }
+                PrFlagKind::Meta(meta_flag) => {
+                    let value = take_flag_value(raw, remaining, usage)?;
+                    tokens.push(PrCliToken::Meta(meta_flag, flag, value));
                     remaining = &remaining[2..];
                 }
             }
@@ -885,8 +1059,12 @@ fn tokenize_pr_args<'a>(
                 PrFlagKind::Switch(_) => {
                     return Err(format!("switch `{raw_flag}` does not accept a value ({usage})"));
                 }
-                PrFlagKind::Value(value_flag) => {
-                    tokens.push(PrCliToken::Valued(value_flag, flag, value));
+                PrFlagKind::Section(section_flag) => {
+                    tokens.push(PrCliToken::Section(section_flag, value));
+                    remaining = &remaining[1..];
+                }
+                PrFlagKind::Meta(meta_flag) => {
+                    tokens.push(PrCliToken::Meta(meta_flag, flag, value));
                     remaining = &remaining[1..];
                 }
             }
@@ -914,44 +1092,38 @@ fn set_section_input(
 }
 
 fn apply_section_flag(
-    flag: PrValueFlag,
+    flag: PrSectionFlag,
     value: &str,
     sections: &mut SectionFlags,
     usage: &str,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let (slot, name, input) = match flag {
-        PrValueFlag::Intent => {
+        PrSectionFlag::Intent => {
             (&mut sections.intent, "intent", SectionInput::Inline(value.to_owned()))
         }
-        PrValueFlag::IntentFile => {
+        PrSectionFlag::IntentFile => {
             (&mut sections.intent, "intent", SectionInput::File(PathBuf::from(value)))
         }
-        PrValueFlag::Design => {
+        PrSectionFlag::Design => {
             (&mut sections.design, "design", SectionInput::Inline(value.to_owned()))
         }
-        PrValueFlag::DesignFile => {
+        PrSectionFlag::DesignFile => {
             (&mut sections.design, "design", SectionInput::File(PathBuf::from(value)))
         }
-        PrValueFlag::Dependencies => {
+        PrSectionFlag::Dependencies => {
             (&mut sections.dependencies, "dependencies", SectionInput::Inline(value.to_owned()))
         }
-        PrValueFlag::DependenciesFile => {
+        PrSectionFlag::DependenciesFile => {
             (&mut sections.dependencies, "dependencies", SectionInput::File(PathBuf::from(value)))
         }
-        PrValueFlag::Acceptance => {
+        PrSectionFlag::Acceptance => {
             (&mut sections.acceptance, "acceptance", SectionInput::Inline(value.to_owned()))
         }
-        PrValueFlag::AcceptanceFile => {
+        PrSectionFlag::AcceptanceFile => {
             (&mut sections.acceptance, "acceptance", SectionInput::File(PathBuf::from(value)))
         }
-        PrValueFlag::Title
-        | PrValueFlag::Base
-        | PrValueFlag::Head
-        | PrValueFlag::Remote
-        | PrValueFlag::Assignee => return Ok(false),
     };
-    set_section_input(slot, name, input, usage)?;
-    Ok(true)
+    set_section_input(slot, name, input, usage)
 }
 
 fn ensure_flag_absent(already_set: bool, flag: PrCliFlag, usage: &str) -> Result<(), String> {
@@ -989,32 +1161,31 @@ pub(crate) fn parse_create_args(extra_args: &[String]) -> Result<PrCreateArgs, S
         match token {
             PrCliToken::Switch(PrSwitchFlag::Draft) => draft = true,
             PrCliToken::Switch(PrSwitchFlag::DryRun) => mode = PrExecutionMode::DryRun,
-            PrCliToken::Valued(value_flag, flag, val) => {
-                if !apply_section_flag(value_flag, val, &mut sections, CREATE_USAGE_HINT)? {
-                    match value_flag {
-                        PrValueFlag::Title => {
-                            ensure_flag_absent(title.is_some(), flag, CREATE_USAGE_HINT)?;
-                            title = Some(parse_validated_pr_title(val)?);
-                        }
-                        PrValueFlag::Base => {
-                            ensure_flag_absent(raw_base.is_some(), flag, CREATE_USAGE_HINT)?;
-                            raw_base = Some(val);
-                        }
-                        PrValueFlag::Head => {
-                            ensure_flag_absent(head.is_some(), flag, CREATE_USAGE_HINT)?;
-                            head = Some(RepoBranchName::parse(val)?);
-                        }
-                        PrValueFlag::Remote => {
-                            ensure_flag_absent(raw_remote.is_some(), flag, CREATE_USAGE_HINT)?;
-                            raw_remote = Some(val);
-                        }
-                        _ => {
-                            ensure_flag_absent(assignee.is_some(), flag, CREATE_USAGE_HINT)?;
-                            assignee = Some(PrAssignee::parse(val)?);
-                        }
-                    }
-                }
+            PrCliToken::Section(section_flag, val) => {
+                apply_section_flag(section_flag, val, &mut sections, CREATE_USAGE_HINT)?;
             }
+            PrCliToken::Meta(meta_flag, flag, val) => match meta_flag {
+                PrMetaFlag::Title => {
+                    ensure_flag_absent(title.is_some(), flag, CREATE_USAGE_HINT)?;
+                    title = Some(parse_validated_pr_title(val)?);
+                }
+                PrMetaFlag::Base => {
+                    ensure_flag_absent(raw_base.is_some(), flag, CREATE_USAGE_HINT)?;
+                    raw_base = Some(val);
+                }
+                PrMetaFlag::Head => {
+                    ensure_flag_absent(head.is_some(), flag, CREATE_USAGE_HINT)?;
+                    head = Some(RepoBranchName::parse(val)?);
+                }
+                PrMetaFlag::Remote => {
+                    ensure_flag_absent(raw_remote.is_some(), flag, CREATE_USAGE_HINT)?;
+                    raw_remote = Some(val);
+                }
+                PrMetaFlag::Assignee => {
+                    ensure_flag_absent(assignee.is_some(), flag, CREATE_USAGE_HINT)?;
+                    assignee = Some(PrAssignee::parse(val)?);
+                }
+            },
             PrCliToken::Positional(arg) => {
                 return Err(format!("unknown `pr create` argument `{arg}` ({CREATE_USAGE_HINT})"));
             }
@@ -1055,34 +1226,33 @@ pub(crate) fn parse_edit_args(extra_args: &[String]) -> Result<PrEditArgs, Strin
             PrCliToken::Switch(PrSwitchFlag::Draft) => {
                 return Err(format!("`--draft` is not supported by `pr edit` ({EDIT_USAGE_HINT})"));
             }
-            PrCliToken::Valued(value_flag, flag, val) => {
-                if !apply_section_flag(value_flag, val, &mut sections, EDIT_USAGE_HINT)? {
-                    match value_flag {
-                        PrValueFlag::Title => {
-                            ensure_flag_absent(title.is_some(), flag, EDIT_USAGE_HINT)?;
-                            title = Some(parse_validated_pr_title(val)?);
-                        }
-                        PrValueFlag::Assignee => {
-                            ensure_flag_absent(assignee.is_some(), flag, EDIT_USAGE_HINT)?;
-                            assignee = Some(PrAssignee::parse(val)?);
-                        }
-                        PrValueFlag::Remote => {
-                            ensure_flag_absent(raw_remote.is_some(), flag, EDIT_USAGE_HINT)?;
-                            raw_remote = Some(val);
-                        }
-                        _ => {
-                            return Err(format!(
-                                "`{}` is not supported by `pr edit` ({EDIT_USAGE_HINT})",
-                                flag.as_str()
-                            ));
-                        }
-                    }
-                }
+            PrCliToken::Section(section_flag, val) => {
+                apply_section_flag(section_flag, val, &mut sections, EDIT_USAGE_HINT)?;
             }
+            PrCliToken::Meta(meta_flag, flag, val) => match meta_flag {
+                PrMetaFlag::Title => {
+                    ensure_flag_absent(title.is_some(), flag, EDIT_USAGE_HINT)?;
+                    title = Some(parse_validated_pr_title(val)?);
+                }
+                PrMetaFlag::Assignee => {
+                    ensure_flag_absent(assignee.is_some(), flag, EDIT_USAGE_HINT)?;
+                    assignee = Some(PrAssignee::parse(val)?);
+                }
+                PrMetaFlag::Remote => {
+                    ensure_flag_absent(raw_remote.is_some(), flag, EDIT_USAGE_HINT)?;
+                    raw_remote = Some(val);
+                }
+                PrMetaFlag::Base | PrMetaFlag::Head => {
+                    return Err(format!(
+                        "`{}` is not supported by `pr edit` ({EDIT_USAGE_HINT})",
+                        flag.as_str()
+                    ));
+                }
+            },
             PrCliToken::Positional(arg) => {
                 if pr_number.is_some() {
                     return Err(format!(
-                        "unexpected extra argument `{arg}`; specify only one `<PR>` number ({EDIT_USAGE_HINT})"
+                        "unexpected extra argument `{arg}`: specify only one `<PR>` number ({EDIT_USAGE_HINT})"
                     ));
                 }
                 let parsed = arg.trim().parse::<PullRequestNumber>().map_err(|err| {
@@ -1155,37 +1325,32 @@ fn resolve_head_branch(
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "HEAD" {
         return Err(
-            "detached HEAD has no branch name; check out a named `<owner>/<verb>/<slug>` branch or pass `--head <BRANCH>`"
+            "detached HEAD has no branch name. Check out a named `<owner>/<verb>/<slug>` branch or pass `--head <BRANCH>`"
                 .to_owned(),
         );
     }
     RepoBranchName::parse(trimmed)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "invokes gh pr create strictly from a verified range witness and validated metadata"
-)]
 fn execute_gh_pr_create(
     runner: &mut dyn CommandRunner,
     repo_root: &Path,
-    verified_range: &VerifiedPrRange,
-    base_branch: &GitBranchName,
-    head_branch: &RepoBranchName,
+    verified_range: &VerifiedCreateRange,
     title: &PrTitle,
     body: &ValidatedPrBody,
     assignee: &PrAssignee,
     draft: bool,
 ) -> Result<GitHubPrUrl, String> {
-    let head_str = head_branch.to_string();
+    let repo_arg = verified_range.repo().github_host_qualified();
+    let head_str = verified_range.head_branch().to_string();
     let title_str = title.to_string();
     let mut gh_args = vec![
         "pr",
         "create",
         "--repo",
-        verified_range.repo().as_str(),
+        &repo_arg,
         "--base",
-        base_branch.as_str(),
+        verified_range.base_branch().as_str(),
         "--head",
         &head_str,
         "--title",
@@ -1198,10 +1363,26 @@ fn execute_gh_pr_create(
     if draft {
         gh_args.push("--draft");
     }
-    let raw_url = run_checked(runner, "gh", &gh_args, repo_root)?;
+    let output = runner.run("gh", &gh_args, repo_root).map_err(|err| {
+        format!(
+            "`gh pr create` failed after launch ({err}). A pull request may already exist on GitHub, so inspect open pull requests before retrying"
+        )
+    })?;
+    let stdout_trimmed = output.stdout.trim().to_owned();
+    let raw_url = check_command_output("gh", &gh_args, output).map_err(|err| {
+        if stdout_trimmed.is_empty() {
+            format!(
+                "{err}. A pull request may already exist on GitHub, so inspect open pull requests before retrying"
+            )
+        } else {
+            format!(
+                "{err} (stdout: `{stdout_trimmed}`). A pull request may already exist on GitHub, so inspect open pull requests before retrying"
+            )
+        }
+    })?;
     GitHubPrUrl::parse_for_repo(&raw_url, verified_range.repo()).map_err(|err| {
         format!(
-            "`gh pr create` exited 0 but returned an unexpected URL ({err}); a pull request may already exist on GitHub, so inspect open pull requests before retrying"
+            "`gh pr create` exited 0 but returned an unexpected URL ({err}). A pull request may already exist on GitHub, so inspect open pull requests before retrying"
         )
     })
 }
@@ -1226,8 +1407,8 @@ pub(crate) fn run_create_with(
     let verified_range = verify_create_range(
         repo_root,
         &args.remote,
-        &args.base,
-        &head_branch,
+        args.base,
+        head_branch,
         runner,
         validate_commits,
     )?;
@@ -1238,8 +1419,6 @@ pub(crate) fn run_create_with(
             runner,
             repo_root,
             &verified_range,
-            &args.base,
-            &head_branch,
             &args.title,
             &body,
             &args.assignee,
@@ -1251,8 +1430,8 @@ pub(crate) fn run_create_with(
         repo: verified_range.repo().clone(),
         title: args.title,
         body,
-        base_branch: args.base,
-        head_branch,
+        base_branch: verified_range.base_branch().clone(),
+        head_branch: verified_range.head_branch().clone(),
         assignee: args.assignee,
         draft: args.draft,
         verified_commits: verified_range.commits(),
@@ -1290,23 +1469,19 @@ fn parse_editable_pr_snapshot(raw_json: &str) -> Result<EditablePullRequestSnaps
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "invokes gh pr edit strictly from a verified range witness and validated updates"
-)]
 fn execute_gh_pr_edit(
     runner: &mut dyn CommandRunner,
     repo_root: &Path,
-    verified_range: &VerifiedPrRange,
-    pr_number: PullRequestNumber,
+    verified_range: &VerifiedEditRange,
     effective_title: &PrTitle,
     updated_title: bool,
     rendered_body: Option<&ValidatedPrBody>,
     assignee: Option<&PrAssignee>,
 ) -> Result<(), String> {
-    let pr_str = pr_number.to_string();
+    let pr_str = verified_range.pr_number().to_string();
+    let repo_arg = verified_range.repo().github_host_qualified();
     let title_str = effective_title.to_string();
-    let mut gh_args = vec!["pr", "edit", &pr_str, "--repo", verified_range.repo().as_str()];
+    let mut gh_args = vec!["pr", "edit", &pr_str, "--repo", &repo_arg];
     if updated_title {
         gh_args.push("--title");
         gh_args.push(&title_str);
@@ -1337,11 +1512,13 @@ pub(crate) fn run_edit_with(
         None => None,
     };
 
+    let verified_repo = verify_repo_and_remote(repo_root, &args.remote, runner)?;
+    let repo_arg = verified_repo.repo().github_host_qualified();
     let pr_str = args.pr_number.to_string();
     let pr_json = run_checked(
         runner,
         "gh",
-        &["pr", "view", &pr_str, "--json", PR_EDIT_VIEW_JSON_FIELDS],
+        &["pr", "view", &pr_str, "--repo", &repo_arg, "--json", PR_EDIT_VIEW_JSON_FIELDS],
         repo_root,
     )?;
     let snapshot = parse_editable_pr_snapshot(&pr_json)?;
@@ -1353,7 +1530,7 @@ pub(crate) fn run_edit_with(
     }
     if snapshot.state != PrState::Open {
         return Err(format!(
-            "PR #{} is `{}`, not `OPEN`; refusing to edit closed or merged PR",
+            "PR #{} is `{}`, not `OPEN`: refusing to edit closed or merged PR",
             args.pr_number,
             snapshot.state.as_str(),
         ));
@@ -1367,9 +1544,10 @@ pub(crate) fn run_edit_with(
         validate_pr_text_hygiene("existing PR body", &snapshot.body)?;
     }
 
-    let (verified_range, pr_url) = verify_edit_range(
+    let verified_range = verify_edit_range(
         repo_root,
         &args.remote,
+        verified_repo,
         args.pr_number,
         &snapshot.raw_url,
         &snapshot.base_ref_name,
@@ -1383,7 +1561,6 @@ pub(crate) fn run_edit_with(
             runner,
             repo_root,
             &verified_range,
-            args.pr_number,
             &effective_title,
             updated_title,
             rendered_body.as_ref(),
@@ -1392,8 +1569,8 @@ pub(crate) fn run_edit_with(
     }
 
     Ok(PrEditOutcome {
-        pr_number: snapshot.number,
-        pr_url,
+        pr_number: verified_range.pr_number(),
+        pr_url: verified_range.pr_url().clone(),
         base_branch: snapshot.base_ref_name,
         head_branch: snapshot.head_ref_name,
         is_draft: snapshot.is_draft,

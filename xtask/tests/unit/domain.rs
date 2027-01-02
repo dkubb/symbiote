@@ -1211,7 +1211,7 @@ fn pr_namespace_domain_types_and_decisions_validate_and_round_trip() -> Result<(
     );
     assert_eq!(
         InvalidPrTitleSummaryError.to_string(),
-        "PR title summary must start with a lowercase ASCII letter and omit any trailing period"
+        "PR title summary must start with a lowercase imperative verb (not an article or past/gerund form) and omit any trailing period"
     );
     assert_eq!(
         InvalidBranchSegmentError.to_string(),
@@ -1526,5 +1526,57 @@ fn review_thread_pagination_state_enforces_continuation_count_unresolved_and_pag
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn review_thread_pagination_state_preserves_page_1_unresolved_across_continue() -> Result<(), String>
+{
+    use std::num::NonZeroUsize;
+
+    use super::{
+        ReviewThreadPageSummary, ReviewThreadPaginationState, ReviewThreadPaginationStep,
+        ReviewThreadRefusal,
+    };
+
+    let (u1, u1_step) = ReviewThreadPaginationState::new().step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 1,
+        has_next_page: true,
+        next_cursor_valid: true,
+    });
+    assert_eq!(u1_step, ReviewThreadPaginationStep::Continue);
+    let (_, u2_step) = u1.step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 0,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        u2_step,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::UnresolvedThreads {
+            unresolved_count: NonZeroUsize::new(1).ok_or("nz 1")?,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn pr_domain_parity_host_qualification_imperative_title_and_body_cap_hold() -> Result<(), String> {
+    let commit_verbs: Vec<String> = super::AtomicCommitVerb::members()
+        .iter()
+        .map(|v| v.as_str().to_ascii_lowercase())
+        .collect();
+    let branch_verbs: Vec<String> =
+        super::BranchVerb::members().iter().map(|v| v.as_str().to_owned()).collect();
+    assert_eq!(branch_verbs, commit_verbs);
+    let slug = super::RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(slug.github_host_qualified(), "github.com/dkubb/symbiote");
+    assert!(super::PrTitle::parse("fix(xtask): the merge queue").is_err());
+    assert!(super::PrTitle::parse("feat(xtask): added pr namespace").is_err());
+    assert!(super::PrBodyText::try_new("a".repeat(65_536)).is_ok());
+    assert!(super::PrBodyText::try_new("a".repeat(65_537)).is_err());
     Ok(())
 }

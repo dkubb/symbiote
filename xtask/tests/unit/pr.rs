@@ -200,6 +200,8 @@ fn editable_pr_json(
     reason = "unit test exercises real git CLI inside an isolated temp repository"
 )]
 fn run_git_ok(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    static TICK: AtomicU64 = AtomicU64::new(1_798_800_000);
+    let ts = format!("{} +0000", TICK.fetch_add(1, Ordering::Relaxed));
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)
@@ -208,6 +210,8 @@ fn run_git_ok(cwd: &Path, args: &[&str]) -> Result<String, String> {
         .env("GIT_AUTHOR_EMAIL", "github@dan.kubb.ca")
         .env("GIT_COMMITTER_NAME", "Dan Kubb")
         .env("GIT_COMMITTER_EMAIL", "github@dan.kubb.ca")
+        .env("GIT_AUTHOR_DATE", &ts)
+        .env("GIT_COMMITTER_DATE", &ts)
         .output()
         .map_err(|err| format!("git spawn: {err}"))?;
     if !out.status.success() {
@@ -241,11 +245,34 @@ fn template_parser_substitutes_slots_and_blocks_heading_spoofing() -> Result<(),
     let spoof_sections = PrBodySections::new(spoof_intent, design, None, None);
     assert!(render_pr_body_from_template(missing_design_heading, &spoof_sections).is_err());
 
+    // Fenced code blocks (` ``` ` and `~~~`) containing `## Intent` or `## Design` are ignored
+    // as literal code examples rather than template slots.
+    let fenced_template =
+        format!("```markdown\n## Intent\n~~~\n```\n\n~~~\n## Design\n~~~\n\n{REAL_TEMPLATE}");
+    let fenced_rendered = render_pr_body_from_template(&fenced_template, &minimal)?;
+    assert!(fenced_rendered.as_str().contains("## Intent\n\nReplace merge-pr."));
+
+    // Rendered body exceeding GitHub's 65,536-byte limit fails closed via PrBodyText.
+    let huge_a = PrSectionContent::parse_multiline(&"a".repeat(32_768))?;
+    let huge_b = PrSectionContent::parse_multiline(&"b".repeat(32_768))?;
+    let huge_c = PrSectionContent::parse_multiline(&"c".repeat(128))?;
+    let huge_sections = PrBodySections::new(huge_a, huge_b, Some(huge_c), None);
+    assert!(render_pr_body_from_template(REAL_TEMPLATE, &huge_sections).is_err());
+
     for bad_template in [
         "stray --> outside\n<!-- x -->",
+        "```md\n## Intent\n```\n<!-- a -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
+        "## Intent<!-- inline opener -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
         "## Intent\n<!-- unclosed",
         "## Intent\n<!-- nested <!-- bad -->",
+        "## Intent\n<!-- extra --> -->",
+        "## Intent\n<!--\nnested <!-- inside\n-->",
+        "## Intent\n<!--\nmid --> trailing\n-->",
+        "## Intent\n<!--\nextra --> -->",
+        "## Intent\n<!-- a --> trailing",
         "## Other\n<!-- unknown -->",
+        "## Other\n<!--\nunknown multi\n-->",
+        "## Intent\n<!-- open <!-- bad\n-->",
         "## Intent\n<!-- a -->\n<!-- dup -->\n## Design\n<!-- b -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
         "## Design\n<!-- b -->\n## Intent\n<!-- a -->\n<!--\n## Dependencies\n-->\n<!--\n## Acceptance\n-->",
         "## Intent\n<!-- a -->\n--> stray tail",
@@ -262,11 +289,11 @@ fn template_parser_substitutes_slots_and_blocks_heading_spoofing() -> Result<(),
 #[test]
 fn hygiene_validator_rejects_comments_shorthand_and_third_person_owner() -> Result<(), String> {
     assert_eq!(find_pr_hygiene_violation("Add clean option a caller can pass."), None);
+    assert_eq!(find_pr_hygiene_violation("```mermaid\nflowchart LR\n  A --> B\n```"), None);
     assert!(parse_validated_pr_title("feat(xtask): replace merge-pr with pr namespace").is_ok());
 
     for (text, expected) in [
         ("Keep <!-- todo --> out.", PrHygieneViolationKind::HtmlComment),
-        ("Stray --> marker.", PrHygieneViolationKind::HtmlComment),
         ("Follow Choice 1 here.", PrHygieneViolationKind::SessionShorthand),
         ("Implement option 2 cleanly.", PrHygieneViolationKind::SessionShorthand),
         ("Ship Option B now.", PrHygieneViolationKind::SessionShorthand),
@@ -592,7 +619,7 @@ fn run_create_with_executes_remote_bound_live_creation() -> Result<(), String> {
                 "pr",
                 "create",
                 "--repo",
-                "dkubb/symbiote",
+                "github.com/dkubb/symbiote",
                 "--base",
                 "main",
                 "--head",
@@ -675,7 +702,7 @@ fn run_create_with_fails_closed_on_head_drift_repo_mismatch_and_bad_url() -> Res
     )
     .err()
     .ok_or("local/remote head drift must fail")?;
-    assert!(drift_err.contains("push your branch"), "unexpected drift error: {drift_err}");
+    assert!(drift_err.contains("Push your branch"), "unexpected drift error: {drift_err}");
 
     // 2. Mismatched `GH_REPO` vs `--remote` fails closed.
     let mut wrong_repo = MockRunner::new(vec![
@@ -733,7 +760,7 @@ fn run_create_with_warns_when_gh_pr_create_returns_mismatched_url() -> Result<()
                 "pr",
                 "create",
                 "--repo",
-                "dkubb/symbiote",
+                "github.com/dkubb/symbiote",
                 "--base",
                 "main",
                 "--head",
@@ -859,7 +886,7 @@ fn run_create_with_propagates_repo_and_fetch_errors() -> Result<(), String> {
             tmp.path(),
             &s(&[
                 "--title",
-                "feat(x): a",
+                "feat(x): add pr",
                 "--intent",
                 "A.",
                 "--design",
@@ -883,7 +910,7 @@ fn run_create_with_propagates_repo_and_fetch_errors() -> Result<(), String> {
             tmp.path(),
             &s(&[
                 "--title",
-                "feat(x): a",
+                "feat(x): add pr",
                 "--intent",
                 "A.",
                 "--design",
@@ -910,7 +937,7 @@ fn run_create_with_propagates_repo_and_fetch_errors() -> Result<(), String> {
             tmp.path(),
             &s(&[
                 "--title",
-                "feat(x): a",
+                "feat(x): add pr",
                 "--intent",
                 "A.",
                 "--design",
@@ -953,7 +980,7 @@ fn run_create_with_propagates_local_head_and_gh_create_errors() -> Result<(), St
             tmp.path(),
             &s(&[
                 "--title",
-                "feat(x): a",
+                "feat(x): add pr",
                 "--intent",
                 "A.",
                 "--design",
@@ -987,7 +1014,7 @@ fn run_create_with_propagates_local_head_and_gh_create_errors() -> Result<(), St
             tmp.path(),
             &s(&[
                 "--title",
-                "feat(x): a",
+                "feat(x): add pr",
                 "--intent",
                 "A.",
                 "--design",
@@ -1007,7 +1034,6 @@ fn run_create_with_propagates_local_head_and_gh_create_errors() -> Result<(), St
 fn run_create_with_propagates_commit_and_gh_create_errors() -> Result<(), String> {
     let tmp = PrTempDir::new("create-err-commit-gh")?;
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
-    let mut ok_commits = ok_commits_fn;
 
     let mut commit_fail = MockRunner::new(vec![
         ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
@@ -1031,20 +1057,102 @@ fn run_create_with_propagates_commit_and_gh_create_errors() -> Result<(), String
             tmp.path(),
             &s(&[
                 "--title",
-                "feat(x): a",
+                "feat(x): add pr",
                 "--intent",
                 "A.",
                 "--design",
                 "B.",
                 "--head",
-                "dkubb/add/x"
+                "dkubb/add/x",
             ]),
             &mut commit_fail,
             &mut fail_commits,
         )
         .is_err()
     );
-    let mut gh_err = MockRunner::new(vec![
+    Ok(())
+}
+
+#[test]
+fn run_create_with_warns_on_gh_create_nonzero_exit_with_and_without_stdout() -> Result<(), String> {
+    let tmp = PrTempDir::new("create-err-gh-exit")?;
+    tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
+    let mut ok_commits = ok_commits_fn;
+    for (create_step, expect_substr) in [
+        (err_out("gh create err"), "may already exist"),
+        (
+            CommandOutput {
+                status_code: Some(1),
+                stdout: "https://github.com/dkubb/symbiote/pull/318\n".to_owned(),
+                stderr: "partial metadata failure".to_owned(),
+            },
+            "https://github.com/dkubb/symbiote/pull/318",
+        ),
+    ] {
+        let mut gh_err = MockRunner::new(vec![
+            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+            ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
+            ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+            ("git", FETCH_MAIN, ok_out("")),
+            ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+            ("git", DELETE_TEMP_FETCH, ok_out("")),
+            ("git", FETCH_HEAD_X, ok_out("")),
+            ("git", REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+            ("git", DELETE_TEMP_FETCH, ok_out("")),
+            (
+                "git",
+                &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/x^{commit}"],
+                ok_out(HEAD_SHA),
+            ),
+            (
+                "gh",
+                &[
+                    "pr",
+                    "create",
+                    "--repo",
+                    "github.com/dkubb/symbiote",
+                    "--base",
+                    "main",
+                    "--head",
+                    "dkubb/add/x",
+                    "--title",
+                    "feat(x): add pr",
+                    "--body",
+                    "## Intent\n\nA.\n\n## Design\n\nB.",
+                    "--assignee",
+                    "@me",
+                ],
+                create_step,
+            ),
+        ]);
+        let err = run_create_with(
+            tmp.path(),
+            &s(&[
+                "--title",
+                "feat(x): add pr",
+                "--intent",
+                "A.",
+                "--design",
+                "B.",
+                "--head",
+                "dkubb/add/x",
+            ]),
+            &mut gh_err,
+            &mut ok_commits,
+        )
+        .err()
+        .ok_or("gh create failure must fail")?;
+        assert!(err.contains(expect_substr), "unexpected gh create error: {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn run_create_with_warns_when_gh_pr_create_fails_after_launch() -> Result<(), String> {
+    let tmp = PrTempDir::new("create-spawn-err")?;
+    tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
+    let mut ok_commits = ok_commits_fn;
+    let mut spawn_err = MockRunner::new(vec![
         ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
@@ -1059,45 +1167,25 @@ fn run_create_with_propagates_commit_and_gh_create_errors() -> Result<(), String
             &["rev-parse", "--verify", "--quiet", "refs/heads/dkubb/add/x^{commit}"],
             ok_out(HEAD_SHA),
         ),
-        (
-            "gh",
-            &[
-                "pr",
-                "create",
-                "--repo",
-                "dkubb/symbiote",
-                "--base",
-                "main",
-                "--head",
-                "dkubb/add/x",
-                "--title",
-                "feat(x): a",
-                "--body",
-                "## Intent\n\nA.\n\n## Design\n\nB.",
-                "--assignee",
-                "@me",
-            ],
-            err_out("gh create err"),
-        ),
     ]);
-    assert!(
-        run_create_with(
-            tmp.path(),
-            &s(&[
-                "--title",
-                "feat(x): a",
-                "--intent",
-                "A.",
-                "--design",
-                "B.",
-                "--head",
-                "dkubb/add/x"
-            ]),
-            &mut gh_err,
-            &mut ok_commits,
-        )
-        .is_err()
-    );
+    let spawn_msg = run_create_with(
+        tmp.path(),
+        &s(&[
+            "--title",
+            "feat(x): add pr",
+            "--intent",
+            "A.",
+            "--design",
+            "B.",
+            "--head",
+            "dkubb/add/x",
+        ]),
+        &mut spawn_err,
+        &mut ok_commits,
+    )
+    .err()
+    .ok_or("exhausted runner simulates spawn/timeout error")?;
+    assert!(spawn_msg.contains("may already exist"), "unexpected spawn error: {spawn_msg}");
     Ok(())
 }
 
@@ -1140,6 +1228,40 @@ fn real_commit_msg_validate_candidate_range_rejects_wip_and_empty_range() -> Res
     let clean_sha = FullGitSha::try_new(run_git_ok(repo.path(), &["rev-parse", "HEAD"])?)
         .map_err(|e| e.to_string())?;
     assert_eq!(commit_msg::validate_candidate_range(repo.path(), &base_sha, &clean_sha)?, nz(1)?);
+
+    // Working-tree drift A: commit referencing T-DIRTY-ONLY with T-DIRTY-ONLY only in uncommitted
+    // working-tree plan.yaml MUST fail closed because `<head>:plan.yaml` lacks T-DIRTY-ONLY.
+    repo.write("dirty.txt", "x\n")?;
+    drop(run_git_ok(repo.path(), &["add", "dirty.txt"])?);
+    drop(run_git_ok(
+        repo.path(),
+        &["commit", "-m", "Add dirty task fixture\n\nTask: T-DIRTY-ONLY"],
+    )?);
+    let dirty_head = FullGitSha::try_new(run_git_ok(repo.path(), &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+    repo.write(
+        "plan.yaml",
+        "tasks:\n  - id: T-TEST-PR\n    title: Test\n    description: Test\n    status: pending\n  - id: T-DIRTY-ONLY\n    title: Dirty\n    description: Dirty\n    status: pending\n",
+    )?;
+    assert!(commit_msg::validate_candidate_range(repo.path(), &base_sha, &dirty_head).is_err());
+
+    // Working-tree drift B: branch commits T-BRANCH-ONLY in `<head>:plan.yaml`, then caller checks
+    // out `main` (which lacks T-BRANCH-ONLY). Admission against pinned `<head>` MUST still pass.
+    drop(run_git_ok(repo.path(), &["checkout", "--", "plan.yaml"])?);
+    drop(run_git_ok(repo.path(), &["reset", "--hard", clean_sha.as_str()])?);
+    repo.write(
+        "plan.yaml",
+        "tasks:\n  - id: T-TEST-PR\n    title: Test\n    description: Test\n    status: pending\n  - id: T-BRANCH-ONLY\n    title: Branch\n    description: Branch\n    status: pending\n",
+    )?;
+    drop(run_git_ok(repo.path(), &["add", "plan.yaml"])?);
+    drop(run_git_ok(
+        repo.path(),
+        &["commit", "-m", "Add branch task to plan\n\nTask: T-BRANCH-ONLY"],
+    )?);
+    let branch_head = FullGitSha::try_new(run_git_ok(repo.path(), &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+    drop(run_git_ok(repo.path(), &["checkout", "main"])?);
+    assert_eq!(commit_msg::validate_candidate_range(repo.path(), &base_sha, &branch_head)?, nz(2)?);
     Ok(())
 }
 
@@ -1147,7 +1269,15 @@ fn real_commit_msg_validate_candidate_range_rejects_wip_and_empty_range() -> Res
 fn run_edit_with_validates_dry_run_and_live_updates_with_explicit_repo() -> Result<(), String> {
     let tmp = PrTempDir::new("edit-ok")?;
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
-    let view_args = ["pr", "view", "317", "--json", PR_EDIT_VIEW_JSON_FIELDS];
+    let view_args = [
+        "pr",
+        "view",
+        "317",
+        "--repo",
+        "github.com/dkubb/symbiote",
+        "--json",
+        PR_EDIT_VIEW_JSON_FIELDS,
+    ];
     let pr_json = editable_pr_json(
         317,
         "OPEN",
@@ -1159,12 +1289,11 @@ fn run_edit_with_validates_dry_run_and_live_updates_with_explicit_repo() -> Resu
     );
     let mut ok_commits = ok_commits_fn;
 
-    // 1. Dry-run assignee-only edit checks existing title + existing body hygiene.
     let mut dry_runner = MockRunner::new(vec![
-        ("gh", &view_args, ok_out(&pr_json)),
         ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+        ("gh", &view_args, ok_out(&pr_json)),
         ("git", FETCH_MAIN, ok_out("")),
         ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
@@ -1184,8 +1313,24 @@ fn run_edit_with_validates_dry_run_and_live_updates_with_explicit_repo() -> Resu
     assert!(dry_text.contains("pr edit (dry-run): validated draft PR #317"));
     assert!(dry_text.contains("(unchanged)"));
     assert!(dry_text.contains("add-assignee: @me"));
+    Ok(())
+}
 
-    // 2. Live title + body + assignee update passes `--repo dkubb/symbiote` to `gh pr edit`.
+#[test]
+fn run_edit_with_executes_live_update_with_host_pinned_repo() -> Result<(), String> {
+    let tmp = PrTempDir::new("edit-live-ok")?;
+    tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
+    let view_args = [
+        "pr",
+        "view",
+        "317",
+        "--repo",
+        "github.com/dkubb/symbiote",
+        "--json",
+        PR_EDIT_VIEW_JSON_FIELDS,
+    ];
+    let mut ok_commits = ok_commits_fn;
+
     let ready_json = editable_pr_json(
         317,
         "OPEN",
@@ -1197,10 +1342,10 @@ fn run_edit_with_validates_dry_run_and_live_updates_with_explicit_repo() -> Resu
     );
     let expected_body = "## Intent\n\nUpdated intent.\n\n## Design\n\nUpdated design.";
     let mut live_runner = MockRunner::new(vec![
-        ("gh", &view_args, ok_out(&ready_json)),
         ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+        ("gh", &view_args, ok_out(&ready_json)),
         ("git", FETCH_MAIN, ok_out("")),
         ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
@@ -1214,9 +1359,9 @@ fn run_edit_with_validates_dry_run_and_live_updates_with_explicit_repo() -> Resu
                 "edit",
                 "317",
                 "--repo",
-                "dkubb/symbiote",
+                "github.com/dkubb/symbiote",
                 "--title",
-                "feat(xtask): updated title",
+                "feat(xtask): update title",
                 "--body",
                 expected_body,
                 "--add-assignee",
@@ -1230,7 +1375,7 @@ fn run_edit_with_validates_dry_run_and_live_updates_with_explicit_repo() -> Resu
         &s(&[
             "317",
             "--title",
-            "feat(xtask): updated title",
+            "feat(xtask): update title",
             "--intent",
             "Updated intent.",
             "--design",
@@ -1254,7 +1399,15 @@ fn run_edit_with_validates_dry_run_and_live_updates_with_explicit_repo() -> Resu
 fn run_edit_with_body_only_live_update_omits_title_and_assignee() -> Result<(), String> {
     let tmp = PrTempDir::new("edit-body-only")?;
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
-    let view_args = ["pr", "view", "317", "--json", PR_EDIT_VIEW_JSON_FIELDS];
+    let view_args = [
+        "pr",
+        "view",
+        "317",
+        "--repo",
+        "github.com/dkubb/symbiote",
+        "--json",
+        PR_EDIT_VIEW_JSON_FIELDS,
+    ];
     let ready_json = editable_pr_json(
         317,
         "OPEN",
@@ -1268,10 +1421,10 @@ fn run_edit_with_body_only_live_update_omits_title_and_assignee() -> Result<(), 
     let mut ok_commits = ok_commits_fn;
 
     let mut body_only = MockRunner::new(vec![
-        ("gh", &view_args, ok_out(&ready_json)),
         ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+        ("gh", &view_args, ok_out(&ready_json)),
         ("git", FETCH_MAIN, ok_out("")),
         ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
@@ -1280,7 +1433,7 @@ fn run_edit_with_body_only_live_update_omits_title_and_assignee() -> Result<(), 
         ("git", DELETE_TEMP_FETCH, ok_out("")),
         (
             "gh",
-            &["pr", "edit", "317", "--repo", "dkubb/symbiote", "--body", expected_body],
+            &["pr", "edit", "317", "--repo", "github.com/dkubb/symbiote", "--body", expected_body],
             ok_out(""),
         ),
     ]);
@@ -1299,7 +1452,15 @@ fn run_edit_with_body_only_live_update_omits_title_and_assignee() -> Result<(), 
 fn run_edit_with_fails_closed_on_invalid_snapshots_and_hygiene() -> Result<(), String> {
     let tmp = PrTempDir::new("edit-err-view")?;
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
-    let view_args = ["pr", "view", "317", "--json", PR_EDIT_VIEW_JSON_FIELDS];
+    let view_args = [
+        "pr",
+        "view",
+        "317",
+        "--repo",
+        "github.com/dkubb/symbiote",
+        "--json",
+        PR_EDIT_VIEW_JSON_FIELDS,
+    ];
     let mut ok_commits = ok_commits_fn;
 
     let bad = |n: u32, st: &str, h: &str, o: &str, t: &str, b: &str| {
@@ -1321,7 +1482,12 @@ fn run_edit_with_fails_closed_on_invalid_snapshots_and_hygiene() -> Result<(), S
         bad(317, "OPEN", "dkubb/add/a", HEAD_SHA, "feat(x): ok", "<!-- left -->"),
         err_out("gh failed"),
     ] {
-        let mut r = MockRunner::new(vec![("gh", &view_args, bad_view)]);
+        let mut r = MockRunner::new(vec![
+            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
+            ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
+            ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+            ("gh", &view_args, bad_view),
+        ]);
         assert!(
             run_edit_with(
                 tmp.path(),
@@ -1348,7 +1514,15 @@ fn run_edit_with_fails_closed_on_invalid_snapshots_and_hygiene() -> Result<(), S
 fn run_edit_with_fails_closed_on_url_repo_fetch_commit_and_gh_errors() -> Result<(), String> {
     let tmp = PrTempDir::new("edit-err-net")?;
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
-    let view_args = ["pr", "view", "317", "--json", PR_EDIT_VIEW_JSON_FIELDS];
+    let view_args = [
+        "pr",
+        "view",
+        "317",
+        "--repo",
+        "github.com/dkubb/symbiote",
+        "--json",
+        PR_EDIT_VIEW_JSON_FIELDS,
+    ];
     let pr_json = editable_pr_json(
         317,
         "OPEN",
@@ -1359,45 +1533,54 @@ fn run_edit_with_fails_closed_on_url_repo_fetch_commit_and_gh_errors() -> Result
         "## Intent\n\nClean body.",
     );
     let wrong_url_pr_num = pr_json.replace("/pull/317", "/pull/999");
+    let other_repo_pr = pr_json.replace("dkubb/symbiote", "other/repo");
     let mut ok_commits = ok_commits_fn;
 
     for steps in [
-        vec![("gh", &view_args[..], ok_out(&pr_json)), ("gh", REPO_VIEW_ARGS, err_out("repo err"))],
+        vec![("gh", REPO_VIEW_ARGS, err_out("repo err"))],
         vec![
-            ("gh", &view_args[..], ok_out(&pr_json)),
             ("gh", REPO_VIEW_ARGS, ok_out("other/repo")),
+            ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
+            ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
         ],
         vec![
-            ("gh", &view_args[..], ok_out(&wrong_url_pr_num)),
-            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
-        ],
-        vec![
-            ("gh", &view_args[..], ok_out(&pr_json)),
             ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
             ("git", &["remote", "get-url", "--all", "origin"][..], err_out("remote err")),
         ],
         vec![
-            ("gh", &view_args[..], ok_out(&pr_json)),
             ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
+            ("gh", &view_args[..], ok_out(&other_repo_pr)),
+        ],
+        vec![
+            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+            ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
+            ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
+            ("gh", &view_args[..], ok_out(&wrong_url_pr_num)),
+        ],
+        vec![
+            ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
+            ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
+            ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
+            ("gh", &view_args[..], ok_out(&pr_json)),
             ("git", FETCH_MAIN, err_out("fetch base err")),
         ],
         vec![
-            ("gh", &view_args[..], ok_out(&pr_json)),
             ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
+            ("gh", &view_args[..], ok_out(&pr_json)),
             ("git", FETCH_MAIN, ok_out("")),
             ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
             ("git", DELETE_TEMP_FETCH, ok_out("")),
             ("git", FETCH_PR317, err_out("fetch pr err")),
         ],
         vec![
-            ("gh", &view_args[..], ok_out(&pr_json)),
             ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
             ("git", &["remote", "get-url", "--all", "origin"][..], ok_out(REMOTE_URL)),
             ("git", &["remote", "get-url", "--push", "--all", "origin"][..], ok_out(REMOTE_URL)),
+            ("gh", &view_args[..], ok_out(&pr_json)),
             ("git", FETCH_MAIN, ok_out("")),
             ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
             ("git", DELETE_TEMP_FETCH, ok_out("")),
@@ -1424,7 +1607,15 @@ fn run_edit_with_fails_closed_on_url_repo_fetch_commit_and_gh_errors() -> Result
 fn run_edit_with_fails_closed_on_commit_and_gh_edit_errors() -> Result<(), String> {
     let tmp = PrTempDir::new("edit-err-gh")?;
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
-    let view_args = ["pr", "view", "317", "--json", PR_EDIT_VIEW_JSON_FIELDS];
+    let view_args = [
+        "pr",
+        "view",
+        "317",
+        "--repo",
+        "github.com/dkubb/symbiote",
+        "--json",
+        PR_EDIT_VIEW_JSON_FIELDS,
+    ];
     let pr_json = editable_pr_json(
         317,
         "OPEN",
@@ -1438,10 +1629,10 @@ fn run_edit_with_fails_closed_on_commit_and_gh_edit_errors() -> Result<(), Strin
     let mut fail_commits = fail_commits_fn;
 
     let mut commit_err_r = MockRunner::new(vec![
-        ("gh", &view_args, ok_out(&pr_json)),
         ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+        ("gh", &view_args, ok_out(&pr_json)),
         ("git", FETCH_MAIN, ok_out("")),
         ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
@@ -1460,10 +1651,10 @@ fn run_edit_with_fails_closed_on_commit_and_gh_edit_errors() -> Result<(), Strin
     );
 
     let mut gh_edit_err = MockRunner::new(vec![
-        ("gh", &view_args, ok_out(&pr_json)),
         ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote")),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+        ("gh", &view_args, ok_out(&pr_json)),
         ("git", FETCH_MAIN, ok_out("")),
         ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
@@ -1472,7 +1663,7 @@ fn run_edit_with_fails_closed_on_commit_and_gh_edit_errors() -> Result<(), Strin
         ("git", DELETE_TEMP_FETCH, ok_out("")),
         (
             "gh",
-            &["pr", "edit", "317", "--repo", "dkubb/symbiote", "--add-assignee", "@me"],
+            &["pr", "edit", "317", "--repo", "github.com/dkubb/symbiote", "--add-assignee", "@me"],
             err_out("gh edit err"),
         ),
     ]);
@@ -1492,7 +1683,15 @@ fn run_edit_with_fails_closed_on_commit_and_gh_edit_errors() -> Result<(), Strin
 fn pr_namespace_run_with_runner_routes_all_subcommands() -> Result<(), String> {
     let tmp = PrTempDir::new("dispatch")?;
     tmp.write(".github/pull_request_template.md", REAL_TEMPLATE)?;
-    let view_args = ["pr", "view", "317", "--json", PR_EDIT_VIEW_JSON_FIELDS];
+    let view_args = [
+        "pr",
+        "view",
+        "317",
+        "--repo",
+        "github.com/dkubb/symbiote",
+        "--json",
+        PR_EDIT_VIEW_JSON_FIELDS,
+    ];
     let pr_json = editable_pr_json(
         317,
         "OPEN",
@@ -1562,10 +1761,10 @@ fn pr_namespace_run_with_runner_routes_all_subcommands() -> Result<(), String> {
     )?;
 
     let mut edit_dispatch = MockRunner::new(vec![
-        ("gh", &view_args, ok_out(&pr_json)),
         ("gh", REPO_VIEW_ARGS, ok_out("dkubb/symbiote\n")),
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+        ("gh", &view_args, ok_out(&pr_json)),
         ("git", FETCH_MAIN, ok_out("")),
         ("git", REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
         ("git", DELETE_TEMP_FETCH, ok_out("")),
@@ -1657,13 +1856,7 @@ fn pr_edge_cases_cover_ambiguous_template_unknown_kv_and_invalid_repo_slug() -> 
         )
         .is_err()
     );
-    let view_args = ["pr", "view", "317", "--json", PR_EDIT_VIEW_JSON_FIELDS];
-    let pr_json =
-        editable_pr_json(317, "OPEN", true, "dkubb/add/x", HEAD_SHA, "feat(x): add pr", "Clean.");
-    let mut bad_edit_slug = MockRunner::new(vec![
-        ("gh", &view_args, ok_out(&pr_json)),
-        ("gh", REPO_VIEW_ARGS, ok_out("invalid\n")),
-    ]);
+    let mut bad_edit_slug = MockRunner::new(vec![("gh", REPO_VIEW_ARGS, ok_out("invalid\n"))]);
     assert!(
         run_edit_with(
             tmp.path(),

@@ -108,21 +108,21 @@ git diff "${BASE_REF}..${REVIEWED_HEAD}" > /path/outside-review/patch.diff
 ### Externalized Draft-PR, CI-First, and Inline `gh-review` Loop
 
 Open a Draft PR once Stage 1 converges so Linux CI runs in parallel with Stage 2
-review and coverage (practiced manually under `spec/PREFERENCES.md` §4 ahead of
-automated PR management `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)` and
-automated local-blocker CI cancellation
+review and coverage (using `cargo xtask pr create --draft` and manual
+`gh run cancel` ahead of automated local-blocker CI cancellation
 `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`):
 
 1. **Open the Draft PR:** Verify
    `cargo xtask commit-msg --candidate "${BASE_REF}..HEAD"` before pushing the
    converged Stage 1 branch (reserving `[WIP]` and `fixup!` strictly for
    unpushed local checkpoints because `.github/workflows/ci.yml` has no
-   Draft-PR exemption) and open a Draft PR following
+   Draft-PR exemption) and open a Draft PR via `cargo xtask pr create --draft`
+   following
    [`.github/pull_request_template.md`](../../../.github/pull_request_template.md)
    and [`.github/CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md):
 
    ```bash
-   gh pr create --draft --base "$TARGET_BRANCH" --assignee @me
+   cargo xtask pr create --draft --base "$TARGET_BRANCH" --title "type(scope): imperative summary" --intent-file /tmp/intent.md --design-file /tmp/design.md
    gh pr view <PR> --json baseRefName --jq .baseRefName
    ```
 

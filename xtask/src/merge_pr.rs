@@ -36,13 +36,35 @@ const PR_VIEW_JSON_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,ba
 
 const REVIEW_THREADS_GRAPHQL_QUERY: &str = "query($owner:String!,$repo:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$repo){pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line}}}}}";
 
-pub(crate) const USAGE_LINES: &[&str] = &[
-    "pr merge <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]",
-    "pr merge --show-line [--base <BRANCH>] [--remote <REMOTE>]",
-    "pr merge --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]",
-];
+macro_rules! merge_pr_usage_line_main {
+    () => {
+        "pr merge <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]"
+    };
+}
 
-const USAGE_HINT: &str = "usage: cargo xtask pr merge <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run] | cargo xtask pr merge --show-line [--base <BRANCH>] [--remote <REMOTE>] | cargo xtask pr merge --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]";
+macro_rules! merge_pr_usage_line_show {
+    () => {
+        "pr merge --show-line [--base <BRANCH>] [--remote <REMOTE>]"
+    };
+}
+
+macro_rules! merge_pr_usage_line_prepare {
+    () => {
+        "pr merge --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]"
+    };
+}
+
+pub(crate) const USAGE_LINES: &[&str] =
+    &[merge_pr_usage_line_main!(), merge_pr_usage_line_show!(), merge_pr_usage_line_prepare!()];
+
+const USAGE_HINT: &str = concat!(
+    "usage: cargo xtask ",
+    merge_pr_usage_line_main!(),
+    " | cargo xtask ",
+    merge_pr_usage_line_show!(),
+    " | cargo xtask ",
+    merge_pr_usage_line_prepare!(),
+);
 
 // Anchored GitHub remote URL parser for HTTPS, HTTP, SSH (including GitHub's
 // documented `ssh.github.com:443` endpoint), and SCP-style URLs. Userinfo
@@ -1724,6 +1746,7 @@ fn execute_verified_live_push_and_sync(
         runner,
         repo_root,
         &args.remote,
+        repo_slug,
         verified_url,
         &snapshot.base_ref_name,
         &snapshot.head_ref_name,
@@ -1825,14 +1848,21 @@ pub(crate) mod review_thread_gate {
     };
 
     /// Sealed, non-`Clone` witness proving that paginated GraphQL `reviewThreads`
-    /// verification completed cleanly with zero unresolved review threads.
+    /// verification completed cleanly with zero unresolved review threads for a
+    /// specific repository and pull request number.
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) struct ZeroUnresolvedReviewThreads {
+        repo: RepoSlug,
         pr_number: PullRequestNumber,
         total_count: usize,
     }
 
     impl ZeroUnresolvedReviewThreads {
+        #[must_use]
+        pub(crate) const fn repo(&self) -> &RepoSlug {
+            &self.repo
+        }
+
         #[must_use]
         pub(crate) const fn pr_number(&self) -> PullRequestNumber {
             self.pr_number
@@ -2025,7 +2055,11 @@ pub(crate) mod review_thread_gate {
                     cursor = next_cursor;
                 }
                 ReviewThreadPaginationStep::CompleteZeroUnresolved { total_count } => {
-                    return Ok(ZeroUnresolvedReviewThreads { pr_number, total_count });
+                    return Ok(ZeroUnresolvedReviewThreads {
+                        repo: repo_slug.clone(),
+                        pr_number,
+                        total_count,
+                    });
                 }
                 ReviewThreadPaginationStep::Refuse(refusal) => {
                     return Err(format_review_thread_refusal(
@@ -2279,7 +2313,7 @@ fn format_redacted_args(args: &[&str]) -> String {
     args.iter().map(|arg| redact_remote_url(arg)).collect::<Vec<_>>().join(" ")
 }
 
-fn check_command_output(
+pub(crate) fn check_command_output(
     program: &str,
     args: &[&str],
     output: CommandOutput,
@@ -3113,7 +3147,7 @@ pub(crate) mod pre_push_gate {
 
     use crate::domain::{
         FullGitSha, GitBranchName, GitRemoteName, PrePushDecision, PrePushRefStatus,
-        PullRequestNumber, decide_pre_push,
+        PullRequestNumber, RepoSlug, decide_pre_push,
     };
 
     use super::{
@@ -3154,6 +3188,7 @@ pub(crate) mod pre_push_gate {
     fn authorize_pre_push_refs<'a>(
         repo_root: &'a Path,
         remote: &GitRemoteName,
+        expected_repo: &RepoSlug,
         verified_url: &str,
         base_branch: &GitBranchName,
         head_branch: &GitBranchName,
@@ -3164,6 +3199,12 @@ pub(crate) mod pre_push_gate {
         observed: &ObservedPrePushRefs,
         review_threads: ZeroUnresolvedReviewThreads,
     ) -> Result<VerifiedPrePushRefs<'a>, String> {
+        if review_threads.repo() != expected_repo {
+            return Err(format!(
+                "pre-push review-thread witness was bound to repository `{}`, not `{expected_repo}`",
+                review_threads.repo(),
+            ));
+        }
         if review_threads.pr_number() != pr_number {
             return Err(format!(
                 "pre-push review-thread witness was bound to PR #{}, not PR #{pr_number}",
@@ -3248,6 +3289,7 @@ pub(crate) mod pre_push_gate {
         runner: &mut impl CommandRunner,
         repo_root: &'a Path,
         remote: &GitRemoteName,
+        expected_repo: &RepoSlug,
         verified_url: &str,
         base_branch: &GitBranchName,
         head_branch: &GitBranchName,
@@ -3271,6 +3313,7 @@ pub(crate) mod pre_push_gate {
         authorize_pre_push_refs(
             repo_root,
             remote,
+            expected_repo,
             verified_url,
             base_branch,
             head_branch,
@@ -3571,7 +3614,7 @@ fn current_unix_timestamp() -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
-fn load_plan_task_ids_from_git_tree(
+pub(crate) fn load_plan_task_ids_from_git_tree(
     runner: &mut dyn CommandRunner,
     repo_root: &Path,
     tree_ref: &str,

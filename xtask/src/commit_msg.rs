@@ -127,15 +127,19 @@ pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String>
     run_and_print_with(repo_root, extra_args, DEFAULT_COMMIT_MSG_BASELINE, OsStr::new("git"))
 }
 
-/// Validate every commit in `base..head` using full `--candidate` admission rules,
-/// failing closed if the commit range is empty.
+/// Validate every commit in `base..head` using full `--candidate` admission rules
+/// against the task IDs recorded in `<head>:plan.yaml` (and optional
+/// `<head>:docs/plan-archive.yaml`), failing closed if the commit range is empty.
 pub(crate) fn validate_candidate_range(
     repo_root: &Path,
     base: &FullGitSha,
     head: &FullGitSha,
 ) -> Result<NonZeroUsize, String> {
     let rev_range = format!("{base}..{head}");
-    let valid_task_ids = load_plan_task_ids(repo_root)?;
+    let mut runner =
+        crate::merge_pr::SystemCommandRunner::new(crate::domain::GateKind::NetworkHelper);
+    let valid_task_ids =
+        crate::merge_pr::load_plan_task_ids_from_git_tree(&mut runner, repo_root, head.as_str())?;
     run_candidate_range_with(repo_root, &rev_range, &valid_task_ids, OsStr::new("git"))
 }
 
