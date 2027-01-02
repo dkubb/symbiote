@@ -713,8 +713,9 @@ stratum rubric plus compact hard constraints:
       `T-SDLC-DAG-MERGE-TOPOLOGY-AND-ANCESTOR-CI` and reconciled with Stage 2
       Draft-PR convergence in
       `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`).
-    - `enforcement_owner`: `cargo xtask merge-pr` (fail-closed topology,
-      parent-order, ancestor-build, and unchanged-base verification) and
+    - `enforcement_owner`: `cargo xtask pr merge` (fail-closed topology,
+      parent-order, ancestor-build, unresolved-review-thread, and
+      unchanged-base verification) and
       `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
       `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
@@ -736,28 +737,26 @@ stratum rubric plus compact hard constraints:
     `gh run cancel` on local blockers (automated cancellation
     `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`), resolve all required review
     threads before marking Ready (`required_review_thread_resolution: true`),
-    and land via `cargo xtask merge-pr` (moving to `cargo xtask pr`
-    `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`).
+    and land via `cargo xtask pr merge` (opening and updating PRs via
+    `cargo xtask pr create` and `cargo xtask pr edit`).
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
-    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+    - `enforcement_owner`: `cargo xtask pr <create|edit|merge>` (template
+      rendering, conventional titles, branch naming, candidate commit
+      admission, hygiene checks, and zero-unresolved-thread merge guard),
+      `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
       `skills/symbiote-sdlc/references/workflow-nets.md`,
       `skills/symbiote-sdlc/references/recursive-ratchet.md`, and
-      `skills/symbiote-sdlc/references/gates.md`) and GitHub ruleset
-      `required_review_thread_resolution: true` (`active`), with PR CLI
-      validation and local CI cancellation
-      `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)` and
-      `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`.
-    - `Revisit when:` `T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE`,
-      `T-XTASK-CI-CANCEL-LOCAL-FAILURE`, and dedicated agent GitHub accounts
-      mechanically enforce PR creation, thread resolution checks, and
-      local-blocker CI cancellation.
+      `skills/symbiote-sdlc/references/gates.md`), and GitHub ruleset
+      `required_review_thread_resolution: true` (`active`), with local CI
+      cancellation `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`.
+    - `Revisit when:` `T-XTASK-CI-CANCEL-LOCAL-FAILURE` and dedicated agent
+      GitHub accounts mechanically enforce local-blocker CI cancellation and
+      distinct reviewer identities.
 - **Adopt proven practices immediately ("as-if" tool rule):** Practice every
     newly identified, ratified good practice immediately at the `Prose`
     (manual) rung as if its supporting automation already exists rather than
-    waiting for tools to be built (for example, manual Draft PR creation and
-    `gh run cancel` ahead of
-    `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)` and
+    waiting for tools to be built (for example, manual `gh run cancel` ahead of
     `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`). Product workers record
     concrete dogfood friction in `Outputs` §5 (keeping product PRs strictly
     separate from SDLC and spec edits), and the planner or a dedicated
@@ -774,7 +773,7 @@ stratum rubric plus compact hard constraints:
     short command illustrations without multi-line defensive bash or zsh
     scripts, control-flow loops, or shell portability workarounds. Encode
     defensive workflow checks and automation in tested Rust under `xtask`
-    (`planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`,
+    (`cargo xtask pr <create|edit|merge>` active, local CI cancellation
     `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`).
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.

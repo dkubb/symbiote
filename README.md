@@ -253,10 +253,16 @@ organized into tiered verification commands:
         (add `--candidate <RANGE>` for stricter `git-review` admission checks).
     - `cargo xtask deny` — verify supply-chain licenses, advisories, and bans.
     - `cargo xtask rti` — run diff-scoped isolated coverage and mutation checks.
-    - `cargo xtask merge-pr` — fail-closed verify PR CI, ancestry, and topology
-        before fast-forwarding the base branch.
-    - `cargo xtask merge-pr --show-line` — report the merge line, build states,
-        and proposed next steps, which `merge-pr` can still refuse.
+    - `cargo xtask pr create` / `cargo xtask pr edit` — render and validate
+        pull request metadata from `.github/pull_request_template.md`, enforce
+        conventional titles, branch names, clean candidate commit ranges, and
+        hygiene guards, default `--assignee @me` on creation, and support
+        `--dry-run`.
+    - `cargo xtask pr merge` — fail-closed verify zero unresolved review
+        threads, PR CI, ancestry, and topology before fast-forwarding the base
+        branch.
+    - `cargo xtask pr merge --show-line` — report the merge line, build states,
+        and proposed next steps, which `pr merge` can still refuse.
     - `cargo xtask try-reparent` — speculatively test reparenting a stacked
         branch onto a grandparent base (see
         [Speculative branch reparenting](#speculative-branch-reparenting)).

@@ -28,7 +28,7 @@ rules, models, and crates.
   subjects, valid `- <Verb> <reason>.` action lines, strictly monotonic UTC
   committer timestamps, and canonical merge subjects with `Task:` trailers).
 - Reconcile `plan.yaml` (`git_head_revision`, `git_prerequisites`, `evidence`)
-  against final atomic commits before `cargo xtask merge-pr`.
+  against final atomic commits before `cargo xtask pr merge`.
 - `docs/plan-archive.yaml` is strictly a machine-validated task-ID manifest,
   not narrative prose.
 
@@ -138,8 +138,7 @@ qualifies):
   `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`), resolve every addressed thread
   after follow-up fixes, normalize locally in Stage 3 while preserving PR
   conversation history, and publish via a post-Stage-4 pinned lease push before
-  `gh pr ready` and `cargo xtask merge-pr` (moving to `cargo xtask pr merge`
-  `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`).
+  `gh pr ready` and `cargo xtask pr merge`.
 - **Dogfooding `codex` and `agy` via `sym run-plan` (active):** Follow the
   full setup, reusable workflow nets ([`workflow-nets.md`](workflow-nets.md)),
   external plan YAML (with absolute `git_worktree_path`), `--dry-run`,
@@ -231,7 +230,7 @@ qualifies):
   peel that clean prefix off into its own PR without re-reviewing it
   ([`workflow-nets.md`](workflow-nets.md) §2). Fix unshared findings and
   re-verify with the reporting lens/reviewer before Stage 3–4 publication and
-  `cargo xtask merge-pr`.
+  `cargo xtask pr merge`.
 
 ## 5. Preferences union, lint automation, and `dylint`/`ast-grep` policy `[L4]`
 

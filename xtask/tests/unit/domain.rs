@@ -1172,3 +1172,478 @@ fn bisect_window_and_gate_exit_verus_models_hold_invariants() {
         }
     }
 }
+
+#[test]
+fn pr_namespace_domain_types_and_decisions_validate_and_round_trip() -> Result<(), String> {
+    use super::{
+        BranchVerb, ConventionalCommitType, GitHubLogin, InvalidBranchSegmentError,
+        InvalidGitHubLoginError, InvalidPrSectionControlCharError, InvalidPrTitleScopeError,
+        PrAssignee, PrHygieneViolationKind, PrSubcommand, PrTitleVerb,
+    };
+
+    for &sub in PrSubcommand::members() {
+        assert_eq!(PrSubcommand::parse(sub.as_str()), Ok(sub));
+    }
+    assert!(PrSubcommand::parse("close").is_err());
+
+    for &ty in ConventionalCommitType::members() {
+        assert_eq!(ConventionalCommitType::parse(ty.as_str()), Ok(ty));
+    }
+    assert!(ConventionalCommitType::parse("unknown").is_err());
+
+    for &verb in PrTitleVerb::members() {
+        assert_eq!(PrTitleVerb::parse(verb.as_str()), Ok(verb));
+    }
+    assert!(PrTitleVerb::parse("documenting").is_err());
+
+    for &kind in PrHygieneViolationKind::members() {
+        assert_eq!(PrHygieneViolationKind::parse(kind.as_str()), Ok(kind));
+    }
+    assert!(PrHygieneViolationKind::parse("other").is_err());
+
+    for &bv in BranchVerb::members() {
+        assert_eq!(BranchVerb::parse(bv.as_str()), Ok(bv));
+    }
+    assert!(BranchVerb::parse("update").is_err());
+
+    assert_eq!(
+        InvalidGitHubLoginError.to_string(),
+        "GitHub login must not start or end with `-` or contain `--`"
+    );
+    assert_eq!(
+        InvalidPrTitleScopeError.to_string(),
+        "PR title scope must use lowercase ASCII `[a-z0-9_/-]`, start and end with `[a-z0-9]`, and avoid `//`"
+    );
+    assert_eq!(
+        InvalidBranchSegmentError.to_string(),
+        "branch segment must use lowercase ASCII `[a-z0-9-]`, start and end with `[a-z0-9]`, and avoid `--`"
+    );
+    assert_eq!(
+        InvalidPrSectionControlCharError.to_string(),
+        "PR section text must not contain NUL or control characters other than LF/TAB"
+    );
+
+    assert_eq!(PrAssignee::default(), PrAssignee::SelfAssignee);
+    assert_eq!(PrAssignee::default().as_str(), "@me");
+    assert_eq!(PrAssignee::default().to_string(), "@me");
+    assert_eq!(PrAssignee::parse(" @me ")?, PrAssignee::SelfAssignee);
+    let user = PrAssignee::parse("dkubb")?;
+    assert_eq!(user.as_str(), "dkubb");
+    assert_eq!(user.to_string(), "dkubb");
+    let octo = GitHubLogin::try_new("octo-cat".to_owned())?;
+    assert_eq!(octo.to_string(), "octo-cat");
+    for bad in ["", "-bad", "bad-", "bad--user", "bad_user", &"a".repeat(40)] {
+        assert!(PrAssignee::parse(bad).is_err(), "expected invalid assignee `{bad}`");
+    }
+    assert!(!super::is_valid_github_login_bytes(b""));
+    assert!(!super::is_valid_pr_title_scope_bytes(b""));
+    assert!(!super::is_valid_pr_title_scope_bytes(b"a_"));
+    assert!(!super::is_valid_branch_segment_bytes(b""));
+    assert!(!super::is_valid_pr_title_summary_parts(3, b""));
+    assert!(!super::is_valid_pr_title_summary_parts(121, b"ok"));
+    assert!(!super::is_valid_pr_title_summary_parts(3, &[b'a'; 121]));
+    assert!(!super::is_valid_pr_title_summary_parts(3, &[b'a'; 117]));
+    assert!(super::is_valid_pr_title_summary_parts(3, &[b'a'; 116]));
+    assert!(!super::is_clean_pr_section_bytes(b"a\x7fb"));
+    assert!(!super::is_clean_pr_section_bytes("a\u{0085}b".as_bytes()));
+    assert!(super::is_clean_pr_section_bytes("a\u{00a1}b\n\t".as_bytes()));
+    Ok(())
+}
+
+#[test]
+fn pr_title_and_repo_branch_domains_enforce_strict_syntax() -> Result<(), String> {
+    use super::{
+        BranchOwner, BranchSlug, BranchVerb, ConventionalCommitType, PrTitle, PrTitleScope,
+        PrTitleSummary, PrTitleVerb, RepoBranchName,
+    };
+
+    let title = PrTitle::parse("feat(xtask/pr): add pr create and edit")?;
+    assert_eq!(title.commit_type(), ConventionalCommitType::Feat);
+    assert_eq!(title.scope().as_str(), "xtask/pr");
+    assert_eq!(title.verb(), PrTitleVerb::Add);
+    assert_eq!(title.summary().verb(), PrTitleVerb::Add);
+    assert_eq!(title.summary().rest().as_str(), "pr create and edit");
+    assert_eq!(title.summary().to_string(), "add pr create and edit");
+    assert_eq!(title.to_string(), "feat(xtask/pr): add pr create and edit");
+    for bad in [
+        "no separator",
+        "feat: missing scope",
+        "feat(xtask: unclosed scope",
+        "unknown(xtask): add valid summary",
+        "feat(XTASK): add uppercase scope",
+        "feat(-xtask): add leading dash scope",
+        "feat(xtask-): add trailing dash scope",
+        "feat(a//b): add double slash scope",
+        "feat(): add empty scope",
+        "feat(xtask):  add two spaces",
+        "feat(xtask): Add uppercase start",
+        "feat(xtask): add trailing period.",
+        "feat(xtask): add",
+        "feat(xtask): add \u{00a0}",
+        "feat(xtask): add \x07bell",
+        "feat(xtask): add  double space after verb",
+        "feat(xtask): ",
+    ] {
+        assert!(PrTitle::parse(bad).is_err(), "expected invalid PR title `{bad}`");
+    }
+    assert_eq!(PrTitleScope::try_new("xtask_1".to_owned())?.to_string(), "xtask_1");
+    assert!(PrTitleSummary::parse("fix parser").is_ok());
+    assert!(PrTitleSummary::parse("").is_err());
+    assert!(PrTitleSummary::parse(&format!("add {}", "a".repeat(120))).is_err());
+
+    let branch = RepoBranchName::parse("dkubb/add/xtask-pr-namespace")?;
+    assert_eq!(branch.owner().as_str(), "dkubb");
+    assert_eq!(branch.verb(), BranchVerb::Add);
+    assert_eq!(branch.slug().as_str(), "xtask-pr-namespace");
+    assert_eq!(branch.to_string(), "dkubb/add/xtask-pr-namespace");
+    assert_eq!(BranchOwner::try_new("a1".to_owned())?.to_string(), "a1");
+    assert_eq!(BranchSlug::try_new("a-b".to_owned())?.to_string(), "a-b");
+    for bad in [
+        "main",
+        "dkubb/add",
+        "dkubb/add/a/b",
+        "Dkubb/add/slug",
+        "-dkubb/add/slug",
+        "dkubb-/add/slug",
+        "dk--ubb/add/slug",
+        "dkubb/update/slug",
+        "dkubb/add/Bad-Slug",
+        "dkubb/add/-slug",
+        "dkubb/add/slug-",
+        "dkubb/add/a--b",
+        "dkubb/add/slug.lock",
+    ] {
+        assert!(RepoBranchName::parse(bad).is_err(), "expected invalid branch `{bad}`");
+    }
+    Ok(())
+}
+
+#[test]
+fn pr_namespace_sections_and_review_thread_pagination_state_hold_invariants() -> Result<(), String>
+{
+    use super::{PrBodySections, PrCliFlag, PrExecutionMode, PrSectionContent, RepoSlug};
+
+    let slug = RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(slug.owner(), "dkubb");
+    assert_eq!(slug.repo(), "symbiote");
+
+    for &flag in PrCliFlag::members() {
+        assert_eq!(PrCliFlag::parse(flag.as_str()), Ok(flag));
+    }
+    for &mode in PrExecutionMode::members() {
+        assert_eq!(PrExecutionMode::parse(mode.as_str()), Ok(mode));
+    }
+
+    let intent = PrSectionContent::parse_multiline("Line one.\r\n\tLine two.")?;
+    assert_eq!(intent.as_str(), "Line one.\n\tLine two.");
+    let design = PrSectionContent::parse_multiline("Keep parsing pure.")?;
+    let deps = PrSectionContent::parse_multiline("- [x] #314")?;
+    let acc = PrSectionContent::parse_multiline("- [ ] Run manual check.")?;
+    let body =
+        PrBodySections::new(intent.clone(), design.clone(), Some(deps.clone()), Some(acc.clone()));
+    assert_eq!(body.intent(), &intent);
+    assert_eq!(body.design(), &design);
+    assert_eq!(body.dependencies(), Some(&deps));
+    assert_eq!(body.acceptance(), Some(&acc));
+    assert!(PrSectionContent::parse_multiline("   \n\t  ").is_err());
+    assert!(PrSectionContent::parse_multiline("nul\0byte").is_err());
+    assert!(PrSectionContent::parse_multiline("bell\x07char").is_err());
+    Ok(())
+}
+
+#[test]
+fn review_thread_pagination_state_enforces_complete_zero_unresolved_and_refusals() {
+    use super::{
+        ReviewThreadPageSummary, ReviewThreadPaginationState, ReviewThreadPaginationStep,
+        ReviewThreadRefusal,
+    };
+
+    // Zero threads completes on page 1, and any subsequent step refuses as AlreadyTerminated.
+    let (done, step) = ReviewThreadPaginationState::new().step(ReviewThreadPageSummary {
+        total_count: 0,
+        page_new_nodes: 0,
+        page_unresolved_nodes: 0,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(step, ReviewThreadPaginationStep::CompleteZeroUnresolved { total_count: 0 });
+    let (_, after_done) = done.step(ReviewThreadPageSummary {
+        total_count: 0,
+        page_new_nodes: 0,
+        page_unresolved_nodes: 0,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        after_done,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::AlreadyTerminated)
+    );
+
+    // InvalidPageCounts, TotalCountChanged, NodeCountExceedsTotal, InvalidOrRepeatedCursor,
+    // ContradictoryContinuation (reached total and zero new nodes), IncompleteCount,
+    // UnresolvedThreads, and PageLimitExceeded.
+    let (refused_state, bad_counts) =
+        ReviewThreadPaginationState::new().step(ReviewThreadPageSummary {
+            total_count: 2,
+            page_new_nodes: 1,
+            page_unresolved_nodes: 2,
+            has_next_page: false,
+            next_cursor_valid: false,
+        });
+    assert_eq!(
+        bad_counts,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::InvalidPageCounts)
+    );
+    let (_, after_refused) = refused_state.step(ReviewThreadPageSummary {
+        total_count: 0,
+        page_new_nodes: 0,
+        page_unresolved_nodes: 0,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        after_refused,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::AlreadyTerminated)
+    );
+
+    let (p1, cont) = ReviewThreadPaginationState::new().step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 0,
+        has_next_page: true,
+        next_cursor_valid: true,
+    });
+    assert_eq!(cont, ReviewThreadPaginationStep::Continue);
+    let (_, drift) = p1.step(ReviewThreadPageSummary {
+        total_count: 3,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 0,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        drift,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::TotalCountChanged {
+            previous: 2,
+            current: 3
+        })
+    );
+    let (_, exceeds) = p1.step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 2,
+        page_unresolved_nodes: 0,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        exceeds,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::NodeCountExceedsTotal {
+            observed_before: 1,
+            page_new_nodes: 2,
+            total_count: 2
+        })
+    );
+    let (_, bad_cur) = p1.step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 0,
+        page_unresolved_nodes: 0,
+        has_next_page: true,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        bad_cur,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::InvalidOrRepeatedCursor)
+    );
+}
+
+#[test]
+fn review_thread_pagination_state_enforces_continuation_count_unresolved_and_page_cap()
+-> Result<(), String> {
+    use std::num::NonZeroUsize;
+
+    use super::{
+        MAX_REVIEW_THREAD_PAGES, ReviewThreadPageSummary, ReviewThreadPaginationState,
+        ReviewThreadPaginationStep, ReviewThreadRefusal,
+    };
+
+    let (p1, cont) = ReviewThreadPaginationState::new().step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 0,
+        has_next_page: true,
+        next_cursor_valid: true,
+    });
+    assert_eq!(cont, ReviewThreadPaginationStep::Continue);
+    let (_, contra_full) = p1.step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 0,
+        has_next_page: true,
+        next_cursor_valid: true,
+    });
+    assert_eq!(
+        contra_full,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::ContradictoryContinuation {
+            observed: 2,
+            total_count: 2
+        })
+    );
+    let (_, contra_empty) = p1.step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 0,
+        page_unresolved_nodes: 0,
+        has_next_page: true,
+        next_cursor_valid: true,
+    });
+    assert_eq!(
+        contra_empty,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::ContradictoryContinuation {
+            observed: 1,
+            total_count: 2
+        })
+    );
+    let (_, incomplete) = p1.step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 0,
+        page_unresolved_nodes: 0,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        incomplete,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::IncompleteCount {
+            observed: 1,
+            total_count: 2
+        })
+    );
+    let (_, unresolved) = p1.step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 1,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        unresolved,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::UnresolvedThreads {
+            unresolved_count: NonZeroUsize::new(1).ok_or("nz 1")?,
+        })
+    );
+
+    let mut capped = ReviewThreadPaginationState::new();
+    for page_idx in 1..=MAX_REVIEW_THREAD_PAGES {
+        let (next, step_out) = capped.step(ReviewThreadPageSummary {
+            total_count: MAX_REVIEW_THREAD_PAGES + 10,
+            page_new_nodes: 1,
+            page_unresolved_nodes: 0,
+            has_next_page: true,
+            next_cursor_valid: true,
+        });
+        capped = next;
+        if page_idx < MAX_REVIEW_THREAD_PAGES {
+            assert_eq!(step_out, ReviewThreadPaginationStep::Continue);
+        } else {
+            assert_eq!(
+                step_out,
+                ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::PageLimitExceeded)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn review_thread_pagination_state_preserves_page_1_unresolved_across_continue() -> Result<(), String>
+{
+    use std::num::NonZeroUsize;
+
+    use super::{
+        ReviewThreadPageSummary, ReviewThreadPaginationState, ReviewThreadPaginationStep,
+        ReviewThreadRefusal,
+    };
+
+    let (u1, u1_step) = ReviewThreadPaginationState::new().step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 1,
+        has_next_page: true,
+        next_cursor_valid: true,
+    });
+    assert_eq!(u1_step, ReviewThreadPaginationStep::Continue);
+    let (_, u2_step) = u1.step(ReviewThreadPageSummary {
+        total_count: 2,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 0,
+        has_next_page: false,
+        next_cursor_valid: false,
+    });
+    assert_eq!(
+        u2_step,
+        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::UnresolvedThreads {
+            unresolved_count: NonZeroUsize::new(1).ok_or("nz 1")?,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn pr_domain_parity_host_qualification_imperative_title_and_body_cap_hold() -> Result<(), String> {
+    let commit_verbs: Vec<String> = super::AtomicCommitVerb::members()
+        .iter()
+        .map(|v| v.as_str().to_ascii_lowercase())
+        .collect();
+    let branch_verbs: Vec<String> =
+        super::BranchVerb::members().iter().map(|v| v.as_str().to_owned()).collect();
+    assert_eq!(branch_verbs, commit_verbs);
+    let slug = super::RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(slug.github_host_qualified(), "github.com/dkubb/symbiote");
+    for bad in [
+        "fix(xtask): the merge queue",
+        "feat(xtask): added pr namespace",
+        "feat(xtask): added: pr namespace",
+        "feat(xtask): adds pr namespace",
+        "docs(xtask): documenting pull request workflow",
+        "fix(xtask): rebased the queue",
+    ] {
+        assert!(super::PrTitle::parse(bad).is_err(), "expected non-imperative rejection `{bad}`");
+    }
+    let section = super::PrSectionContent::parse_multiline("Intent line.")?;
+    assert_eq!(section.to_string(), "Intent line.");
+    assert!(super::PrSectionContent::parse_multiline("a\u{00a0}b").is_ok());
+    assert!(super::PrSectionContent::parse_multiline("\u{00a0}\u{2003}").is_err());
+    assert!(super::BranchOwner::try_new(String::new()).is_err());
+    assert!(super::BranchSlug::try_new(String::new()).is_err());
+    assert!(super::PrTitleScope::try_new("aBc".to_owned()).is_err());
+    assert!(!super::is_valid_pr_title_scope_bytes(b"{"));
+    assert!(!super::is_valid_pr_title_scope_bytes(b"a{"));
+    assert!(super::is_clean_pr_section_bytes(&[0xc2, b'a']));
+    let max_body = super::PrBodyText::try_new("a".repeat(65_536))?;
+    assert_eq!(max_body.to_string().len(), 65_536);
+    assert!(super::PrBodyText::try_new("a".repeat(65_537)).is_err());
+    assert!(super::PrBodyText::try_new("a\0b".to_owned()).is_err());
+
+    let (p1, cont) =
+        super::ReviewThreadPaginationState::new().step(super::ReviewThreadPageSummary {
+            total_count: 3,
+            page_new_nodes: 1,
+            page_unresolved_nodes: 0,
+            has_next_page: true,
+            next_cursor_valid: true,
+        });
+    assert_eq!(cont, super::ReviewThreadPaginationStep::Continue);
+    let (_, drift_cont) = p1.step(super::ReviewThreadPageSummary {
+        total_count: 4,
+        page_new_nodes: 1,
+        page_unresolved_nodes: 0,
+        has_next_page: true,
+        next_cursor_valid: true,
+    });
+    assert_eq!(
+        drift_cont,
+        super::ReviewThreadPaginationStep::Refuse(super::ReviewThreadRefusal::TotalCountChanged {
+            previous: 3,
+            current: 4,
+        })
+    );
+    Ok(())
+}

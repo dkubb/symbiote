@@ -15,6 +15,7 @@ mod gate;
 mod hygiene;
 mod merge_line;
 mod merge_pr;
+mod pr;
 mod preferences;
 mod primitive_audit;
 mod runner;
@@ -114,9 +115,9 @@ enum TaskCommand {
     /// Run `ast-grep` primitive-obsession audit across crates and apps.
     #[verin(wire = "primitive-audit")]
     PrimitiveAudit,
-    /// Strictly verify and fast-forward merge a GitHub pull request onto its base branch.
-    #[verin(wire = "merge-pr")]
-    MergePr,
+    /// Create, edit, or strictly fast-forward merge a GitHub pull request.
+    #[verin(wire = "pr")]
+    Pr,
     /// Cancel active dependent CI runs and sibling jobs after a CI failure.
     #[verin(wire = "ci-fail-fast")]
     CiFailFast,
@@ -451,9 +452,12 @@ fn print_usage() {
             eprintln!(
                 "  dst-mutants [--base <REV>] [--file <PATH>]... [--timeout <SECS>] [--list]"
             );
-        } else if variant == TaskCommand::MergePr {
-            eprintln!("  merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]");
-            eprintln!("  merge-pr --show-line [--base <BRANCH>] [--remote <REMOTE>]");
+        } else if variant == TaskCommand::Pr {
+            eprintln!("  {}", pr::CREATE_USAGE_LINE);
+            eprintln!("  {}", pr::EDIT_USAGE_LINE);
+            for line in merge_pr::USAGE_LINES {
+                eprintln!("  {line}");
+            }
         } else if variant == TaskCommand::CiFailFast {
             eprintln!(
                 "  ci-fail-fast --run-id <ID> --sha <SHA> [--repo <OWNER/REPO>] [--workflow <FILE>] [--dry-run]"
@@ -659,7 +663,7 @@ struct CommandHandlers {
     deny: fn(&Path, &mut ci_telemetry::CiTelemetryRecorder) -> Result<(), String>,
     rti: fn(&Path, bool, &[String]) -> Result<ExitCode, String>,
     primitive_audit: fn(&Path, &[String]) -> Result<(), String>,
-    merge_pr: fn(&Path, &[String]) -> Result<(), String>,
+    pr: fn(&Path, &[String]) -> Result<(), String>,
     ci_fail_fast: fn(&Path, &[String]) -> Result<ExitCode, String>,
     try_reparent: fn(&Path, &[String]) -> Result<(), String>,
     preferences: fn(&Path, &[String]) -> Result<(), String>,
@@ -687,7 +691,7 @@ const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
     deny: runner::run_deny_recorded,
     rti: runner::run_rti,
     primitive_audit: primitive_audit::run,
-    merge_pr: merge_pr::run,
+    pr: pr::run,
     ci_fail_fast: ci_fail_fast::run,
     try_reparent: try_reparent::run,
     preferences: preferences::run,
@@ -774,7 +778,7 @@ fn dispatch_with_telemetry(
         TaskCommand::Rti => return (handlers.rti)(repo_root, false, extra_args),
         TaskCommand::RtiAll => return (handlers.rti)(repo_root, true, extra_args),
         TaskCommand::PrimitiveAudit => (handlers.primitive_audit)(repo_root, extra_args),
-        TaskCommand::MergePr => (handlers.merge_pr)(repo_root, extra_args),
+        TaskCommand::Pr => (handlers.pr)(repo_root, extra_args),
         TaskCommand::CiFailFast => return (handlers.ci_fail_fast)(repo_root, extra_args),
         TaskCommand::TryReparent => (handlers.try_reparent)(repo_root, extra_args),
         TaskCommand::Preferences => (handlers.preferences)(repo_root, extra_args),

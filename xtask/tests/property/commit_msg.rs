@@ -380,6 +380,15 @@ proptest! {
                 prop_assert!(fs::write(&revs_stub, "#!/bin/sh\necho not-hex\n").is_ok());
                 drop(fs::set_permissions(&revs_stub, fs::Permissions::from_mode(0o755)));
                 prop_assert!(resolve_candidate_range_with(&tmp, "HEAD", revs_stub.as_os_str()).is_err());
+
+                if let Ok(base_sha) = crate::domain::FullGitSha::try_new(base.clone()) {
+                    let missing = OsStr::new("/nonexistent/symbiote-missing-git");
+                    prop_assert!(super::load_plan_task_ids_from_git_commit_strict(&tmp, &base_sha, missing).is_err());
+                    let ls_fail = tmp.join("fake-git-ls-fail");
+                    prop_assert!(fs::write(&ls_fail, "#!/bin/sh\ncase \"$*\" in *\"ls-tree\"*) echo boom >&2; exit 1;; esac\nexec git \"$@\"\n").is_ok());
+                    drop(fs::set_permissions(&ls_fail, fs::Permissions::from_mode(0o755)));
+                    prop_assert!(super::load_plan_task_ids_from_git_commit_strict(&tmp, &base_sha, ls_fail.as_os_str()).is_err());
+                }
             }
             // External non-base parent lookup via moved base (`head..feat` checks `base` via `read_commit_timestamp_with`).
             let head_sha = run_git(&tmp, &["rev-parse", "HEAD"]);

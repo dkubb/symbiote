@@ -62,7 +62,7 @@ locally; CI runs `cargo xtask` directly without `just`):
     `cargo xtask verify`, `cargo xtask preferences`.
 - **PR / milestone gates:** `cargo xtask ci`, `cargo xtask verus`,
     `cargo xtask coverage`, `cargo xtask doc-build`, `cargo xtask commit-msg`,
-    `cargo xtask deny`, `cargo xtask rti`, `cargo xtask merge-pr`,
+    `cargo xtask deny`, `cargo xtask rti`, `cargo xtask pr`,
     `cargo xtask try-reparent`.
 - **Speculative reparenting (`cargo xtask try-reparent`):** run locally first
     (using isolated `--refmap=` upfront fetch and optional

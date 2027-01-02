@@ -47,8 +47,8 @@ workflow nets on demand to accomplish a goal.
     compilation into `WorkflowNet` (`CompiledPlan` and `TaskBinding`), task
     start (resolving prerequisite Git revisions into a task branch and
     worktree), and task completion and landing (passing verified atomic tips
-    through CI and `cargo xtask merge-pr`, then reconciling `git_head_revision`
-    and `evidence` in `plan.yaml`).
+    through local Stage 4 gates and reconciling `git_head_revision` and
+    `evidence` in `plan.yaml` before CI and `cargo xtask pr merge`).
 
 ## 2. Crate Dependency DAG
 

@@ -11,7 +11,7 @@ use super::{
     parse_merge_tree_conflicts, parse_pr_snapshot, parse_pre_push_ls_remote,
     parse_required_checks_from_branch_rules, redact_remote_url, redact_urls_in_text, run,
     run_checked_with_timeout, validate_ancestor_commit_checks, verify_pr_url_matches_repo,
-    verify_remote_matches_gh_repo,
+    verify_remote_matches_gh_repo, verify_zero_unresolved_review_threads,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
@@ -20,11 +20,21 @@ use crate::domain::{
 use crate::merge_pr::test_runner::{run_and_print, run_with_runner};
 
 const REMOTE_URL: &str = "https://github.com/dkubb/symbiote.git\n";
-const GIT_FETCH_MAIN: &[&str] = &["fetch", "--no-tags", "__symbiote_verified", "refs/heads/main"];
-const GIT_FETCH_PR12: &[&str] = &["fetch", "--no-tags", "__symbiote_verified", "refs/pull/12/head"];
-const GIT_FETCH_STREAM_A: &[&str] =
-    &["fetch", "--no-tags", "__symbiote_verified", "refs/heads/dkubb/add/stream-a"];
-const GIT_FETCH_PR15: &[&str] = &["fetch", "--no-tags", "__symbiote_verified", "refs/pull/15/head"];
+const GIT_FETCH_MAIN: &[&str] =
+    &["fetch", "--no-tags", "__symbiote_verified", "+refs/heads/main:refs/symbiote-tmp/fetch"];
+const GIT_FETCH_PR12: &[&str] =
+    &["fetch", "--no-tags", "__symbiote_verified", "+refs/pull/12/head:refs/symbiote-tmp/fetch"];
+const GIT_FETCH_STREAM_A: &[&str] = &[
+    "fetch",
+    "--no-tags",
+    "__symbiote_verified",
+    "+refs/heads/dkubb/add/stream-a:refs/symbiote-tmp/fetch",
+];
+const GIT_FETCH_PR15: &[&str] =
+    &["fetch", "--no-tags", "__symbiote_verified", "+refs/pull/15/head:refs/symbiote-tmp/fetch"];
+const GIT_REV_PARSE_TEMP_FETCH: &[&str] =
+    &["rev-parse", "--verify", "--quiet", "refs/symbiote-tmp/fetch^{commit}"];
+const GIT_DELETE_TEMP_FETCH: &[&str] = &["update-ref", "-d", "refs/symbiote-tmp/fetch"];
 const GIT_FETCH_PRUNE_ORIGIN: &[&str] =
     &["fetch", "--no-tags", "__symbiote_verified", "+refs/heads/main:refs/remotes/origin/main"];
 const GIT_LS_REMOTE_PR12: &[&str] = &[
@@ -85,6 +95,39 @@ const GH_BASE_CHECK_RUNS: &[&str] =
     &["api", "--paginate", "--hostname", "github.com", BASE_CHECK_RUNS_API];
 const GH_BASE_STATUS: &[&str] = &["api", "--paginate", "--hostname", "github.com", BASE_STATUS_API];
 const GIT_WORKTREE_LIST: &[&str] = &["worktree", "list", "--porcelain"];
+const EMPTY_REVIEW_THREADS_JSON: &str = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#;
+const GH_REVIEW_THREADS_QUERY_ARG: &str = concat!(
+    "query=",
+    "query($owner:String!,$repo:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$repo){pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line}}}}}"
+);
+const GH_REVIEW_THREADS_PR12: &[&str] = &[
+    "api",
+    "graphql",
+    "--hostname",
+    "github.com",
+    "-f",
+    GH_REVIEW_THREADS_QUERY_ARG,
+    "-f",
+    "owner=dkubb",
+    "-f",
+    "repo=symbiote",
+    "-F",
+    "pr=12",
+];
+const GH_REVIEW_THREADS_PR15: &[&str] = &[
+    "api",
+    "graphql",
+    "--hostname",
+    "github.com",
+    "-f",
+    GH_REVIEW_THREADS_QUERY_ARG,
+    "-f",
+    "owner=dkubb",
+    "-f",
+    "repo=symbiote",
+    "-F",
+    "pr=15",
+];
 
 fn s(raw: &[&str]) -> Vec<String> {
     raw.iter().map(|item| (*item).to_owned()).collect()
@@ -123,18 +166,21 @@ impl MockRunner {
     }
 }
 
+fn normalize_mock_arg(arg: &str) -> String {
+    if arg.starts_with("__symbiote_verified_") {
+        return "__symbiote_verified".to_owned();
+    }
+    if let Some(pos) = arg.find("refs/symbiote-tmp/fetch-") {
+        let after_prefix = &arg[pos + "refs/symbiote-tmp/fetch-".len()..];
+        let hex_len = after_prefix.bytes().take_while(u8::is_ascii_hexdigit).count();
+        return format!("{}refs/symbiote-tmp/fetch{}", &arg[..pos], &after_prefix[hex_len..]);
+    }
+    arg.to_owned()
+}
+
 impl CommandRunner for MockRunner {
     fn run(&mut self, program: &str, args: &[&str], _cwd: &Path) -> Result<CommandOutput, String> {
-        let actual_args: Vec<String> = args
-            .iter()
-            .map(|arg| {
-                if arg.starts_with("__symbiote_verified_") {
-                    "__symbiote_verified".to_owned()
-                } else {
-                    (*arg).to_owned()
-                }
-            })
-            .collect();
+        let actual_args: Vec<String> = args.iter().map(|arg| normalize_mock_arg(arg)).collect();
         self.recorded.push((program.to_owned(), actual_args.clone()));
         let Some((expected_prog, expected_args, output)) = self.responses.pop_front() else {
             return Err(format!("unexpected command `{program} {}`", actual_args.join(" ")));
@@ -663,6 +709,13 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
         ("gh", GH_BASE_STATUS, ok_out(PASSING_STATUS_JSON)),
         ("gh", &pr_view_args, ok_out(&pr_json)),
         (
+            "gh",
+            GH_REVIEW_THREADS_PR12,
+            ok_out(
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"R1","isResolved":true},{"id":"R2","isResolved":true}]}}}}}"#,
+            ),
+        ),
+        (
             "git",
             GIT_LS_REMOTE_PR12,
             ok_out(&format!(
@@ -695,6 +748,7 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
     assert!(outcome.local_branch_fast_forwarded);
     assert_eq!(outcome.passed_checks, 3);
     assert_eq!(outcome.required_checks, 3);
+    assert_eq!(outcome.resolved_review_threads, 2);
     assert_eq!(
         outcome.ancestor_summary,
         AncestorVerificationSummary { checked: 1, green: 1, no_passing_gate: 0, zero_check: 0 }
@@ -735,10 +789,13 @@ fn run_with_runner_supports_dry_run_on_stacked_base() -> Result<(), String> {
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", GH_RULES_STREAM_A, ok_out("[]")),
+        ("gh", GH_REVIEW_THREADS_PR15, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         ("git", GIT_FETCH_STREAM_A, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         ("git", GIT_FETCH_PR15, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         (
             "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
@@ -765,7 +822,7 @@ fn run_with_runner_supports_dry_run_on_stacked_base() -> Result<(), String> {
     );
     assert_eq!(dry_outcome.cleanup_report, PostMergeCleanupReport::default());
     let dry_text = format_outcome(&dry_outcome);
-    assert!(dry_text.contains("merge-pr (dry-run)"));
+    assert!(dry_text.contains("pr merge (dry-run)"));
     assert!(
         dry_text
             .contains("1 checked (0 green, 0 without a passing gate, 1 with zero recorded checks)")
@@ -793,10 +850,13 @@ fn run_with_runner_leaves_other_local_branch_unchanged() -> Result<(), String> {
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", GH_RULES_STREAM_A, ok_out("[]")),
+        ("gh", GH_REVIEW_THREADS_PR15, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         ("git", GIT_FETCH_STREAM_A, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         ("git", GIT_FETCH_PR15, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         (
             "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
@@ -808,6 +868,7 @@ fn run_with_runner_leaves_other_local_branch_unchanged() -> Result<(), String> {
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", &["pr", "view", "15", "--json", PR_VIEW_JSON_FIELDS], ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR15, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             GIT_LS_REMOTE_PR15,
@@ -872,10 +933,13 @@ fn run_with_runner_leaves_dirty_local_checkout_unchanged() -> Result<(), String>
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", GH_RULES_STREAM_A, ok_out("[]")),
+        ("gh", GH_REVIEW_THREADS_PR15, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         ("git", GIT_FETCH_STREAM_A, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         ("git", GIT_FETCH_PR15, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         (
             "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
@@ -887,6 +951,7 @@ fn run_with_runner_leaves_dirty_local_checkout_unchanged() -> Result<(), String>
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", &["pr", "view", "15", "--json", PR_VIEW_JSON_FIELDS], ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR15, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             GIT_LS_REMOTE_PR15,
@@ -980,12 +1045,14 @@ fn run_with_runner_rejects_sha_drift_noop_and_non_ff() -> Result<(), String> {
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", GH_RULES_MAIN, ok_out("[]")),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
     ];
 
     let mut bad_sha_steps = prefix.clone();
     bad_sha_steps.extend([
         ("git", GIT_FETCH_MAIN, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out("not-a-sha")),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out("not-a-sha")),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
     ]);
     let mut bad_sha_runner = MockRunner::new(bad_sha_steps);
     assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut bad_sha_runner).is_err());
@@ -993,9 +1060,11 @@ fn run_with_runner_rejects_sha_drift_noop_and_non_ff() -> Result<(), String> {
     let mut drift_steps = prefix.clone();
     drift_steps.extend([
         ("git", GIT_FETCH_MAIN, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         ("git", GIT_FETCH_PR12, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(OTHER_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(OTHER_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
     ]);
     let mut drift_runner = MockRunner::new(drift_steps);
     let drift_err = run_with_runner(Path::new("."), &s(&["12"]), &mut drift_runner)
@@ -1006,9 +1075,11 @@ fn run_with_runner_rejects_sha_drift_noop_and_non_ff() -> Result<(), String> {
     let mut noop_steps = prefix.clone();
     noop_steps.extend([
         ("git", GIT_FETCH_MAIN, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         ("git", GIT_FETCH_PR12, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
     ]);
     let mut noop_runner = MockRunner::new(noop_steps);
     assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut noop_runner).is_err());
@@ -1017,9 +1088,11 @@ fn run_with_runner_rejects_sha_drift_noop_and_non_ff() -> Result<(), String> {
         let mut ff_steps = prefix.clone();
         ff_steps.extend([
             ("git", GIT_FETCH_MAIN, ok_out("")),
-            ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+            ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+            ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
             ("git", GIT_FETCH_PR12, ok_out("")),
-            ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+            ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+            ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
             (
                 "git",
                 &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
@@ -1210,36 +1283,45 @@ fn run_with_runner_propagates_fetch_errors() {
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", GH_RULES_MAIN, ok_out("[]")),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
     ];
     let base_fetched: Vec<MockStep<'_>> = vec![
         ("git", GIT_FETCH_MAIN, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
     ];
     let both_fetched: Vec<MockStep<'_>> = vec![
         ("git", GIT_FETCH_MAIN, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         ("git", GIT_FETCH_PR12, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
     ];
     let chains: Vec<(Vec<MockStep<'_>>, Vec<MockStep<'_>>)> = vec![
         (vec![], vec![("git", GIT_FETCH_MAIN, err_out(1, "", "f1"))]),
         (
             vec![("git", GIT_FETCH_MAIN, ok_out(""))],
-            vec![("git", &["rev-parse", "FETCH_HEAD"], err_out(1, "", "rp1"))],
+            vec![
+                ("git", GIT_REV_PARSE_TEMP_FETCH, err_out(1, "", "rp1")),
+                ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
+            ],
         ),
         (base_fetched.clone(), vec![("git", GIT_FETCH_PR12, err_out(1, "", "f2"))]),
         (
             base_fetched.clone(),
             vec![
                 ("git", GIT_FETCH_PR12, ok_out("")),
-                ("git", &["rev-parse", "FETCH_HEAD"], err_out(1, "", "rp2")),
+                ("git", GIT_REV_PARSE_TEMP_FETCH, err_out(1, "", "rp2")),
+                ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
             ],
         ),
         (
             base_fetched,
             vec![
                 ("git", GIT_FETCH_PR12, ok_out("")),
-                ("git", &["rev-parse", "FETCH_HEAD"], ok_out("bad-head-sha")),
+                ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out("bad-head-sha")),
+                ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
             ],
         ),
         (both_fetched, vec![]),
@@ -1297,6 +1379,7 @@ fn run_with_runner_propagates_push_error() -> Result<(), String> {
             ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
             ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
             ("gh", pr_view_args, ok_out(&pr_json)),
+            ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
             ("git", GIT_LS_REMOTE_PR12, ok_out(&ls_ok)),
         ]);
         if let Some(resp) = push_resp {
@@ -1351,10 +1434,13 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", GH_RULES_MAIN, ok_out("[]")),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         ("git", GIT_FETCH_MAIN, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         ("git", GIT_FETCH_PR12, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         (
             "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
@@ -1366,6 +1452,7 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             GIT_LS_REMOTE_PR12,
@@ -1398,7 +1485,7 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
         let mut runner = MockRunner::new(steps);
         assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut runner).is_err());
     }
-    assert_bad_refresh_rejected(&pushed_prefix[..pushed_prefix.len() - 3], pr_view_args, &pr_json);
+    assert_bad_refresh_rejected(&pushed_prefix[..pushed_prefix.len() - 4], pr_view_args, &pr_json);
 
     let mut detached_steps = pushed_prefix;
     detached_steps.push(("git", GIT_FETCH_PRUNE_ORIGIN, ok_out("")));
@@ -1903,10 +1990,13 @@ fn merge_ff_prefix<'a>(pr_json: &'a str, pr_view_args: &'a [&'a str]) -> Vec<Moc
         ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
         ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
         ("gh", GH_RULES_MAIN, ok_out("[]")),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         ("git", GIT_FETCH_MAIN, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         ("git", GIT_FETCH_PR12, ok_out("")),
-        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(HEAD_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, ok_out("")),
         (
             "git",
             &["--no-replace-objects", "merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
@@ -2368,6 +2458,7 @@ fn run_with_runner_rejects_failed_ancestor_and_base_drift() -> Result<(), String
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             GIT_LS_REMOTE_PR12,
@@ -2404,6 +2495,7 @@ fn run_with_runner_rejects_missing_or_replaced_pre_push_refs() -> Result<(), Str
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             ls_args,
@@ -2429,6 +2521,7 @@ fn run_with_runner_rejects_missing_or_replaced_pre_push_refs() -> Result<(), Str
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             ls_args,
@@ -2453,6 +2546,7 @@ fn run_with_runner_rejects_missing_or_replaced_pre_push_refs() -> Result<(), Str
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             ls_args,
@@ -2470,7 +2564,7 @@ fn run_with_runner_rejects_missing_or_replaced_pre_push_refs() -> Result<(), Str
     assert!(err.contains(OTHER_SHA));
     assert!(err.contains(HEAD_SHA));
     assert!(err.contains(
-        "When its checks pass, run `cargo xtask merge-pr 12 --base main --remote origin` again."
+        "When its checks pass, run `cargo xtask pr merge 12 --base main --remote origin` again."
     ));
     Ok(())
 }
@@ -2490,6 +2584,7 @@ fn run_with_runner_enforces_pr_branch_ref_and_fork_base_only_lease() -> Result<(
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             ls_args,
@@ -2513,6 +2608,7 @@ fn run_with_runner_enforces_pr_branch_ref_and_fork_base_only_lease() -> Result<(
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             ls_args,
@@ -2549,6 +2645,7 @@ fn run_with_runner_enforces_pr_branch_ref_and_fork_base_only_lease() -> Result<(
         ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
         ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
         ("gh", pr_view_args, ok_out(&fork_pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
         (
             "git",
             &["ls-remote", "__symbiote_verified", "refs/heads/main", "refs/pull/12/head"],
@@ -2659,6 +2756,7 @@ fn run_with_runner_propagates_topology_ancestor_and_ls_remote_errors() {
             ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
             ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
             ("gh", pr_view_args, ok_out(&pr_json)),
+            ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
             ("git", ls_args, ls_out),
         ]);
     }
@@ -3326,6 +3424,281 @@ fn assert_prepare_tree_and_commit_errors<'a>(
         steps.extend(tail);
         let mut r_fail = MockRunner::new(steps);
         assert!(super::prepare_integration_candidate(&mut r_fail, cwd, req).is_err());
+    }
+}
+
+#[test]
+fn verify_zero_unresolved_review_threads_handles_pagination_and_fails_closed() -> Result<(), String>
+{
+    let pr12 = PullRequestNumber::from_u32(12).ok_or("PR 12 valid")?;
+    let cwd = Path::new(".");
+
+    let slug = crate::domain::RepoSlug::try_new("dkubb/symbiote".to_owned())
+        .map_err(|err| err.to_string())?;
+
+    let mut gh_err_runner =
+        MockRunner::new(vec![("gh", GH_REVIEW_THREADS_PR12, err_out(1, "", "graphql err"))]);
+    assert!(verify_zero_unresolved_review_threads(&mut gh_err_runner, cwd, &slug, pr12).is_err());
+
+    // Multi-page resolved threads succeed and return sealed witness with totalCount.
+    let page1 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"CUR_1"},"nodes":[{"id":"PRRT_1","isResolved":true,"isOutdated":false,"path":"a.rs","line":1}]}}}}}"#;
+    let page2 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"PRRT_2","isResolved":true,"isOutdated":true,"path":"b.rs","line":null}]}}}}}"#;
+    let page2_args = [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.com",
+        "-f",
+        GH_REVIEW_THREADS_QUERY_ARG,
+        "-f",
+        "owner=dkubb",
+        "-f",
+        "repo=symbiote",
+        "-F",
+        "pr=12",
+        "-f",
+        "cursor=CUR_1",
+    ];
+    let mut multi_ok = MockRunner::new(vec![
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(page1)),
+        ("gh", &page2_args, ok_out(page2)),
+    ]);
+    let witness = verify_zero_unresolved_review_threads(&mut multi_ok, cwd, &slug, pr12)?;
+    assert_eq!(witness.pr_number(), pr12);
+    assert_eq!(witness.total_count(), 2);
+    multi_ok.assert_drained();
+
+    // Unresolved threads across all 4 location variants (path:line, path outdated, path no line, unknown path).
+    let unresolved_json = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":4,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"T1","isResolved":false,"isOutdated":false,"path":"src/a.rs","line":12},{"id":"T2","isResolved":false,"isOutdated":true,"path":"src/b.rs","line":null},{"id":"T3","isResolved":false,"isOutdated":false,"path":"src/c.rs","line":null},{"id":"T4","isResolved":false,"isOutdated":false,"path":null,"line":null}]}}}}}"#;
+    let mut unresolved_runner =
+        MockRunner::new(vec![("gh", GH_REVIEW_THREADS_PR12, ok_out(unresolved_json))]);
+    let err = verify_zero_unresolved_review_threads(&mut unresolved_runner, cwd, &slug, pr12)
+        .err()
+        .ok_or("unresolved threads must block")?;
+    for expected in [
+        "4 unresolved",
+        "src/a.rs:12 (T1)",
+        "src/b.rs (outdated) (T2)",
+        "src/c.rs (T3)",
+        "<unknown> (T4)",
+    ] {
+        assert!(err.contains(expected), "missing `{expected}` in `{err}`");
+    }
+
+    // Fail-closed malformed / GraphQL error / incomplete / cursor / contradictory-continuation responses.
+    let single_page_errors = [
+        "not-json",
+        r#"{"errors":[{"message":"forbidden"}]}"#,
+        r#"{"data":{"repository":null}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[null]}}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"   ","isResolved":true}]}}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"DUP","isResolved":true},{"id":"DUP","isResolved":true}]}}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"ONLY_ONE","isResolved":true}]}}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":true,"endCursor":null},"nodes":[{"id":"T1","isResolved":true}]}}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":true,"endCursor":"   "},"nodes":[{"id":"T1","isResolved":true}]}}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[{"id":"T1","isResolved":true}]}}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[]}}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"T1","isResolved":true},{"id":"T2","isResolved":true}]}}}}}"#,
+    ];
+    for bad in single_page_errors {
+        let mut r = MockRunner::new(vec![("gh", GH_REVIEW_THREADS_PR12, ok_out(bad))]);
+        assert!(
+            verify_zero_unresolved_review_threads(&mut r, cwd, &slug, pr12).is_err(),
+            "expected failure for `{bad}`"
+        );
+    }
+
+    // totalCount drift between pages fails closed.
+    let drifted_page2 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":3,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"PRRT_2","isResolved":true}]}}}}}"#;
+    let mut drift_runner = MockRunner::new(vec![
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(page1)),
+        ("gh", &page2_args, ok_out(drifted_page2)),
+    ]);
+    assert!(verify_zero_unresolved_review_threads(&mut drift_runner, cwd, &slug, pr12).is_err());
+
+    // Repeated cursor loop fails closed.
+    let looping_page2 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"CUR_1"},"nodes":[{"id":"PRRT_2","isResolved":true}]}}}}}"#;
+    let mut loop_runner = MockRunner::new(vec![
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(page1)),
+        ("gh", &page2_args, ok_out(looping_page2)),
+    ]);
+    assert!(verify_zero_unresolved_review_threads(&mut loop_runner, cwd, &slug, pr12).is_err());
+
+    // Exceeding MAX_REVIEW_THREAD_PAGES (100) fails closed.
+    assert!(verify_zero_unresolved_review_threads(&mut EndlessPages(0), cwd, &slug, pr12).is_err());
+
+    // Cover internal state-machine refusal formatting and missing-entropy fetch error directly.
+    let closed_msg = super::review_thread_gate::format_review_thread_refusal(
+        pr12,
+        crate::domain::ReviewThreadRefusal::AlreadyTerminated,
+        &[],
+    );
+    assert!(closed_msg.contains("failed closed"));
+    assert!(
+        super::fetch_verified_ref_sha_from(
+            &mut MockRunner::new(vec![]),
+            cwd,
+            "https://github.com/dkubb/symbiote.git",
+            "refs/heads/main",
+            "origin/main",
+            Path::new("/nonexistent/entropy-device"),
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_zero_unresolved_review_threads_carries_page_1_unresolved_across_continuation()
+-> Result<(), String> {
+    let cwd = Path::new(".");
+    let slug =
+        crate::domain::RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())?;
+    let pr12 = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
+    let page2_args = [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.com",
+        "-f",
+        GH_REVIEW_THREADS_QUERY_ARG,
+        "-f",
+        "owner=dkubb",
+        "-f",
+        "repo=symbiote",
+        "-F",
+        "pr=12",
+        "-f",
+        "cursor=CUR_1",
+    ];
+    let unresolved_page1 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"CUR_1"},"nodes":[{"id":"PRRT_U1","isResolved":false,"isOutdated":false,"path":"xtask/src/pr.rs","line":42}]}}}}}"#;
+    let resolved_page2 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"PRRT_R2","isResolved":true}]}}}}}"#;
+    let mut multi_unresolved = MockRunner::new(vec![
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(unresolved_page1)),
+        ("gh", &page2_args, ok_out(resolved_page2)),
+    ]);
+    let multi_err = verify_zero_unresolved_review_threads(&mut multi_unresolved, cwd, &slug, pr12)
+        .err()
+        .ok_or("page-1 unresolved thread must survive continuation into page 2")?;
+    assert!(
+        multi_err.contains("1 unresolved") && multi_err.contains("PRRT_U1"),
+        "unexpected multi-page unresolved error: {multi_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_blocks_initial_and_pre_push_unresolved_review_threads() -> Result<(), String> {
+    let cwd = Path::new(".");
+    let unresolved_json = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"T1","isResolved":false,"isOutdated":false,"path":"src/a.rs","line":12}]}}}}}"#;
+
+    // End-to-end `run_with_runner` blocks both on initial unresolved review threads and on
+    // pre-push TOCTOU refresh discovering a newly opened unresolved thread before `git push`.
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let pr_view_args: &[&str] = &["pr", "view", "12", "--json", PR_VIEW_JSON_FIELDS];
+    let mut initial_block = MockRunner::new(vec![
+        ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REPO_VIEW, ok_out("dkubb/symbiote")),
+        ("git", &["remote", "get-url", "--all", "origin"], ok_out(REMOTE_URL)),
+        ("git", &["remote", "get-url", "--push", "--all", "origin"], ok_out(REMOTE_URL)),
+        ("gh", GH_RULES_MAIN, ok_out("[]")),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(unresolved_json)),
+    ]);
+    let init_err = run_with_runner(cwd, &s(&["12", "--dry-run"]), &mut initial_block)
+        .err()
+        .ok_or("initial unresolved thread must block")?;
+    assert!(init_err.contains("unresolved GitHub review thread"));
+
+    let mut refresh_steps = merge_ff_prefix(&pr_json, pr_view_args);
+    refresh_steps.extend([
+        ("git", GIT_REV_LIST_MERGES, ok_out("")),
+        ("git", GIT_REV_LIST_RANGE, ok_out(HEAD_SHA)),
+        ("gh", GH_BASE_CHECK_RUNS, ok_out(EMPTY_CHECK_RUNS_JSON)),
+        ("gh", GH_BASE_STATUS, ok_out(EMPTY_STATUS_JSON)),
+        ("gh", pr_view_args, ok_out(&pr_json)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(unresolved_json)),
+    ]);
+    let mut refresh_block = MockRunner::new(refresh_steps);
+    let refresh_err = run_with_runner(cwd, &s(&["12"]), &mut refresh_block)
+        .err()
+        .ok_or("pre-push unresolved thread must block")?;
+    refresh_block.assert_drained();
+    assert!(refresh_err.contains("unresolved GitHub review thread"));
+
+    // Temp-ref cleanup failures surface both after a successful fetch and alongside a fetch error.
+    let mut cleanup_on_ok = MockRunner::new(vec![
+        ("git", GIT_FETCH_MAIN, ok_out("")),
+        ("git", GIT_REV_PARSE_TEMP_FETCH, ok_out(BASE_SHA)),
+        ("git", GIT_DELETE_TEMP_FETCH, err_out(1, "", "ref lock failed")),
+    ]);
+    let cleanup_ok_err = super::fetch_verified_ref_sha(
+        &mut cleanup_on_ok,
+        cwd,
+        REMOTE_URL,
+        "refs/heads/main",
+        "origin/main",
+    )
+    .err()
+    .ok_or("cleanup failure on ok fetch must fail")?;
+    cleanup_on_ok.assert_drained();
+    assert!(cleanup_ok_err.contains("failed to delete temporary fetch ref"));
+
+    let mut both_fail_runner = MockRunner::new(vec![
+        ("git", GIT_FETCH_MAIN, err_out(1, "", "network lost")),
+        ("git", GIT_DELETE_TEMP_FETCH, err_out(1, "", "ref lock failed")),
+    ]);
+    let cleanup_both_err = super::fetch_verified_ref_sha(
+        &mut both_fail_runner,
+        cwd,
+        REMOTE_URL,
+        "refs/heads/main",
+        "origin/main",
+    )
+    .err()
+    .ok_or("cleanup failure alongside fetch failure must preserve both errors")?;
+    both_fail_runner.assert_drained();
+    assert!(
+        cleanup_both_err.contains("network lost")
+            && cleanup_both_err.contains("failed to delete temporary fetch ref"),
+        "got: {cleanup_both_err}"
+    );
+    Ok(())
+}
+
+struct EndlessPages(usize);
+
+impl CommandRunner for EndlessPages {
+    fn run(
+        &mut self,
+        _program: &str,
+        _args: &[&str],
+        _cwd: &Path,
+    ) -> Result<CommandOutput, String> {
+        self.0 += 1;
+        Ok(ok_out(&format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"totalCount":200,"pageInfo":{{"hasNextPage":true,"endCursor":"C{}"}},"nodes":[{{"id":"T{}","isResolved":true}}]}}}}}}}}}}"#,
+            self.0, self.0
+        )))
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        p: &str,
+        a: &[&str],
+        c: &Path,
+        _: Duration,
+    ) -> Result<CommandOutput, String> {
+        self.run(p, a, c)
+    }
+
+    fn run_with_env(
+        &mut self,
+        p: &str,
+        a: &[&str],
+        c: &Path,
+        _: &[(&str, &str)],
+    ) -> Result<CommandOutput, String> {
+        self.run(p, a, c)
     }
 }
 

@@ -16,13 +16,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::domain::{AtomicCommitVerb, GateKind, TaskId};
+use crate::domain::{AtomicCommitVerb, FullGitSha, GateKind, TaskId};
 use crate::runner::NullStdinCommand;
 
 /// Pinned baseline commit SHA (`d766ad76`) after which every non-merge commit
@@ -126,6 +127,75 @@ pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String>
     run_and_print_with(repo_root, extra_args, DEFAULT_COMMIT_MSG_BASELINE, OsStr::new("git"))
 }
 
+fn run_git_output_bytes(
+    repo_root: &Path,
+    git_program: &OsStr,
+    args: &[&str],
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    let out = git_command(repo_root, git_program).args(args).run_output(context)?;
+    if !out.status.success() {
+        return Err(format!("{context}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(out.stdout)
+}
+
+fn read_git_blob_utf8(
+    repo_root: &Path,
+    git_program: &OsStr,
+    tree_ref: &str,
+    rel_path: &str,
+) -> Result<String, String> {
+    let spec = format!("{tree_ref}:{rel_path}");
+    let bytes = run_git_output_bytes(
+        repo_root,
+        git_program,
+        &["show", &spec],
+        &format!("`git show {spec}` failed"),
+    )?;
+    String::from_utf8(bytes).map_err(|err| format!("`{spec}` is not valid UTF-8: {err}"))
+}
+
+fn load_plan_task_ids_from_git_commit_strict(
+    repo_root: &Path,
+    head: &FullGitSha,
+    git_program: &OsStr,
+) -> Result<BTreeSet<TaskId>, String> {
+    let tree_ref = head.as_str();
+    let plan_spec = format!("{tree_ref}:plan.yaml");
+    let plan_yaml = read_git_blob_utf8(repo_root, git_program, tree_ref, "plan.yaml")?;
+    let mut ids = BTreeSet::new();
+    parse_task_ids_from_manifest(&plan_spec, &plan_yaml, &mut ids)?;
+    let ls_bytes = run_git_output_bytes(
+        repo_root,
+        git_program,
+        &["ls-tree", "--name-only", tree_ref, "--", PLAN_ARCHIVE_REL_PATH],
+        &format!("`git ls-tree` failed for `{tree_ref}`"),
+    )?;
+    if !String::from_utf8_lossy(&ls_bytes).trim().is_empty() {
+        let archive_spec = format!("{tree_ref}:{PLAN_ARCHIVE_REL_PATH}");
+        let archive_yaml =
+            read_git_blob_utf8(repo_root, git_program, tree_ref, PLAN_ARCHIVE_REL_PATH)?;
+        parse_task_ids_from_manifest(&archive_spec, &archive_yaml, &mut ids)?;
+    }
+    Ok(ids)
+}
+
+/// Validate every commit in `base..head` using full `--candidate` admission rules
+/// against the strictly UTF-8-decoded task IDs recorded in `<head>:plan.yaml`
+/// (and optional `<head>:docs/plan-archive.yaml`), failing closed if the commit
+/// range is empty.
+pub(crate) fn validate_candidate_range(
+    repo_root: &Path,
+    base: &FullGitSha,
+    head: &FullGitSha,
+) -> Result<NonZeroUsize, String> {
+    let rev_range = format!("{base}..{head}");
+    let valid_task_ids =
+        load_plan_task_ids_from_git_commit_strict(repo_root, head, OsStr::new("git"))?;
+    run_candidate_range_with(repo_root, &rev_range, &valid_task_ids, OsStr::new("git"))
+}
+
 pub(crate) fn run_and_print_with(
     repo_root: &Path,
     extra_args: &[String],
@@ -194,30 +264,36 @@ fn run_with_config_and_git(
             Ok(commits.len())
         }
         CommitAuditMode::Candidate => {
-            ensure_not_shallow_with(repo_root, git_program)?;
-            let resolved = resolve_candidate_range_with(repo_root, &rev_range, git_program)?;
-            let commits = read_candidate_commits_with(
-                repo_root,
-                &resolved.rev_args,
-                &rev_range,
-                git_program,
-            )?;
-            if commits.is_empty() {
-                return Err(format!(
-                    "candidate range `{rev_range}` matched 0 commits; check range endpoints (expected `<base>..<head>`)"
-                ));
-            }
-            let mut lookup_parent =
-                |parent_sha: &str| read_commit_timestamp_with(repo_root, parent_sha, git_program);
-            validate_candidate_commits_with(
-                &commits,
-                resolved.excluded_base.as_deref(),
-                &valid_task_ids,
-                &mut lookup_parent,
-            )?;
-            Ok(commits.len())
+            run_candidate_range_with(repo_root, &rev_range, &valid_task_ids, git_program)
+                .map(NonZeroUsize::get)
         }
     }
+}
+
+fn run_candidate_range_with(
+    repo_root: &Path,
+    rev_range: &str,
+    valid_task_ids: &BTreeSet<TaskId>,
+    git_program: &OsStr,
+) -> Result<NonZeroUsize, String> {
+    ensure_not_shallow_with(repo_root, git_program)?;
+    let resolved = resolve_candidate_range_with(repo_root, rev_range, git_program)?;
+    let commits =
+        read_candidate_commits_with(repo_root, &resolved.rev_args, rev_range, git_program)?;
+    let Some(count) = NonZeroUsize::new(commits.len()) else {
+        return Err(format!(
+            "candidate range `{rev_range}` matched 0 commits; check range endpoints (expected `<base>..<head>`)"
+        ));
+    };
+    let mut lookup_parent =
+        |parent_sha: &str| read_commit_timestamp_with(repo_root, parent_sha, git_program);
+    validate_candidate_commits_with(
+        &commits,
+        resolved.excluded_base.as_deref(),
+        valid_task_ids,
+        &mut lookup_parent,
+    )?;
+    Ok(count)
 }
 
 /// Repository-relative path to the optional archived completed-task manifest.

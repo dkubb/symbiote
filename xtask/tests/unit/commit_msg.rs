@@ -984,6 +984,56 @@ fn propagates_git_log_and_parse_failures_from_candidate_helpers() -> Result<(), 
 
     let revs_stub = write_stub("fake-git-revs", "#!/bin/sh\necho not-hex\n")?;
     assert!(resolve_candidate_range_with(&dir.path, "HEAD", revs_stub.as_os_str()).is_err());
+
+    let base_sha = crate::domain::FullGitSha::try_new(base).map_err(|e| e.to_string())?;
+    let missing_git = OsStr::new("/nonexistent/symbiote-missing-git");
+    assert!(
+        super::load_plan_task_ids_from_git_commit_strict(&dir.path, &base_sha, missing_git)
+            .is_err()
+    );
+
+    let ls_tree_fail = write_stub(
+        "fake-git-ls-tree-fail",
+        "#!/bin/sh\ncase \"$*\" in *\"ls-tree\"*) echo lsfail >&2; exit 1;; esac\nexec git \"$@\"\n",
+    )?;
+    assert!(
+        super::load_plan_task_ids_from_git_commit_strict(
+            &dir.path,
+            &base_sha,
+            ls_tree_fail.as_os_str(),
+        )
+        .is_err()
+    );
+
+    dir.write("docs/plan-archive.yaml", "tasks: [broken\n")?;
+    run_git_ok(&dir.path, &["add", "docs/plan-archive.yaml"])?;
+    run_git_ok(&dir.path, &["commit", "--quiet", "-m", "Add broken archive\n\nTask: T-TASK-ONE"])?;
+    let bad_arch_sha =
+        crate::domain::FullGitSha::try_new(run_git(&dir.path, &["rev-parse", "HEAD"])?)
+            .map_err(|e| e.to_string())?;
+    assert!(
+        super::load_plan_task_ids_from_git_commit_strict(
+            &dir.path,
+            &bad_arch_sha,
+            OsStr::new("git"),
+        )
+        .is_err()
+    );
+
+    dir.write("plan.yaml", "tasks: [broken\n")?;
+    run_git_ok(&dir.path, &["add", "plan.yaml"])?;
+    run_git_ok(&dir.path, &["commit", "--quiet", "-m", "Add broken plan\n\nTask: T-TASK-ONE"])?;
+    let bad_plan_sha =
+        crate::domain::FullGitSha::try_new(run_git(&dir.path, &["rev-parse", "HEAD"])?)
+            .map_err(|e| e.to_string())?;
+    assert!(
+        super::load_plan_task_ids_from_git_commit_strict(
+            &dir.path,
+            &bad_plan_sha,
+            OsStr::new("git"),
+        )
+        .is_err()
+    );
     Ok(())
 }
 

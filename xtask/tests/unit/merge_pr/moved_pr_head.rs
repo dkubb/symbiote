@@ -1,9 +1,10 @@
 use std::time::Duration;
 
 use super::{
-    BASE_CHECK_RUNS_API, BASE_SHA, BASE_STATUS_API, CommandOutput, CommandRunner, HEAD_SHA,
-    MockRunner, OTHER_SHA, PASSING_CHECK_RUNS_JSON, PASSING_STATUS_JSON, Path, RANGE_BASE_HEAD,
-    merge_ff_prefix, ok_out, run_with_runner, s, valid_pr_json,
+    BASE_CHECK_RUNS_API, BASE_SHA, BASE_STATUS_API, CommandOutput, CommandRunner,
+    EMPTY_REVIEW_THREADS_JSON, GH_REVIEW_THREADS_PR12, HEAD_SHA, MockRunner, OTHER_SHA,
+    PASSING_CHECK_RUNS_JSON, PASSING_STATUS_JSON, Path, RANGE_BASE_HEAD, merge_ff_prefix, ok_out,
+    run_with_runner, s, valid_pr_json,
 };
 
 struct MovingHead {
@@ -83,6 +84,7 @@ fn refuses_to_push_a_head_replaced_during_ancestor_checks() -> Result<(), String
             ok_out(PASSING_STATUS_JSON),
         ),
         ("gh", &view, ok_out(&pr)),
+        ("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)),
     ];
     steps.extend(tail);
     let mut runner = MovingHead { script: MockRunner::new(steps), head: HEAD_SHA, pushed: false };
@@ -97,7 +99,7 @@ fn refuses_to_push_a_head_replaced_during_ancestor_checks() -> Result<(), String
     assert!(err.contains(HEAD_SHA), "unexpected error: {err}");
     assert!(
         err.contains(
-            "When its checks pass, run `cargo xtask merge-pr 12 --base main --remote origin` again."
+            "When its checks pass, run `cargo xtask pr merge 12 --base main --remote origin` again."
         ),
         "unexpected error: {err}"
     );
@@ -165,6 +167,7 @@ fn arguments_of_push() -> Vec<String> {
         ok_out(PASSING_STATUS_JSON),
     ));
     steps.push(("gh", &view, ok_out(&pr)));
+    steps.push(("gh", GH_REVIEW_THREADS_PR12, ok_out(EMPTY_REVIEW_THREADS_JSON)));
     let script = MovingHead { script: MockRunner::new(steps), head: HEAD_SHA, pushed: false };
     let mut runner = RecordPush(script, Vec::new());
     drop(run_with_runner(Path::new("."), &s(&["12"]), &mut runner));
@@ -211,6 +214,63 @@ mod real_git_cases {
     use std::time::Duration;
 
     use super::super::super::pre_push_gate::verify_remote_refs_before_push;
+    use super::super::super::{
+        ZeroUnresolvedReviewThreads, fetch_verified_ref_sha, verify_zero_unresolved_review_threads,
+    };
+    use crate::domain::RepoSlug;
+
+    struct SingleResponseRunner(Option<String>);
+
+    impl CommandRunner for SingleResponseRunner {
+        fn run(
+            &mut self,
+            _program: &str,
+            _args: &[&str],
+            _cwd: &Path,
+        ) -> Result<CommandOutput, String> {
+            let stdout = self.0.take().ok_or_else(|| "unexpected extra command".to_owned())?;
+            Ok(CommandOutput { status_code: Some(0), stdout, stderr: String::new() })
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            p: &str,
+            a: &[&str],
+            c: &Path,
+            _: Duration,
+        ) -> Result<CommandOutput, String> {
+            self.run(p, a, c)
+        }
+
+        fn run_with_env(
+            &mut self,
+            p: &str,
+            a: &[&str],
+            c: &Path,
+            _: &[(&str, &str)],
+        ) -> Result<CommandOutput, String> {
+            self.run(p, a, c)
+        }
+    }
+
+    fn test_repo_slug() -> Result<RepoSlug, String> {
+        RepoSlug::try_new("dkubb/symbiote".to_owned()).map_err(|e| e.to_string())
+    }
+
+    fn zero_threads_witness_for(
+        slug: &RepoSlug,
+        pr: PullRequestNumber,
+    ) -> Result<ZeroUnresolvedReviewThreads, String> {
+        let mut runner = SingleResponseRunner(Some(
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#.to_owned(),
+        ));
+        verify_zero_unresolved_review_threads(&mut runner, Path::new("."), slug, pr)
+    }
+
+    fn zero_threads_witness(pr: PullRequestNumber) -> Result<ZeroUnresolvedReviewThreads, String> {
+        let slug = test_repo_slug()?;
+        zero_threads_witness_for(&slug, pr)
+    }
     use super::super::super::{SystemCommandRunner, verify_fast_forward_ancestry};
     use super::super::{CommandOutput, CommandRunner, verify_remote_matches_gh_repo};
     use crate::domain::{FullGitSha, GateKind, GitBranchName, GitRemoteName, PullRequestNumber};
@@ -390,6 +450,56 @@ mod real_git_cases {
     }
 
     #[test]
+    fn real_git_case_1a_mismatched_review_thread_witness_is_refused() -> Result<(), String> {
+        let fx = RealGitFixture::new("case1a")?;
+        let remote = GitRemoteName::try_new("origin".to_owned()).map_err(|e| e.to_string())?;
+        let base_br = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+        let head_br =
+            GitBranchName::try_new("dkubb/add/feature".to_owned()).map_err(|e| e.to_string())?;
+        let pr = PullRequestNumber::from_u32(12).ok_or("PR 12")?;
+        let wrong_pr = PullRequestNumber::from_u32(99).ok_or("PR 99")?;
+        let repo = test_repo_slug()?;
+        let other_repo = RepoSlug::try_new("other/repo".to_owned()).map_err(|e| e.to_string())?;
+        let mut runner = IsolatedGitRunner;
+        let bare_target = fx.bare.to_string_lossy().into_owned();
+        let err = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &repo,
+            &bare_target,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+            zero_threads_witness(wrong_pr)?,
+        )
+        .err()
+        .ok_or("mismatched review-thread PR witness must be rejected")?;
+        assert!(err.contains("PR #99"), "unexpected wrong-witness error: {err}");
+        let repo_err = verify_remote_refs_before_push(
+            &mut runner,
+            &fx.clone,
+            &remote,
+            &repo,
+            &bare_target,
+            &base_br,
+            &head_br,
+            false,
+            pr,
+            &fx.base_sha,
+            &fx.head_sha,
+            zero_threads_witness_for(&other_repo, pr)?,
+        )
+        .err()
+        .ok_or("mismatched review-thread repo witness must be rejected")?;
+        assert!(repo_err.contains("other/repo"), "unexpected wrong-repo error: {repo_err}");
+        Ok(())
+    }
+
+    #[test]
     fn real_git_case_1_base_lease_rejects_base_moved_to_pr_interior_commit() -> Result<(), String> {
         let fx = RealGitFixture::new("case1")?;
         let remote = GitRemoteName::try_new("origin".to_owned()).map_err(|e| e.to_string())?;
@@ -405,6 +515,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -412,6 +523,7 @@ mod real_git_cases {
             pr,
             &fx.base_sha,
             &fx.head_sha,
+            zero_threads_witness(pr)?,
         )?;
 
         // Race A: remote main advances to mid_sha (already an ancestor of head_sha!).
@@ -432,6 +544,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -439,6 +552,7 @@ mod real_git_cases {
             pr,
             &fx.base_sha,
             &fx.head_sha,
+            zero_threads_witness(pr)?,
         )?;
         drop(run_git(&fx.bare, &["update-ref", "refs/heads/main", fx.head_sha.as_str()])?);
         let noop_err = verified_for_noop
@@ -516,6 +630,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -523,6 +638,7 @@ mod real_git_cases {
             pr,
             &fx.base_sha,
             &fx.head_sha,
+            zero_threads_witness(pr)?,
         )?;
         verified.push(&mut runner)?;
 
@@ -635,6 +751,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -642,6 +759,7 @@ mod real_git_cases {
             pr,
             &fx.base_sha,
             &fx.head_sha,
+            zero_threads_witness(pr)?,
         )?;
         // Add a separately tracked local ref under `refs/remotes/origin/` (absent from BOTH A and B)
         // to prove post-push sync fetches ONLY `refs/heads/main` from verified A and never prunes
@@ -725,6 +843,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -732,6 +851,7 @@ mod real_git_cases {
             pr,
             &fx.base_sha,
             &fx.head_sha,
+            zero_threads_witness(pr)?,
         )?;
         drop(run_git(
             &fx.bare,
@@ -756,6 +876,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -763,6 +884,7 @@ mod real_git_cases {
             pr,
             &fx.base_sha,
             &fx.head_sha,
+            zero_threads_witness(pr)?,
         )?;
         verified_ok.push(&mut runner)?;
         assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.head_sha.as_str());
@@ -774,6 +896,7 @@ mod real_git_cases {
             &mut runner,
             &fx.clone,
             &remote,
+            &test_repo_slug()?,
             &bare_target,
             &base_br,
             &head_br,
@@ -781,12 +904,78 @@ mod real_git_cases {
             pr,
             &fx.base_sha,
             &fx.head_sha,
+            zero_threads_witness(pr)?,
         )?;
         verified_fork.push(&mut runner)?;
         assert_eq!(run_git(&fx.bare, &["rev-parse", "refs/heads/main"])?, fx.head_sha.as_str());
         assert!(
             run_git(&fx.bare, &["rev-parse", "--verify", "refs/heads/dkubb/add/feature"]).is_err()
         );
+        Ok(())
+    }
+
+    struct FetchHeadClobberRunner {
+        poison_sha: String,
+    }
+
+    impl CommandRunner for FetchHeadClobberRunner {
+        fn run(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+        ) -> Result<CommandOutput, String> {
+            IsolatedGitRunner.run(program, args, cwd)
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            timeout: Duration,
+        ) -> Result<CommandOutput, String> {
+            IsolatedGitRunner.run_with_timeout(program, args, cwd, timeout)
+        }
+
+        fn run_with_env(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            envs: &[(&str, &str)],
+        ) -> Result<CommandOutput, String> {
+            let out = IsolatedGitRunner.run_with_env(program, args, cwd, envs)?;
+            if program == "git" && args.first().copied() == Some("fetch") {
+                std::fs::write(
+                    cwd.join(".git/FETCH_HEAD"),
+                    format!("{}\t\tbranch 'other-work' of origin\n", self.poison_sha),
+                )
+                .map_err(|err| format!("failed to poison FETCH_HEAD: {err}"))?;
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn real_git_case_5_fetch_verified_ref_sha_is_isolated_from_fetch_head_overwrite()
+    -> Result<(), String> {
+        let fx = RealGitFixture::new("case5-fetch-iso")?;
+        let bare_target = fx.bare.to_string_lossy().into_owned();
+        let mut runner = FetchHeadClobberRunner { poison_sha: fx.other_sha.as_str().to_owned() };
+
+        let fetched = fetch_verified_ref_sha(
+            &mut runner,
+            &fx.clone,
+            &bare_target,
+            "refs/heads/main",
+            "origin/main",
+        )?;
+        assert_eq!(fetched, fx.base_sha);
+
+        // Temporary invocation ref must be cleaned up after peeling.
+        let leftover = run_git(&fx.clone, &["for-each-ref", "refs/symbiote-tmp/"])?;
+        assert!(leftover.trim().is_empty(), "expected cleaned temp refs, found `{leftover}`");
         Ok(())
     }
 }

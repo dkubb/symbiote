@@ -1,9 +1,9 @@
-//! Strict fast-forward GitHub pull request merger for `cargo xtask merge-pr`.
+//! Strict fast-forward GitHub pull request merger for `cargo xtask pr merge`.
 //!
-//! Verifies all GitHub PR state, review, mergeability, status-check, branch-rule,
-//! exact-SHA, and Git fast-forward ancestry invariants fail-closed before pushing
-//! the exact PR head commit SHA onto the target base branch without rewriting
-//! commits or triggering duplicate CI builds.
+//! Verifies all GitHub PR state, review, review-thread resolution, mergeability,
+//! status-check, branch-rule, exact-SHA, and Git fast-forward ancestry invariants
+//! fail-closed before pushing the exact PR head commit SHA onto the target base
+//! branch without rewriting commits or triggering duplicate CI builds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -34,7 +34,37 @@ const DEFAULT_REMOTE: &str = "origin";
 
 const PR_VIEW_JSON_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
 
-const USAGE_HINT: &str = "usage: cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run] | cargo xtask merge-pr --show-line [--base <BRANCH>] [--remote <REMOTE>] | cargo xtask merge-pr --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]";
+const REVIEW_THREADS_GRAPHQL_QUERY: &str = "query($owner:String!,$repo:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$repo){pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line}}}}}";
+
+macro_rules! merge_pr_usage_line_main {
+    () => {
+        "pr merge <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]"
+    };
+}
+
+macro_rules! merge_pr_usage_line_show {
+    () => {
+        "pr merge --show-line [--base <BRANCH>] [--remote <REMOTE>]"
+    };
+}
+
+macro_rules! merge_pr_usage_line_prepare {
+    () => {
+        "pr merge --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]"
+    };
+}
+
+pub(crate) const USAGE_LINES: &[&str] =
+    &[merge_pr_usage_line_main!(), merge_pr_usage_line_show!(), merge_pr_usage_line_prepare!()];
+
+const USAGE_HINT: &str = concat!(
+    "usage: cargo xtask ",
+    merge_pr_usage_line_main!(),
+    " | cargo xtask ",
+    merge_pr_usage_line_show!(),
+    " | cargo xtask ",
+    merge_pr_usage_line_prepare!(),
+);
 
 // Anchored GitHub remote URL parser for HTTPS, HTTP, SSH (including GitHub's
 // documented `ssh.github.com:443` endpoint), and SCP-style URLs. Userinfo
@@ -65,7 +95,7 @@ static EMBEDDED_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("EMBEDDED_URL_RE must compile")
 });
 
-/// Parsed arguments for `cargo xtask merge-pr`.
+/// Parsed arguments for `cargo xtask pr merge`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MergePrArgs {
     pub(crate) pr_number: PullRequestNumber,
@@ -221,21 +251,21 @@ pub(crate) struct AncestorVerificationSummary {
     pub(crate) zero_check: usize,
 }
 
-/// One linked worktree that is now merged and removable after a live `merge-pr`.
+/// One linked worktree that is now merged and removable after a live `pr merge`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemovableMergedWorktree {
     pub(crate) path: PathBuf,
     pub(crate) target_bytes: u64,
 }
 
-/// Local cleanup candidates discovered fail-softly after a successful live `merge-pr`.
+/// Local cleanup candidates discovered fail-softly after a successful live `pr merge`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct PostMergeCleanupReport {
     pub(crate) removable_branch: Option<GitBranchName>,
     pub(crate) removable_worktrees: Vec<RemovableMergedWorktree>,
 }
 
-/// Verified outcome of a `cargo xtask merge-pr` invocation.
+/// Verified outcome of a `cargo xtask pr merge` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MergePrOutcome {
     pub(crate) pr_number: PullRequestNumber,
@@ -247,11 +277,67 @@ pub(crate) struct MergePrOutcome {
     pub(crate) new_head_sha: FullGitSha,
     pub(crate) passed_checks: usize,
     pub(crate) required_checks: usize,
+    pub(crate) resolved_review_threads: usize,
     pub(crate) ancestor_summary: AncestorVerificationSummary,
     pub(crate) is_cross_repository: bool,
     pub(crate) dry_run: bool,
     pub(crate) local_branch_fast_forwarded: bool,
     pub(crate) cleanup_report: PostMergeCleanupReport,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewThreadsResponse {
+    #[serde(default)]
+    data: Option<RawReviewThreadsData>,
+    #[serde(default)]
+    errors: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewThreadsData {
+    repository: Option<RawReviewThreadsRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewThreadsRepository {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<RawReviewThreadsPullRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewThreadsPullRequest {
+    #[serde(rename = "reviewThreads")]
+    review_threads: Option<RawReviewThreadsConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewThreadsConnection {
+    #[serde(rename = "totalCount")]
+    total_count: usize,
+    #[serde(rename = "pageInfo")]
+    page_info: RawGraphQlPageInfo,
+    nodes: Vec<Option<RawReviewThreadNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGraphQlPageInfo {
+    #[serde(rename = "hasNextPage")]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewThreadNode {
+    id: String,
+    #[serde(rename = "isResolved")]
+    is_resolved: bool,
+    #[serde(rename = "isOutdated", default)]
+    is_outdated: bool,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -345,8 +431,8 @@ struct RawCommitStatus {
     state: String,
 }
 
-/// Entrypoint for `cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]`
-/// or `cargo xtask merge-pr --show-line [--base <BRANCH>] [--remote <REMOTE>]`.
+/// Entrypoint for `cargo xtask pr merge <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]`
+/// or `cargo xtask pr merge --show-line [--base <BRANCH>] [--remote <REMOTE>]`.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     let mut runner = SystemCommandRunner::new(GateKind::NetworkHelper);
     run_and_print(repo_root, extra_args, &mut runner)
@@ -375,14 +461,14 @@ pub(crate) fn run_and_print(
                     &candidate_sha,
                 )?;
                 println!(
-                    "merge-pr --prepare: feature head `{candidate_sha}` already contains `{}`",
+                    "pr merge --prepare: feature head `{candidate_sha}` already contains `{}`",
                     req.target_sha
                 );
                 return Ok(());
             }
             PrepareCandidateOutcome::TargetAlreadyContainsFeature { target_sha } => {
                 println!(
-                    "merge-pr --prepare: target `{target_sha}` already contains `{}`; no merge commit needed",
+                    "pr merge --prepare: target `{target_sha}` already contains `{}`; no merge commit needed",
                     req.feature_head_sha
                 );
                 return Ok(());
@@ -396,14 +482,14 @@ pub(crate) fn run_and_print(
                     &candidate_sha,
                 )?;
                 println!(
-                    "merge-pr --prepare: created integration merge `{candidate_sha}` ([{}, {}])",
+                    "pr merge --prepare: created integration merge `{candidate_sha}` ([{}, {}])",
                     req.target_sha, req.feature_head_sha
                 );
                 return Ok(());
             }
             PrepareCandidateOutcome::Conflict { conflicting_files } => {
                 return Err(format!(
-                    "merge-pr --prepare: conflict merging `{}` onto `{}` in file(s): {}",
+                    "pr merge --prepare: conflict merging `{}` onto `{}` in file(s): {}",
                     req.feature_head_sha,
                     req.target_sha,
                     conflicting_files.join(", "),
@@ -423,7 +509,7 @@ fn parse_show_line_args(args: &[String]) -> Result<(GitBranchName, GitRemoteName
     while let Some(arg) = remaining.first() {
         let consumed =
             parse_base_or_remote(arg, remaining, &mut base, &mut remote)?.ok_or_else(|| {
-                format!("unknown `merge-pr --show-line` option `{arg}` ({USAGE_HINT})")
+                format!("unknown `pr merge --show-line` option `{arg}` ({USAGE_HINT})")
             })?;
         remaining = &remaining[consumed..];
     }
@@ -813,7 +899,7 @@ fn summarize_line_build(
         if rejected {
             build = build.max(rejected_line_check_state(outcome, status, conclusion));
         }
-        // merge-pr refuses a check without a name.
+        // `pr merge` refuses a check without a name.
         if name.is_empty() {
             build = build.max(BuildState::Missing);
         }
@@ -959,7 +1045,7 @@ fn trial_merge(
         "-p",
         feature.as_str(),
         "-m",
-        "Test merge for merge-pr --show-line",
+        "Test merge for pr merge --show-line",
     ];
     let env = [
         ("GIT_OBJECT_DIRECTORY", object_dir),
@@ -1075,7 +1161,7 @@ fn format_line_step(base: &GitBranchName, step: &LineStep) -> String {
     }
 }
 
-/// Parse CLI arguments for `cargo xtask merge-pr --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]`.
+/// Parse CLI arguments for `cargo xtask pr merge --prepare <TARGET_SHA> <FEATURE_SHA> <HEAD_BRANCH> --task <TASK_ID> [--target-label <LABEL>]`.
 pub(crate) fn parse_prepare_args(extra_args: &[String]) -> Result<PrepareCandidateRequest, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut target_label: Option<String> = None;
@@ -1103,7 +1189,7 @@ pub(crate) fn parse_prepare_args(extra_args: &[String]) -> Result<PrepareCandida
             );
             idx += 2;
         } else if arg.starts_with('-') {
-            return Err(format!("unknown `merge-pr --prepare` option `{arg}` ({USAGE_HINT})"));
+            return Err(format!("unknown `pr merge --prepare` option `{arg}` ({USAGE_HINT})"));
         } else {
             positional.push(arg);
             idx += 1;
@@ -1129,7 +1215,7 @@ pub(crate) fn parse_prepare_args(extra_args: &[String]) -> Result<PrepareCandida
     })
 }
 
-/// Parse CLI arguments for `cargo xtask merge-pr`.
+/// Parse CLI arguments for `cargo xtask pr merge`.
 pub(crate) fn parse_args(extra_args: &[String]) -> Result<MergePrArgs, String> {
     let mut pr_number: Option<PullRequestNumber> = None;
     let mut expected_base: Option<GitBranchName> = None;
@@ -1146,7 +1232,7 @@ pub(crate) fn parse_args(extra_args: &[String]) -> Result<MergePrArgs, String> {
         {
             consumed
         } else if arg.starts_with('-') {
-            return Err(format!("unknown `merge-pr` option `{arg}` ({USAGE_HINT})"));
+            return Err(format!("unknown `pr merge` option `{arg}` ({USAGE_HINT})"));
         } else {
             if pr_number.is_some() {
                 return Err(format!(
@@ -1537,7 +1623,7 @@ fn evaluate_pr_readiness_with_passing(
     Ok((passed_count, passing_check_runs))
 }
 
-/// Execute `merge-pr` with an injected [`CommandRunner`].
+/// Execute `pr merge` with an injected [`CommandRunner`].
 pub(crate) fn run_with_runner(
     repo_root: &Path,
     extra_args: &[String],
@@ -1560,16 +1646,17 @@ pub(crate) fn run_with_runner(
         ));
     }
 
-    let repo_nwo = parse_repo_nwo(&run_checked(
+    let repo_slug = parse_repo_slug(&run_checked(
         runner,
         "gh",
         &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
         repo_root,
     )?)?;
-    verify_pr_url_matches_repo(&snapshot, &repo_nwo)?;
-    let verified_url = verify_remote_matches_gh_repo(runner, repo_root, &args.remote, &repo_nwo)?;
+    let repo_nwo = repo_slug.as_str();
+    verify_pr_url_matches_repo(&snapshot, repo_nwo)?;
+    let verified_url = verify_remote_matches_gh_repo(runner, repo_root, &args.remote, repo_nwo)?;
     let required_checks =
-        read_required_checks(runner, repo_root, &repo_nwo, &snapshot.base_ref_name)?;
+        read_required_checks(runner, repo_root, repo_nwo, &snapshot.base_ref_name)?;
 
     let (passed_checks, head_passing_checks) = evaluate_pr_readiness_with_passing(
         &snapshot,
@@ -1577,27 +1664,30 @@ pub(crate) fn run_with_runner(
         &required_checks,
     )?;
 
+    let initial_review_threads =
+        verify_zero_unresolved_review_threads(runner, repo_root, &repo_slug, args.pr_number)?;
+
     let (old_base_sha, fetched_head_sha, feature_head) =
         fetch_and_verify_fast_forward_shas(runner, repo_root, &args, &snapshot, &verified_url)?;
 
     let ancestor_summary = verify_ancestor_builds_passing(
         runner,
         repo_root,
-        &repo_nwo,
+        repo_nwo,
         &old_base_sha,
         &fetched_head_sha,
         feature_head.as_ref().map(|sha| (sha, &required_checks)),
     )?;
 
-    let (local_branch_fast_forwarded, cleanup_report) = if args.dry_run {
-        (false, PostMergeCleanupReport::default())
+    let (resolved_review_threads, local_branch_fast_forwarded, cleanup_report) = if args.dry_run {
+        (initial_review_threads.total_count(), false, PostMergeCleanupReport::default())
     } else {
         execute_verified_live_push_and_sync(
             runner,
             repo_root,
             &args,
             &snapshot,
-            &repo_nwo,
+            &repo_slug,
             &verified_url,
             &old_base_sha,
             &fetched_head_sha,
@@ -1616,6 +1706,7 @@ pub(crate) fn run_with_runner(
         new_head_sha: fetched_head_sha,
         passed_checks,
         required_checks: required_checks.len(),
+        resolved_review_threads,
         ancestor_summary,
         is_cross_repository: snapshot.is_cross_repository,
         dry_run: args.dry_run,
@@ -1633,27 +1724,29 @@ fn execute_verified_live_push_and_sync(
     repo_root: &Path,
     args: &MergePrArgs,
     snapshot: &PullRequestSnapshot,
-    repo_nwo: &str,
+    repo_slug: &RepoSlug,
     verified_url: &str,
     old_base_sha: &FullGitSha,
     fetched_head_sha: &FullGitSha,
     required_checks: &BTreeSet<String>,
     initial_passing_checks: &BTreeSet<String>,
-) -> Result<(bool, PostMergeCleanupReport), String> {
-    refresh_pr_readiness_before_push(
+) -> Result<(usize, bool, PostMergeCleanupReport), String> {
+    let review_threads = refresh_pr_readiness_before_push(
         runner,
         repo_root,
         args,
         snapshot,
-        repo_nwo,
+        repo_slug,
         fetched_head_sha,
         required_checks,
         initial_passing_checks,
     )?;
+    let resolved_review_threads = review_threads.total_count();
     let verified_refs = pre_push_gate::verify_remote_refs_before_push(
         runner,
         repo_root,
         &args.remote,
+        repo_slug,
         verified_url,
         &snapshot.base_ref_name,
         &snapshot.head_ref_name,
@@ -1661,6 +1754,7 @@ fn execute_verified_live_push_and_sync(
         args.pr_number,
         old_base_sha,
         fetched_head_sha,
+        review_threads,
     )?;
     verified_refs.push(runner)?;
     let synced = sync_local_checkout_if_on_clean_base(
@@ -1679,7 +1773,7 @@ fn execute_verified_live_push_and_sync(
         snapshot.is_cross_repository,
         fetched_head_sha,
     );
-    Ok((synced, cleanup))
+    Ok((resolved_review_threads, synced, cleanup))
 }
 
 #[expect(
@@ -1691,11 +1785,11 @@ fn refresh_pr_readiness_before_push(
     repo_root: &Path,
     args: &MergePrArgs,
     snapshot: &PullRequestSnapshot,
-    repo_nwo: &str,
+    repo_slug: &RepoSlug,
     expected_head_sha: &FullGitSha,
     required_checks: &BTreeSet<String>,
     initial_passing_checks: &BTreeSet<String>,
-) -> Result<(), String> {
+) -> Result<ZeroUnresolvedReviewThreads, String> {
     let pr_str = args.pr_number.to_string();
     let pr_json = run_checked(
         runner,
@@ -1704,7 +1798,7 @@ fn refresh_pr_readiness_before_push(
         repo_root,
     )?;
     let refreshed = parse_pr_snapshot(&pr_json)?;
-    verify_pr_url_matches_repo(&refreshed, repo_nwo)?;
+    verify_pr_url_matches_repo(&refreshed, repo_slug.as_str())?;
     let expected_identity = (
         args.pr_number,
         expected_head_sha,
@@ -1736,7 +1830,307 @@ fn refresh_pr_readiness_before_push(
             args.pr_number
         ));
     }
-    Ok(())
+    verify_zero_unresolved_review_threads(runner, repo_root, repo_slug, args.pr_number)
+}
+
+pub(crate) mod review_thread_gate {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use crate::domain::{
+        MAX_REVIEW_THREAD_PAGES, PullRequestNumber, RepoSlug, ReviewThreadPageSummary,
+        ReviewThreadPaginationState, ReviewThreadPaginationStep, ReviewThreadRefusal,
+    };
+
+    use super::{
+        CommandRunner, REVIEW_THREADS_GRAPHQL_QUERY, RawReviewThreadNode,
+        RawReviewThreadsConnection, RawReviewThreadsResponse, run_checked,
+    };
+
+    /// Sealed, non-`Clone` witness proving that paginated GraphQL `reviewThreads`
+    /// verification completed cleanly with zero unresolved review threads for a
+    /// specific repository and pull request number.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct ZeroUnresolvedReviewThreads {
+        repo: RepoSlug,
+        pr_number: PullRequestNumber,
+        total_count: usize,
+    }
+
+    impl ZeroUnresolvedReviewThreads {
+        #[must_use]
+        pub(crate) const fn repo(&self) -> &RepoSlug {
+            &self.repo
+        }
+
+        #[must_use]
+        pub(crate) const fn pr_number(&self) -> PullRequestNumber {
+            self.pr_number
+        }
+
+        #[must_use]
+        pub(crate) const fn total_count(&self) -> usize {
+            self.total_count
+        }
+    }
+
+    fn parse_review_threads_page(
+        raw_json: &str,
+        pr_number: PullRequestNumber,
+    ) -> Result<RawReviewThreadsConnection, String> {
+        let parsed: RawReviewThreadsResponse = serde_json::from_str(raw_json)
+            .map_err(|err| format!("failed to parse GitHub GraphQL reviewThreads JSON: {err}"))?;
+        if !parsed.errors.is_empty() {
+            return Err(format!(
+                "GitHub GraphQL reviewThreads query for PR #{pr_number} returned error(s): {}",
+                parsed.errors.len(),
+            ));
+        }
+        parsed
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.pull_request)
+            .and_then(|p| p.review_threads)
+            .ok_or_else(|| {
+                format!(
+                    "GitHub GraphQL reviewThreads response for PR #{pr_number} omitted `repository.pullRequest.reviewThreads`"
+                )
+            })
+    }
+
+    fn collect_review_thread_nodes(
+        pr_number: PullRequestNumber,
+        nodes: Vec<Option<RawReviewThreadNode>>,
+        seen_ids: &mut BTreeSet<String>,
+        unresolved_details: &mut Vec<String>,
+    ) -> Result<(usize, usize), String> {
+        let mut new_nodes = 0usize;
+        let mut unresolved_in_page = 0usize;
+        for maybe_node in nodes {
+            let Some(node) = maybe_node else {
+                return Err(format!(
+                    "GitHub GraphQL reviewThreads response for PR #{pr_number} contained a null thread entry"
+                ));
+            };
+            let id = node.id.trim();
+            if id.is_empty() {
+                return Err(format!(
+                    "GitHub GraphQL reviewThreads response for PR #{pr_number} contained an empty thread id"
+                ));
+            }
+            if !seen_ids.insert(id.to_owned()) {
+                return Err(format!(
+                    "GitHub GraphQL reviewThreads pagination for PR #{pr_number} returned duplicate thread `{id}`"
+                ));
+            }
+            new_nodes += 1;
+            if !node.is_resolved {
+                unresolved_in_page += 1;
+                let loc = match (node.path.as_deref(), node.line) {
+                    (Some(path), Some(line)) => format!("{path}:{line}"),
+                    (Some(path), None) if node.is_outdated => format!("{path} (outdated)"),
+                    (Some(path), None) => path.to_owned(),
+                    (None, _) => "<unknown>".to_owned(),
+                };
+                unresolved_details.push(format!("{loc} ({id})"));
+            }
+        }
+        Ok((new_nodes, unresolved_in_page))
+    }
+
+    /// Format a Verus-verified [`ReviewThreadRefusal`] into a clear diagnostic error.
+    #[must_use]
+    pub(crate) fn format_review_thread_refusal(
+        pr_number: PullRequestNumber,
+        refusal: ReviewThreadRefusal,
+        unresolved_details: &[String],
+    ) -> String {
+        match refusal {
+            ReviewThreadRefusal::AlreadyTerminated | ReviewThreadRefusal::InvalidPageCounts => {
+                format!(
+                    "GitHub GraphQL reviewThreads state machine failed closed for PR #{pr_number}"
+                )
+            }
+            ReviewThreadRefusal::TotalCountChanged { previous, current } => format!(
+                "GitHub GraphQL reviewThreads totalCount changed during pagination for PR #{pr_number} ({previous} -> {current})"
+            ),
+            ReviewThreadRefusal::NodeCountExceedsTotal {
+                observed_before,
+                page_new_nodes,
+                total_count,
+            } => format!(
+                "GitHub GraphQL reviewThreads pagination for PR #{pr_number} returned more threads ({observed_before} + {page_new_nodes}) than totalCount ({total_count})"
+            ),
+            ReviewThreadRefusal::InvalidOrRepeatedCursor => format!(
+                "GitHub GraphQL reviewThreads pagination for PR #{pr_number} reported `hasNextPage: true` with a missing or repeated `endCursor`"
+            ),
+            ReviewThreadRefusal::PageLimitExceeded => format!(
+                "GitHub GraphQL reviewThreads pagination for PR #{pr_number} exceeded {MAX_REVIEW_THREAD_PAGES} pages without completing"
+            ),
+            ReviewThreadRefusal::ContradictoryContinuation { observed, total_count } => format!(
+                "GitHub GraphQL reviewThreads pagination for PR #{pr_number} reported contradictory `hasNextPage: true` at {observed}/{total_count} thread(s)"
+            ),
+            ReviewThreadRefusal::IncompleteCount { observed, total_count } => format!(
+                "GitHub GraphQL reviewThreads pagination for PR #{pr_number} was incomplete (observed {observed} of {total_count} thread(s)). Refusing to merge"
+            ),
+            ReviewThreadRefusal::UnresolvedThreads { unresolved_count } => {
+                let preview: Vec<&str> =
+                    unresolved_details.iter().take(5).map(String::as_str).collect();
+                format!(
+                    "PR #{pr_number} has {unresolved_count} unresolved GitHub review thread(s): {}. Resolve every review thread before merging",
+                    preview.join(", "),
+                )
+            }
+        }
+    }
+
+    /// Paginate GitHub GraphQL `reviewThreads` for `pr_number` and fail closed
+    /// unless the Verus-verified [`ReviewThreadPaginationState`] completes
+    /// cleanly with zero unresolved review threads.
+    pub(crate) fn verify_zero_unresolved_review_threads(
+        runner: &mut dyn CommandRunner,
+        repo_root: &Path,
+        repo_slug: &RepoSlug,
+        pr_number: PullRequestNumber,
+    ) -> Result<ZeroUnresolvedReviewThreads, String> {
+        let query_arg = format!("query={REVIEW_THREADS_GRAPHQL_QUERY}");
+        let owner_arg = format!("owner={}", repo_slug.owner());
+        let repo_arg = format!("repo={}", repo_slug.repo());
+        let pr_arg = format!("pr={pr_number}");
+
+        let mut state = ReviewThreadPaginationState::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_cursors = BTreeSet::new();
+        let mut unresolved_details = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        loop {
+            let cursor_arg = cursor.as_deref().map(|val| format!("cursor={val}"));
+            let mut args = vec![
+                "api",
+                "graphql",
+                "--hostname",
+                "github.com",
+                "-f",
+                &query_arg,
+                "-f",
+                &owner_arg,
+                "-f",
+                &repo_arg,
+                "-F",
+                &pr_arg,
+            ];
+            if let Some(ref c_arg) = cursor_arg {
+                args.push("-f");
+                args.push(c_arg);
+            }
+            let raw_json = run_checked(runner, "gh", &args, repo_root)?;
+            let connection = parse_review_threads_page(&raw_json, pr_number)?;
+            let (page_new_nodes, page_unresolved_nodes) = collect_review_thread_nodes(
+                pr_number,
+                connection.nodes,
+                &mut seen_ids,
+                &mut unresolved_details,
+            )?;
+
+            let next_cursor = connection
+                .page_info
+                .end_cursor
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty());
+            let next_cursor_valid = connection.page_info.has_next_page
+                && next_cursor.as_ref().is_some_and(|c| seen_cursors.insert(c.clone()));
+
+            let summary = ReviewThreadPageSummary {
+                total_count: connection.total_count,
+                page_new_nodes,
+                page_unresolved_nodes,
+                has_next_page: connection.page_info.has_next_page,
+                next_cursor_valid,
+            };
+            let (next_state, step) = state.step(summary);
+            state = next_state;
+            match step {
+                ReviewThreadPaginationStep::Continue => {
+                    cursor = next_cursor;
+                }
+                ReviewThreadPaginationStep::CompleteZeroUnresolved { total_count } => {
+                    return Ok(ZeroUnresolvedReviewThreads {
+                        repo: repo_slug.clone(),
+                        pr_number,
+                        total_count,
+                    });
+                }
+                ReviewThreadPaginationStep::Refuse(refusal) => {
+                    return Err(format_review_thread_refusal(
+                        pr_number,
+                        refusal,
+                        &unresolved_details,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) use review_thread_gate::{
+    ZeroUnresolvedReviewThreads, verify_zero_unresolved_review_threads,
+};
+
+fn fetch_verified_ref_sha_from(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    verified_url: &str,
+    refspec: &str,
+    label: &str,
+    entropy_path: &Path,
+) -> Result<FullGitSha, String> {
+    let nonce = format_nonce_hex(read_os_nonce_from(entropy_path)?);
+    let temp_ref = format!("refs/symbiote-tmp/fetch-{nonce}");
+    let private_refspec = format!("+{refspec}:{temp_ref}");
+    let fetch_res = run_checked_with_verified_remote(
+        runner,
+        repo_root,
+        verified_url,
+        &["fetch", "--no-tags", VERIFIED_REMOTE_SLOT, &private_refspec],
+    );
+    let peel_spec = format!("{temp_ref}^{{commit}}");
+    let raw_sha = match fetch_res {
+        Ok(_) => {
+            run_checked(runner, "git", &["rev-parse", "--verify", "--quiet", &peel_spec], repo_root)
+        }
+        Err(err) => Err(err),
+    };
+    let cleanup_res = run_checked(runner, "git", &["update-ref", "-d", &temp_ref], repo_root);
+    match (raw_sha.and_then(|sha| parse_fetched_sha(&sha, label)), cleanup_res) {
+        (Ok(sha), Ok(_)) => Ok(sha),
+        (Ok(_), Err(cleanup_err)) => {
+            Err(format!("failed to delete temporary fetch ref `{temp_ref}`: {cleanup_err}"))
+        }
+        (Err(fetch_err), Ok(_)) => Err(fetch_err),
+        (Err(fetch_err), Err(cleanup_err)) => Err(format!(
+            "{fetch_err} (also failed to delete temporary fetch ref `{temp_ref}`: {cleanup_err})"
+        )),
+    }
+}
+
+/// Fetch one refspec via the verified remote URL into an invocation-private
+/// temporary ref, peel it to a commit SHA, and remove the temporary ref.
+pub(crate) fn fetch_verified_ref_sha(
+    runner: &mut dyn CommandRunner,
+    repo_root: &Path,
+    verified_url: &str,
+    refspec: &str,
+    label: &str,
+) -> Result<FullGitSha, String> {
+    fetch_verified_ref_sha_from(
+        runner,
+        repo_root,
+        verified_url,
+        refspec,
+        label,
+        Path::new("/dev/urandom"),
+    )
 }
 
 fn fetch_and_verify_fast_forward_shas(
@@ -1747,28 +2141,17 @@ fn fetch_and_verify_fast_forward_shas(
     verified_url: &str,
 ) -> Result<(FullGitSha, FullGitSha, Option<FullGitSha>), String> {
     let base_refspec = format!("refs/heads/{}", snapshot.base_ref_name);
-    drop(run_checked_with_verified_remote(
+    let old_base_sha = fetch_verified_ref_sha(
         runner,
         repo_root,
         verified_url,
-        &["fetch", "--no-tags", VERIFIED_REMOTE_SLOT, &base_refspec],
-    )?);
-    let old_base_sha = parse_fetched_sha(
-        &run_checked(runner, "git", &["rev-parse", "FETCH_HEAD"], repo_root)?,
+        &base_refspec,
         &format!("{}/{}", args.remote, snapshot.base_ref_name),
     )?;
 
     let pr_refspec = format!("refs/pull/{}/head", args.pr_number);
-    drop(run_checked_with_verified_remote(
-        runner,
-        repo_root,
-        verified_url,
-        &["fetch", "--no-tags", VERIFIED_REMOTE_SLOT, &pr_refspec],
-    )?);
-    let fetched_head_sha = parse_fetched_sha(
-        &run_checked(runner, "git", &["rev-parse", "FETCH_HEAD"], repo_root)?,
-        &pr_refspec,
-    )?;
+    let fetched_head_sha =
+        fetch_verified_ref_sha(runner, repo_root, verified_url, &pr_refspec, &pr_refspec)?;
 
     if fetched_head_sha != snapshot.head_ref_oid {
         return Err(format!(
@@ -1867,7 +2250,7 @@ pub(crate) fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-/// Render a human-readable summary of a completed or dry-run `merge-pr` execution.
+/// Render a human-readable summary of a completed or dry-run `pr merge` execution.
 #[must_use]
 pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
     let old_short = &outcome.old_base_sha.as_str()[..9];
@@ -1884,7 +2267,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
     let push_cmd = format!("git {}", push_args.join(" "));
     if outcome.dry_run {
         format!(
-            "merge-pr (dry-run): PR #{} ({}) verified for strict fast-forward\n  base: {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  ancestors: {} checked ({} green, {} without a passing gate, {} with zero recorded checks)\n  push: {push_cmd}\n",
+            "pr merge (dry-run): PR #{} ({}) verified for strict fast-forward\n  base: {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  review threads: 0 unresolved ({} total)\n  ancestors: {} checked ({} green, {} without a passing gate, {} with zero recorded checks)\n  push: {push_cmd}\n",
             outcome.pr_number,
             outcome.pr_url,
             outcome.remote,
@@ -1893,6 +2276,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
             outcome.new_head_sha,
             outcome.passed_checks,
             outcome.required_checks,
+            outcome.resolved_review_threads,
             anc.checked,
             anc.green,
             anc.no_passing_gate,
@@ -1905,7 +2289,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
             "left local checkout unchanged (not on a clean target base branch)".to_owned()
         };
         let mut rendered = format!(
-            "merge-pr: fast-forwarded PR #{} ({}) onto {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  ancestors: {} checked ({} green, {} without a passing gate, {} with zero recorded checks)\n  local: {local_note}\n",
+            "pr merge: fast-forwarded PR #{} ({}) onto {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  review threads: 0 unresolved ({} total)\n  ancestors: {} checked ({} green, {} without a passing gate, {} with zero recorded checks)\n  local: {local_note}\n",
             outcome.pr_number,
             outcome.pr_url,
             outcome.remote,
@@ -1914,6 +2298,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
             outcome.new_head_sha,
             outcome.passed_checks,
             outcome.required_checks,
+            outcome.resolved_review_threads,
             anc.checked,
             anc.green,
             anc.no_passing_gate,
@@ -1941,7 +2326,7 @@ fn format_redacted_args(args: &[&str]) -> String {
     args.iter().map(|arg| redact_remote_url(arg)).collect::<Vec<_>>().join(" ")
 }
 
-fn check_command_output(
+pub(crate) fn check_command_output(
     program: &str,
     args: &[&str],
     output: CommandOutput,
@@ -1993,10 +2378,14 @@ pub(crate) fn run_checked_with_env(
     check_command_output(program, args, output)
 }
 
-pub(crate) fn parse_repo_nwo(raw: &str) -> Result<String, String> {
+/// Parse and validate a GitHub `owner/repo` slug into a [`RepoSlug`].
+pub(crate) fn parse_repo_slug(raw: &str) -> Result<RepoSlug, String> {
     RepoSlug::try_new(raw.to_owned())
-        .map(RepoSlug::into_inner)
         .map_err(|err| format!("invalid repository slug `{}`: {err}", raw.trim()))
+}
+
+pub(crate) fn parse_repo_nwo(raw: &str) -> Result<String, String> {
+    parse_repo_slug(raw).map(RepoSlug::into_inner)
 }
 
 /// Redact embedded URL userinfo (`scheme://...@...`) and strip any `?query`
@@ -2028,6 +2417,24 @@ pub(crate) fn redact_urls_in_text(text: &str) -> String {
         .into_owned()
 }
 
+/// Verify that a PR URL points to `https://github.com/<repo_nwo>/pull/<pr_number>`.
+pub(crate) fn verify_pr_url_parts_match_repo(
+    pr_number: PullRequestNumber,
+    pr_url: &str,
+    repo_nwo: &str,
+) -> Result<(), String> {
+    let expected_suffix = format!("/pull/{pr_number}");
+    let url_repo = pr_url
+        .strip_prefix("https://github.com/")
+        .and_then(|rest| rest.strip_suffix(&expected_suffix));
+    if url_repo.is_some_and(|slug| slug.eq_ignore_ascii_case(repo_nwo)) {
+        return Ok(());
+    }
+    Err(format!(
+        "PR #{pr_number} URL `{pr_url}` does not match repository `https://github.com/{repo_nwo}{expected_suffix}`; check `GH_REPO` and remote settings"
+    ))
+}
+
 /// Verify that `snapshot.url` points to `https://github.com/<repo_nwo>/pull/<number>`,
 /// binding `gh pr view` (which honours `GH_REPO`) to the same repository that
 /// `gh repo view` and the Git remote resolved.
@@ -2035,18 +2442,7 @@ pub(crate) fn verify_pr_url_matches_repo(
     snapshot: &PullRequestSnapshot,
     repo_nwo: &str,
 ) -> Result<(), String> {
-    let expected_suffix = format!("/pull/{}", snapshot.number);
-    let url_repo = snapshot
-        .url
-        .strip_prefix("https://github.com/")
-        .and_then(|rest| rest.strip_suffix(&expected_suffix));
-    if url_repo.is_some_and(|slug| slug.eq_ignore_ascii_case(repo_nwo)) {
-        return Ok(());
-    }
-    Err(format!(
-        "PR #{} URL `{}` does not match repository `https://github.com/{repo_nwo}{expected_suffix}`; check `GH_REPO` and remote settings",
-        snapshot.number, snapshot.url
-    ))
+    verify_pr_url_parts_match_repo(snapshot.number, &snapshot.url, repo_nwo)
 }
 
 /// Parse a GitHub `owner/repo` slug from a `git remote` URL pointing at
@@ -2764,18 +3160,18 @@ pub(crate) mod pre_push_gate {
 
     use crate::domain::{
         FullGitSha, GitBranchName, GitRemoteName, PrePushDecision, PrePushRefStatus,
-        PullRequestNumber, decide_pre_push,
+        PullRequestNumber, RepoSlug, decide_pre_push,
     };
 
     use super::{
-        CommandRunner, ObservedPrePushRefs, VERIFIED_REMOTE_SLOT, build_bound_push_args,
-        format_redacted_args, parse_pre_push_ls_remote, redact_urls_in_text,
+        CommandRunner, ObservedPrePushRefs, VERIFIED_REMOTE_SLOT, ZeroUnresolvedReviewThreads,
+        build_bound_push_args, format_redacted_args, parse_pre_push_ls_remote, redact_urls_in_text,
         run_checked_with_verified_remote, run_with_verified_remote,
     };
 
-    /// Sealed single-use witness proving the remote base ref, PR head ref, and
-    /// (for same-repository PRs) PR branch ref matched their verified commit
-    /// SHAs in one `git ls-remote` check right before pushing with explicit
+    /// Sealed single-use witness proving the remote base ref, PR head ref,
+    /// zero unresolved review threads, and (for same-repository PRs) PR branch
+    /// ref matched their verified commit SHAs right before pushing with explicit
     /// `--force-with-lease`, `--porcelain`, `--no-follow-tags`, and
     /// `<SHA>^{commit}` bindings through the verified single-rewrite remote.
     pub(crate) struct VerifiedPrePushRefs<'a> {
@@ -2784,6 +3180,7 @@ pub(crate) mod pre_push_gate {
         base_label: String,
         base_refspec: String,
         push_args: Vec<String>,
+        _review_threads: ZeroUnresolvedReviewThreads,
     }
 
     fn ref_status<'a>(
@@ -2804,6 +3201,7 @@ pub(crate) mod pre_push_gate {
     fn authorize_pre_push_refs<'a>(
         repo_root: &'a Path,
         remote: &GitRemoteName,
+        expected_repo: &RepoSlug,
         verified_url: &str,
         base_branch: &GitBranchName,
         head_branch: &GitBranchName,
@@ -2812,7 +3210,20 @@ pub(crate) mod pre_push_gate {
         expected_base_sha: &FullGitSha,
         expected_head_sha: &FullGitSha,
         observed: &ObservedPrePushRefs,
+        review_threads: ZeroUnresolvedReviewThreads,
     ) -> Result<VerifiedPrePushRefs<'a>, String> {
+        if review_threads.repo() != expected_repo {
+            return Err(format!(
+                "pre-push review-thread witness was bound to repository `{}`, not `{expected_repo}`",
+                review_threads.repo(),
+            ));
+        }
+        if review_threads.pr_number() != pr_number {
+            return Err(format!(
+                "pre-push review-thread witness was bound to PR #{}, not PR #{pr_number}",
+                review_threads.pr_number(),
+            ));
+        }
         let (base_status, current_base) = ref_status(observed.base.as_ref(), expected_base_sha);
         let (pr_head_status, current_head) =
             ref_status(observed.pr_head.as_ref(), expected_head_sha);
@@ -2840,7 +3251,7 @@ pub(crate) mod pre_push_gate {
             }
             PrePushDecision::PrHeadChanged => {
                 return Err(format!(
-                    "PR #{pr_number} has a new head `{current_head}` (expected `{expected_head_sha}` at `{pr_head_ref}`). When its checks pass, run `cargo xtask merge-pr {pr_number} --base {base_branch} --remote {remote}` again."
+                    "PR #{pr_number} has a new head `{current_head}` (expected `{expected_head_sha}` at `{pr_head_ref}`). When its checks pass, run `cargo xtask pr merge {pr_number} --base {base_branch} --remote {remote}` again."
                 ));
             }
         }
@@ -2858,7 +3269,7 @@ pub(crate) mod pre_push_gate {
                 }
                 PrePushRefStatus::Changed => {
                     return Err(format!(
-                        "PR #{pr_number} branch `{remote}/{head_branch}` moved from `{expected_head_sha}` to `{current_branch}` during verification. When its checks pass, run `cargo xtask merge-pr {pr_number} --base {base_branch} --remote {remote}` again."
+                        "PR #{pr_number} branch `{remote}/{head_branch}` moved from `{expected_head_sha}` to `{current_branch}` during verification. When its checks pass, run `cargo xtask pr merge {pr_number} --base {base_branch} --remote {remote}` again."
                     ));
                 }
             }
@@ -2879,17 +3290,19 @@ pub(crate) mod pre_push_gate {
             base_label,
             base_refspec,
             push_args,
+            _review_threads: review_threads,
         })
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "pre-push verification queries and binds verified URL, base, PR head, and optional PR branch refs"
+        reason = "pre-push verification queries and binds verified URL, base, PR head, optional PR branch refs, and review-thread witness"
     )]
     pub(crate) fn verify_remote_refs_before_push<'a>(
         runner: &mut impl CommandRunner,
         repo_root: &'a Path,
         remote: &GitRemoteName,
+        expected_repo: &RepoSlug,
         verified_url: &str,
         base_branch: &GitBranchName,
         head_branch: &GitBranchName,
@@ -2897,6 +3310,7 @@ pub(crate) mod pre_push_gate {
         pr_number: PullRequestNumber,
         expected_base_sha: &FullGitSha,
         expected_head_sha: &FullGitSha,
+        review_threads: ZeroUnresolvedReviewThreads,
     ) -> Result<VerifiedPrePushRefs<'a>, String> {
         let base_ref = format!("refs/heads/{base_branch}");
         let pr_head_ref = format!("refs/pull/{pr_number}/head");
@@ -2912,6 +3326,7 @@ pub(crate) mod pre_push_gate {
         authorize_pre_push_refs(
             repo_root,
             remote,
+            expected_repo,
             verified_url,
             base_branch,
             head_branch,
@@ -2920,12 +3335,20 @@ pub(crate) mod pre_push_gate {
             expected_base_sha,
             expected_head_sha,
             &observed,
+            review_threads,
         )
     }
 
     impl VerifiedPrePushRefs<'_> {
         pub(crate) fn push(self, runner: &mut impl CommandRunner) -> Result<(), String> {
-            let Self { repo_root, verified_url, base_label, base_refspec, push_args } = self;
+            let Self {
+                repo_root,
+                verified_url,
+                base_label,
+                base_refspec,
+                push_args,
+                _review_threads,
+            } = self;
             let arg_refs: Vec<&str> = push_args.iter().map(String::as_str).collect();
             let output = run_with_verified_remote(runner, repo_root, &verified_url, &arg_refs)?;
             if !output.success() {

@@ -754,7 +754,7 @@ impl DstTrackSelection {
 }
 
 /// Validated positive GitHub pull request number (`1..=u32::MAX`) for
-/// `cargo xtask merge-pr <PR>`.
+/// `cargo xtask pr <edit|merge> <PR>`.
 ///
 /// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout and
 /// `Option<PullRequestNumber>` carries zero size overhead.
@@ -813,7 +813,7 @@ impl verin::Predicate<str> for ValidGitBranchName {
     }
 }
 
-/// Validated Git branch name for `cargo xtask merge-pr --base <BRANCH>` and PR refs
+/// Validated Git branch name for `cargo xtask pr <create|merge> --base <BRANCH>` and PR refs
 /// (`1..=256` safe ASCII refname bytes).
 #[verin::domain(
     normalize(trim_ascii),
@@ -825,7 +825,7 @@ impl verin::Predicate<str> for ValidGitBranchName {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GitBranchName(String);
 
-/// Validated Git remote name for `cargo xtask merge-pr --remote <REMOTE>`
+/// Validated Git remote name for `cargo xtask pr <create|edit|merge> --remote <REMOTE>`
 /// (`1..=128` safe ASCII bytes, never starting with `-`).
 #[verin::domain(
     normalize(trim_ascii),
@@ -892,6 +892,27 @@ impl verin::Predicate<str> for ValidRepoSlug {
 )]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RepoSlug(String);
+
+impl RepoSlug {
+    /// Return the validated repository owner segment before `/`.
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        self.as_str().split_once('/').map_or(self.as_str(), |(owner, _)| owner)
+    }
+
+    /// Return the validated repository name segment after `/`.
+    #[must_use]
+    pub fn repo(&self) -> &str {
+        self.as_str().split_once('/').map_or("", |(_, repo)| repo)
+    }
+
+    /// Return the host-qualified `github.com/<owner>/<repo>` repository
+    /// identifier so `gh --repo` cannot be redirected by `GH_HOST`.
+    #[must_use]
+    pub fn github_host_qualified(&self) -> String {
+        format!("github.com/{self}")
+    }
+}
 
 mod check_runs {
     /// Closed set of dedicated post-failure fail-fast cancellation helper check
@@ -985,7 +1006,7 @@ mod check_runs {
         /// Closed evaluation scope for head check-run evaluation.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum HeadCheckScope {
-            /// Pull request head evaluated by `cargo xtask merge-pr`.
+            /// Pull request head evaluated by `cargo xtask pr merge`.
             PullRequestHead,
             /// Temporary ref evaluated by `cargo xtask try-reparent` after `workflow_dispatch`.
             WorkflowDispatchWhatIf,
@@ -2546,7 +2567,7 @@ mod gate_timeout {
         /// Supply-chain audit (`cargo deny check`, 180s).
         #[verin(wire = "deny")]
         Deny,
-        /// Network-facing Git/GitHub CLI helpers (`merge-pr`, 300s).
+        /// Network-facing Git/GitHub CLI helpers (`pr`, 300s).
         #[verin(wire = "network-helper")]
         NetworkHelper,
         /// Rustdoc build (`cargo doc --no-deps --workspace`, 600s).
@@ -4573,7 +4594,7 @@ verin::verus! {
     {
     }
 
-    /// Observed state of one remote ref re-checked right before `git push` in `merge-pr`.
+    /// Observed state of one remote ref re-checked right before `git push` in `pr merge`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PrePushRefStatus {
         /// Remote ref is present and matches the expected verified commit SHA.
@@ -4599,7 +4620,7 @@ verin::verus! {
         PrHeadChanged,
     }
 
-    /// Specification decision for whether `merge-pr` may push the verified PR head.
+    /// Specification decision for whether `pr merge` may push the verified PR head.
     pub open spec fn spec_decide_pre_push(
         base: PrePushRefStatus,
         pr_head: PrePushRefStatus,
@@ -4615,7 +4636,7 @@ verin::verus! {
         }
     }
 
-    /// Authorize a `merge-pr` push only when both the remote base branch and the
+    /// Authorize a `pr merge` push only when both the remote base branch and the
     /// remote PR head still match their verified SHAs.
     #[inline]
     #[must_use]
@@ -4680,6 +4701,1527 @@ verin::verus! {
     {
     }
 }
+
+/// Supported `cargo xtask pr <subcommand>` actions.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrSubcommand {
+    /// Validate inputs, render `.github/pull_request_template.md`, and open a pull request.
+    #[verin(wire = "create")]
+    Create,
+    /// Validate inputs, optionally re-render `.github/pull_request_template.md`, and update an open pull request.
+    #[verin(wire = "edit")]
+    Edit,
+    /// Strictly verify review threads, CI, ancestry, and topology before fast-forward merging a pull request.
+    #[verin(wire = "merge")]
+    Merge,
+}
+
+/// Closed set of conventional pull request title types (`type(scope): summary`).
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConventionalCommitType {
+    /// New user-facing or operator-facing capability.
+    #[verin(wire = "feat")]
+    Feat,
+    /// Defect fix.
+    #[verin(wire = "fix")]
+    Fix,
+    /// Behavior-preserving structural refactor.
+    #[verin(wire = "refactor")]
+    Refactor,
+    /// Documentation or specification update.
+    #[verin(wire = "docs")]
+    Docs,
+    /// Maintenance, planning, or repository chore.
+    #[verin(wire = "chore")]
+    Chore,
+    /// Test coverage or test harness change.
+    #[verin(wire = "test")]
+    Test,
+    /// Continuous integration workflow or gate change.
+    #[verin(wire = "ci")]
+    Ci,
+    /// Performance improvement.
+    #[verin(wire = "perf")]
+    Perf,
+    /// Build system or dependency change.
+    #[verin(wire = "build")]
+    Build,
+    /// Formatting or style-only change.
+    #[verin(wire = "style")]
+    Style,
+    /// Revert of a previous change.
+    #[verin(wire = "revert")]
+    Revert,
+}
+
+/// Lowercase branch-name verb corresponding 1:1 with [`AtomicCommitVerb`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BranchVerb {
+    /// Lowercase branch verb for [`AtomicCommitVerb::Remove`].
+    #[verin(wire = "remove")]
+    Remove,
+    /// Lowercase branch verb for [`AtomicCommitVerb::Fix`].
+    #[verin(wire = "fix")]
+    Fix,
+    /// Lowercase branch verb for [`AtomicCommitVerb::Move`].
+    #[verin(wire = "move")]
+    Move,
+    /// Lowercase branch verb for [`AtomicCommitVerb::Rename`].
+    #[verin(wire = "rename")]
+    Rename,
+    /// Lowercase branch verb for [`AtomicCommitVerb::Refactor`].
+    #[verin(wire = "refactor")]
+    Refactor,
+    /// Lowercase branch verb for [`AtomicCommitVerb::Change`].
+    #[verin(wire = "change")]
+    Change,
+    /// Lowercase branch verb for [`AtomicCommitVerb::Add`].
+    #[verin(wire = "add")]
+    Add,
+    /// Lowercase branch verb for [`AtomicCommitVerb::Upgrade`].
+    #[verin(wire = "upgrade")]
+    Upgrade,
+    /// Lowercase branch verb for [`AtomicCommitVerb::Downgrade`].
+    #[verin(wire = "downgrade")]
+    Downgrade,
+}
+
+mod pr_cli {
+    /// Closed set of CLI flags recognized by `cargo xtask pr create` and `cargo xtask pr edit`.
+    #[verin::closed_set]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum PrCliFlag {
+        /// Pull request title (`--title <TITLE>`).
+        #[verin(wire = "--title")]
+        Title,
+        /// Inline `## Intent` section content (`--intent <TEXT>`).
+        #[verin(wire = "--intent")]
+        Intent,
+        /// File path for `## Intent` section content (`--intent-file <PATH>`).
+        #[verin(wire = "--intent-file")]
+        IntentFile,
+        /// Inline `## Design` section content (`--design <TEXT>`).
+        #[verin(wire = "--design")]
+        Design,
+        /// File path for `## Design` section content (`--design-file <PATH>`).
+        #[verin(wire = "--design-file")]
+        DesignFile,
+        /// Inline optional `## Dependencies` section content (`--dependencies <TEXT>`).
+        #[verin(wire = "--dependencies")]
+        Dependencies,
+        /// File path for optional `## Dependencies` section content (`--dependencies-file <PATH>`).
+        #[verin(wire = "--dependencies-file")]
+        DependenciesFile,
+        /// Inline optional `## Acceptance` section content (`--acceptance <TEXT>`).
+        #[verin(wire = "--acceptance")]
+        Acceptance,
+        /// File path for optional `## Acceptance` section content (`--acceptance-file <PATH>`).
+        #[verin(wire = "--acceptance-file")]
+        AcceptanceFile,
+        /// Target base branch (`--base <BRANCH>`).
+        #[verin(wire = "--base")]
+        Base,
+        /// Source head branch (`--head <BRANCH>`).
+        #[verin(wire = "--head")]
+        Head,
+        /// Git remote name (`--remote <REMOTE>`).
+        #[verin(wire = "--remote")]
+        Remote,
+        /// Pull request assignee (`--assignee <LOGIN>`).
+        #[verin(wire = "--assignee")]
+        Assignee,
+        /// Create pull request as draft (`--draft`).
+        #[verin(wire = "--draft")]
+        Draft,
+        /// Validate and preview without mutating GitHub (`--dry-run`).
+        #[verin(wire = "--dry-run")]
+        DryRun,
+    }
+
+    /// Closed execution mode for `cargo xtask pr create` and `cargo xtask pr edit`.
+    #[verin::closed_set]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum PrExecutionMode {
+        /// Validate and render locally without mutating GitHub.
+        #[verin(wire = "dry-run")]
+        DryRun,
+        /// Validate locally and mutate GitHub.
+        #[verin(wire = "live")]
+        Live,
+    }
+}
+
+pub use pr_cli::{PrCliFlag, PrExecutionMode};
+
+/// Closed set of fail-closed PR text hygiene violation classes.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrHygieneViolationKind {
+    /// Template HTML comment opener (`<!--`).
+    #[verin(wire = "html_comment")]
+    HtmlComment,
+    /// Ephemeral session shorthand (such as `Choice 1`, `Option B`, or `as discussed`).
+    #[verin(wire = "session_shorthand")]
+    SessionShorthand,
+    /// Third-person reference to the repository owner.
+    #[verin(wire = "third_person_owner")]
+    ThirdPersonOwner,
+}
+
+/// Typed error returned when a GitHub login violates username boundary rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvalidGitHubLoginError;
+
+impl fmt::Display for InvalidGitHubLoginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GitHub login must not start or end with `-` or contain `--`")
+    }
+}
+
+impl std::error::Error for InvalidGitHubLoginError {}
+
+/// Verus-verified bounded GitHub login characters (`1..=39` ASCII alphanumeric or `-` bytes).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=39),
+    each_char(ascii_alphanumeric | '-'),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedGitHubLogin(String);
+
+/// Validated GitHub user login (`1..=39` ASCII alphanumeric or `-` bytes,
+/// no leading/trailing `-`, and no `--`, verified via [`BoundedGitHubLogin`]
+/// and Verus-verified [`is_valid_github_login_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitHubLogin(BoundedGitHubLogin);
+
+impl GitHubLogin {
+    /// Validate a GitHub login against bounded charset and boundary rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates length/charset bounds or starts/ends
+    /// with `-` or contains `--`.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedGitHubLogin::try_new(raw).map_err(|err| err.to_string())?;
+        if !is_valid_github_login_bytes(bounded.as_str().as_bytes()) {
+            return Err(InvalidGitHubLoginError.to_string());
+        }
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated GitHub login string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for GitHubLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validated pull request assignee (`@me` or a validated [`GitHubLogin`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PrAssignee {
+    /// Assign to the authenticated `gh` user (`@me`).
+    #[default]
+    SelfAssignee,
+    /// Assign to an explicit GitHub login.
+    Login(GitHubLogin),
+}
+
+impl PrAssignee {
+    /// Parse `@me` or a validated [`GitHubLogin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` is neither `@me` nor a valid GitHub login.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed == "@me" {
+            return Ok(Self::SelfAssignee);
+        }
+        GitHubLogin::try_new(trimmed.to_owned())
+            .map(Self::Login)
+            .map_err(|err| format!("invalid `--assignee` `{trimmed}`: {err}"))
+    }
+
+    /// Return the wire string passed to `gh pr create --assignee` or `gh pr edit --add-assignee`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::SelfAssignee => "@me",
+            Self::Login(login) => login.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for PrAssignee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed error returned when a conventional PR title scope violates scope syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvalidPrTitleScopeError;
+
+impl fmt::Display for InvalidPrTitleScopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "PR title scope must use lowercase ASCII `[a-z0-9_/-]`, start and end with `[a-z0-9]`, and avoid `//`",
+        )
+    }
+}
+
+impl std::error::Error for InvalidPrTitleScopeError {}
+
+/// Verus-verified bounded conventional PR title scope characters (`1..=64` ASCII bytes).
+#[verin::domain(bytes(1..=64), each_char(ascii_alphanumeric | '-' | '_' | '/'), error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedPrTitleScope(String);
+
+/// Validated conventional PR title scope (`1..=64` lowercase ASCII scope bytes,
+/// verified via [`BoundedPrTitleScope`] and Verus-verified
+/// [`is_valid_pr_title_scope_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrTitleScope(BoundedPrTitleScope);
+
+impl PrTitleScope {
+    /// Validate a conventional PR title scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates length/charset bounds, contains
+    /// uppercase ASCII, has invalid edge characters, or contains `//`.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedPrTitleScope::try_new(raw).map_err(|err| err.to_string())?;
+        if !is_valid_pr_title_scope_bytes(bounded.as_str().as_bytes()) {
+            return Err(InvalidPrTitleScopeError.to_string());
+        }
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated scope text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for PrTitleScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed, Verus-verified vocabulary of 32 lowercase imperative opening verbs
+/// for conventional pull request titles (`type(scope): <verb> <rest>`).
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrTitleVerb {
+    /// Imperative opener `add`.
+    #[verin(wire = "add")]
+    Add,
+    /// Imperative opener `align`.
+    #[verin(wire = "align")]
+    Align,
+    /// Imperative opener `allow`.
+    #[verin(wire = "allow")]
+    Allow,
+    /// Imperative opener `audit`.
+    #[verin(wire = "audit")]
+    Audit,
+    /// Imperative opener `bind`.
+    #[verin(wire = "bind")]
+    Bind,
+    /// Imperative opener `change`.
+    #[verin(wire = "change")]
+    Change,
+    /// Imperative opener `clarify`.
+    #[verin(wire = "clarify")]
+    Clarify,
+    /// Imperative opener `codify`.
+    #[verin(wire = "codify")]
+    Codify,
+    /// Imperative opener `disable`.
+    #[verin(wire = "disable")]
+    Disable,
+    /// Imperative opener `document`.
+    #[verin(wire = "document")]
+    Document,
+    /// Imperative opener `downgrade`.
+    #[verin(wire = "downgrade")]
+    Downgrade,
+    /// Imperative opener `enable`.
+    #[verin(wire = "enable")]
+    Enable,
+    /// Imperative opener `enforce`.
+    #[verin(wire = "enforce")]
+    Enforce,
+    /// Imperative opener `extract`.
+    #[verin(wire = "extract")]
+    Extract,
+    /// Imperative opener `fix`.
+    #[verin(wire = "fix")]
+    Fix,
+    /// Imperative opener `harden`.
+    #[verin(wire = "harden")]
+    Harden,
+    /// Imperative opener `inline`.
+    #[verin(wire = "inline")]
+    Inline,
+    /// Imperative opener `merge`.
+    #[verin(wire = "merge")]
+    Merge,
+    /// Imperative opener `migrate`.
+    #[verin(wire = "migrate")]
+    Migrate,
+    /// Imperative opener `move`.
+    #[verin(wire = "move")]
+    Move,
+    /// Imperative opener `pin`.
+    #[verin(wire = "pin")]
+    Pin,
+    /// Imperative opener `prevent`.
+    #[verin(wire = "prevent")]
+    Prevent,
+    /// Imperative opener `refactor`.
+    #[verin(wire = "refactor")]
+    Refactor,
+    /// Imperative opener `remove`.
+    #[verin(wire = "remove")]
+    Remove,
+    /// Imperative opener `rename`.
+    #[verin(wire = "rename")]
+    Rename,
+    /// Imperative opener `replace`.
+    #[verin(wire = "replace")]
+    Replace,
+    /// Imperative opener `simplify`.
+    #[verin(wire = "simplify")]
+    Simplify,
+    /// Imperative opener `split`.
+    #[verin(wire = "split")]
+    Split,
+    /// Imperative opener `tighten`.
+    #[verin(wire = "tighten")]
+    Tighten,
+    /// Imperative opener `update`.
+    #[verin(wire = "update")]
+    Update,
+    /// Imperative opener `upgrade`.
+    #[verin(wire = "upgrade")]
+    Upgrade,
+    /// Imperative opener `verify`.
+    #[verin(wire = "verify")]
+    Verify,
+}
+
+/// Verus-verified bounded single-line printable PR title description following
+/// the opening [`PrTitleVerb`] (`1..=120` bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=120), printable_line, error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrTitleSummaryRest(String);
+
+/// Validated conventional PR title imperative summary (`<= 120` single-line
+/// printable bytes) composed directly from a closed Verus-verified
+/// [`PrTitleVerb`] and bounded [`PrTitleSummaryRest`] without a trailing period.
+///
+/// Storing `verb` and `rest` as separate validated fields makes any mismatch
+/// between the recorded opening verb and the rendered summary unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrTitleSummary {
+    /// Closed lowercase imperative opening verb.
+    verb: PrTitleVerb,
+    /// Bounded single-line printable description following `<verb> `.
+    rest: PrTitleSummaryRest,
+}
+
+impl PrTitleSummary {
+    /// Parse a validated imperative PR title summary starting with a closed [`PrTitleVerb`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` exceeds `120` bytes, violates single-line
+    /// printable rules, ends with a trailing period, omits the space-separated
+    /// description after the verb, uses extra whitespace after the verb, or
+    /// starts with a token outside [`PrTitleVerb`].
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim_ascii();
+        if trimmed.is_empty() || trimmed.len() > MAX_PR_TITLE_SUMMARY_BYTES {
+            return Err(format!(
+                "invalid PR title summary `{raw}`: length must be 1..={MAX_PR_TITLE_SUMMARY_BYTES} bytes"
+            ));
+        }
+        let Some((raw_verb, raw_rest)) = trimmed.split_once(' ') else {
+            return Err(format!(
+                "invalid PR title summary `{trimmed}`: expected `<imperative-verb> <description>`"
+            ));
+        };
+        let verb = PrTitleVerb::parse(raw_verb).map_err(|_| {
+            format!(
+                "invalid PR title summary `{trimmed}`: opening token `{raw_verb}` is not a recognized lowercase imperative verb (for example `add`, `change`, `fix`, `remove`, `replace`, `update`, `harden`, or `document`)"
+            )
+        })?;
+        if raw_rest.starts_with(char::is_whitespace) {
+            return Err(format!(
+                "invalid PR title summary `{trimmed}`: use a single space after opening verb `{}`",
+                verb.as_str()
+            ));
+        }
+        let rest = PrTitleSummaryRest::try_new(raw_rest.to_owned())
+            .map_err(|err| format!("invalid PR title summary `{trimmed}`: {err}"))?;
+        if !is_valid_pr_title_summary_parts(verb.as_str().len(), rest.as_str().as_bytes()) {
+            return Err(format!("invalid PR title summary `{trimmed}`: omit any trailing period"));
+        }
+        Ok(Self { verb, rest })
+    }
+
+    /// Return the parsed closed imperative opening verb.
+    #[must_use]
+    pub const fn verb(&self) -> PrTitleVerb {
+        self.verb
+    }
+
+    /// Return the validated description following the opening verb.
+    #[must_use]
+    pub const fn rest(&self) -> &PrTitleSummaryRest {
+        &self.rest
+    }
+}
+
+impl fmt::Display for PrTitleSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.verb().as_str(), self.rest().as_str())
+    }
+}
+
+/// Validated conventional pull request title (`type(scope): imperative summary`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrTitle {
+    /// Closed conventional commit type prefix.
+    commit_type: ConventionalCommitType,
+    /// Required parenthesized lowercase scope.
+    scope: PrTitleScope,
+    /// Imperative single-line summary without trailing period.
+    summary: PrTitleSummary,
+}
+
+impl PrTitle {
+    /// Return the conventional commit type prefix.
+    #[must_use]
+    pub const fn commit_type(&self) -> ConventionalCommitType {
+        self.commit_type
+    }
+
+    /// Return the required lowercase scope.
+    #[must_use]
+    pub const fn scope(&self) -> &PrTitleScope {
+        &self.scope
+    }
+
+    /// Return the parsed imperative opening verb.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn verb(&self) -> PrTitleVerb {
+        self.summary.verb()
+    }
+
+    /// Return the imperative single-line summary.
+    #[must_use]
+    pub const fn summary(&self) -> &PrTitleSummary {
+        &self.summary
+    }
+
+    /// Parse a strict conventional `type(scope): imperative summary` pull request title.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` does not match `type(scope): summary`, uses an
+    /// unknown conventional type, has an invalid scope or summary, or contains
+    /// leading/trailing whitespace around components that breaks the separator.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let Some((header, raw_summary)) = trimmed.split_once(": ") else {
+            return Err(format!(
+                "invalid PR title `{trimmed}`: expected conventional `type(scope): imperative summary`"
+            ));
+        };
+        let Some((raw_type, scope_with_paren)) = header.split_once('(') else {
+            return Err(format!(
+                "invalid PR title `{trimmed}`: missing required `(scope)` in `type(scope): imperative summary`"
+            ));
+        };
+        let Some(raw_scope) = scope_with_paren.strip_suffix(')') else {
+            return Err(format!(
+                "invalid PR title `{trimmed}`: unclosed `(scope)` in `type(scope): imperative summary`"
+            ));
+        };
+        let commit_type = ConventionalCommitType::parse(raw_type).map_err(|_| {
+            let valid: Vec<&str> =
+                ConventionalCommitType::members().iter().map(|t| t.as_str()).collect();
+            format!(
+                "invalid PR title type `{raw_type}` in `{trimmed}`: expected one of: {}",
+                valid.join(", "),
+            )
+        })?;
+        let scope = PrTitleScope::try_new(raw_scope.to_owned())
+            .map_err(|err| format!("invalid PR title scope `{raw_scope}`: {err}"))?;
+        if raw_summary.starts_with(char::is_whitespace) {
+            return Err(format!(
+                "invalid PR title `{trimmed}`: use exactly one space after `type(scope):`"
+            ));
+        }
+        let summary = PrTitleSummary::parse(raw_summary)?;
+        Ok(Self { commit_type, scope, summary })
+    }
+}
+
+impl fmt::Display for PrTitle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({}): {}", self.commit_type().as_str(), self.scope(), self.summary())
+    }
+}
+
+/// Typed error returned when a lowercase kebab-case branch segment violates syntax rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvalidBranchSegmentError;
+
+impl fmt::Display for InvalidBranchSegmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "branch segment must use lowercase ASCII `[a-z0-9-]`, start and end with `[a-z0-9]`, and avoid `--`",
+        )
+    }
+}
+
+impl std::error::Error for InvalidBranchSegmentError {}
+
+/// Verus-verified bounded branch owner characters (`1..=39` ASCII alphanumeric or `-`).
+#[verin::domain(bytes(1..=39), each_char(ascii_alphanumeric | '-'), error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedBranchOwner(String);
+
+/// Validated lowercase branch owner prefix (`1..=39` bytes, e.g. `dkubb`,
+/// verified via [`BoundedBranchOwner`] and Verus-verified
+/// [`is_valid_branch_segment_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BranchOwner(BoundedBranchOwner);
+
+impl BranchOwner {
+    /// Validate a lowercase kebab-case branch owner prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates length/charset bounds or lowercase
+    /// kebab-case segment rules.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedBranchOwner::try_new(raw).map_err(|err| err.to_string())?;
+        if !is_valid_branch_segment_bytes(bounded.as_str().as_bytes()) {
+            return Err(InvalidBranchSegmentError.to_string());
+        }
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated branch owner string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for BranchOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Verus-verified bounded branch slug characters (`1..=128` ASCII alphanumeric or `-`).
+#[verin::domain(bytes(1..=128), each_char(ascii_alphanumeric | '-'), error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedBranchSlug(String);
+
+/// Validated lowercase kebab-case branch slug (`1..=128` bytes, verified via
+/// [`BoundedBranchSlug`] and Verus-verified [`is_valid_branch_segment_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BranchSlug(BoundedBranchSlug);
+
+impl BranchSlug {
+    /// Validate a lowercase kebab-case branch slug.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` violates length/charset bounds or lowercase
+    /// kebab-case segment rules.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedBranchSlug::try_new(raw).map_err(|err| err.to_string())?;
+        if !is_valid_branch_segment_bytes(bounded.as_str().as_bytes()) {
+            return Err(InvalidBranchSegmentError.to_string());
+        }
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated branch slug string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for BranchSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validated repository pull-request branch name (`<owner>/<verb>/<slug>`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepoBranchName {
+    /// Lowercase branch owner prefix (for example `dkubb`).
+    owner: BranchOwner,
+    /// Closed lowercase `atomic-changes` verb segment.
+    verb: BranchVerb,
+    /// Lowercase kebab-case topic slug.
+    slug: BranchSlug,
+}
+
+impl RepoBranchName {
+    /// Return the validated lowercase branch owner prefix.
+    #[must_use]
+    pub const fn owner(&self) -> &BranchOwner {
+        &self.owner
+    }
+
+    /// Return the closed lowercase `atomic-changes` branch verb.
+    #[must_use]
+    pub const fn verb(&self) -> BranchVerb {
+        self.verb
+    }
+
+    /// Return the validated lowercase kebab-case branch slug.
+    #[must_use]
+    pub const fn slug(&self) -> &BranchSlug {
+        &self.slug
+    }
+
+    /// Parse a validated repository branch name `<owner>/<verb>/<slug>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` is not a valid [`GitBranchName`], does not
+    /// have exactly three `/` segments, or fails owner, verb, or slug validation.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let branch = GitBranchName::try_new(raw.to_owned())
+            .map_err(|err| format!("invalid branch name `{raw}`: {err}"))?;
+        let parts: Vec<&str> = branch.as_str().split('/').collect();
+        let [raw_owner, raw_verb, raw_slug] = parts.as_slice() else {
+            return Err(format!(
+                "invalid PR branch `{branch}`: expected `<owner>/<verb>/<slug>` with exactly three path segments"
+            ));
+        };
+        let owner = BranchOwner::try_new((*raw_owner).to_owned())
+            .map_err(|err| format!("invalid PR branch owner `{raw_owner}` in `{branch}`: {err}"))?;
+        let verb = BranchVerb::parse(raw_verb).map_err(|_| {
+            let valid: Vec<&str> = BranchVerb::members().iter().map(|v| v.as_str()).collect();
+            format!(
+                "invalid PR branch verb `{raw_verb}` in `{branch}`: expected one of: {}",
+                valid.join(", "),
+            )
+        })?;
+        let slug = BranchSlug::try_new((*raw_slug).to_owned())
+            .map_err(|err| format!("invalid PR branch slug `{raw_slug}` in `{branch}`: {err}"))?;
+        Ok(Self { owner, verb, slug })
+    }
+}
+
+impl fmt::Display for RepoBranchName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}/{}", self.owner(), self.verb().as_str(), self.slug())
+    }
+}
+
+/// Typed error returned when PR section text contains NUL or disallowed control characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvalidPrSectionControlCharError;
+
+impl fmt::Display for InvalidPrSectionControlCharError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PR section text must not contain NUL or control characters other than LF/TAB")
+    }
+}
+
+impl std::error::Error for InvalidPrSectionControlCharError {}
+
+fn check_pr_section_control_chars(value: &str) -> Result<(), InvalidPrSectionControlCharError> {
+    if is_clean_pr_section_bytes(value.as_bytes()) {
+        Ok(())
+    } else {
+        Err(InvalidPrSectionControlCharError)
+    }
+}
+
+#[expect(
+    clippy::manual_range_contains,
+    reason = "Verus exec blocks compare raw byte bounds directly without RangeInclusive::contains"
+)]
+mod pr_domain_validators {
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::{Seq, int};
+
+    verin::verus! {
+        /// Maximum total UTF-8 byte length of a conventional PR title summary (`<verb> <rest>`).
+        pub const MAX_PR_TITLE_SUMMARY_BYTES: usize = 120;
+
+        /// Spec predicate: byte is lowercase ASCII `[a-z]` or ASCII digit `[0-9]`.
+        pub open spec fn spec_is_lower_or_digit(b: u8) -> bool {
+            (b'a' <= b && b <= b'z') || (b'0' <= b && b <= b'9')
+        }
+
+        /// Spec predicate: byte is uppercase ASCII `[A-Z]`.
+        pub open spec fn spec_is_ascii_upper(b: u8) -> bool {
+            b'A' <= b && b <= b'Z'
+        }
+
+        /// Spec predicate: valid GitHub login boundary rules (non-empty, no
+        /// leading/trailing `-`, and no consecutive `--`).
+        pub open spec fn spec_valid_github_login_bytes(bytes: Seq<u8>) -> bool {
+            bytes.len() > 0
+                && bytes[0] != b'-'
+                && bytes[bytes.len() - 1] != b'-'
+                && (forall|i: int|
+                    0 <= i < bytes.len() - 1 ==> !((#[trigger] bytes[i]) == b'-' && bytes[i + 1] == b'-'))
+        }
+
+        /// Spec predicate: valid conventional PR title scope syntax (non-empty,
+        /// lowercase/digit edges, no uppercase ASCII, and no `//`).
+        pub open spec fn spec_valid_pr_title_scope_bytes(bytes: Seq<u8>) -> bool {
+            bytes.len() > 0
+                && spec_is_lower_or_digit(bytes[0])
+                && spec_is_lower_or_digit(bytes[bytes.len() - 1])
+                && (forall|i: int| 0 <= i < bytes.len() ==> !spec_is_ascii_upper(#[trigger] bytes[i]))
+                && (forall|i: int|
+                    0 <= i < bytes.len() - 1 ==> !((#[trigger] bytes[i]) == b'/' && bytes[i + 1] == b'/'))
+        }
+
+        /// Spec predicate: valid lowercase kebab-case branch segment (non-empty,
+        /// no leading/trailing `-`, no uppercase ASCII, and no `--`).
+        pub open spec fn spec_valid_branch_segment_bytes(bytes: Seq<u8>) -> bool {
+            bytes.len() > 0
+                && bytes[0] != b'-'
+                && bytes[bytes.len() - 1] != b'-'
+                && (forall|i: int| 0 <= i < bytes.len() ==> !spec_is_ascii_upper(#[trigger] bytes[i]))
+                && (forall|i: int|
+                    0 <= i < bytes.len() - 1 ==> !((#[trigger] bytes[i]) == b'-' && bytes[i + 1] == b'-'))
+        }
+
+        /// Spec predicate: byte is an ASCII control character other than LF/TAB.
+        pub open spec fn spec_is_disallowed_ascii_control(b: u8) -> bool {
+            (b < 0x20u8 && b != b'\n' && b != b'\t') || b == 0x7fu8
+        }
+
+        /// Spec predicate: adjacent UTF-8 bytes encode a Unicode C1 control (`U+0080..=U+009F`).
+        pub open spec fn spec_is_c1_control_pair(b0: u8, b1: u8) -> bool {
+            b0 == 0xc2u8 && 0x80u8 <= b1 && b1 <= 0x9fu8
+        }
+
+        /// Spec predicate: UTF-8 byte sequence contains zero NUL or Unicode
+        /// `Cc` control characters other than LF and TAB.
+        pub open spec fn spec_pr_section_bytes_clean(bytes: Seq<u8>) -> bool {
+            (forall|i: int|
+                0 <= i < bytes.len() ==> !spec_is_disallowed_ascii_control(#[trigger] bytes[i]))
+                && (forall|i: int|
+                    0 <= i < bytes.len() - 1
+                        ==> !spec_is_c1_control_pair(#[trigger] bytes[i], bytes[i + 1]))
+        }
+
+        /// Verus-verified GitHub login boundary validator.
+        #[must_use]
+        pub fn is_valid_github_login_bytes(bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok == spec_valid_github_login_bytes(bytes@),
+        {
+            if bytes.is_empty() || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+                return false;
+            }
+            let last_idx = bytes.len() - 1;
+            let mut i: usize = 0;
+            while i < last_idx
+                invariant
+                    i <= last_idx,
+                    last_idx + 1 == bytes.len(),
+                    forall|j: int|
+                        0 <= j < i as int
+                            ==> !((#[trigger] bytes@[j]) == b'-' && bytes@[j + 1] == b'-'),
+                decreases last_idx - i,
+            {
+                if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        /// Verus-verified conventional PR title scope syntax validator.
+        #[must_use]
+        pub fn is_valid_pr_title_scope_bytes(bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok == spec_valid_pr_title_scope_bytes(bytes@),
+        {
+            if bytes.is_empty() {
+                return false;
+            }
+            let first = bytes[0];
+            let last = bytes[bytes.len() - 1];
+            let first_ok = (b'a' <= first && first <= b'z') || (b'0' <= first && first <= b'9');
+            let last_ok = (b'a' <= last && last <= b'z') || (b'0' <= last && last <= b'9');
+            if !first_ok || !last_ok {
+                return false;
+            }
+            let mut i: usize = 0;
+            while i < bytes.len()
+                invariant
+                    i <= bytes.len(),
+                    forall|j: int| 0 <= j < i as int ==> !spec_is_ascii_upper(#[trigger] bytes@[j]),
+                    forall|j: int|
+                        0 <= j < i as int && j + 1 < bytes@.len()
+                            ==> !((#[trigger] bytes@[j]) == b'/' && bytes@[j + 1] == b'/'),
+                decreases bytes.len() - i,
+            {
+                let b = bytes[i];
+                if b'A' <= b && b <= b'Z' {
+                    return false;
+                }
+                if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        /// Verus-verified lowercase kebab-case branch segment validator.
+        #[must_use]
+        pub fn is_valid_branch_segment_bytes(bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok == spec_valid_branch_segment_bytes(bytes@),
+        {
+            if bytes.is_empty() || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+                return false;
+            }
+            let mut i: usize = 0;
+            while i < bytes.len()
+                invariant
+                    i <= bytes.len(),
+                    forall|j: int| 0 <= j < i as int ==> !spec_is_ascii_upper(#[trigger] bytes@[j]),
+                    forall|j: int|
+                        0 <= j < i as int && j + 1 < bytes@.len()
+                            ==> !((#[trigger] bytes@[j]) == b'-' && bytes@[j + 1] == b'-'),
+                decreases bytes.len() - i,
+            {
+                let b = bytes[i];
+                if b'A' <= b && b <= b'Z' {
+                    return false;
+                }
+                if i + 1 < bytes.len() && b == b'-' && bytes[i + 1] == b'-' {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        /// Verus-verified combined byte-length and no-trailing-period validator
+        /// for `PrTitleSummary` (`<verb> <rest>`).
+        #[must_use]
+        pub fn is_valid_pr_title_summary_parts(verb_len: usize, rest_bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok <==> (
+                    rest_bytes@.len() > 0
+                        && (verb_len as int) + 1 + (rest_bytes@.len() as int)
+                            <= MAX_PR_TITLE_SUMMARY_BYTES as int
+                        && rest_bytes@[rest_bytes@.len() - 1] != b'.'
+                ),
+        {
+            if rest_bytes.is_empty()
+                || verb_len > MAX_PR_TITLE_SUMMARY_BYTES
+                || rest_bytes.len() > MAX_PR_TITLE_SUMMARY_BYTES
+            {
+                return false;
+            }
+            verb_len + 1 + rest_bytes.len() <= MAX_PR_TITLE_SUMMARY_BYTES
+                && rest_bytes[rest_bytes.len() - 1] != b'.'
+        }
+
+        /// Verus-verified control-character filter for PR section and body UTF-8 bytes
+        /// (rejecting NUL, ASCII control bytes except LF/TAB, DEL, and UTF-8 C1 controls).
+        #[must_use]
+        pub fn is_clean_pr_section_bytes(bytes: &[u8]) -> (ok: bool)
+            ensures
+                ok == spec_pr_section_bytes_clean(bytes@),
+        {
+            let mut i: usize = 0;
+            while i < bytes.len()
+                invariant
+                    i <= bytes.len(),
+                    forall|j: int|
+                        0 <= j < i as int ==> !spec_is_disallowed_ascii_control(#[trigger] bytes@[j]),
+                    forall|j: int|
+                        0 <= j < i as int && j + 1 < bytes@.len()
+                            ==> !spec_is_c1_control_pair(#[trigger] bytes@[j], bytes@[j + 1]),
+                decreases bytes.len() - i,
+            {
+                let b = bytes[i];
+                if (b < 0x20u8 && b != b'\n' && b != b'\t') || b == 0x7fu8 {
+                    return false;
+                }
+                if i + 1 < bytes.len()
+                    && b == 0xc2u8
+                    && 0x80u8 <= bytes[i + 1]
+                    && bytes[i + 1] <= 0x9fu8
+                {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+}
+
+pub use pr_domain_validators::{
+    MAX_PR_TITLE_SUMMARY_BYTES, is_clean_pr_section_bytes, is_valid_branch_segment_bytes,
+    is_valid_github_login_bytes, is_valid_pr_title_scope_bytes, is_valid_pr_title_summary_parts,
+};
+
+/// Verus-verified bounded PR section text (`1..=32_768` trimmed UTF-8 bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=32_768), error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedPrSectionText(String);
+
+/// Validated non-empty PR section body content (`1..=32_768` trimmed UTF-8 bytes,
+/// NUL-free and control-character-free except LF/TAB).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrSectionContent(BoundedPrSectionText);
+
+impl PrSectionContent {
+    /// Normalize CRLF line endings to LF before validating section content.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the normalized text is empty, exceeds `32_768` bytes,
+    /// or contains NUL or disallowed control characters.
+    pub fn parse_multiline(raw: &str) -> Result<Self, String> {
+        let normalized = raw.replace("\r\n", "\n");
+        let trimmed = normalized.trim();
+        let bounded = BoundedPrSectionText::try_new(trimmed.to_owned())
+            .map_err(|err| format!("invalid PR section text: {err}"))?;
+        check_pr_section_control_chars(bounded.as_str())
+            .map_err(|err| format!("invalid PR section text: {err}"))?;
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated section text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for PrSectionContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Verus-verified bounded PR body text (`1..=65_536` trimmed UTF-8 bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=65_536), error_copy)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedPrBodyText(String);
+
+/// Validated rendered PR body text bounded to GitHub's 65,536-byte limit
+/// (`1..=65_536` trimmed UTF-8 bytes via Verus-verified [`BoundedPrBodyText`],
+/// NUL-free and control-character-free except LF/TAB).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrBodyText(BoundedPrBodyText);
+
+impl PrBodyText {
+    /// Validate rendered PR body bounds and disallowed control characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` is empty, exceeds `65_536` bytes after ASCII
+    /// trimming, or contains NUL or disallowed control characters.
+    pub fn try_new(raw: String) -> Result<Self, String> {
+        let bounded = BoundedPrBodyText::try_new(raw).map_err(|err| err.to_string())?;
+        check_pr_section_control_chars(bounded.as_str()).map_err(|err| err.to_string())?;
+        Ok(Self(bounded))
+    }
+
+    /// Return the validated PR body text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for PrBodyText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured PR body inputs making missing `Intent` or `Design` unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrBodySections {
+    intent: PrSectionContent,
+    design: PrSectionContent,
+    dependencies: Option<PrSectionContent>,
+    acceptance: Option<PrSectionContent>,
+}
+
+impl PrBodySections {
+    /// Construct validated structured PR body sections.
+    #[must_use]
+    pub const fn new(
+        intent: PrSectionContent,
+        design: PrSectionContent,
+        dependencies: Option<PrSectionContent>,
+        acceptance: Option<PrSectionContent>,
+    ) -> Self {
+        Self { intent, design, dependencies, acceptance }
+    }
+
+    /// Return the required `## Intent` section content.
+    #[must_use]
+    pub const fn intent(&self) -> &PrSectionContent {
+        &self.intent
+    }
+
+    /// Return the required `## Design` section content.
+    #[must_use]
+    pub const fn design(&self) -> &PrSectionContent {
+        &self.design
+    }
+
+    /// Return the optional `## Dependencies` section content.
+    #[must_use]
+    pub const fn dependencies(&self) -> Option<&PrSectionContent> {
+        self.dependencies.as_ref()
+    }
+
+    /// Return the optional `## Acceptance` section content.
+    #[must_use]
+    pub const fn acceptance(&self) -> Option<&PrSectionContent> {
+        self.acceptance.as_ref()
+    }
+}
+
+mod review_threads_model {
+    use std::num::NonZeroUsize;
+
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::{int, use_type_invariant};
+
+    verin::verus! {
+        /// Maximum number of GraphQL `reviewThreads` pages fetched before failing closed.
+        pub const MAX_REVIEW_THREAD_PAGES: usize = 100;
+
+        /// Validated summary of one decoded GraphQL `reviewThreads` page fed to
+        /// [`ReviewThreadPaginationState`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct ReviewThreadPageSummary {
+            /// `totalCount` reported by GitHub on this page.
+            pub total_count: usize,
+            /// Count of newly observed distinct thread nodes on this page.
+            pub page_new_nodes: usize,
+            /// Count of newly observed unresolved thread nodes on this page.
+            pub page_unresolved_nodes: usize,
+            /// Whether GitHub reported `pageInfo.hasNextPage == true`.
+            pub has_next_page: bool,
+            /// Whether `pageInfo.endCursor` was non-empty and not previously seen.
+            pub next_cursor_valid: bool,
+        }
+
+        /// Fail-closed reason why review-thread pagination refused to authorize merging.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ReviewThreadRefusal {
+            /// State machine already terminated (completed or refused).
+            AlreadyTerminated,
+            /// Page reported more unresolved nodes than new distinct nodes.
+            InvalidPageCounts,
+            /// GitHub changed `totalCount` between pages.
+            TotalCountChanged {
+                /// `totalCount` observed on earlier pages.
+                previous: usize,
+                /// Conflicting `totalCount` observed on this page.
+                current: usize,
+            },
+            /// Cumulative distinct nodes exceeded `totalCount` or overflowed `usize`.
+            NodeCountExceedsTotal {
+                /// Distinct nodes accumulated before this page.
+                observed_before: usize,
+                /// Distinct new nodes on this page.
+                page_new_nodes: usize,
+                /// `totalCount` reported by GitHub.
+                total_count: usize,
+            },
+            /// Page reported `hasNextPage == true` without a fresh non-empty `endCursor`.
+            InvalidOrRepeatedCursor,
+            /// Pagination reached [`MAX_REVIEW_THREAD_PAGES`] while still requesting another page.
+            PageLimitExceeded,
+            /// Page reported `hasNextPage == true` after reaching `totalCount` or with zero new nodes.
+            ContradictoryContinuation {
+                /// Distinct nodes observed so far.
+                observed: usize,
+                /// `totalCount` reported by GitHub.
+                total_count: usize,
+            },
+            /// Final page finished with fewer distinct nodes than `totalCount`.
+            IncompleteCount {
+                /// Distinct nodes observed across all pages.
+                observed: usize,
+                /// `totalCount` reported by GitHub.
+                total_count: usize,
+            },
+            /// Pagination completed cleanly, but one or more review threads remain unresolved.
+            UnresolvedThreads {
+                /// Strictly positive count of unresolved review threads.
+                unresolved_count: NonZeroUsize,
+            },
+        }
+
+        /// Verified transition outcome for one page of GraphQL `reviewThreads` pagination.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ReviewThreadPaginationStep {
+            /// Page was valid and at least one additional page remains within budget.
+            Continue,
+            /// Pagination completed cleanly with zero unresolved review threads.
+            CompleteZeroUnresolved {
+                /// Exact verified total count of resolved review threads.
+                total_count: usize,
+            },
+            /// Pagination or thread resolution failed closed.
+            Refuse(ReviewThreadRefusal),
+        }
+
+        /// Verus-verified state machine tracking paginated GitHub GraphQL `reviewThreads`
+        /// completeness, `totalCount` stability, page budget, and unresolved thread counts.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct ReviewThreadPaginationState {
+            pages_seen: usize,
+            expected_total: Option<usize>,
+            distinct_seen: usize,
+            unresolved_count: usize,
+            finished: bool,
+            refused: bool,
+        }
+
+        impl ReviewThreadPaginationState {
+            /// Internal structural invariant preserved across every pagination step.
+            #[verifier::type_invariant]
+            spec fn wf(self) -> bool {
+                self.pages_seen <= MAX_REVIEW_THREAD_PAGES
+                    && ((!self.finished && !self.refused) ==> self.pages_seen < MAX_REVIEW_THREAD_PAGES)
+                    && self.unresolved_count <= self.distinct_seen
+                    && match self.expected_total {
+                        Some(total) => self.distinct_seen <= total,
+                        None => self.pages_seen == 0 && self.distinct_seen == 0,
+                    }
+            }
+
+            /// Specification view of the number of pages accepted so far.
+            pub closed spec fn spec_pages_seen(self) -> usize {
+                self.pages_seen
+            }
+
+            /// Specification view of the locked `totalCount`, once observed.
+            pub closed spec fn spec_expected_total(self) -> Option<usize> {
+                self.expected_total
+            }
+
+            /// Specification view of the cumulative distinct thread count.
+            pub closed spec fn spec_distinct_seen(self) -> usize {
+                self.distinct_seen
+            }
+
+            /// Specification view of the cumulative unresolved thread count.
+            pub closed spec fn spec_unresolved_count(self) -> usize {
+                self.unresolved_count
+            }
+
+            /// Specification view of whether pagination has reached a terminal state.
+            pub closed spec fn spec_is_terminated(self) -> bool {
+                self.finished || self.refused
+            }
+
+            /// Specification view of whether pagination has entered the absorbing refusal state.
+            pub closed spec fn spec_is_refused(self) -> bool {
+                self.refused
+            }
+
+            /// Construct a fresh initial pagination state before page 1.
+            #[inline]
+            #[must_use]
+            pub const fn new() -> (out: Self)
+                ensures
+                    out.spec_pages_seen() == 0,
+                    out.spec_expected_total() is None,
+                    out.spec_distinct_seen() == 0,
+                    out.spec_unresolved_count() == 0,
+                    !out.spec_is_terminated(),
+                    !out.spec_is_refused(),
+            {
+                Self {
+                    pages_seen: 0,
+                    expected_total: None,
+                    distinct_seen: 0,
+                    unresolved_count: 0,
+                    finished: false,
+                    refused: false,
+                }
+            }
+
+            /// Specification predicate defining the exact conditions under which a page
+            /// transition authorizes `CompleteZeroUnresolved`.
+            pub open spec fn spec_step_authorizes_complete(
+                prev: Self,
+                page: ReviewThreadPageSummary,
+            ) -> bool {
+                !prev.spec_is_terminated()
+                    && page.page_unresolved_nodes <= page.page_new_nodes
+                    && match prev.spec_expected_total() {
+                        Some(prev_total) => prev_total == page.total_count,
+                        None => true,
+                    }
+                    && prev.spec_pages_seen() < MAX_REVIEW_THREAD_PAGES
+                    && (prev.spec_distinct_seen() as int) + (page.page_new_nodes as int)
+                        == (page.total_count as int)
+                    && !page.has_next_page
+                    && prev.spec_unresolved_count() == 0
+                    && page.page_unresolved_nodes == 0
+            }
+
+            /// Advance pagination by one decoded GraphQL page, failing closed on any
+            /// inconsistency, count drift, cursor failure, page cap, or unresolved thread.
+            #[must_use]
+            pub fn step(self, page: ReviewThreadPageSummary) -> (out: (Self, ReviewThreadPaginationStep))
+                ensures
+                    self.spec_is_terminated() ==> (
+                        out.0.spec_is_refused()
+                            && out.1 == ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::AlreadyTerminated)
+                    ),
+                    (out.1 == ReviewThreadPaginationStep::CompleteZeroUnresolved { total_count: page.total_count })
+                        <==> Self::spec_step_authorizes_complete(self, page),
+                    match out.1 {
+                        ReviewThreadPaginationStep::CompleteZeroUnresolved { total_count } => {
+                            total_count == page.total_count
+                                && out.0.spec_is_terminated()
+                                && !out.0.spec_is_refused()
+                                && out.0.spec_distinct_seen() == total_count
+                                && out.0.spec_unresolved_count() == 0
+                                && out.0.spec_pages_seen() <= MAX_REVIEW_THREAD_PAGES
+                        }
+                        ReviewThreadPaginationStep::Continue => {
+                            !out.0.spec_is_terminated()
+                                && !out.0.spec_is_refused()
+                                && page.has_next_page
+                                && page.next_cursor_valid
+                                && page.page_new_nodes > 0
+                                && page.page_unresolved_nodes <= page.page_new_nodes
+                                && (self.spec_expected_total() is None
+                                    || self.spec_expected_total() == Some(page.total_count))
+                                && out.0.spec_pages_seen() as int
+                                    == self.spec_pages_seen() as int + 1
+                                && out.0.spec_expected_total() == Some(page.total_count)
+                                && out.0.spec_distinct_seen() as int
+                                    == self.spec_distinct_seen() as int + page.page_new_nodes as int
+                                && out.0.spec_unresolved_count() as int
+                                    == self.spec_unresolved_count() as int
+                                        + page.page_unresolved_nodes as int
+                                && out.0.spec_distinct_seen() < page.total_count
+                                && out.0.spec_pages_seen() < MAX_REVIEW_THREAD_PAGES
+                        }
+                        ReviewThreadPaginationStep::Refuse(_) => {
+                            out.0.spec_is_terminated() && out.0.spec_is_refused()
+                        }
+                    },
+            {
+                proof {
+                    use_type_invariant(&self);
+                }
+                let refused_unchanged = Self { refused: true, ..self };
+                if self.refused || self.finished {
+                    return (refused_unchanged, ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::AlreadyTerminated));
+                }
+                if page.page_unresolved_nodes > page.page_new_nodes {
+                    return (refused_unchanged, ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::InvalidPageCounts));
+                }
+                match self.expected_total {
+                    Some(previous) if previous != page.total_count => {
+                        return (
+                            refused_unchanged,
+                            ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::TotalCountChanged {
+                                previous,
+                                current: page.total_count,
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                let remaining_count = page.total_count - self.distinct_seen;
+                if page.page_new_nodes > remaining_count {
+                    return (
+                        refused_unchanged,
+                        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::NodeCountExceedsTotal {
+                            observed_before: self.distinct_seen,
+                            page_new_nodes: page.page_new_nodes,
+                            total_count: page.total_count,
+                        }),
+                    );
+                }
+
+                let next_pages = self.pages_seen + 1;
+                let next_distinct = self.distinct_seen + page.page_new_nodes;
+                let next_unresolved = self.unresolved_count + page.page_unresolved_nodes;
+
+                if page.has_next_page {
+                    let refused_next = Self {
+                        pages_seen: next_pages,
+                        expected_total: Some(page.total_count),
+                        distinct_seen: next_distinct,
+                        unresolved_count: next_unresolved,
+                        finished: false,
+                        refused: true,
+                    };
+                    if !page.next_cursor_valid {
+                        return (refused_next, ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::InvalidOrRepeatedCursor));
+                    }
+                    if next_pages >= MAX_REVIEW_THREAD_PAGES {
+                        return (refused_next, ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::PageLimitExceeded));
+                    }
+                    if next_distinct >= page.total_count || page.page_new_nodes == 0 {
+                        return (
+                            refused_next,
+                            ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::ContradictoryContinuation {
+                                observed: next_distinct,
+                                total_count: page.total_count,
+                            }),
+                        );
+                    }
+                    let cont = Self { refused: false, ..refused_next };
+                    return (cont, ReviewThreadPaginationStep::Continue);
+                }
+
+                let finished_refused = Self {
+                    pages_seen: next_pages,
+                    expected_total: Some(page.total_count),
+                    distinct_seen: next_distinct,
+                    unresolved_count: next_unresolved,
+                    finished: true,
+                    refused: true,
+                };
+                if next_distinct != page.total_count {
+                    return (
+                        finished_refused,
+                        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::IncompleteCount {
+                            observed: next_distinct,
+                            total_count: page.total_count,
+                        }),
+                    );
+                }
+                if let Some(unresolved_count) = NonZeroUsize::new(next_unresolved) {
+                    return (
+                        finished_refused,
+                        ReviewThreadPaginationStep::Refuse(ReviewThreadRefusal::UnresolvedThreads {
+                            unresolved_count,
+                        }),
+                    );
+                }
+                let completed = Self { refused: false, ..finished_refused };
+                (completed, ReviewThreadPaginationStep::CompleteZeroUnresolved { total_count: page.total_count })
+            }
+        }
+
+        /// Prove that a contradictory continuation (`hasNextPage == true`) can never
+        /// authorize completion.
+        pub proof fn lemma_review_thread_has_next_never_completes(
+            prev: ReviewThreadPaginationState,
+            page: ReviewThreadPageSummary,
+        )
+            requires
+                page.has_next_page,
+            ensures
+                !ReviewThreadPaginationState::spec_step_authorizes_complete(prev, page),
+        {
+        }
+
+        /// Prove that any unresolved thread on the current page or earlier pages prevents
+        /// completion.
+        pub proof fn lemma_review_thread_unresolved_never_completes(
+            prev: ReviewThreadPaginationState,
+            page: ReviewThreadPageSummary,
+        )
+            requires
+                prev.spec_unresolved_count() > 0 || page.page_unresolved_nodes > 0,
+            ensures
+                !ReviewThreadPaginationState::spec_step_authorizes_complete(prev, page),
+        {
+        }
+
+        /// Prove that once pagination has terminated (completed or refused), no further
+        /// page can authorize completion.
+        pub proof fn lemma_review_thread_terminated_never_completes(
+            prev: ReviewThreadPaginationState,
+            page: ReviewThreadPageSummary,
+        )
+            requires
+                prev.spec_is_terminated(),
+            ensures
+                !ReviewThreadPaginationState::spec_step_authorizes_complete(prev, page),
+        {
+        }
+
+        /// Prove that across any valid continuation step, the remaining page budget
+        /// strictly decreases and any unresolved thread observed on `prev` or `page`
+        /// remains recorded in `next` so no subsequent page can authorize completion.
+        pub proof fn lemma_review_thread_continue_preserves_unresolved_and_progress(
+            prev: ReviewThreadPaginationState,
+            page: ReviewThreadPageSummary,
+            next: ReviewThreadPaginationState,
+            later_page: ReviewThreadPageSummary,
+        )
+            requires
+                next.spec_pages_seen() as int == prev.spec_pages_seen() as int + 1,
+                next.spec_pages_seen() < MAX_REVIEW_THREAD_PAGES,
+                next.spec_unresolved_count() as int
+                    == prev.spec_unresolved_count() as int + page.page_unresolved_nodes as int,
+            ensures
+                (MAX_REVIEW_THREAD_PAGES - next.spec_pages_seen())
+                    < (MAX_REVIEW_THREAD_PAGES - prev.spec_pages_seen()),
+                (prev.spec_unresolved_count() > 0 || page.page_unresolved_nodes > 0)
+                    ==> (next.spec_unresolved_count() > 0
+                        && !ReviewThreadPaginationState::spec_step_authorizes_complete(
+                            next,
+                            later_page,
+                        )),
+        {
+        }
+    }
+}
+
+pub use review_threads_model::{
+    MAX_REVIEW_THREAD_PAGES, ReviewThreadPageSummary, ReviewThreadPaginationState,
+    ReviewThreadPaginationStep, ReviewThreadRefusal,
+};
 
 #[cfg(test)]
 #[path = "../tests/unit/domain.rs"]

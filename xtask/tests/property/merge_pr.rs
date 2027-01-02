@@ -777,6 +777,7 @@ proptest! {
             new_head_sha: new_sha,
             passed_checks: 2,
             required_checks: 1,
+            resolved_review_threads: 0,
             ancestor_summary: AncestorVerificationSummary {
                 checked: 3,
                 green: 1,
@@ -866,8 +867,9 @@ proptest! {
         }
         prop_assert!(sys.run("/nonexistent/binary-for-merge-pr", &[], cwd).is_err());
 
-        // Helper building the common prefix up through `rev-parse FETCH_HEAD` (head) + is-ancestor.
+        // Helper building the common prefix up through private-ref fetch/peel (head) + is-ancestor.
         let remote_url = "https://github.com/org/repo.git\n";
+        let empty_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#;
         let base_steps = |pr_body: String, fetched_head: &str, is_anc_code: i32| -> Vec<ScriptStep> {
             vec![
                 ok_out(pr_body),
@@ -875,10 +877,13 @@ proptest! {
                 ok_out(remote_url),      // git remote get-url --all
                 ok_out(remote_url),      // git remote get-url --push --all
                 ok_out(rules_resp),
-                ok_out(""),              // git fetch base
-                ok_out(&old_sha),        // rev-parse FETCH_HEAD (base)
-                ok_out(""),              // git fetch pr
-                ok_out(fetched_head),    // rev-parse FETCH_HEAD (head)
+                ok_out(empty_threads),   // gh api graphql reviewThreads
+                ok_out(""),              // git fetch base -> private temp ref
+                ok_out(&old_sha),        // rev-parse temp ref (base)
+                ok_out(""),              // update-ref -d temp ref (base)
+                ok_out(""),              // git fetch pr -> private temp ref
+                ok_out(fetched_head),    // rev-parse temp ref (head)
+                ok_out(""),              // update-ref -d temp ref (head)
                 exit_out(is_anc_code, "", "merge-base err"),
                 ok_out("false\n"),       // rev-parse --is-shallow-repository
             ]
@@ -1054,7 +1059,7 @@ proptest! {
         let head_pr_label = format!("PR #{pr} head");
         let branch_pr_label = format!("PR #{pr} branch");
         let retry_hint = format!(
-            "When its checks pass, run `cargo xtask merge-pr {pr} --base main --remote origin` again."
+            "When its checks pass, run `cargo xtask pr merge {pr} --base main --remote origin` again."
         );
         for (ls_out, expected_needles) in [
             (
@@ -1094,6 +1099,7 @@ proptest! {
             steps.push(ok_out(empty_runs));
             steps.push(ok_out(empty_status));
             steps.push(ok_out(pr_resp.clone())); // refresh readiness before push
+            steps.push(ok_out(empty_threads)); // refresh reviewThreads before push
             steps.push(ok_out(ls_out));
             let mut r = ScriptedRunner::from_results(steps);
             let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
@@ -1113,6 +1119,7 @@ proptest! {
         fork_steps.push(ok_out(empty_runs));
         fork_steps.push(ok_out(empty_status));
         fork_steps.push(ok_out(fork_pr_resp)); // refresh readiness before push
+        fork_steps.push(ok_out(empty_threads)); // refresh reviewThreads before push
         fork_steps.push(ok_out(format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n")));
         fork_steps.push(ok_out(&porcelain_ff)); // git push (base-only lease)
         fork_steps.push(ok_out("")); // git fetch base
@@ -1143,6 +1150,7 @@ proptest! {
             steps.push(ok_out(empty_runs));
             steps.push(ok_out(empty_status));
             steps.push(ok_out(pr_resp.clone())); // refresh readiness before push
+            steps.push(ok_out(empty_threads)); // refresh reviewThreads before push
             let ls_all = if idx % 2 == 0 {
                 format!(
                     "{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
@@ -1181,33 +1189,37 @@ proptest! {
             ok_out(remote_url),                               // 2: git remote get-url --all
             ok_out(remote_url),                               // 3: git remote get-url --push --all
             ok_out(rules_resp),                               // 4: gh api rules
-            ok_out(""),                                       // 5: git fetch base
-            ok_out(&old_sha),                                 // 6: rev-parse base
-            ok_out(""),                                       // 7: git fetch pr
-            ok_out(&head_sha),                                // 8: rev-parse head
-            exit_out(0, "", ""),                              // 9: is-ancestor base..head
-            ok_out("false\n"),                                // 10: rev-parse --is-shallow-repository
-            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 11: rev-list --merges
-            ok_out(format!("{old_sha}\n")),                   // 12: rev-list --first-parent old_sha
-            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 13: rev-list --first-parent --parents range
-            exit_out(1, "", ""),                              // 14: is-ancestor p0..p1
-            exit_out(1, "", ""),                              // 15: is-ancestor p1..p0
-            ok_out(format!("{head_sha}\n{mid_sha}\n")),     // 16: rev-list range
-            ok_out(empty_runs),                               // 17: ancestor check-runs
-            ok_out(empty_status),                             // 18: ancestor status
-            ok_out(r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}"#),                              // 19: feature head check-runs
-            ok_out(empty_status),                            // 20: feature head status
-            ok_out(pr_resp.clone()),                          // 21: gh pr view refresh before push
+            ok_out(empty_threads),                            // 5: gh api graphql reviewThreads
+            ok_out(""),                                       // 6: git fetch base -> temp ref
+            ok_out(&old_sha),                                 // 7: rev-parse temp ref (base)
+            ok_out(""),                                       // 8: update-ref -d temp ref (base, fail-soft)
+            ok_out(""),                                       // 9: git fetch pr -> temp ref
+            ok_out(&head_sha),                                // 10: rev-parse temp ref (head)
+            ok_out(""),                                       // 11: update-ref -d temp ref (head, fail-soft)
+            exit_out(0, "", ""),                              // 12: is-ancestor base..head
+            ok_out("false\n"),                                // 13: rev-parse --is-shallow-repository
+            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 14: rev-list --merges
+            ok_out(format!("{old_sha}\n")),                   // 15: rev-list --first-parent old_sha
+            ok_out(format!("{head_sha} {old_sha} {mid_sha}\n")), // 16: rev-list --first-parent --parents range
+            exit_out(1, "", ""),                              // 17: is-ancestor p0..p1
+            exit_out(1, "", ""),                              // 18: is-ancestor p1..p0
+            ok_out(format!("{head_sha}\n{mid_sha}\n")),     // 19: rev-list range
+            ok_out(empty_runs),                               // 20: ancestor check-runs
+            ok_out(empty_status),                             // 21: ancestor status
+            ok_out(r#"{"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}"#),                              // 22: feature head check-runs
+            ok_out(empty_status),                            // 23: feature head status
+            ok_out(pr_resp.clone()),                          // 24: gh pr view refresh before push
+            ok_out(empty_threads),                            // 25: gh api graphql reviewThreads refresh before push
             ok_out(format!(
                 "{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n{head_sha}\t{pr_branch_ref}\n"
-            )),                                               // 22: ls-remote
-            ok_out(&porcelain_ff),                            // 23: git push
-            ok_out(""),                                       // 24: git fetch --prune
-            ok_out("main\n"),                                 // 25: symbolic-ref
-            ok_out(""),                                       // 26: git status --porcelain --untracked-files=normal
-            ok_out(""),                                       // 27: git merge --ff-only
-            exit_out(1, "", ""),                              // 28: rev-parse head branch (fail-soft)
-            ok_out(""),                                       // 29: worktree list (fail-soft)
+            )),                                               // 26: ls-remote
+            ok_out(&porcelain_ff),                            // 27: git push
+            ok_out(""),                                       // 28: git fetch --prune
+            ok_out("main\n"),                                 // 29: symbolic-ref
+            ok_out(""),                                       // 30: git status --porcelain --untracked-files=normal
+            ok_out(""),                                       // 31: git merge --ff-only
+            exit_out(1, "", ""),                              // 32: rev-parse head branch (fail-soft)
+            ok_out(""),                                       // 33: worktree list (fail-soft)
         ];
 
         // The unchanged script merges. The base has no recorded checks and needs none.
@@ -1217,8 +1229,11 @@ proptest! {
         prop_assert_eq!(outcome.ancestor_summary.zero_check, 1);
         prop_assert_eq!(outcome.ancestor_summary.green, 1);
 
-        // Runner error at every fail-closed step index (0..=27) fails closed.
-        for fail_idx in 0..=27 {
+        // Runner error at every fail-closed step index (excluding fail-soft temp ref cleanup 8, 11) fails closed.
+        for fail_idx in 0..=31 {
+            if matches!(fail_idx, 8 | 11) {
+                continue;
+            }
             let mut mutated = full_live_steps.clone();
             mutated[fail_idx] = ScriptStep::Error("injected failure".to_owned());
             let mut r = ScriptedRunner::from_results(mutated);
@@ -1234,6 +1249,7 @@ proptest! {
             "{\"__typename\":\"CheckRun\",\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}",
             "{\"__typename\":\"StatusContext\",\"context\":\"ci\",\"state\":\"SUCCESS\"}",
         );
+        let unresolved_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"PRRT_1","isResolved":false,"isOutdated":false,"path":"src/lib.rs","line":10}]}}}}}"#.to_owned();
         for (idx, bad_payload) in [
             (0usize, "not-json".to_owned()),
             (1, "invalid-slug".to_owned()),
@@ -1241,21 +1257,24 @@ proptest! {
             (2, "https://github.com/other/repo.git\n".to_owned()),
             (3, "https://github.com/other/repo.git\n".to_owned()),
             (4, "not-json".to_owned()),
-            (6, "not-a-sha".to_owned()),
-            (8, "not-a-sha".to_owned()),
-            (10, "true\n".to_owned()),
-            (11, "not-a-sha".to_owned()),
-            (12, "not-a-sha".to_owned()),
-            (13, "not-a-sha".to_owned()),
+            (5, "not-json".to_owned()),
+            (5, unresolved_threads.clone()),
+            (7, "not-a-sha".to_owned()),
+            (10, "not-a-sha".to_owned()),
+            (13, "true\n".to_owned()),
+            (14, "not-a-sha".to_owned()),
+            (15, "not-a-sha".to_owned()),
             (16, "not-a-sha".to_owned()),
-            (17, "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}".to_owned()),
-            (21, "not-json".to_owned()),
-            (21, mirror_pr_resp),
-            (21, moved_pr_resp),
-            (21, failed_rerun_pr_resp),
-            (21, status_only_pr_resp),
-            (22, "bad\trefs/heads/main\n".to_owned()),
-            (23, format!("To origin\n=\t{head_sha}^{{commit}}:refs/heads/main\t[up to date]\nDone\n")),
+            (19, "not-a-sha".to_owned()),
+            (20, "{\"check_runs\":[{\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}".to_owned()),
+            (24, "not-json".to_owned()),
+            (24, mirror_pr_resp),
+            (24, moved_pr_resp),
+            (24, failed_rerun_pr_resp),
+            (24, status_only_pr_resp),
+            (25, unresolved_threads),
+            (26, "bad\trefs/heads/main\n".to_owned()),
+            (27, format!("To origin\n=\t{head_sha}^{{commit}}:refs/heads/main\t[up to date]\nDone\n")),
         ] {
             let mut mutated = full_live_steps.clone();
             mutated[idx] = ok_out(bad_payload);
@@ -1270,7 +1289,7 @@ proptest! {
             exit_out(1, "!\tref\t[rejected] (stale info)", "atomic push failed"),
         ] {
             let mut mutated = full_live_steps.clone();
-            mutated[23] = push_err_step;
+            mutated[27] = push_err_step;
             let mut r = ScriptedRunner::from_results(mutated);
             let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
             prop_assert!(res.is_err());
@@ -2241,5 +2260,216 @@ proptest! {
         let expected = format!("\nCannot join yet\n  PR #{number} — feature {head} ({build})\n");
         prop_assert!(text.contains(&expected), "{text}");
         prop_assert!(script.finished());
+    }
+
+    #[test]
+    fn review_thread_graphql_gate_paginates_and_fails_closed(
+        pr in 1..10_000u32,
+        resolved_count in 0usize..4,
+        unresolved_count in 0usize..5,
+    ) {
+        let pr_num = PullRequestNumber::from_u32(pr).ok_or_else(|| TestCaseError::fail("pr"))?;
+        let slug = crate::domain::RepoSlug::try_new("org/repo".to_owned())
+            .map_err(|err| TestCaseError::fail(err.to_string()))?;
+        let cwd = Path::new(".");
+
+        let total = resolved_count + unresolved_count;
+        let mut nodes = Vec::new();
+        for idx in 0..resolved_count {
+            nodes.push(serde_json::json!({"id": format!("R{idx}"), "isResolved": true, "isOutdated": false, "path": "a.rs", "line": 1}));
+        }
+        for idx in 0..unresolved_count {
+            let (path, line, outdated) = match idx % 4 {
+                0 => (serde_json::json!("a.rs"), serde_json::json!(10), false),
+                1 => (serde_json::json!("b.rs"), serde_json::Value::Null, true),
+                2 => (serde_json::json!("c.rs"), serde_json::Value::Null, false),
+                _ => (serde_json::Value::Null, serde_json::Value::Null, false),
+            };
+            nodes.push(serde_json::json!({"id": format!("U{idx}"), "isResolved": false, "isOutdated": outdated, "path": path, "line": line}));
+        }
+        let body = serde_json::json!({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "totalCount": total,
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": nodes
+            }}}}
+        }).to_string();
+        let mut runner = ScriptedRunner::from_results(vec![ok_out(body)]);
+        let res = super::verify_zero_unresolved_review_threads(&mut runner, cwd, &slug, pr_num);
+        if unresolved_count == 0 {
+            let witness = res.map_err(TestCaseError::fail)?;
+            prop_assert_eq!(witness.pr_number(), pr_num);
+            prop_assert_eq!(witness.total_count(), total);
+        } else {
+            prop_assert!(res.is_err());
+        }
+
+        // Two-page resolved pagination succeeds. Drift, loops, and contradictions fail closed.
+        let p1 = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[{"id":"A","isResolved":true}]}}}}}"#;
+        let p2_ok = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"B","isResolved":true}]}}}}}"#;
+        let p2_drift = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":3,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"B","isResolved":true}]}}}}}"#;
+        let p2_loop = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[{"id":"B","isResolved":true}]}}}}}"#;
+        let p2_contra = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"C2"},"nodes":[{"id":"B","isResolved":true}]}}}}}"#;
+        let p2_exceed = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"B","isResolved":true},{"id":"C","isResolved":true}]}}}}}"#;
+        let mut r_ok = ScriptedRunner::from_results(vec![ok_out(p1), ok_out(p2_ok)]);
+        let ok_witness = super::verify_zero_unresolved_review_threads(&mut r_ok, cwd, &slug, pr_num)
+            .map_err(TestCaseError::fail)?;
+        prop_assert_eq!(ok_witness.total_count(), 2);
+        for second_page in [p2_drift, p2_loop, p2_contra, p2_exceed] {
+            let mut r_bad = ScriptedRunner::from_results(vec![ok_out(p1), ok_out(second_page)]);
+            prop_assert!(
+                super::verify_zero_unresolved_review_threads(&mut r_bad, cwd, &slug, pr_num)
+                    .is_err()
+            );
+        }
+
+        for bad in [
+            "not-json",
+            r#"{"errors":[{"message":"err"}]}"#,
+            r#"{"data":{"repository":null}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[null]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"","isResolved":true}]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"X","isResolved":true},{"id":"X","isResolved":true}]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"X","isResolved":true}]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":true,"endCursor":null},"nodes":[{"id":"X","isResolved":true}]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":1,"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[{"id":"X","isResolved":true}]}}}}}"#,
+        ] {
+            let mut r = ScriptedRunner::from_results(vec![ok_out(bad)]);
+            prop_assert!(super::verify_zero_unresolved_review_threads(&mut r, cwd, &slug, pr_num).is_err());
+        }
+
+        // Page cap fails closed.
+        let cap_steps: Vec<ScriptStep> = (1..=100)
+            .map(|i| {
+                ok_out(format!(
+                    r#"{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"totalCount":200,"pageInfo":{{"hasNextPage":true,"endCursor":"K{i}"}},"nodes":[{{"id":"N{i}","isResolved":true}}]}}}}}}}}}}"#
+                ))
+            })
+            .collect();
+        let mut r_cap = ScriptedRunner::from_results(cap_steps);
+        prop_assert!(super::verify_zero_unresolved_review_threads(&mut r_cap, cwd, &slug, pr_num).is_err());
+
+        // Cover internal state-machine refusal formatting, missing-entropy fetch error, and
+        // mismatched PR witness rejection in pre_push_gate directly.
+        let msg = super::review_thread_gate::format_review_thread_refusal(
+            pr_num,
+            crate::domain::ReviewThreadRefusal::AlreadyTerminated,
+            &[],
+        );
+        prop_assert!(msg.contains("failed closed"));
+        prop_assert!(
+            super::fetch_verified_ref_sha_from(
+                &mut ScriptedRunner::from_results(vec![]),
+                cwd,
+                "https://github.com/org/repo.git",
+                "refs/heads/main",
+                "origin/main",
+                Path::new("/nonexistent/entropy-device"),
+            )
+            .is_err()
+        );
+        let mut del_fail_ok = ScriptedRunner::from_results(vec![
+            ok_out(""),
+            ok_out("1111111111111111111111111111111111111111"),
+            exit_out(1, "", "delete failed"),
+        ]);
+        prop_assert!(
+            super::fetch_verified_ref_sha(
+                &mut del_fail_ok,
+                cwd,
+                "https://github.com/org/repo.git",
+                "refs/heads/main",
+                "origin/main",
+            )
+            .is_err()
+        );
+        let mut del_fail_both = ScriptedRunner::from_results(vec![
+            exit_out(1, "", "fetch failed"),
+            exit_out(1, "", "delete failed"),
+        ]);
+        prop_assert!(
+            super::fetch_verified_ref_sha(
+                &mut del_fail_both,
+                cwd,
+                "https://github.com/org/repo.git",
+                "refs/heads/main",
+                "origin/main",
+            )
+            .is_err()
+        );
+        let other_pr = PullRequestNumber::from_u32(pr.saturating_add(1))
+            .ok_or_else(|| TestCaseError::fail("other pr"))?;
+        let mut w_runner = ScriptedRunner::from_results(vec![ok_out(
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#,
+        )]);
+        let wrong_witness =
+            super::verify_zero_unresolved_review_threads(&mut w_runner, cwd, &slug, other_pr)
+                .map_err(TestCaseError::fail)?;
+        let remote = GitRemoteName::try_new("origin".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let base_br = GitBranchName::try_new("main".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let head_br = GitBranchName::try_new("dkubb/add/x".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let sha_a = FullGitSha::try_new("1111111111111111111111111111111111111111".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let sha_b = FullGitSha::try_new("2222222222222222222222222222222222222222".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        // Unresolved thread on page 1 followed by resolved page 2 fails closed.
+        let mut multi_u = ScriptedRunner::from_results(vec![
+            ok_out(r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"CUR_U"},"nodes":[{"id":"U1","isResolved":false}]}}}}}"#),
+            ok_out(r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"R2","isResolved":true}]}}}}}"#),
+        ]);
+        prop_assert!(
+            super::verify_zero_unresolved_review_threads(&mut multi_u, cwd, &slug, pr_num).is_err()
+        );
+        let other_slug = crate::domain::RepoSlug::try_new("other/repo".to_owned())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let mut other_repo_r = ScriptedRunner::from_results(vec![ok_out(
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#,
+        )]);
+        let wrong_repo_witness =
+            super::verify_zero_unresolved_review_threads(&mut other_repo_r, cwd, &other_slug, pr_num)
+                .map_err(TestCaseError::fail)?;
+        let mut ls_r = ScriptedRunner::from_results(vec![ok_out(format!(
+            "{sha_a}\trefs/heads/main\n{sha_b}\trefs/pull/{pr_num}/head\n{sha_b}\trefs/heads/dkubb/add/x\n"
+        ))]);
+        prop_assert!(
+            super::pre_push_gate::verify_remote_refs_before_push(
+                &mut ls_r,
+                cwd,
+                &remote,
+                &slug,
+                "https://github.com/org/repo.git",
+                &base_br,
+                &head_br,
+                false,
+                pr_num,
+                &sha_a,
+                &sha_b,
+                wrong_witness,
+            )
+            .is_err()
+        );
+        let mut ls_r2 = ScriptedRunner::from_results(vec![ok_out(format!(
+            "{sha_a}\trefs/heads/main\n{sha_b}\trefs/pull/{pr_num}/head\n{sha_b}\trefs/heads/dkubb/add/x\n"
+        ))]);
+        prop_assert!(
+            super::pre_push_gate::verify_remote_refs_before_push(
+                &mut ls_r2,
+                cwd,
+                &remote,
+                &slug,
+                "https://github.com/org/repo.git",
+                &base_br,
+                &head_br,
+                false,
+                pr_num,
+                &sha_a,
+                &sha_b,
+                wrong_repo_witness,
+            )
+            .is_err()
+        );
     }
 }
