@@ -998,6 +998,11 @@ tasks:
   - T-REORIENT-SANS-IO-DURABLE-SHELLS
   - T-REORIENT-SANS-IO-LOOP-CONVENTIONS
   - T-REORIENT-SANS-IO-STOP-ESCALATION
+- id: T-SDLC-ARCHIVE-COMPLETED-PLAN-TASKS-W5
+  title: Archive every completed task of plan.yaml
+  description: 'Maturity: publishable. plan.yaml has 63 end tasks of 64 allowed, and dag-chart archive without an option refuses the archive, because earlier rounds moved tasks whose prerequisites stayed behind in plan.yaml. Move all completed tasks to docs/plan-archive.yaml with dag-chart archive --prune-completed-deps, which also closes these gaps. Change the live-plan test in apps/symbiote/tests/integration/app_scenarios.rs first, since it expects one completed task by name. Show that no task and no data is lost, apart from finished prerequisites of open tasks. Pass dag-chart validate for both files, cargo xtask ci and cargo xtask commit-msg.'
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-SDLC-CANONICAL-PLAN-YAML
   title: Store plan.yaml in one canonical order and layout
   description: |-
