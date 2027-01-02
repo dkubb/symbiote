@@ -232,6 +232,7 @@ cross_review:
       target_strata: [L1, L2, L3, L4]
       focus:
         - atomic-changes-hunk-atomicity
+        - characterization-to-fix-hybrid-check
         - git-review-timestamps-and-trailers
         - pre-tree-equals-reviewed-tree-equals-post-tree
       triage_route: plan.yaml

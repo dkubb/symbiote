@@ -104,7 +104,9 @@ Stage 3). Symbiote's Stage 3–4 publication sequence before pushing:
 1. Carve the final reviewed tree into canonical `atomic-changes` commits,
    assert `PRE_TREE == REVIEWED_TREE == POST_TREE`, and pass the focused
    Stage 3 `git-review` + `atomic-changes` lens for every required Stage 3
-   reviewer ([`workflow-nets.md`](workflow-nets.md) §3).
+   reviewer ([`workflow-nets.md`](workflow-nets.md) §3), applying the 2-commit
+   characterization-to-fix + ephemeral CoW `old_code + new_test => FAIL`
+   hybrid check + genealogy rule (`spec/PREFERENCES.md` §1) on bug fixes.
 1. Only **after** `atomic-changes` and `git-review` pass, run §1's `publishable`
    atomic-commit checks (`fmt-check`, `lint`, `verify`, conditional
    `docs`/`verus`, and per-commit direct

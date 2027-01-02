@@ -372,10 +372,32 @@ and re-verify:
 Run this focused single-skill pass **only after** Stage 2 code review has
 converged on `REVIEWED_TREE` and the unshared branch has been normalized into
 canonical atomic commits — immediately **before** Stage 4 per-commit gates.
-Stage 3 audits commit structure, hunk-to-verb atomicity, UTC timestamps, parent
-links, and `Task:` trailers on the rewritten range (`plan.yaml` completion and
-executed Stage 4 evidence are committed in Stage 4 after the Stage 3 tip passes
-its gates):
+Stage 3 audits commit structure, hunk-to-verb atomicity, bug-fix 2-commit
+characterization-to-fix pairing and introducing-commit SHA genealogy, UTC
+timestamps, parent links, and `Task:` trailers on the rewritten range
+(`plan.yaml` completion and executed Stage 4 evidence are committed in Stage 4
+after the Stage 3 tip passes its gates):
+
+- **Bug-fix 2-commit characterization-to-fix & hybrid check
+  (`old_code + new_test => FAIL`):** Normalize every bug fix per
+  `spec/PREFERENCES.md` §1 (Commit 1 pins pre-fix behavior `A` and passes
+  gates, Commit 2 fixes the bug and flips assertions `A` to `B`, recording
+  introducing-commit SHA genealogy instead of ancient merge rails). Verify
+  `old_code + new_test => FAIL` in an ephemeral Copy-on-Write worktree:
+
+  ```bash
+  cargo xtask wt-add <TMP_WT> --detach --base <CHAR_COMMIT>
+  git -C <TMP_WT> checkout <FIX_COMMIT> -- <TEST_PATHS>
+  cargo nextest run --manifest-path <TMP_WT>/Cargo.toml --no-fail-fast -p <PKG> <EXACT_FILTERS>
+  ```
+
+  Confirm exit `100` on the expected `A` versus `B` assertion mismatch (never
+  pass `0`, zero-match exit `4`, or setup errors, passing
+  `--manifest-path <TMP_WT>/xtask/Cargo.toml` for standalone `xtask`, or
+  recording a compile/Verus diagnostic when Commit 2 narrows a `Types/Verin` or
+  `Proofs/Verus` boundary), remove `<TMP_WT>`, and include each pair's
+  `CHAR_COMMIT`/`FIX_COMMIT` OIDs and failure witness in the exported
+  `commit-range.txt` for `LENS-HISTORY`.
 
 - **Standard tier**: requires `LENS-HISTORY: VERDICT: CLEAN` from **one**
   non-author reviewer on the rewritten commit range before Stage 4 starts.
@@ -417,8 +439,14 @@ tasks:
       verify PRE_TREE == REVIEWED_TREE == POST_TREE and that the tip commit's
       logged tree (%T) equals POST_TREE, parent links (%P) and merge patches,
       per-commit hunk-to-verb atomicity (nine closed verbs, no mixed-purpose
-      commits), <=72-col bodies, strictly monotonic UTC committer timestamps,
-      Task trailers, product-vs-SDLC separation, and zero WIP/fixup commits.
+      commits), bug-fix
+      2-commit characterization-to-fix pairing (treating Commit 2's flip of
+      Commit 1's assertions from A to B as an explicit exception to
+      atomic-changes minimum churn, limited strictly to those assertions),
+      exact 1:1 OID-bound old_code + new_test => FAIL hybrid-check witnesses
+      and introducing-commit SHA genealogy for every bug-fix pair in the range,
+      <=72-col bodies, strictly monotonic UTC committer timestamps, Task
+      trailers, product-vs-SDLC separation, and zero WIP/fixup commits.
       Prefix every line in context_delta with "LENS-HISTORY:" and return at
       most five concrete findings or "LENS-HISTORY: VERDICT: CLEAN".
     status: pending
@@ -466,7 +494,9 @@ evidence is always executed before being recorded and the final published
    verification evidence for that verified revision.
 1. **Commit and history-check `plan.yaml` reconciliation**: record
    `git_head_revision` (the verified Stage 3 tip OID), `git_prerequisites`, and
-   executed `evidence` in a dedicated atomic `Change plan.yaml ...` commit, and
+   executed `evidence` (including the verified `old_code + new_test => FAIL`
+   hybrid-check result and introducing-commit SHA genealogy on bug fixes) in a
+   dedicated atomic `Change plan.yaml ...` commit, and
    verify that commit's hunk atomicity, `Task:` trailer, and strictly monotonic
    UTC timestamp.
 1. **Verify the final `HEAD`**: run `cargo xtask verify`,

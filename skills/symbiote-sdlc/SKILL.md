@@ -198,6 +198,14 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   `./tests/integration/`, and `./tests/property/` following
   `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`
   ([`references/gates.md`](references/gates.md) §4).
+- **Bug-fix 2-commit characterization-to-fix history & hybrid check**
+  (`spec/PREFERENCES.md` §1,
+  [`references/workflow-nets.md`](references/workflow-nets.md) §3): land every
+  bug fix as Commit 1 (passing characterization test(s) pinning pre-fix
+  behavior `A`) followed by Commit 2 (leftmost-rung fix flipping Commit 1's
+  assertions from `A` to `B`), verify `old_code + new_test => FAIL` in an
+  ephemeral Copy-on-Write worktree, and record introducing-commit SHA genealogy
+  instead of ancient merge rails.
 - **Universal finding-to-ladder gate & async sibling fan-out** (`sdlc`
   `references/recursive-improvement.md` §2): apply `surface-hardening`
   (`references/failure-to-rule.md` and `references/proof-migration.md`) and

@@ -272,6 +272,36 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` domain types, Verus proofs, and deterministic lints
       exhaustively prevent in-repo bug classes and remaining defects occur
       strictly at external I/O boundaries.
+- **2-commit characterization-to-fix history and hybrid check:** Structure the
+    final normalized history of every bug fix as two atomic commits with a
+    mechanical pre-fix failure witness and explicit genealogy (landing any
+    `.feature` or glossary updates with or ahead of the pair as atomic commits,
+    following `skills/symbiote-sdlc/references/workflow-nets.md` §3):
+    1. **Commit 1 (Characterization):** Add passing characterization test(s) in
+       their final locations pinning exact pre-fix behavior `A` so Commit 1
+       passes all gates on pre-fix code.
+    1. **Commit 2 (Fix):** Apply the fix along the leftmost practical
+       prevention rung and flip Commit 1's assertions from `A` to `B` in the
+       same diff (an explicit exception to `atomic-changes` minimum-churn
+       rules, limited strictly to those assertions).
+    1. **Mechanical hybrid check (`old_code + new_test => FAIL`):** Overlay
+       Commit 2's flipped test file(s) onto Commit 1's pre-fix production code
+       in an ephemeral Copy-on-Write worktree and prove the flipped tests fail
+       on the expected `A` versus `B` mismatch (`cargo nextest` exit `100`, or
+       a verified compile-time or Verus diagnostic witness when Commit 2
+       narrows a `Types/Verin` or `Proofs/Verus` boundary).
+    1. **Genealogy over ancient merge rails:** Record introducing commit SHA(s)
+       in the fix commit message and `plan.yaml` completion evidence rather
+       than constructing merge commits back to an old introducing revision.
+    - `stratum`: `L2 Contracts and Data Models`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/workflow-nets.md`,
+      `skills/symbiote-sdlc/references/gates.md`, and
+      `skills/symbiote-sdlc/references/dst-hunt-loop.md`) (`active`).
+    - `Revisit when:` an automated `cargo xtask` gate runs the ephemeral
+      Copy-on-Write `old_code + new_test => FAIL` hybrid check and validates
+      introducing-commit SHA genealogy for bug-fix PRs mechanically.
 
 ## 2. Architecture and Modularity
 
