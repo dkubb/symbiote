@@ -457,8 +457,10 @@ after the Stage 3 tip passes its gates):
   `CHAR_COMMIT`/`FIX_COMMIT` OIDs and failure witness in the exported
   `commit-range.txt` for `LENS-HISTORY`.
 
-- **No defensive shell scripts in Markdown docs:** Keep Markdown docs free of
-  multi-line defensive shell scripts per `spec/PREFERENCES.md` §4.
+- **Coherent doc-commit grain:** Organize Markdown and documentation PRs at
+  coherent section or topic grain (typically 3–8 atomic commits) and keep
+  Markdown docs free of multi-line defensive shell scripts per
+  `spec/PREFERENCES.md` §4.
 
 - **Standard tier**: requires `LENS-HISTORY: VERDICT: CLEAN` from **one**
   non-author reviewer on the rewritten commit range before Stage 4 starts.
@@ -492,7 +494,8 @@ tasks:
       verify PRE_TREE == REVIEWED_TREE == POST_TREE and that the tip commit's
       logged tree (%T) equals POST_TREE, parent links (%P) and merge patches,
       per-commit hunk-to-verb atomicity (nine closed verbs, no mixed-purpose
-      commits), bug-fix
+      commits, applying `spec/PREFERENCES.md` §4 coherent section or topic
+      grain on Markdown docs rather than single-sentence micro-commits), bug-fix
       2-commit characterization-to-fix pairing (treating Commit 2's flip of
       Commit 1's assertions from A to B as an explicit exception to
       atomic-changes minimum churn, limited strictly to those assertions),

@@ -122,7 +122,7 @@ with coverage-only `"$RTI_BIN" --coverage` and inline `gh-review` threads per
 [`.github/CONTRIBUTING.md`](../../.github/CONTRIBUTING.md) → `atomic-changes` +
 `git-review` (with 2-commit
 characterization-to-fix + hybrid check + genealogy on bug fixes per
-`spec/PREFERENCES.md` §1) →
+`spec/PREFERENCES.md` §1 and coherent section/topic grain on Markdown docs) →
 full per-commit `publishable` gates including direct
 `cargo xtask rti --jobs 4 --verbose HEAD` (or `HEAD^1..HEAD` on merges) per
 [`references/gates.md`](references/gates.md) §1 and
@@ -354,7 +354,8 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   zero `[WIP]` or `fixup!` commits, `cargo xtask commit-msg`, zero unresolved
   review threads, and `PRE_TREE == POST_TREE` normalization (preserving
   2-commit characterization-to-fix history, hybrid check, and genealogy on bug
-  fixes, plus zero defensive shell scripts on Markdown doc PRs)
+  fixes, plus coherent section/topic grain and zero defensive shell scripts on
+  Markdown doc PRs)
   before marking Ready for Review and running `cargo xtask merge-pr`.
 - Product commits and SDLC/SOP commits stayed separate. No worker self-approved
   a policy or gate relaxation.

@@ -783,6 +783,17 @@ stratum rubric plus compact hard constraints:
       `skills/symbiote-sdlc/references/recursive-ratchet.md`) (`active`).
     - `Revisit when:` `cargo xtask docs` or `cargo xtask verify` mechanically
       flags multi-line control-flow shell blocks in checked-in Markdown docs.
+- **Coherent section or topic grain for Markdown doc commits:** Organize
+    Markdown and documentation PRs at coherent section or topic grain
+    (typically 3–8 atomic commits grouped by distinct rule, contract, or topic)
+    rather than over-splitting into single-sentence micro-commits.
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric`
+      (`skills/symbiote-sdlc/references/workflow-nets.md` §3 `LENS-HISTORY`)
+      (`active`).
+    - `Revisit when:` an automated history linter validates documentation commit
+      coherence alongside `cargo xtask commit-msg`.
 - **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
     engine, not only as a gate. When a DST oracle holds across thousands of
     seeds and captures a durable system law, promote that invariant upward into
