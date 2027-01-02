@@ -1087,6 +1087,10 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
     };
     let workspace_plan = manifest_dir.join("../../plan.yaml");
     assert!(workspace_plan.is_file(), "expected live plan.yaml at {}", workspace_plan.display());
+    let live_plan = fs::read_to_string(&workspace_plan).unwrap_or_default();
+    let task_ids: Vec<&str> =
+        live_plan.lines().filter_map(|line| line.strip_prefix("- id: ")).collect();
+    assert!(!task_ids.is_empty(), "expected tasks in {}", workspace_plan.display());
     let checked = workspace_plan.to_str().map(|plan_str| {
         // 1. Library run_cli --dry-run (text + JSON) with --filter all so test stays valid
         //    even after every task in plan.yaml reaches status: completed.
@@ -1096,7 +1100,13 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
             assert!(text.contains("Symbiote Compiled Plan (Dry Run)"));
             assert!(text.contains("filter: all"));
             assert!(text.contains("worker_mode: read-only"));
-            assert!(text.contains("label=T-RUN-PLAN-CLI"));
+            for task_id in &task_ids {
+                let label = format!("label={task_id}");
+                assert!(
+                    text.split_whitespace().any(|word| word == label),
+                    "the dry run does not show `{task_id}`"
+                );
+            }
         }
 
         let json_res = run_cli(["run-plan", plan_str, "--filter", "all", "--dry-run", "--json"]);
@@ -1108,7 +1118,7 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
                 assert_eq!(val["mode"], "dry-run");
                 assert_eq!(val["filter"], "all");
                 assert_eq!(val["worker_mode"], "read-only");
-                assert!(val["task_count"].as_u64().is_some_and(|n| n > 0));
+                assert_eq!(val["task_count"], task_ids.len());
                 assert!(val["steps"].as_array().is_some_and(|arr| !arr.is_empty()));
             }
         }
