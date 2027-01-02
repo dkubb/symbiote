@@ -1,8 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
-)]
-
 use proptest::prelude::*;
 use serde_json::json;
 use symbiote_kernel::{JobId, SessionId};
@@ -363,11 +358,15 @@ mod complete_provenance_surface {
                     let wt_fifo = base.join("wt_fifo");
                     prop_assert!(fs::create_dir_all(&wt_fifo).is_ok());
                     let fifo_path = wt_fifo.join(".git");
-                    if std::process::Command::new("mkfifo")
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "creates a Unix FIFO fixture to test non-regular .git path rejection"
+                    )]
+                    let mkfifo_ok = std::process::Command::new("mkfifo")
                         .arg(&fifo_path)
                         .status()
-                        .is_ok_and(|s| s.success())
-                    {
+                        .is_ok_and(|s| s.success());
+                    if mkfifo_ok {
                         drop(probe_git_head_oid(&wt_fifo));
                     }
                 }
