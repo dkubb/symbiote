@@ -994,8 +994,8 @@ mod batch_c4_worker_contracts {
         diagnostic_from_process_error, sanitize_single_line,
     };
     use crate::worker::prepare::{
-        AnswerFormat, PreparedCliJob, RenderedCliJob, effective_cli_timeout, prepare_cli_job,
-        translate_cli_output,
+        AnswerFormat, PreparedCliJob, PreparedPrompt, RenderedCliJob, effective_cli_timeout,
+        prepare_cli_job, translate_cli_output,
     };
     use crate::worker::schema_temp::{
         CODEX_SCHEMA_DIR_PREFIX, CODEX_SCHEMA_FILE_NAME, CodexSchemaTempFile, SchemaSweepCursor,
@@ -1440,17 +1440,49 @@ mod batch_c4_worker_contracts {
             if let Ok(p) = PromptText::try_new("do work".to_owned()) {
                 let codex_schema_err = prepare_cli_job(
                     &CliProviderConfig::codex(),
-                    RenderedCliJob::Prompt { prompt: p.clone(), instructions: None, working_dir: None, answer_rule: AnswerRule::AnyOutcome },
+                    RenderedCliJob::Prompt {
+                        prepared: PreparedPrompt::Codex { prompt: p.clone(), working_dir: None },
+                        instructions: None,
+                        answer_rule: AnswerRule::AnyOutcome,
+                    },
                     &mut || Err(io::Error::other("schema-err")),
                 );
                 prop_assert!(codex_schema_err.is_err());
                 let wd = WorkingDir::try_new("/tmp".to_owned()).ok();
-                let prep_agy = prepare_cli_job(
-                    &CliProviderConfig::agy(),
-                    RenderedCliJob::Prompt { prompt: p, instructions: None, working_dir: wd.clone(), answer_rule: AnswerRule::AnyOutcome },
-                    &mut || Err(io::Error::other("unused")),
+                let tid_dir = PropTempId::new(std::env::temp_dir());
+                let codex_with_dir = prepare_cli_job(
+                    &CliProviderConfig::codex(),
+                    RenderedCliJob::Prompt {
+                        prepared: PreparedPrompt::Codex {
+                            prompt: p.clone(),
+                            working_dir: wd.clone(),
+                        },
+                        instructions: None,
+                        answer_rule: AnswerRule::AnyOutcome,
+                    },
+                    &mut || CodexSchemaTempFile::create_with_temp_id(&tid_dir),
                 );
-                prop_assert!(matches!(prep_agy, Ok(PreparedCliJob::Command { .. })), "agy prepares command with working_dir");
+                prop_assert!(
+                    matches!(codex_with_dir, Ok(PreparedCliJob::Command { .. })),
+                    "codex prepares command with working_dir"
+                );
+                let mut agy_cfg = CliProviderConfig::agy();
+                agy_cfg.working_dir = wd;
+                if let Ok(spec) = crate::provider::build_command_spec(&agy_cfg, &p) {
+                    let prep_agy = prepare_cli_job(
+                        &agy_cfg,
+                        RenderedCliJob::Prompt {
+                            prepared: PreparedPrompt::Agy { prompt: p, spec },
+                            instructions: None,
+                            answer_rule: AnswerRule::AnyOutcome,
+                        },
+                        &mut || Err(io::Error::other("unused")),
+                    );
+                    prop_assert!(
+                        matches!(prep_agy, Ok(PreparedCliJob::Command { .. })),
+                        "agy prepares command with working_dir"
+                    );
+                }
             }
             let nul_ctx = Context::try_new(vec![format!("{ctx_left}\0{ctx_right}")])
                 .map_err(|err| TestCaseError::fail(err.to_string()))?;
@@ -1502,13 +1534,30 @@ mod batch_c4_worker_contracts {
             prop_assert!(RenderedCliJob::Synthetic(syn_out).first_ask().is_none());
             if let Ok(max_p) = PromptText::try_new("a".repeat(MAX_PROMPT_BYTES)) {
                 let r_max = RenderedCliJob::Prompt {
-                    prompt: max_p,
+                    prepared: PreparedPrompt::Codex { prompt: max_p, working_dir: None },
                     instructions: None,
-                    working_dir: None,
                     answer_rule: AnswerRule::DoneOrNotDone,
                 };
                 if let (Some(fa), Some(refused)) = (r_max.first_ask(), done_refused.refused.as_ref()) {
-                    prop_assert!(fa.again(refused).is_none());
+                    prop_assert!(fa.again(&CliProviderConfig::agy(), refused).is_none());
+                }
+            }
+            if let Some(refused) = done_refused.refused.as_ref()
+                && let Ok(probe_first) = PromptText::try_new("a".to_owned())
+                && let Some(probe_corr) = refused.correct(&probe_first)
+                && probe_corr.as_str().len() <= crate::MAX_AGY_PRINT_PROMPT_BYTES
+            {
+                let pad_len =
+                    crate::MAX_AGY_PRINT_PROMPT_BYTES - (probe_corr.as_str().len() - 1) + 1;
+                if let Ok(near_p) = PromptText::try_new("a".repeat(pad_len)) {
+                    let r_near = RenderedCliJob::Prompt {
+                        prepared: PreparedPrompt::Codex { prompt: near_p, working_dir: None },
+                        instructions: None,
+                        answer_rule: AnswerRule::DoneOrNotDone,
+                    };
+                    if let Some(fa) = r_near.first_ask() {
+                        prop_assert!(fa.again(&CliProviderConfig::agy(), refused).is_none());
+                    }
                 }
             }
 

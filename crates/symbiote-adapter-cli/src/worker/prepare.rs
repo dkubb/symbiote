@@ -19,8 +19,8 @@ use super::live_process::CompletedCliJob;
 use super::schema_temp::CodexSchemaTempFile;
 use crate::answer_rule::{AnswerJudgement, AnswerRule, RefusedAnswer};
 use crate::provider::{
-    CliGatewayError, CliProviderConfig, CliProviderKind, build_command_spec_with_output_schema,
-    extract_cli_assistant_text,
+    CliGatewayError, CliProviderConfig, CliProviderKind, build_codex_command_spec,
+    build_command_spec, extract_cli_assistant_text,
 };
 use crate::routing::{
     CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, UnroutedJobPolicy,
@@ -51,6 +51,49 @@ pub(super) fn resolve_cli_route<'a>(
     }
 }
 
+#[derive(Debug)]
+pub(super) enum PreparedPrompt {
+    Agy { prompt: PromptText, spec: CommandSpec },
+    Codex { prompt: PromptText, working_dir: Option<WorkingDir> },
+}
+
+impl PreparedPrompt {
+    fn into_prompt(self) -> PromptText {
+        match self {
+            Self::Agy { prompt, .. } | Self::Codex { prompt, .. } => prompt,
+        }
+    }
+
+    fn first_ask(&self) -> FirstAsk {
+        match self {
+            Self::Agy { prompt, spec } => {
+                FirstAsk { prompt: prompt.clone(), working_dir: spec.working_dir.clone() }
+            }
+            Self::Codex { prompt, working_dir } => {
+                FirstAsk { prompt: prompt.clone(), working_dir: working_dir.clone() }
+            }
+        }
+    }
+}
+
+fn prepare_prompt_for_provider(
+    config: &CliProviderConfig,
+    prompt: PromptText,
+    working_dir: Option<WorkingDir>,
+) -> Result<PreparedPrompt, CliFailureDiagnostic> {
+    match config.provider {
+        CliProviderKind::Agy => {
+            let mut spec = build_command_spec(config, &prompt)
+                .map_err(CliFailureDiagnostic::from_command_spec_error)?;
+            if let Some(dir) = working_dir {
+                spec.working_dir = Some(dir);
+            }
+            Ok(PreparedPrompt::Agy { prompt, spec })
+        }
+        CliProviderKind::Codex => Ok(PreparedPrompt::Codex { prompt, working_dir }),
+    }
+}
+
 /// What a `Job` will run, fixed when it is dispatched.
 ///
 /// It holds the finished prompt, not the parts it is made of, so nothing that changes on the
@@ -58,12 +101,7 @@ pub(super) fn resolve_cli_route<'a>(
 #[derive(Debug)]
 pub(super) enum RenderedCliJob {
     Synthetic(SyntheticOutcome),
-    Prompt {
-        prompt: PromptText,
-        instructions: Option<PromptText>,
-        working_dir: Option<WorkingDir>,
-        answer_rule: AnswerRule,
-    },
+    Prompt { prepared: PreparedPrompt, instructions: Option<PromptText>, answer_rule: AnswerRule },
     Refused(CliFailureDiagnostic),
 }
 
@@ -78,9 +116,9 @@ impl RenderedCliJob {
     /// Return the first-attempt prompt state if this job's [`AnswerRule`] can refuse an outcome.
     pub(super) fn first_ask(&self) -> Option<FirstAsk> {
         match self {
-            Self::Prompt {
-                prompt, working_dir, answer_rule: AnswerRule::DoneOrNotDone, ..
-            } => Some(FirstAsk { prompt: prompt.clone(), working_dir: working_dir.clone() }),
+            Self::Prompt { prepared, answer_rule: AnswerRule::DoneOrNotDone, .. } => {
+                Some(prepared.first_ask())
+            }
             Self::Prompt { answer_rule: AnswerRule::AnyOutcome, .. }
             | Self::Synthetic(_)
             | Self::Refused(_) => None,
@@ -96,12 +134,18 @@ pub(super) struct FirstAsk {
 }
 
 impl FirstAsk {
-    /// Build the one-time correction attempt after `refused`, or `None` if it exceeds prompt bounds.
-    pub(super) fn again(self, refused: &RefusedAnswer) -> Option<RenderedCliJob> {
+    /// Build the one-time correction attempt after `refused`, or `None` if it exceeds
+    /// the target provider's prompt byte bound.
+    pub(super) fn again(
+        self,
+        config: &CliProviderConfig,
+        refused: &RefusedAnswer,
+    ) -> Option<RenderedCliJob> {
+        let prompt = refused.correct(&self.prompt)?;
+        let prepared = prepare_prompt_for_provider(config, prompt, self.working_dir).ok()?;
         Some(RenderedCliJob::Prompt {
-            prompt: refused.correct(&self.prompt)?,
+            prepared,
             instructions: None,
-            working_dir: self.working_dir,
             answer_rule: AnswerRule::DoneOrNotDone,
         })
     }
@@ -213,15 +257,17 @@ pub(super) fn render_cli_job(
     };
     let rendered =
         render_steered_prompt(config, catalog_ids, instructions, job, answer_rule, steering);
-    PromptText::try_new(rendered).map_or_else(
-        |err| RenderedCliJob::Refused(CliFailureDiagnostic::from_prompt_error(err)),
-        |prompt| RenderedCliJob::Prompt {
-            prompt,
-            instructions: instructions.cloned(),
-            working_dir,
-            answer_rule,
+    match PromptText::try_new(rendered) {
+        Err(err) => RenderedCliJob::Refused(CliFailureDiagnostic::from_prompt_error(err)),
+        Ok(prompt) => match prepare_prompt_for_provider(config, prompt, working_dir) {
+            Ok(prepared) => RenderedCliJob::Prompt {
+                prepared,
+                instructions: instructions.cloned(),
+                answer_rule,
+            },
+            Err(diag) => RenderedCliJob::Refused(diag),
         },
-    )
+    }
 }
 
 pub(super) fn prepare_cli_job(
@@ -229,29 +275,29 @@ pub(super) fn prepare_cli_job(
     rendered: RenderedCliJob,
     create_schema: &mut dyn FnMut() -> io::Result<CodexSchemaTempFile>,
 ) -> Result<PreparedCliJob, CliFailureDiagnostic> {
-    let (prompt, working_dir) = match rendered {
+    let prepared = match rendered {
         RenderedCliJob::Synthetic(outcome) => return Ok(PreparedCliJob::Synthetic(outcome)),
-        RenderedCliJob::Prompt { prompt, working_dir, .. } => (prompt, working_dir),
+        RenderedCliJob::Prompt { prepared, .. } => prepared,
         RenderedCliJob::Refused(diagnostic) => return Err(diagnostic),
     };
 
-    let schema_file = match config.provider {
-        CliProviderKind::Codex => Some(create_schema().map_err(|err| {
-            diagnostic_from_process_error(&ProcessError::IoFailed(err.to_string()))
-        })?),
-        CliProviderKind::Agy => None,
-    };
-
-    let mut spec = build_command_spec_with_output_schema(
-        config,
-        &prompt,
-        schema_file.as_ref().map(CodexSchemaTempFile::arg),
-    )
-    .map_err(CliFailureDiagnostic::from_command_spec_error)?;
-    if let Some(dir) = working_dir {
-        spec.working_dir = Some(dir);
+    match prepared {
+        PreparedPrompt::Agy { spec, .. } => Ok(PreparedCliJob::Command { spec, schema_file: None }),
+        PreparedPrompt::Codex { prompt, working_dir } => {
+            let schema_file = Some(create_schema().map_err(|err| {
+                diagnostic_from_process_error(&ProcessError::IoFailed(err.to_string()))
+            })?);
+            let mut spec = build_codex_command_spec(
+                config,
+                &prompt,
+                schema_file.as_ref().map(CodexSchemaTempFile::arg),
+            );
+            if let Some(dir) = working_dir {
+                spec.working_dir = Some(dir);
+            }
+            Ok(PreparedCliJob::Command { spec, schema_file })
+        }
     }
-    Ok(PreparedCliJob::Command { spec, schema_file })
 }
 
 pub(super) fn build_cli_producer_provenance(
@@ -261,11 +307,12 @@ pub(super) fn build_cli_producer_provenance(
     job: &DispatchedJob<String>,
     steering: &[SteeringGuidance],
 ) -> ProducerProvenance {
-    let RenderedCliJob::Prompt { prompt, instructions, .. } =
+    let RenderedCliJob::Prompt { prepared, instructions, .. } =
         render_cli_job(config, catalog_ids, task_router, job, steering)
     else {
         return ProducerProvenance::Synthetic;
     };
+    let prompt = prepared.into_prompt();
     ProviderName::try_new(config.provider.as_str().to_owned()).map_or(
         ProducerProvenance::Synthetic,
         |provider| {

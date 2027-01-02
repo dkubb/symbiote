@@ -138,3 +138,200 @@ mod append_steering_guidance {
         );
     }
 }
+
+mod agy_argv_prompt_budget {
+    use symbiote_adapter_cli::{
+        CliFailureClass, CliProviderConfig, CliWorkerPort, CommandSpec, ConcurrentCliWorkerPort,
+        ExitCode, FakeProcessRunner, MAX_AGY_PRINT_PROMPT_BYTES, MAX_COMMAND_ARG_BYTES,
+        MAX_PROMPT_BYTES, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner, SpawnedProcess,
+    };
+    use symbiote_context::{Context, EffectiveInput};
+    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{DispatchedJob, ProducerProvenance, WorkerPort, WorkerReport};
+
+    struct CompletedHandle {
+        stdout: String,
+    }
+
+    impl SpawnedProcess for CompletedHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(Some(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<0>()),
+                self.stdout.clone(),
+                String::new(),
+            )))
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingSpawner {
+        stdout: String,
+        recorded: Vec<CommandSpec>,
+    }
+
+    impl RecordingSpawner {
+        fn new(stdout: &str) -> Self {
+            Self { stdout: stdout.to_owned(), recorded: Vec::new() }
+        }
+    }
+
+    impl ProcessSpawner for RecordingSpawner {
+        type Handle = CompletedHandle;
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            self.recorded.push(spec.clone());
+            Ok(CompletedHandle { stdout: self.stdout.clone() })
+        }
+    }
+
+    fn job_with_context(item: String) -> DispatchedJob<String> {
+        DispatchedJob {
+            job_id: JobId::const_new::<1>(),
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(
+                CapabilityId::const_new::<1>(),
+                Context::try_new(vec![item]).expect("context"),
+            ),
+            deadline_epoch_ms: None,
+        }
+    }
+
+    fn base_prompt_overhead(config: &CliProviderConfig) -> usize {
+        let worker = CliWorkerPort::new(config.clone(), FakeProcessRunner::new(), Vec::new());
+        match worker.producer_provenance(&job_with_context(String::new())) {
+            ProducerProvenance::Recorded(rec) => rec.prompt().len(),
+            ProducerProvenance::Synthetic => 0,
+        }
+    }
+
+    #[test]
+    fn enforces_131063_and_131064_boundaries_on_agy_while_preserving_131072_on_codex() {
+        let agy_cfg = CliProviderConfig::agy();
+        let agy_overhead = base_prompt_overhead(&agy_cfg);
+        assert!(agy_overhead > 0);
+        let agy_exact_job = job_with_context("x".repeat(MAX_AGY_PRINT_PROMPT_BYTES - agy_overhead));
+        let agy_over_job =
+            job_with_context("x".repeat(MAX_AGY_PRINT_PROMPT_BYTES - agy_overhead + 1));
+
+        // 131_063-byte agy prompt dispatches cleanly on sync port including routed working dir.
+        let mut agy_runner = FakeProcessRunner::new();
+        agy_runner.push_stdout(
+            r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+        );
+        let wd = symbiote_adapter_cli::WorkingDir::try_new("/tmp".to_owned()).expect("wd");
+        let mut router = symbiote_adapter_cli::CapabilityTaskRouter::new();
+        let route = symbiote_adapter_cli::TaskRoute::Cli(symbiote_adapter_cli::CliTaskRoute::new(
+            None,
+            Some(wd),
+        ));
+        assert_eq!(
+            router.insert(symbiote_adapter_cli::TaskRouteKey::for_job(&agy_exact_job), route),
+            Ok(None)
+        );
+        let mut agy_sync =
+            CliWorkerPort::new(agy_cfg.clone(), agy_runner, Vec::new()).with_task_router(router);
+        assert!(matches!(
+            agy_sync.producer_provenance(&agy_exact_job),
+            ProducerProvenance::Recorded(rec) if rec.prompt().len() == MAX_AGY_PRINT_PROMPT_BYTES
+        ));
+        assert_eq!(agy_sync.dispatch(agy_exact_job.clone()), Ok(()));
+        assert_eq!(
+            agy_sync.poll_report(),
+            Some(WorkerReport::Started { job: agy_exact_job.job_id })
+        );
+        assert!(matches!(agy_sync.poll_report(), Some(WorkerReport::Succeeded { .. })));
+        assert_eq!(agy_sync.runner().recorded().len(), 1);
+
+        // 131_064-byte agy prompt is refused fail-closed BEFORE dispatch on sync port.
+        let mut agy_over_sync =
+            CliWorkerPort::new(agy_cfg.clone(), FakeProcessRunner::new(), Vec::new());
+        assert_eq!(agy_over_sync.producer_provenance(&agy_over_job), ProducerProvenance::Synthetic);
+        assert_eq!(agy_over_sync.dispatch(agy_over_job.clone()), Ok(()));
+        assert_eq!(
+            agy_over_sync.poll_report(),
+            Some(WorkerReport::Started { job: agy_over_job.job_id })
+        );
+        assert_eq!(
+            agy_over_sync.poll_report(),
+            Some(WorkerReport::Failed {
+                job: agy_over_job.job_id,
+                reason: FailureKind::ValidationRejected,
+            })
+        );
+        assert_eq!(agy_over_sync.runner().recorded(), []);
+        let diag = agy_over_sync.failure_diagnostic(agy_over_job.job_id).expect("diagnostic");
+        assert_eq!(diag.class(), CliFailureClass::PromptTooLarge);
+        assert!(diag.summary().contains("131064"));
+
+        // 131_072-byte prompt remains accepted on stdin for codex.
+        let codex_cfg = CliProviderConfig::codex();
+        let codex_overhead = base_prompt_overhead(&codex_cfg);
+        assert!(codex_overhead > 0);
+        let codex_max_job = job_with_context("x".repeat(MAX_PROMPT_BYTES - codex_overhead));
+        let mut codex_runner = FakeProcessRunner::new();
+        codex_runner.push_stdout(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[]}"}}"#,
+        );
+        let mut codex_sync = CliWorkerPort::new(codex_cfg, codex_runner, Vec::new());
+        assert_eq!(codex_sync.dispatch(codex_max_job.clone()), Ok(()));
+        assert_eq!(
+            codex_sync.poll_report(),
+            Some(WorkerReport::Started { job: codex_max_job.job_id })
+        );
+        assert!(matches!(codex_sync.poll_report(), Some(WorkerReport::Succeeded { .. })));
+        assert_eq!(codex_sync.runner().recorded()[0].stdin.as_str().len(), MAX_PROMPT_BYTES);
+    }
+
+    #[test]
+    fn concurrent_port_spawns_once_at_131063_and_zero_times_at_131064() {
+        let agy_cfg = CliProviderConfig::agy();
+        let agy_overhead = base_prompt_overhead(&agy_cfg);
+        assert!(agy_overhead > 0);
+        let agy_exact_job = job_with_context("x".repeat(MAX_AGY_PRINT_PROMPT_BYTES - agy_overhead));
+        let agy_over_job =
+            job_with_context("x".repeat(MAX_AGY_PRINT_PROMPT_BYTES - agy_overhead + 1));
+
+        let ok_stdout =
+            r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#;
+        let mut agy_exact_conc = ConcurrentCliWorkerPort::new(
+            agy_cfg.clone(),
+            RecordingSpawner::new(ok_stdout),
+            Vec::new(),
+        );
+        assert_eq!(agy_exact_conc.dispatch(agy_exact_job.clone()), Ok(()));
+        assert_eq!(
+            agy_exact_conc.poll_report(),
+            Some(WorkerReport::Started { job: agy_exact_job.job_id })
+        );
+        assert!(matches!(agy_exact_conc.poll_report(), Some(WorkerReport::Succeeded { .. })));
+        assert_eq!(agy_exact_conc.spawner().recorded.len(), 1);
+        assert_eq!(
+            agy_exact_conc.spawner().recorded[0]
+                .args
+                .iter()
+                .find(|arg| arg.as_str().starts_with("--print="))
+                .map(|arg| arg.as_str().len()),
+            Some(MAX_COMMAND_ARG_BYTES)
+        );
+
+        let mut agy_over_conc =
+            ConcurrentCliWorkerPort::new(agy_cfg, RecordingSpawner::new(ok_stdout), Vec::new());
+        assert_eq!(agy_over_conc.dispatch(agy_over_job.clone()), Ok(()));
+        assert_eq!(
+            agy_over_conc.poll_report(),
+            Some(WorkerReport::Failed {
+                job: agy_over_job.job_id,
+                reason: FailureKind::ValidationRejected,
+            })
+        );
+        assert_eq!(agy_over_conc.spawner().recorded.len(), 0);
+        let conc_diag = agy_over_conc.failure_diagnostic(agy_over_job.job_id).expect("diagnostic");
+        assert_eq!(conc_diag.class(), CliFailureClass::PromptTooLarge);
+        assert!(conc_diag.summary().contains("131064"));
+    }
+}

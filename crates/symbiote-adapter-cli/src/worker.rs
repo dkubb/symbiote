@@ -36,7 +36,9 @@ pub use self::live_process::MAX_STOPPING_KILL_ATTEMPTS;
 use self::live_process::{InFlightCliJob, StopReason, check_deadline_expired};
 use self::prepare::RenderedCliJob;
 #[cfg(test)]
-use self::prepare::{append_steering_guidance, effective_cli_timeout, prepare_cli_job};
+use self::prepare::{
+    PreparedPrompt, append_steering_guidance, effective_cli_timeout, prepare_cli_job,
+};
 use self::schema_temp::CodexSchemaTempFile;
 #[cfg(all(test, unix))]
 use self::schema_temp::says_that_process_is_dead;

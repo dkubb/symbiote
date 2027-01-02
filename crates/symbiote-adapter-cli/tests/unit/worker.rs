@@ -1816,15 +1816,14 @@ mod cli_worker_port {
         fn prepare_cli_job_maps_codex_schema_creation_error_to_poll_failed_diagnostic() {
             use std::io;
 
-            use super::super::super::{RenderedCliJob, prepare_cli_job};
+            use super::super::super::{PreparedPrompt, RenderedCliJob, prepare_cli_job};
 
             let config = CliProviderConfig::codex();
             let prompt = PromptText::try_new("hi".to_owned()).ok();
             let checked = prompt.map(|prompt| {
                 let rendered = RenderedCliJob::Prompt {
-                    prompt,
+                    prepared: PreparedPrompt::Codex { prompt, working_dir: None },
                     instructions: None,
-                    working_dir: None,
                     answer_rule: crate::AnswerRule::AnyOutcome,
                 };
                 let result =

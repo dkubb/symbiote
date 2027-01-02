@@ -372,7 +372,9 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
 
         let (job_id, mut done) = completed?;
         let second = match (self.in_flight.remove(&job_id), done.refused.as_ref()) {
-            (Some(InFlightCliJob::Process(live)), Some(refused)) => live.into_second_ask(refused),
+            (Some(InFlightCliJob::Process(live)), Some(refused)) => {
+                live.into_second_ask(&self.config, refused)
+            }
             _ => None,
         };
         if let Some(second) = second {

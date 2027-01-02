@@ -260,13 +260,34 @@ fn a_second_run_that_cannot_start_fails_the_job() {
 
 #[test]
 fn a_refused_answer_is_not_asked_again_if_the_second_prompt_would_be_too_long() {
-    let mut script = script(&[Some(9), Some(1)], false);
-    script.padding = MAX_PROMPT_BYTES;
-    let mut worker = started_script(script, AnswerRule::DoneOrNotDone);
+    let mut oversized_script = script(&[Some(9), Some(1)], false);
+    oversized_script.padding = MAX_PROMPT_BYTES;
+    let mut worker = started_script(oversized_script, AnswerRule::DoneOrNotDone);
     assert_eq!(worker.poll_report(), Some(failed(FailureKind::ValidationRejected)));
     assert_eq!((worker.spawner().prompts.len(), worker.in_flight_count()), (1, 0));
     let summary = worker.failure_diagnostic(JOB).map(CliFailureDiagnostic::summary);
     assert_eq!(summary, Some("the provider answered `outcome` 9"));
+
+    // Measure baseline correction prompt length (excluding leading flags and trailing space),
+    // then size padding so the combined agy correction lands at exactly 131_064 bytes
+    // (<= 131_072 PromptText, > 131_063 agy argv cap).
+    let mut probe_worker = started(&[Some(9), Some(1)], AnswerRule::DoneOrNotDone);
+    assert_eq!(probe_worker.poll_report(), None);
+    assert!(probe_worker.poll_report().is_some());
+    let base_correction_len = probe_worker.spawner().prompts[1]
+        .split_once("--print=")
+        .map_or(0, |(_, tail)| tail.len() - 1);
+    assert!(base_correction_len > 0 && base_correction_len < crate::MAX_AGY_PRINT_PROMPT_BYTES);
+
+    let mut agy_near = script(&[Some(9), Some(1)], false);
+    agy_near.padding = crate::MAX_AGY_PRINT_PROMPT_BYTES - base_correction_len + 1;
+    let mut agy_worker = started_script(agy_near, AnswerRule::DoneOrNotDone);
+    assert_eq!(agy_worker.poll_report(), Some(failed(FailureKind::ValidationRejected)));
+    assert_eq!((agy_worker.spawner().prompts.len(), agy_worker.in_flight_count()), (1, 0));
+    assert_eq!(
+        agy_worker.failure_diagnostic(JOB).map(CliFailureDiagnostic::summary),
+        Some("the provider answered `outcome` 9")
+    );
 }
 
 #[test]
@@ -347,6 +368,26 @@ fn the_blocking_worker_asks_once_more_and_not_again() {
     assert_eq!((context_of(report), calls), (Some(vec!["said-1".to_owned()]), 2));
     assert_eq!(run_blocking(&[9, 9, 1]), (Some(failed(FailureKind::ValidationRejected)), 2));
     assert_eq!(run_blocking(&[1, 1]).1, 1);
+
+    // Codex DoneOrNotDone routes also construct FirstAsk for second-ask correction retries.
+    let mut codex_runner = FakeProcessRunner::new();
+    codex_runner.push_stdout(
+        r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"outcome\":9,\"context_delta\":[]}"}}"#,
+    );
+    codex_runner.push_stdout(
+        r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[\"codex-fixed\"]}"}}"#,
+    );
+    let mut codex_worker = CliWorkerPort::with_clock(
+        CliProviderConfig::codex(),
+        codex_runner,
+        ManualClock::new(),
+        Vec::new(),
+    )
+    .with_task_router(router(AnswerRule::DoneOrNotDone));
+    assert_eq!(codex_worker.dispatch(make_job(JOB, CAPABILITY, vec![])), Ok(()));
+    assert_eq!(codex_worker.poll_report(), Some(WorkerReport::Started { job: JOB }));
+    assert_eq!(context_of(codex_worker.poll_report()), Some(vec!["codex-fixed".to_owned()]));
+    assert_eq!(codex_worker.runner().recorded().len(), 2);
 }
 
 #[test]

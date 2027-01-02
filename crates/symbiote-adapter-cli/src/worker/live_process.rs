@@ -303,12 +303,16 @@ pub(super) struct SecondAsk {
 
 impl<H> LiveProcess<H> {
     /// Return a second ask after `refused` only when this process was still running its first attempt.
-    pub(super) fn into_second_ask(self, refused: &RefusedAnswer) -> Option<SecondAsk> {
+    pub(super) fn into_second_ask(
+        self,
+        config: &crate::provider::CliProviderConfig,
+        refused: &RefusedAnswer,
+    ) -> Option<SecondAsk> {
         let LiveProcessState::Running = self.state else {
             return None;
         };
         Some(SecondAsk {
-            rendered: self.first_ask?.again(refused)?,
+            rendered: self.first_ask?.again(config, refused)?,
             first_limits: self.limits,
             first_started_at: self.started_at,
             deadline_epoch_ms: self.deadline_epoch_ms,

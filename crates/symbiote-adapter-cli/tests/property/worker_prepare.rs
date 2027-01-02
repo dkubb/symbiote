@@ -138,3 +138,118 @@ mod append_steering_guidance {
         }
     }
 }
+
+mod agy_argv_prompt_budget {
+    use proptest::prelude::*;
+    use symbiote_adapter_cli::{
+        CliFailureClass, CliProviderConfig, CliWorkerPort, FakeProcessRunner,
+        MAX_AGY_PRINT_PROMPT_BYTES, MAX_PROMPT_BYTES,
+    };
+    use symbiote_context::{Context, EffectiveInput};
+    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{DispatchedJob, ProducerProvenance, WorkerPort, WorkerReport};
+
+    fn job_with_context(item: String) -> Option<DispatchedJob<String>> {
+        Some(DispatchedJob {
+            job_id: JobId::const_new::<1>(),
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(
+                CapabilityId::const_new::<1>(),
+                Context::try_new(vec![item]).ok()?,
+            ),
+            deadline_epoch_ms: None,
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn refuses_agy_prompts_past_131063_before_dispatch_while_preserving_codex_131072(
+            over_delta in 1usize..=9,
+        ) {
+            let agy_cfg = CliProviderConfig::agy();
+            let probe = CliWorkerPort::new(agy_cfg.clone(), FakeProcessRunner::new(), Vec::new());
+            let Some(empty_job) = job_with_context(String::new()) else {
+                return Err(TestCaseError::fail("empty job"));
+            };
+            let overhead = match probe.producer_provenance(&empty_job) {
+                ProducerProvenance::Recorded(rec) => rec.prompt().len(),
+                ProducerProvenance::Synthetic => return Err(TestCaseError::fail("probe failed")),
+            };
+
+            let exact_len = MAX_AGY_PRINT_PROMPT_BYTES - overhead;
+            let Some(exact_job) = job_with_context("a".repeat(exact_len)) else {
+                return Err(TestCaseError::fail("exact job"));
+            };
+            let mut exact_runner = FakeProcessRunner::new();
+            exact_runner.push_stdout(
+                r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+            );
+            let mut exact_worker = CliWorkerPort::new(agy_cfg.clone(), exact_runner, Vec::new());
+            prop_assert_eq!(exact_worker.dispatch(exact_job), Ok(()));
+            prop_assert!(
+                matches!(exact_worker.poll_report(), Some(WorkerReport::Started { .. })),
+                "exact agy job should start"
+            );
+            prop_assert!(
+                matches!(exact_worker.poll_report(), Some(WorkerReport::Succeeded { .. })),
+                "exact agy job should succeed"
+            );
+
+            let over_len = exact_len + over_delta;
+            let Some(over_job) = job_with_context("a".repeat(over_len)) else {
+                return Err(TestCaseError::fail("over job"));
+            };
+            let mut over_worker =
+                CliWorkerPort::new(agy_cfg.clone(), FakeProcessRunner::new(), Vec::new());
+            prop_assert_eq!(over_worker.dispatch(over_job.clone()), Ok(()));
+            prop_assert!(
+                matches!(over_worker.poll_report(), Some(WorkerReport::Started { .. })),
+                "over agy job should emit started"
+            );
+            prop_assert_eq!(
+                over_worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: over_job.job_id,
+                    reason: FailureKind::ValidationRejected,
+                })
+            );
+            prop_assert!(over_worker.runner().recorded().is_empty());
+            prop_assert_eq!(
+                over_worker
+                    .failure_diagnostic(over_job.job_id)
+                    .map(symbiote_adapter_cli::CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+
+            let codex_cfg = CliProviderConfig::codex();
+            let codex_probe =
+                CliWorkerPort::new(codex_cfg.clone(), FakeProcessRunner::new(), Vec::new());
+            let codex_overhead = match codex_probe.producer_provenance(&empty_job) {
+                ProducerProvenance::Recorded(rec) => rec.prompt().len(),
+                ProducerProvenance::Synthetic => return Err(TestCaseError::fail("codex probe")),
+            };
+            let Some(codex_job) = job_with_context("a".repeat(MAX_PROMPT_BYTES - codex_overhead))
+            else {
+                return Err(TestCaseError::fail("codex max job"));
+            };
+            let mut codex_runner = FakeProcessRunner::new();
+            codex_runner.push_stdout(
+                r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[]}"}}"#,
+            );
+            let mut codex_worker = CliWorkerPort::new(codex_cfg, codex_runner, Vec::new());
+            prop_assert_eq!(codex_worker.dispatch(codex_job), Ok(()));
+            prop_assert!(
+                matches!(codex_worker.poll_report(), Some(WorkerReport::Started { .. })),
+                "codex max job should start"
+            );
+            prop_assert!(
+                matches!(codex_worker.poll_report(), Some(WorkerReport::Succeeded { .. })),
+                "codex max job should succeed"
+            );
+        }
+    }
+}

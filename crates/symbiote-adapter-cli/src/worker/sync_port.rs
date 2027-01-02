@@ -187,7 +187,8 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
     ) -> Option<WorkerReport<String>> {
         let first_ask = rendered.first_ask();
         let (mut done, limits) = self.run_once(job_id, deadline_epoch_ms, rendered, None)?;
-        let again = first_ask.zip(done.refused.as_ref()).and_then(|(ask, no)| ask.again(no));
+        let again =
+            first_ask.zip(done.refused.as_ref()).and_then(|(ask, no)| ask.again(&self.config, no));
         if let Some(again) = again {
             (done, _) = self.run_once(job_id, deadline_epoch_ms, again, limits)?;
         }
