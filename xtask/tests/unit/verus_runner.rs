@@ -561,23 +561,23 @@ fn enforces_symbiote_adapter_cli_verus_obligation_floor_at_859() {
 }
 
 #[test]
-fn enforces_symbiote_adapter_llm_verus_obligation_floor_at_385() {
+fn enforces_symbiote_adapter_llm_verus_obligation_floor_at_391() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-adapter-llm",
             "verus",
-            "verification results:: 385 verified, 0 errors\n",
+            "verification results:: 391 verified, 0 errors\n",
         ),
-        Ok((385, 385))
+        Ok((391, 391))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-adapter-llm",
             "verus",
-            "verification results:: 384 verified, 0 errors\n",
+            "verification results:: 390 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("384 < floor 385"))
+        .is_err_and(|m| m.contains("390 < floor 391"))
     );
 }
 
