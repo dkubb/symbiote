@@ -2451,3 +2451,254 @@ fn gemini_recorded_prompt_is_the_prompt_that_was_sent_after_a_catalog_change() {
         );
     }
 }
+
+fn remaining_server_budget(deadline: Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| "loopback server deadline reached".to_owned())
+}
+
+fn read_single_http_request_target(
+    stream: &mut std::net::TcpStream,
+    deadline: Instant,
+) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let remaining = remaining_server_budget(deadline)?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|err| format!("loopback set_read_timeout failed: {err}"))?;
+        let read =
+            stream.read(&mut chunk).map_err(|err| format!("loopback header read failed: {err}"))?;
+        if read == 0 {
+            return Err(format!(
+                "loopback received premature EOF before HTTP header terminator after {} bytes",
+                buf.len()
+            ));
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 65_536 {
+            return Err(format!("loopback HTTP headers exceeded 65536 bytes ({})", buf.len()));
+        }
+    };
+
+    let header_text = core::str::from_utf8(&buf[..header_end])
+        .map_err(|err| format!("loopback HTTP headers were not valid UTF-8: {err}"))?;
+    let request_line = header_text
+        .lines()
+        .next()
+        .ok_or_else(|| "loopback HTTP request missing request line".to_owned())?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| format!("loopback HTTP request line missing method: {request_line:?}"))?;
+    let target = parts
+        .next()
+        .ok_or_else(|| format!("loopback HTTP request line missing target: {request_line:?}"))?;
+    let method_and_target = format!("{method} {target}");
+    let mut content_length = 0usize;
+    for line in header_text.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|err| format!("loopback invalid Content-Length {value:?}: {err}"))?;
+        }
+    }
+    let expected_total = header_end
+        .checked_add(content_length)
+        .ok_or_else(|| "loopback Content-Length overflow".to_owned())?;
+    while buf.len() < expected_total {
+        let remaining = remaining_server_budget(deadline)?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|err| format!("loopback body set_read_timeout failed: {err}"))?;
+        let read =
+            stream.read(&mut chunk).map_err(|err| format!("loopback body read failed: {err}"))?;
+        if read == 0 {
+            return Err(format!(
+                "loopback received premature EOF in request body: got {} of {content_length} bytes",
+                buf.len().saturating_sub(header_end)
+            ));
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    Ok(method_and_target)
+}
+
+fn spawn_loopback_recorder(
+    listener: std::net::TcpListener,
+    response_body: &'static str,
+    recorded: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<Result<(), String>> {
+    use std::io::Write as _;
+
+    thread::spawn(move || -> Result<(), String> {
+        let accept_deadline = Instant::now() + Duration::from_secs(15);
+        while !stop.load(Ordering::Acquire) {
+            if Instant::now() >= accept_deadline {
+                return Err("loopback server timed out waiting for shutdown".to_owned());
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|err| format!("accepted stream set_nonblocking failed: {err}"))?;
+                    let method_and_target =
+                        read_single_http_request_target(&mut stream, accept_deadline)?;
+                    recorded
+                        .lock()
+                        .map_err(|_| "recorded request mutex poisoned".to_owned())?
+                        .push(method_and_target);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                        response_body.len()
+                    );
+                    let write_budget = remaining_server_budget(accept_deadline)?;
+                    stream
+                        .set_write_timeout(Some(write_budget))
+                        .map_err(|err| format!("loopback set_write_timeout failed: {err}"))?;
+                    stream
+                        .write_all(reply.as_bytes())
+                        .map_err(|err| format!("loopback reply write failed: {err}"))?;
+                    stream.flush().map_err(|err| format!("loopback reply flush failed: {err}"))?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => return Err(format!("loopback accept failed: {err}")),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn run_allm_20_child() {
+    use std::net::TcpListener;
+
+    const RESPONSE_BODY: &str = r#"{"ok":true}"#;
+
+    for literal_target in ["/v1/responses?region={us,eu}", "/v1/items/[0-2]"] {
+        let listener = TcpListener::bind("127.0.0.1:0");
+        assert!(listener.is_ok(), "loopback TcpListener bind failed: {listener:?}");
+        let Ok(listener) = listener else {
+            return;
+        };
+        let nonblocking = listener.set_nonblocking(true);
+        assert!(nonblocking.is_ok(), "set_nonblocking failed: {nonblocking:?}");
+        let addr = listener.local_addr();
+        assert!(addr.is_ok(), "local_addr failed: {addr:?}");
+        let Ok(addr) = addr else {
+            return;
+        };
+
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = spawn_loopback_recorder(
+            listener,
+            RESPONSE_BODY,
+            Arc::clone(&recorded),
+            Arc::clone(&stop),
+        );
+
+        let url_str = format!("http://{addr}{literal_target}");
+        let checked = EndpointUrl::from_str(&url_str)
+            .ok()
+            .zip(HttpBody::from_str(r#"{"ping":true}"#).ok())
+            .map(|(url, body)| {
+                let req = HttpRequest {
+                    url,
+                    headers: HttpHeaders::for_json_request(None),
+                    body,
+                    timeout_secs: TimeoutSecs::const_new::<10>(),
+                };
+                let mut real_transport = CurlHttpTransport::new(StdProcessRunner::new());
+                let response = real_transport.post_json(&req);
+
+                let mut fake_runner = FakeProcessRunner::new();
+                fake_runner.push_stdout(format!("{RESPONSE_BODY}\n200"));
+                let mut fake_transport = CurlHttpTransport::new(fake_runner);
+                assert!(fake_transport.post_json(&req).is_ok());
+                let fake_spec = &fake_transport.runner().recorded()[0];
+                (response, fake_spec.clone())
+            });
+
+        stop.store(true, Ordering::Release);
+        let server_result = server.join();
+        assert!(server_result.is_ok(), "loopback server thread panicked: {server_result:?}");
+        if let Ok(inner_result) = server_result {
+            assert_eq!(inner_result, Ok(()), "loopback server error: {inner_result:?}");
+        }
+
+        let seen = recorded.lock().map_or_default(|guard| guard.clone());
+        assert_eq!(
+            seen,
+            vec![format!("POST {literal_target}")],
+            "curl must send exactly one literal POST without glob expansion"
+        );
+        assert!(checked.is_some());
+        if let Some((response, fake_spec)) = checked {
+            assert_eq!(
+                response.as_ref().map(|r| (r.status_code, r.body.as_str())),
+                Ok((HttpStatusCode::OK, RESPONSE_BODY)),
+                "real curl response for {url_str}: {response:?}"
+            );
+            assert!(
+                fake_spec.args.iter().any(|arg| arg == "--globoff"),
+                "curl argv must include --globoff: {:?}",
+                fake_spec.args
+            );
+        }
+    }
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-20`).
+#[test]
+fn allm_20_curl_disables_url_globbing_for_single_literal_target() {
+    use std::process::Command;
+
+    if std::env::var_os("SYMBIOTE_ALLM20_CHILD").is_some() {
+        run_allm_20_child();
+        return;
+    }
+
+    let exe = std::env::current_exe();
+    assert!(exe.is_ok());
+    if let Ok(exe_path) = exe {
+        let output = Command::new(exe_path)
+            .args([
+                "--exact",
+                "allm_20_curl_disables_url_globbing_for_single_literal_target",
+                "--nocapture",
+            ])
+            .env("SYMBIOTE_ALLM20_CHILD", "1")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .output();
+        assert!(output.is_ok());
+        if let Ok(output) = output {
+            assert!(
+                output.status.success(),
+                "ALLM-20 child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}

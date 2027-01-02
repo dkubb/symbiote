@@ -99,6 +99,8 @@ pub use crate::routing::{
     render_routed_job_prompt_for_profile,
 };
 pub use crate::run_verdict::{RunVerdict, StoppedRun};
+#[cfg(verus_keep_ghost)]
+pub use crate::runner::spec_cli_bytes_nul_free;
 pub use crate::runner::{
     BoxedSpawnedProcess, ChildOutputSender, ChildOutputStream, ChildStdinStream, CliTimeoutSecs,
     CommandArg, CommandArgs, CommandArgsError, CommandChar, CommandSpec, CommandStdin,
@@ -113,9 +115,9 @@ pub use crate::runner::{
     PostExitGroupReapState, PostExitGroupReapStep, ProcStatPgid, ProcStatusZombieProbe,
     ProcessControlPort, ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
     ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError, SessionEscapeStatus,
-    SharedProcessRunner, SpawnedProcess, StaticCommandArg, StdProcessRunner, StdSpawnedProcess,
-    StdinDeliveryState, TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner,
-    WorkingDir, ZeroExitCodeError,
+    SharedProcessRunner, SpawnedProcess, StaticArgStr, StaticCommandArg, StdProcessRunner,
+    StdSpawnedProcess, StdinDeliveryState, TerminationProofBasis, ThreadedProcessHandle,
+    ThreadedProcessSpawner, WorkingDir, ZeroExitCodeError,
 };
 #[cfg(unix)]
 pub use crate::runner::{ProbeHelperError, probe_helper_exit_code, probe_helper_stdout};

@@ -254,6 +254,45 @@ mod command_arg {
         }
     }
 
+    mod from_static_str {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{CommandArg, CommandArgs, StaticArgStr};
+
+        const VALID_SAMPLES: &[&str] = &["", "-q", "-sS", "--globoff", "\n%{http_code}", "-K", "-"];
+        const INVALID_SAMPLES: &[&str] = &["\0", "a\0", "\0b", "mid\0nul"];
+
+        proptest! {
+            #[test]
+            fn accepts_nul_free_static_slices_and_rejects_embedded_nul(
+                valid_idx in 0usize..7usize,
+                invalid_idx in 0usize..4usize,
+            ) {
+                let empty = StaticArgStr::empty();
+                prop_assert_eq!(empty.as_str(), "");
+                let empty_arg = CommandArg::from_static_str(empty);
+                prop_assert_eq!(empty_arg.as_str(), "");
+
+                let sample = VALID_SAMPLES[valid_idx];
+                let parsed = StaticArgStr::try_new(sample);
+                prop_assert!(parsed.is_some());
+                if let Some(arg_str) = parsed {
+                    let cloned = arg_str;
+                    prop_assert_eq!(arg_str, cloned);
+                    let dbg = format!("{arg_str:?}");
+                    prop_assert!(dbg.contains("StaticArgStr"));
+                    prop_assert_eq!(arg_str.as_str(), sample);
+                    let cmd_arg = CommandArg::from_static_str(arg_str);
+                    prop_assert_eq!(cmd_arg.as_str(), sample);
+                    let args = CommandArgs::from_validated_array([cmd_arg]);
+                    prop_assert_eq!(args.len(), 1);
+                    prop_assert_eq!(args[0].as_str(), sample);
+                }
+
+                prop_assert_eq!(StaticArgStr::try_new(INVALID_SAMPLES[invalid_idx]), None);
+            }
+        }
+    }
+
     mod concat_slice {
         use proptest::prelude::*;
         use symbiote_adapter_cli::CommandArg;

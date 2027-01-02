@@ -46,6 +46,34 @@ mod command_arg {
         }
     }
 
+    mod from_static_str {
+        use symbiote_adapter_cli::{CommandArg, StaticArgStr};
+
+        #[test]
+        fn validates_nul_freedom_and_builds_command_arg_preserving_exact_text() {
+            let empty = StaticArgStr::empty();
+            assert_eq!(empty.as_str(), "");
+            assert_eq!(CommandArg::from_static_str(empty).as_str(), "");
+            assert_eq!(StaticArgStr::try_new(""), Some(empty));
+
+            let valid = StaticArgStr::try_new("--globoff");
+            assert!(valid.is_some());
+            if let Some(arg_str) = valid {
+                let copied = arg_str;
+                let cloned = arg_str;
+                assert_eq!(copied, cloned);
+                assert_eq!(arg_str.as_str(), "--globoff");
+                assert!(format!("{arg_str:?}").contains("--globoff"));
+                assert_eq!(CommandArg::from_static_str(arg_str).as_str(), "--globoff");
+            }
+
+            let with_newline = StaticArgStr::try_new("\n%{http_code}");
+            assert_eq!(with_newline.map(StaticArgStr::as_str), Some("\n%{http_code}"));
+            assert_eq!(StaticArgStr::try_new("bad\0arg"), None);
+            assert_eq!(StaticArgStr::try_new("\0"), None);
+        }
+    }
+
     mod from_domain {
         use symbiote_adapter_cli::{CliArg, CommandArg};
 

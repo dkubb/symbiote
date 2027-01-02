@@ -725,7 +725,7 @@ verin::verus! {
     }
 
     /// Return `true` iff `bytes` contains no embedded NUL (`0x00`) byte.
-    fn bytes_are_nul_free(bytes: &[u8]) -> (out: bool)
+    const fn bytes_are_nul_free(bytes: &[u8]) -> (out: bool)
         ensures
             out <==> spec_cli_bytes_nul_free(bytes@),
     {
@@ -742,6 +742,72 @@ verin::verus! {
             i += 1;
         }
         true
+    }
+
+    /// Validated NUL-free `&'static str` witness carrying its exact UTF-8 byte view
+    /// into Verus for infallible [`CommandArg::from_static_str`] construction.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct StaticArgStr {
+        value: &'static str,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for StaticArgStr {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            vstd::utf8::encode_utf8(self.value@)
+        }
+    }
+
+    impl StaticArgStr {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(self.value@))
+        }
+
+        /// Empty validated NUL-free static command argument (`""`).
+        #[inline]
+        #[must_use]
+        pub const fn empty() -> (out: Self)
+            ensures
+                out@ == vstd::utf8::encode_utf8(""@),
+                spec_cli_bytes_nul_free(out@),
+        {
+            proof {
+                reveal_strlit("");
+            }
+            Self { value: "" }
+        }
+
+        /// Validate `value` against embedded NUL bytes inside Verus and construct [`StaticArgStr`].
+        #[inline]
+        #[must_use]
+        pub const fn try_new(value: &'static str) -> (out: Option<Self>)
+            ensures
+                out is Some <==> spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(value@)),
+                out matches Some(s) ==> s@ == vstd::utf8::encode_utf8(value@),
+        {
+            if bytes_are_nul_free(value.as_bytes()) {
+                Some(Self { value })
+            } else {
+                None
+            }
+        }
+
+        /// Borrow the underlying NUL-free static string slice.
+        #[inline]
+        #[must_use]
+        pub const fn as_str(self) -> (out: &'static str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            self.value
+        }
     }
 
     /// Validated single command-line argument guaranteed free of embedded NUL (`\0`) bytes.
@@ -862,6 +928,19 @@ verin::verus! {
             proof {
                 Self::lemma_safe_unicode_line_bytes_nul_free(raw@);
             }
+            Self { inner: raw.to_owned() }
+        }
+
+        /// Construct [`CommandArg`] infallibly from a validated NUL-free [`StaticArgStr`],
+        /// preserving its exact UTF-8 byte sequence and Verus NUL-freedom proof.
+        #[inline]
+        #[must_use]
+        pub fn from_static_str(value: StaticArgStr) -> (out: Self)
+            ensures
+                out@ == value@,
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = value.as_str();
             Self { inner: raw.to_owned() }
         }
 
@@ -1449,14 +1528,32 @@ verin::verus! {
             }
         }
 
-        /// Construct [`CommandArgs`] from a compile-time-bounded array collected
-        /// into a `Vec` of validated [`CommandArg`] entries.
-        fn from_const_bounded_array_vec(items: Vec<CommandArg>) -> (out: Self)
+        /// Construct [`CommandArgs`] infallibly from a fixed-size array of
+        /// validated NUL-free [`CommandArg`] values whose length is verified at
+        /// compile time against [`MAX_COMMAND_ARGS`].
+        #[expect(
+            clippy::needless_pass_by_value,
+            reason = "owned fixed-array API delegates to Verus-verified append_cloned_args"
+        )]
+        #[must_use]
+        pub fn from_validated_array<const N: usize>(args: [CommandArg; N]) -> (out: Self)
             requires
-                items@.len() <= MAX_COMMAND_ARGS,
+                N <= MAX_COMMAND_ARGS,
             ensures
-                out@ == items@,
+                out@.len() == N,
+                Self::spec_arg_bytes(out@) == Self::spec_arg_bytes(args@),
         {
+            #[cfg(not(verus_keep_ghost))]
+            const {
+                assert!(
+                    N <= MAX_COMMAND_ARGS,
+                    "command arguments must fit within MAX_COMMAND_ARGS"
+                );
+            }
+            let items = Self::append_cloned_args(Vec::new(), &args);
+            proof {
+                assert(Self::spec_arg_bytes(items@) =~= Self::spec_arg_bytes(args@));
+            }
             Self { items }
         }
 
@@ -1830,17 +1927,6 @@ impl CommandArgs {
             assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
         }
         Self::try_from_raw_slice(&args)
-    }
-
-    /// Construct [`CommandArgs`] infallibly from a fixed-size array of
-    /// validated NUL-free [`CommandArg`] values whose length is verified at
-    /// compile time against [`MAX_COMMAND_ARGS`].
-    #[must_use]
-    pub fn from_validated_array<const N: usize>(args: [CommandArg; N]) -> Self {
-        const {
-            assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
-        }
-        Self::from_const_bounded_array_vec(args.into_iter().collect())
     }
 
     /// Construct [`CommandArgs`] infallibly from validated NUL-free provider prefix

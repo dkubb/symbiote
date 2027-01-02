@@ -3,14 +3,16 @@
 use core::fmt::Write as _;
 use core::num::NonZeroU16;
 
+#[cfg(verus_keep_ghost)]
+use symbiote_adapter_cli::spec_cli_bytes_nul_free;
 use symbiote_adapter_cli::{
     CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin, ExitCode,
     MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput,
-    ProcessStopStatus, ProgramName, static_command_arg,
+    ProcessStopStatus, ProgramName, StaticArgStr, static_command_arg,
 };
 use symbiote_runtime::{ClockPort, MonotonicInstant};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, int, seq};
+use vstd::prelude::{Seq, int, reveal_strlit, seq};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
 
@@ -75,23 +77,251 @@ pub(super) fn format_curl_max_time(remaining_request_ms: u64) -> CommandArg {
     }
 }
 
+verin::verus! {
+    /// Total number of `curl` argv tokens produced for every HTTP POST invocation.
+    pub(super) const CURL_ARGV_LEN: usize = 11;
+
+    proof fn lemma_http_nul_free_implies_cli_nul_free(bytes: Seq<u8>)
+        requires
+            spec_http_bytes_nul_free(bytes),
+        ensures
+            spec_cli_bytes_nul_free(bytes),
+    {
+    }
+
+    /// Closed set of static `curl` argv tokens required for every HTTP POST invocation.
+    #[derive(Clone, Copy)]
+    pub(super) enum CurlFixedArg {
+        /// Disable `~/.curlrc` loading (`-q`, required as argv[0]).
+        DisableCurlrc,
+        /// Suppress progress meter while keeping error output (`-sS`).
+        SilentShowError,
+        /// Disable URL globbing so `{...}` and `[...]` never expand into multiple targets (`--globoff`).
+        GlobOff,
+        /// Explicit HTTP method flag (`-X`).
+        RequestMethodFlag,
+        /// HTTP POST method value (`POST`).
+        PostMethod,
+        /// Per-request timeout flag (`--max-time`).
+        MaxTimeFlag,
+        /// Stdout status-framing format flag (`--write-out`).
+        WriteOutFlag,
+        /// Trailing HTTP status code format (`\n%{http_code}`).
+        WriteOutHttpCode,
+        /// Config file flag (`-K`).
+        ConfigFlag,
+        /// Standard input config source (`-`).
+        ConfigStdin,
+    }
+
+    impl CurlFixedArg {
+        /// Spec UTF-8 wire bytes for each fixed `curl` argv token.
+        pub(super) open spec fn spec_wire_bytes(self) -> Seq<u8> {
+            match self {
+                Self::DisableCurlrc => vstd::utf8::encode_utf8("-q"@),
+                Self::SilentShowError => vstd::utf8::encode_utf8("-sS"@),
+                Self::GlobOff => vstd::utf8::encode_utf8("--globoff"@),
+                Self::RequestMethodFlag => vstd::utf8::encode_utf8("-X"@),
+                Self::PostMethod => vstd::utf8::encode_utf8("POST"@),
+                Self::MaxTimeFlag => vstd::utf8::encode_utf8("--max-time"@),
+                Self::WriteOutFlag => vstd::utf8::encode_utf8("--write-out"@),
+                Self::WriteOutHttpCode => vstd::utf8::encode_utf8("\n%{http_code}"@),
+                Self::ConfigFlag => vstd::utf8::encode_utf8("-K"@),
+                Self::ConfigStdin => vstd::utf8::encode_utf8("-"@),
+            }
+        }
+
+        /// Return the canonical NUL-free `curl` argv token verified inside Verus.
+        pub(super) const fn wire_str(self) -> (out: &'static str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self.spec_wire_bytes(),
+                spec_cli_bytes_nul_free(vstd::utf8::encode_utf8(out@)),
+        {
+            match self {
+                Self::DisableCurlrc => {
+                    proof {
+                        reveal_strlit("-q");
+                        lemma_nul_free_bytes_iff_nul_free_chars("-q"@);
+                        lemma_http_nul_free_implies_cli_nul_free(vstd::utf8::encode_utf8("-q"@));
+                    }
+                    "-q"
+                }
+                Self::SilentShowError => {
+                    proof {
+                        reveal_strlit("-sS");
+                        lemma_nul_free_bytes_iff_nul_free_chars("-sS"@);
+                        lemma_http_nul_free_implies_cli_nul_free(vstd::utf8::encode_utf8("-sS"@));
+                    }
+                    "-sS"
+                }
+                Self::GlobOff => {
+                    proof {
+                        reveal_strlit("--globoff");
+                        lemma_nul_free_bytes_iff_nul_free_chars("--globoff"@);
+                        lemma_http_nul_free_implies_cli_nul_free(
+                            vstd::utf8::encode_utf8("--globoff"@),
+                        );
+                    }
+                    "--globoff"
+                }
+                Self::RequestMethodFlag => {
+                    proof {
+                        reveal_strlit("-X");
+                        lemma_nul_free_bytes_iff_nul_free_chars("-X"@);
+                        lemma_http_nul_free_implies_cli_nul_free(vstd::utf8::encode_utf8("-X"@));
+                    }
+                    "-X"
+                }
+                Self::PostMethod => {
+                    proof {
+                        reveal_strlit("POST");
+                        lemma_nul_free_bytes_iff_nul_free_chars("POST"@);
+                        lemma_http_nul_free_implies_cli_nul_free(vstd::utf8::encode_utf8("POST"@));
+                    }
+                    "POST"
+                }
+                Self::MaxTimeFlag => {
+                    proof {
+                        reveal_strlit("--max-time");
+                        lemma_nul_free_bytes_iff_nul_free_chars("--max-time"@);
+                        lemma_http_nul_free_implies_cli_nul_free(
+                            vstd::utf8::encode_utf8("--max-time"@),
+                        );
+                    }
+                    "--max-time"
+                }
+                Self::WriteOutFlag => {
+                    proof {
+                        reveal_strlit("--write-out");
+                        lemma_nul_free_bytes_iff_nul_free_chars("--write-out"@);
+                        lemma_http_nul_free_implies_cli_nul_free(
+                            vstd::utf8::encode_utf8("--write-out"@),
+                        );
+                    }
+                    "--write-out"
+                }
+                Self::WriteOutHttpCode => {
+                    proof {
+                        reveal_strlit("\n%{http_code}");
+                        lemma_nul_free_bytes_iff_nul_free_chars("\n%{http_code}"@);
+                        lemma_http_nul_free_implies_cli_nul_free(
+                            vstd::utf8::encode_utf8("\n%{http_code}"@),
+                        );
+                    }
+                    "\n%{http_code}"
+                }
+                Self::ConfigFlag => {
+                    proof {
+                        reveal_strlit("-K");
+                        lemma_nul_free_bytes_iff_nul_free_chars("-K"@);
+                        lemma_http_nul_free_implies_cli_nul_free(vstd::utf8::encode_utf8("-K"@));
+                    }
+                    "-K"
+                }
+                Self::ConfigStdin => {
+                    proof {
+                        reveal_strlit("-");
+                        lemma_nul_free_bytes_iff_nul_free_chars("-"@);
+                        lemma_http_nul_free_implies_cli_nul_free(vstd::utf8::encode_utf8("-"@));
+                    }
+                    "-"
+                }
+            }
+        }
+
+        /// Convert this fixed `curl` token into a verified NUL-free [`CommandArg`].
+        pub(super) fn to_command_arg(self) -> (out: CommandArg)
+            ensures
+                out@ == self.spec_wire_bytes(),
+                spec_cli_bytes_nul_free(out@),
+        {
+            let raw = self.wire_str();
+            // `wire_str` proves NUL-freedom in Verus, so `try_new` always returns `Some`.
+            let validated = StaticArgStr::try_new(raw).unwrap_or(StaticArgStr::empty());
+            CommandArg::from_static_str(validated)
+        }
+    }
+
+    /// Canonical ordered UTF-8 byte sequence required for every `curl` POST invocation.
+    pub(super) open spec fn spec_expected_curl_argv_bytes(max_time_bytes: Seq<u8>) -> Seq<Seq<u8>> {
+        seq![
+            CurlFixedArg::DisableCurlrc.spec_wire_bytes(),
+            CurlFixedArg::SilentShowError.spec_wire_bytes(),
+            CurlFixedArg::GlobOff.spec_wire_bytes(),
+            CurlFixedArg::RequestMethodFlag.spec_wire_bytes(),
+            CurlFixedArg::PostMethod.spec_wire_bytes(),
+            CurlFixedArg::MaxTimeFlag.spec_wire_bytes(),
+            max_time_bytes,
+            CurlFixedArg::WriteOutFlag.spec_wire_bytes(),
+            CurlFixedArg::WriteOutHttpCode.spec_wire_bytes(),
+            CurlFixedArg::ConfigFlag.spec_wire_bytes(),
+            CurlFixedArg::ConfigStdin.spec_wire_bytes(),
+        ]
+    }
+
+    /// Spec predicate asserting `argv` passes `--globoff` to disable URL globbing.
+    pub(super) open spec fn spec_curl_argv_disables_globbing(argv: Seq<Seq<u8>>) -> bool {
+        exists|i: int|
+            0 <= i < argv.len()
+                && (#[trigger] argv[i]) == vstd::utf8::encode_utf8("--globoff"@)
+    }
+
+    /// Spec predicate asserting `argv` disables `.curlrc` first with `-q`.
+    pub(super) open spec fn spec_curl_argv_disables_curlrc_first(argv: Seq<Seq<u8>>) -> bool {
+        argv.len() > 0 && argv[0] == vstd::utf8::encode_utf8("-q"@)
+    }
+
+    /// Spec predicate asserting `argv` passes `-K -` so credentials and URLs stay on stdin.
+    pub(super) open spec fn spec_curl_argv_reads_stdin_config(argv: Seq<Seq<u8>>) -> bool {
+        exists|i: int|
+            0 <= i && i + 1 < argv.len()
+                && (#[trigger] argv[i]) == vstd::utf8::encode_utf8("-K"@)
+                && argv[i + 1] == vstd::utf8::encode_utf8("-"@)
+    }
+
+    /// Construct the runtime `curl` POST [`CommandArgs`] with `-q`, `--globoff`,
+    /// and `-K -` verified directly inside Verus.
+    pub(super) fn build_curl_command_args(max_time_arg: CommandArg) -> (out: CommandArgs)
+        ensures
+            out@.len() == CURL_ARGV_LEN,
+            out@.len() <= symbiote_adapter_cli::MAX_COMMAND_ARGS,
+            CommandArgs::spec_arg_bytes(out@) == spec_expected_curl_argv_bytes(max_time_arg@),
+            spec_curl_argv_disables_curlrc_first(CommandArgs::spec_arg_bytes(out@)),
+            spec_curl_argv_disables_globbing(CommandArgs::spec_arg_bytes(out@)),
+            spec_curl_argv_reads_stdin_config(CommandArgs::spec_arg_bytes(out@)),
+    {
+        let args: [CommandArg; CURL_ARGV_LEN] = [
+            CurlFixedArg::DisableCurlrc.to_command_arg(),
+            CurlFixedArg::SilentShowError.to_command_arg(),
+            CurlFixedArg::GlobOff.to_command_arg(),
+            CurlFixedArg::RequestMethodFlag.to_command_arg(),
+            CurlFixedArg::PostMethod.to_command_arg(),
+            CurlFixedArg::MaxTimeFlag.to_command_arg(),
+            max_time_arg,
+            CurlFixedArg::WriteOutFlag.to_command_arg(),
+            CurlFixedArg::WriteOutHttpCode.to_command_arg(),
+            CurlFixedArg::ConfigFlag.to_command_arg(),
+            CurlFixedArg::ConfigStdin.to_command_arg(),
+        ];
+        let out = CommandArgs::from_validated_array(args);
+        proof {
+            let argv = CommandArgs::spec_arg_bytes(out@);
+            assert(argv =~= spec_expected_curl_argv_bytes(max_time_arg@));
+            assert(argv[0] == vstd::utf8::encode_utf8("-q"@));
+            assert(argv[2] == vstd::utf8::encode_utf8("--globoff"@));
+            assert(argv[9] == vstd::utf8::encode_utf8("-K"@));
+            assert(argv[10] == vstd::utf8::encode_utf8("-"@));
+        }
+        out
+    }
+}
+
 pub(super) fn build_curl_command_spec_with_max_time(
     program: &ProgramName,
     stdin: CommandStdin,
     max_time_arg: CommandArg,
 ) -> CommandSpec {
-    let args = CommandArgs::from_validated_array([
-        static_command_arg!("-q"),
-        static_command_arg!("-sS"),
-        static_command_arg!("-X"),
-        static_command_arg!("POST"),
-        static_command_arg!("--max-time"),
-        max_time_arg,
-        static_command_arg!("--write-out"),
-        static_command_arg!("\n%{http_code}"),
-        static_command_arg!("-K"),
-        static_command_arg!("-"),
-    ]);
+    let args = build_curl_command_args(max_time_arg);
     CommandSpec { program: program.clone(), args, stdin, working_dir: None }
 }
 

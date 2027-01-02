@@ -168,6 +168,7 @@ fn wire(spec: &CommandSpec, config: &str, seconds: &str) -> Check {
                 == [
                     "-q",
                     "-sS",
+                    "--globoff",
                     "-X",
                     "POST",
                     "--max-time",
