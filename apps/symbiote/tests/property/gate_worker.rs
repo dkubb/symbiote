@@ -1,5 +1,6 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use proptest::prelude::*;
 use symbiote_adapter_cli::{
@@ -16,8 +17,8 @@ use symbiote_plan::{
     GATE_FAIL_GUARD, GATE_PASS_GUARD, MaxTaskTries, TaskAttempt, TaskId, TaskTryNumber,
 };
 use symbiote_runtime::{
-    CancelSignal, DispatchedJob, JobDeadlineTarget, JobReportCursor, JobReportSeq, OsTempIdPort,
-    ProducerProvenance, SessionBinding, SessionOriginDigest, SteeringGuidance, SystemClock,
+    CancelSignal, DispatchedJob, JobDeadlineTarget, JobReportCursor, JobReportSeq, ManualClock,
+    OsTempIdPort, ProducerProvenance, SessionBinding, SessionOriginDigest, SteeringGuidance,
     WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError,
 };
 
@@ -135,11 +136,11 @@ impl ProcessSpawner for PropGateSpawner {
 fn make_prop_port(
     outcomes: Vec<PropSpawnOutcome>,
     routes: GateRouteTable,
-) -> PlanGateWorkerPort<PropGateSpawner, SystemClock, OsTempIdPort> {
-    let clock = SystemClock::new();
+) -> PlanGateWorkerPort<PropGateSpawner, Arc<ManualClock>, OsTempIdPort> {
+    let clock = Arc::new(ManualClock::new());
     let shared = SharedSpawner::new(PropGateSpawner::new(outcomes));
-    let cli_spawner = PinnedWorktreeSpawner::new(shared.clone(), clock);
-    let gate_spawner = PinnedWorktreeSpawner::new(shared, clock);
+    let cli_spawner = PinnedWorktreeSpawner::new(shared.clone(), Arc::clone(&clock));
+    let gate_spawner = PinnedWorktreeSpawner::new(shared, Arc::clone(&clock));
     let provider_cfg = build_cli_provider_config(
         CliProviderKind::Agy,
         None,
@@ -151,7 +152,7 @@ fn make_prop_port(
     let ordered = ConcurrentCliWorkerPort::with_clock_and_temp_id(
         provider_cfg,
         cli_spawner,
-        clock,
+        Arc::clone(&clock),
         OsTempIdPort::new(),
         Vec::new(),
     )

@@ -1116,8 +1116,12 @@ pub(super) fn check_trial_exit(nonzero: u8) {
         let (key, mut route) = gate_route(vec![gate_cmd("check", None)]);
         route.attempt = None;
         let output = ProcessOutput::new(exit, "", "");
-        let mut port =
-            make_port(vec![SpawnOutcome::Ready(Ok(output))], BTreeMap::from([(key, route)]));
+        let clock = ManualClock::new();
+        let mut port = make_port_with_clock(
+            vec![SpawnOutcome::Ready(Ok(output))],
+            BTreeMap::from([(key, route)]),
+            &clock,
+        );
         port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
