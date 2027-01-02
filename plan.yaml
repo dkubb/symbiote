@@ -549,34 +549,24 @@ tasks:
   git_head_revision: a5b77c00993b9ab74baa53f6aeda11296115090d
   evidence: 'Moved 114 completed tasks with dag-chart archive --prune-completed-deps: 530 tasks before and after, no field changed except 34 depends_on lists of open tasks that lost only completed prerequisites. The plan has 56 first and 49 end tasks. dag-chart validate passes for both files. The live-plan test passes on the plan before and after the move. Claude Opus and GPT Sol reviewed the change in three rounds and the commit history, ending CLEAN.'
 - id: T-SDLC-CANONICAL-PLAN-YAML
-  title: Store plan.yaml in one canonical order and layout
+  title: Keep plan.yaml in the fixed order of dag-chart
   description: |-
-    Priority: Tier-2 feedback-loop top wave (prioritized alongside P0 CI speedups; plan.yaml conflicted in 21-23% of recent merges and is touched by 71/100 commits). Maturity: publishable. Two branches that both add a task to plan.yaml conflict, because both append at the end. Two tools also write different layouts: one wraps text at 80 columns, and dag-chart writes each text on one line. Each switch rewrites about 2,000 lines, and conflicted PR #102.
+    Maturity: publishable. Tier-2 feedback-loop wave. Two branches that both add a task conflict if both append it, and a merge can leave tasks out of order without a conflict. dag-chart now writes one fixed form, also for the order of depends_on, and plan.yaml has that form. What is missing is a check that keeps it.
 
-    A simulation of merges on the real plan.yaml (150 to 300 pairs of branches per case, using archived tasks as the "new" ones — treat as a guide and not exact predictions) gave these conflict rates, for appending / for the order below:
-    - each branch adds 1 task: 100% / 5%
-    - each adds a dependency: 0% / 0%
-    - each adds 2 tasks and finishes 1: 100% / 16%
-    - each adds 2 tasks, finishes 1 and adds a dependency: 100% / 21%
-    A stable topological sort was as bad as appending. Depth then ID (35%) and depth-first by ID (50%) were worse in the last case. Mixing the two layouts conflicted every time.
+    Decided: no own formatter in xtask. `dag-chart --file plan.yaml fmt` is the only writer. CI has no dag-chart, so the check is Rust code in xtask.
 
     Build:
-    1. `cargo xtask plan-fmt` (and a thin `just` wrapper) that rewrites plan.yaml:
-       - Order: topological, prerequisites first. Of all tasks whose prerequisites are already written, write the one with the smallest ID next (byte order). The result must not depend on the order of the input. Ignore prerequisites that are only in docs/plan-archive.yaml. Decide and document whether git_prerequisites count as well as depends_on.
-       - Layout: one fixed field order, quoting style and line wrapping, whatever tool wrote the file. Sort lists whose order has no meaning, such as depends_on.
-       - Safety: parse the result again and refuse to write if any task or field would change, apart from the order of tasks, fields and those lists. Fail without a write on a cycle, a duplicate ID or a YAML comment that would be lost.
-    2. `cargo xtask verify` fails if plan.yaml is not canonical, and names the command that repairs it. This also catches merges that succeed but leave the tasks out of order.
-    3. Update skills/symbiote-sdlc: edit through dag-chart, run plan-fmt before each commit that changes plan.yaml, and after a conflict resolve it and run plan-fmt again. Decide if the same form also applies to docs/plan-archive.yaml.
+    1. New check check_plan_yaml_order in xtask/src/verify_checks/plan_order.rs, run by cargo xtask verify. It fails on the first of these in plan.yaml:
+       - Order of tasks: of all tasks whose prerequisites in the plan are already written, the one with the smallest ID (byte order) comes next. Only depends_on counts, git_prerequisites do not.
+       - Order of depends_on: byte order.
+       - A cycle, which is reported before any wrong order.
+       The message names the task that stands in the wrong place, the one that belongs there, and the command that repairs the file. Only a wrong order recommends that command, since dag-chart cannot repair anything else.
+       Before that, a separate commit gives this check and the port budget check one strict reader of plan.yaml. It refuses a task graph that dag-chart refuses, for example depends_on: null, an unknown prerequisite, or a second YAML document. This plan has no baseline, so the reader also refuses baseline, baseline_gates and a task called main. dag-chart puts main and the baseline first in depends_on, and counts baseline_gates when it looks for cycles.
+    2. In a separate commit, skills/symbiote-sdlc: always edit plan.yaml with the installed dag-chart, never rearrange it by hand or script, and resolve conflicts with dag-chart merge-plan.
 
-    Acceptance:
-    - Property tests: any input order gives the same bytes; a second run changes nothing; prerequisites come first; no task data changes.
-    - A test in which two branches each add an unrelated task that lands in a different place merges without a conflict, and the result is canonical.
-    - dag-chart can read and edit the canonical file, and `validate` passes.
-    - Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.
+    Not part of this task: the layout of texts and fields, and docs/plan-archive.yaml.
 
-    Rollout: the first rewrite conflicts with every open branch that edits plan.yaml. Do it in its own commit with no other plan change, when few such PRs are open, and in the same PR as the verify check. Other branches then rebase: take plan.yaml from main, repeat their plan edits with dag-chart, and run plan-fmt.
-
-    Later, and not in this task: dag-chart could write this form itself.
+    Acceptance: table tests and property tests, each suite alone with 100% coverage of the new file. Property: for any plan without a cycle, the order built from the rule passes, and exchanging two neighbours or two prerequisites fails. The plan.yaml of the repository passes. Pass cargo xtask ci, coverage, verify, commit-msg and the publishable gate.
   status: pending
   assignee: https://github.com/dkubb
 - id: T-SDLC-CLEANROOM-DRILL-WAVE3
