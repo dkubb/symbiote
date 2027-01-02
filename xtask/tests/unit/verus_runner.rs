@@ -540,23 +540,23 @@ fn enforces_symbiote_provider_contract_verus_obligation_floor_at_55() {
 }
 
 #[test]
-fn enforces_symbiote_adapter_cli_verus_obligation_floor_at_859() {
+fn enforces_symbiote_adapter_cli_verus_obligation_floor_at_924() {
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-adapter-cli",
             "verus",
-            "verification results:: 859 verified, 0 errors\n",
+            "verification results:: 924 verified, 0 errors\n",
         ),
-        Ok((859, 859))
+        Ok((924, 924))
     );
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-adapter-cli",
             "verus",
-            "verification results:: 858 verified, 0 errors\n",
+            "verification results:: 923 verified, 0 errors\n",
         )
         .as_ref()
-        .is_err_and(|m| m.contains("858 < floor 859"))
+        .is_err_and(|m| m.contains("923 < floor 924"))
     );
 }
 

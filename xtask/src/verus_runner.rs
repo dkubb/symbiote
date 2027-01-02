@@ -79,7 +79,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     VerusObligationFloor { package: "symbiote", min_verified: 660, routing_min_verified: None },
     VerusObligationFloor {
         package: "symbiote-adapter-cli",
-        min_verified: 859,
+        min_verified: 924,
         routing_min_verified: None,
     },
     VerusObligationFloor {
