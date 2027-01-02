@@ -11,6 +11,7 @@ mod gherkin;
 mod glossary;
 mod import_resolver;
 mod json_schema;
+mod plan_order;
 mod plan_ports;
 mod plan_provenance;
 mod plan_tasks;
@@ -74,6 +75,7 @@ use import_resolver::{ImportTarget, push_unique_resolved_bounded, push_unique_ta
 pub(crate) use json_schema::check_generic_json_schema_id;
 #[cfg(test)]
 use json_schema::find_generic_json_schema_impl_missing_schema_id;
+use plan_order::check_plan_yaml_order;
 pub(crate) use plan_ports::check_plan_yaml_port_budget;
 #[cfg(test)]
 use plan_ports::{
@@ -367,6 +369,15 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         revisit_when: "symbiote-plan compiles multi-layer PlanFork and PlanJoin trees that lift the flat 64-port ceiling",
     },
     VerifyCheckDescriptor {
+        name: "check_plan_yaml_order",
+        stratum: WorkStratum::L4Governance,
+        rule: "Keep plan.yaml tasks and depends_on lists in dag-chart's canonical order.",
+        distinction: "Detects task and prerequisite order drift after concurrent plan edits.",
+        origin_task: "T-SDLC-CANONICAL-PLAN-YAML",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/plan_order.rs::check_plan_yaml_order) (active)",
+        revisit_when: "CI can use dag-chart to check canonical plan ordering directly",
+    },
+    VerifyCheckDescriptor {
         name: "check_constraint_provenance",
         stratum: WorkStratum::L4Governance,
         rule: "Require structured provenance (origin_task, enforcement_owner with active/planned status, and live Revisit when: triggers with zero completed task IDs) on all preferences, verify descriptors, and allowlists.",
@@ -513,6 +524,7 @@ pub(crate) fn run_all(
             RatchetVerifyCheck::XtaskCommandDocParity => check_xtask_command_doc_parity(repo_root),
             RatchetVerifyCheck::PlanYamlProvenance => check_plan_yaml_provenance(repo_root),
             RatchetVerifyCheck::PlanYamlPortBudget => check_plan_yaml_port_budget(repo_root),
+            RatchetVerifyCheck::PlanYamlOrder => check_plan_yaml_order(repo_root),
             RatchetVerifyCheck::ConstraintProvenance => check_constraint_provenance(repo_root),
             RatchetVerifyCheck::PreferencesUnionProvenance => {
                 crate::preferences::check_preferences_union_provenance(repo_root)

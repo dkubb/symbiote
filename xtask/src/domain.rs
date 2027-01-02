@@ -2376,6 +2376,9 @@ mod ratchet_verify_check_set {
         /// Enforce `plan.yaml` root/leaf port budget limits.
         #[verin(wire = "check_plan_yaml_port_budget")]
         PlanYamlPortBudget,
+        /// Enforce canonical `plan.yaml` task and prerequisite order.
+        #[verin(wire = "check_plan_yaml_order")]
+        PlanYamlOrder,
         /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
         #[verin(wire = "check_constraint_provenance")]
         ConstraintProvenance,
@@ -2482,6 +2485,9 @@ mod verify_check {
         /// Enforce `plan.yaml` root/leaf port budget limits.
         #[verin(wire = "check_plan_yaml_port_budget")]
         PlanYamlPortBudget,
+        /// Enforce canonical `plan.yaml` task and prerequisite order.
+        #[verin(wire = "check_plan_yaml_order")]
+        PlanYamlOrder,
         /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
         #[verin(wire = "check_constraint_provenance")]
         ConstraintProvenance,
@@ -4341,6 +4347,9 @@ verin::verus! {
                 VerifyCheck::PlanYamlPortBudget => {
                     VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlPortBudget)
                 }
+                VerifyCheck::PlanYamlOrder => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlOrder)
+                }
                 VerifyCheck::ConstraintProvenance => {
                     VerifyCheckKind::Ratchet(RatchetVerifyCheck::ConstraintProvenance)
                 }
@@ -4441,6 +4450,9 @@ verin::verus! {
                 VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlPortBudget) => {
                     VerifyCheck::PlanYamlPortBudget
                 }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlOrder) => {
+                    VerifyCheck::PlanYamlOrder
+                }
                 VerifyCheckKind::Ratchet(RatchetVerifyCheck::ConstraintProvenance) => {
                     VerifyCheck::ConstraintProvenance
                 }
@@ -4540,6 +4552,7 @@ verin::verus! {
                 Self::PlanYamlPortBudget => {
                     VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlPortBudget)
                 }
+                Self::PlanYamlOrder => VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlOrder),
                 Self::ConstraintProvenance => {
                     VerifyCheckKind::Ratchet(RatchetVerifyCheck::ConstraintProvenance)
                 }
