@@ -567,8 +567,12 @@ tasks:
     Not part of this task: the layout of texts and fields, and docs/plan-archive.yaml.
 
     Acceptance: table tests and property tests, each suite alone with 100% coverage of the new file. Property: for any plan without a cycle, the order built from the rule passes, and exchanging two neighbours or two prerequisites fails. The plan.yaml of the repository passes. Pass cargo xtask ci, coverage, verify, commit-msg and the publishable gate.
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  git_branch: dkubb/add/plan-order-check
+  git_base_revision: 484674d7ec7ee2b1802e38268037d2ec217426f3
+  git_head_revision: d080e970de90fc35f360bdd130d421f4a0dc647a
+  evidence: 'Written by GPT through sym run-plan with a hidden gate, and simplified by Claude after review. 200 hidden plans were judged by dag-chart: the check agrees on 197, and refuses three that use a task called main or baseline_gates on purpose. The unit tests alone and the property tests alone each reach every region, function, line and branch of plan_tasks.rs, plan_order.rs and plan_ports.rs. cargo xtask gate --level publishable passed on both code commits. Claude Opus and Gemini Neon reviewed four rounds and ended CLEAN, including the history. cargo xtask verify, docs, lint and commit-msg passed on macOS arm64; CI runs the rest.'
 - id: T-SDLC-CLEANROOM-DRILL-WAVE3
   title: Execute Wave-3 clean-room rebuild drill on high-churn crate
   description: 'Maturity: publishable. Extend the blind clean-room specification rebuild drill (after T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS completes external black-box [[test]] migration) to a stabilized high-churn mid- or outer-tier crate (starting with symbiote-babl-runner or symbiote-runtime): (1) export a history-free snapshot (git archive), delete src/, and rebuild strictly from spec/features/*.feature, spec/GLOSSARY.md, docs/architecture.md, docs/verification.md, and standalone external black-box tests (Phase A); (2) compile downstream workspace consumers against the rebuilt crate (Phase B); (3) feed every missing observable boundary distinction, error precedence rule, glossary term, or undocumented API contract back into living spec/features/*.feature, spec/GLOSSARY.md, and external black-box tests (deleting the scratch rebuild rather than keeping a narrative drill log in docs/). Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
