@@ -769,6 +769,20 @@ stratum rubric plus compact hard constraints:
       `skills/symbiote-sdlc/references/recursive-ratchet.md`) (`active`).
     - `Revisit when:` every SDLC workflow transition is encoded directly as an
       executable `sym` Petri-net workflow and no manual bootstrap rung remains.
+- **Keep Markdown docs free of defensive shell scripts:** Restrict Markdown
+    documentation (`skills/`, `spec/`, `docs/`) to crisp policy contracts and
+    short command illustrations without multi-line defensive bash or zsh
+    scripts, control-flow loops, or shell portability workarounds. Encode
+    defensive workflow checks and automation in tested Rust under `xtask`
+    (`planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`,
+    `planned (T-XTASK-CI-CANCEL-LOCAL-FAILURE)`).
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CHARACTERIZATION-AND-EXTERNALIZED-PR-FLOW`.
+    - `enforcement_owner`: `prose/rubric`
+      (`skills/symbiote-sdlc/references/workflow-nets.md` and
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`) (`active`).
+    - `Revisit when:` `cargo xtask docs` or `cargo xtask verify` mechanically
+      flags multi-line control-flow shell blocks in checked-in Markdown docs.
 - **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
     engine, not only as a gate. When a DST oracle holds across thousands of
     seeds and captures a durable system law, promote that invariant upward into

@@ -205,17 +205,13 @@ cargo xtask rti --jobs 4 --fast --verbose                # uncommitted edits
 cargo xtask rti --jobs 4 --fast --verbose HEAD           # latest commit
 cargo xtask rti --jobs 4 --fast --verbose "${BASE_REF}.." # checkpoint range
 
-# Stage 2 parallel coverage-only pass alongside LLM review (without --mutate;
-# invoke $RTI_BIN directly because `cargo xtask rti` always adds --mutate
-# unless --fast is passed; confirm BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD
-# (resetting to BASE_REF if stale per workflow-nets.md §2), require a
-# clean checkout at HEAD == REVIEWED_HEAD, verify working_tree == REVIEWED_TREE,
-# and advance LAST_VERIFIED only across a contiguous prefix cleared by RTI
-# exit 0 with matching working_tree):
-LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
-test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD" &&
-  test -z "$(git status --porcelain)" &&
-  PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
+# Stage 2 parallel coverage-only pass alongside LLM review (without --mutate).
+# Invoke $RTI_BIN directly because `cargo xtask rti` always adds --mutate
+# unless --fast is passed. Require a clean checkout at HEAD == REVIEWED_HEAD,
+# initialize LAST_VERIFIED to BASE_REF (staying within
+# BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD per workflow-nets.md §2), and
+# verify RTI reports working_tree == REVIEWED_TREE:
+PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
   RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
   "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
   "${LAST_VERIFIED}..${REVIEWED_HEAD}"
@@ -343,24 +339,11 @@ cargo llvm-cov --package <PKG> --all-features --lib --show-missing-lines \
   (For external `[[test]]` crates, pass `--test property` or `--test unit`
   instead of `--lib`.)
 
-- **Surviving mutant (`RTI survived`)**: extract line numbers, failing suite,
-  and source diff, then tighten types/code or add targeted assertions in the
-  surviving suite until `RTI passed` with 0 survivors:
-
-```bash
-RUN_DIR=target/rti/run-<ID>
-FILE=<REL_FILE_PATH>
-jq -r --slurpfile ev "$RUN_DIR/events.jsonl" '
-  ($ev | map(select(.kind == "mutant_verdict"
-      and (.details.evidence.suites | contains(["survived"]))))
-    | map({key: .mutant, value: .details.evidence.suites}) | from_entries) as $s |
-  .selected[].candidate | select($s[.id] != null)
-  | "\(.start) \(.end) \($s[.id] | join("/")) \(.original) => \(.replacement)"
-' "$RUN_DIR/campaign.json" | while read -r s e st rest; do
-  line=$(head -c "$s" "$FILE" | wc -l)
-  echo "L$((line + 1)) [$st] $rest"
-done
-```
+- **Surviving mutant (`RTI survived`)**: inspect `mutant_verdict` events with
+  `survived` suites in `target/rti/run-<ID>/events.jsonl`, match their mutant
+  IDs to the byte offsets and replacement diffs in
+  `target/rti/run-<ID>/campaign.json`, and tighten types, code, or targeted
+  assertions in the surviving suite until `RTI passed` with 0 survivors.
 
 ## 8. DST-Lag Prevention Gates and Evidence `[L2]`
 

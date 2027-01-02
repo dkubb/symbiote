@@ -277,10 +277,13 @@ qualifies):
   with fail-closed GitHub artifact pruning) are
   `planned (T-ARCH-EXTERNAL-EVENT-CONTRACT)` through
   `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
-- **Manual-first ("as-if" tool) adoption:** Practice newly identified,
-  ratified good practices immediately at the `Prose` rung ahead of planned
-  automation (`spec/PREFERENCES.md` §4), feeding dogfood friction back into
-  planned tool specs via `Outputs` §5 before coding.
+- **Manual-first ("as-if" tool) adoption and prose discipline:** Practice
+  newly identified, ratified good practices immediately at the `Prose` rung
+  ahead of planned automation (`spec/PREFERENCES.md` §4), feeding dogfood
+  friction back into planned tool specs via `Outputs` §5 before coding. Keep
+  Markdown docs to crisp contracts and short command illustrations — encode
+  defensive workflow automation in tested Rust `xtask`, never multi-line shell
+  scripts or control-flow loops in prose.
 - **Ratchet bindings**: track all four defect-convergence signals and burn down
   the **weakness ledger** per `spec/PREFERENCES.md` §4 (`Outputs` §5,
   `plan.yaml`, `cargo xtask dst-canary`, `xtask` negative-control tests, and

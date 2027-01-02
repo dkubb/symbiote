@@ -101,10 +101,7 @@ and coverage evidence):
 
 ```bash
 BASE_REF=$(git merge-base "origin/${TARGET_BRANCH}" HEAD)
-# Prerequisite: confirm BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD, else reset to BASE_REF
-LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
 REVIEWED_HEAD=$(git rev-parse HEAD)
-REVIEWED_TREE=$(git rev-parse "${REVIEWED_HEAD}^{tree}")
 git diff "${BASE_REF}..${REVIEWED_HEAD}" > /path/outside-review/patch.diff
 ```
 
@@ -317,16 +314,11 @@ claude -p --model "$CLAUDE_MODEL" --permission-mode plan \
   --no-session-persistence --tools "Read,Grep,Glob" --strict-mcp-config \
   -- "<focused review prompt>"
 
-# Parallel independent coverage check on the exact same REVIEWED_HEAD (run on
-# a clean checkout at HEAD == REVIEWED_HEAD in the warm active worktree while
-# reviewers run; verify reported working_tree == REVIEWED_TREE; hold edits
-# until it exits; confirm BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD (reset
-# to BASE_REF if stale) and advance LAST_VERIFIED only
-# across a contiguous prefix cleared by RTI exit 0 with matching working_tree):
-LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
-test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD" &&
-  test -z "$(git status --porcelain)" &&
-  PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
+# Parallel independent coverage check on a clean checkout at REVIEWED_HEAD in
+# the warm active worktree (keeping BASE_REF <= LAST_VERIFIED <= REVIEWED_HEAD
+# and advancing LAST_VERIFIED only across a contiguous prefix cleared by RTI
+# exit 0 with matching working_tree == REVIEWED_TREE):
+PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
   RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
   "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
   "${LAST_VERIFIED}..${REVIEWED_HEAD}"
@@ -465,6 +457,9 @@ after the Stage 3 tip passes its gates):
   `CHAR_COMMIT`/`FIX_COMMIT` OIDs and failure witness in the exported
   `commit-range.txt` for `LENS-HISTORY`.
 
+- **No defensive shell scripts in Markdown docs:** Keep Markdown docs free of
+  multi-line defensive shell scripts per `spec/PREFERENCES.md` §4.
+
 - **Standard tier**: requires `LENS-HISTORY: VERDICT: CLEAN` from **one**
   non-author reviewer on the rewritten commit range before Stage 4 starts.
 - **Frontier tier**: requires `LENS-HISTORY: VERDICT: CLEAN` from **both**
@@ -482,21 +477,9 @@ witness before handing `/path/outside-history/commit-range.txt` to
 `LENS-HISTORY`:
 
 ```bash
-# Before history rewrite:
-PRE_TREE=$(git rev-parse 'HEAD^{tree}')
-# ... normalize unshared commits into canonical atomic-changes sequence ...
-# After history rewrite:
-POST_TREE=$(git rev-parse 'HEAD^{tree}')
-
-test "$PRE_TREE" = "$REVIEWED_TREE" &&
-  test "$POST_TREE" = "$PRE_TREE" &&
-  {
-    printf 'REVIEWED_TREE=%s\nPRE_TREE=%s\nPOST_TREE=%s\n\n' \
-      "$REVIEWED_TREE" "$PRE_TREE" "$POST_TREE"
-    TZ=UTC git log --reverse --diff-merges=separate --date=iso-strict-local \
-      --format='commit %H%ntree %T%nparents %P%nAuthor: %an <%ae>%nAuthorDate: %ad%nCommit: %cn <%ce>%nCommitDate: %cd%n%n%B' \
-      -p "${BASE_REF}..HEAD"
-  } > /path/outside-history/commit-range.txt
+PRE_TREE=$(git rev-parse 'HEAD^{tree}')   # after confirming remote Draft head matches PINNED_DRAFT_SHA
+# ... normalize unshared commits locally and confirm POST_TREE == PRE_TREE == REVIEWED_TREE ...
+TZ=UTC git log --reverse --diff-merges=separate --date=iso-strict-local --format='commit %H%ntree %T%nparents %P%nAuthor: %an <%ae>%nAuthorDate: %ad%nCommit: %cn <%ce>%nCommitDate: %cd%n%n%B' -p "${BASE_REF}..HEAD" >> /path/outside-history/commit-range.txt
 ```
 
 ```yaml

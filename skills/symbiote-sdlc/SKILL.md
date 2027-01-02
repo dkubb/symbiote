@@ -127,8 +127,8 @@ full per-commit `publishable` gates including direct
 `cargo xtask rti --jobs 4 --verbose HEAD` (or `HEAD^1..HEAD` on merges) per
 [`references/gates.md`](references/gates.md) §1 and
 [`references/workflow-nets.md`](references/workflow-nets.md) §3), immediate
-manual-first ("as-if" tool) adoption of newly ratified practices
-(`spec/PREFERENCES.md` §4), sequential
+manual-first ("as-if" tool) adoption of newly ratified practices and banning
+defensive shell scripts in Markdown docs (`spec/PREFERENCES.md` §4), sequential
 `rti --mutate` per checkout, never treat `rti` exit `2` as pass,
 pre-finalization two-tier cross-model review per
 [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4, and
@@ -299,11 +299,13 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
 - Run pre-finalization two-tier cross-model review (`recursive-ratchet.md` §4)
   on non-trivial `publishable` PRs, trip `T-ARCH-*`/`T-RATCHET-*` at `>= 2`
   recurrences, and verify every contract clause before marking `completed`.
-- Apply the **manual-first ("as-if" tool) adoption rule**
-  (`spec/PREFERENCES.md` §4,
+- Apply the **manual-first ("as-if" tool) adoption rule** and keep Markdown
+  docs free of defensive shell scripts (`spec/PREFERENCES.md` §4,
   [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §6):
-  practice newly ratified practices immediately at the `Prose` rung and log
-  dogfood friction in `Outputs` §5 for planned tool specs.
+  practice newly ratified practices immediately at the `Prose` rung, log
+  dogfood friction in `Outputs` §5 for planned tool specs, and implement
+  defensive workflow automation in tested Rust `xtask` rather than Markdown
+  shell blocks.
 - Schedule `T-RATCHET-*` milestones to audit `cargo xtask preferences`,
   backtest `<fix-commit>~1` detectors, promote recurring rules leftward into
   types/proofs/Clippy/`xtask verify` (never permanent `ast-grep` CI rules),
@@ -352,7 +354,7 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   zero `[WIP]` or `fixup!` commits, `cargo xtask commit-msg`, zero unresolved
   review threads, and `PRE_TREE == POST_TREE` normalization (preserving
   2-commit characterization-to-fix history, hybrid check, and genealogy on bug
-  fixes)
+  fixes, plus zero defensive shell scripts on Markdown doc PRs)
   before marking Ready for Review and running `cargo xtask merge-pr`.
 - Product commits and SDLC/SOP commits stayed separate. No worker self-approved
   a policy or gate relaxation.
