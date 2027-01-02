@@ -20,7 +20,7 @@ binds only Symbiote's exact commands, tooling, and layouts.
 Symbiote gate bindings:
 
 - **Test runners**: `cargo xtask test`, `coverage`, and `dst-cov` use
-  `cargo-nextest` (pinned `0.9.152` in CI, with `.config/nextest.toml` setting
+  `cargo-nextest` (pinned `0.9.155` in CI, with `.config/nextest.toml` setting
   `retries = 0`). Doctests run via `cargo test --workspace --doc`.
 - **Actions lockfile**: after editing `.github/workflows/*.yml`, run
   `gh actions-lock` and verify with `gh actions-lock --verify` and
@@ -206,7 +206,7 @@ LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
 test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD" &&
   test -z "$(git status --porcelain)" &&
   PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
-  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
+  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2027-01-01}" \
   "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
   "${LAST_VERIFIED}..${REVIEWED_HEAD}"
 

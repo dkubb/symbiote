@@ -271,7 +271,7 @@ LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
 test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD" &&
   test -z "$(git status --porcelain)" &&
   PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
-  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
+  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2027-01-01}" \
   "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
   "${LAST_VERIFIED}..${REVIEWED_HEAD}"
 ```
