@@ -1,11 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
-)]
-
-#[path = "../support/worker_wait.rs"]
-mod worker_wait;
-
 use core::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -13,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
-use symbiote_adapter_cli::{FakeProcessRunner, ThreadedProcessSpawner};
+use symbiote_adapter_cli::FakeProcessRunner;
 use symbiote_scheduler::Capacity;
 
 use crate::execute_plan_with_spawner_and_clock;
@@ -636,10 +628,11 @@ mod execute_plan_with_spawner_and_clock {
                 ),
             ] {
                 let case_opts = RunPlanOptions { worker_mode, catalog, ..base_opts.clone() };
+                let mut runner = FakeProcessRunner::new();
                 let out = execute_plan_with_spawner(
                     &case_opts,
-                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                    std::thread::sleep,
+                    crate::SyncRunnerSpawner(&mut runner),
+                    |_| {},
                     |_| {},
                 );
                 if let Some(expected_field) = expect_err_field {
@@ -1512,8 +1505,12 @@ mod execute_plan_with_spawner_and_clock {
                 })
                 .to_string(),
             );
-            let (first_spawner, first_sleep) = worker_wait::tracked_threaded_spawner(r1);
-            let first = execute_plan_with_spawner(&fresh, first_spawner, first_sleep, |_| {});
+            let first = execute_plan_with_spawner(
+                &fresh,
+                crate::SyncRunnerSpawner(&mut r1),
+                |_| {},
+                |_| {},
+            );
             let is_resumable = matches!(
                 first,
                 Err(crate::session::AppError::TickBudgetExceeded {
@@ -1575,10 +1572,13 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<32>(),
                 ..fresh
             };
-            let (resume_spawner, resume_sleep) =
-                worker_wait::tracked_threaded_spawner(FakeProcessRunner::new());
-            let resumed =
-                execute_plan_with_spawner(&resume_opts, resume_spawner, resume_sleep, |_| {});
+            let mut resume_runner = FakeProcessRunner::new();
+            let resumed = execute_plan_with_spawner(
+                &resume_opts,
+                crate::SyncRunnerSpawner(&mut resume_runner),
+                |_| {},
+                |_| {},
+            );
             prop_assert!(resumed.is_err());
         }
 
@@ -4859,7 +4859,7 @@ mod complete_execution_and_runner {
     use symbiote_adapter_cli::{
         CliExecutionMode, CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
         ProcessOutput, ProcessSpawner, SharedBuildCacheMode, SpawnedProcess,
-        ThreadedProcessSpawner, WorkerProgressTelemetry,
+        WorkerProgressTelemetry,
     };
     use symbiote_context::{Context, ContextId, ContextStore};
     use symbiote_event_log::{EventId, Proposal};
@@ -5049,9 +5049,7 @@ mod complete_execution_and_runner {
     struct PropDrainWait;
 
     impl DrainWaitPort for PropDrainWait {
-        fn wait(&self, _kind: DrainWaitKind, _duration: Duration) {
-            std::thread::yield_now();
-        }
+        fn wait(&self, _kind: DrainWaitKind, _duration: Duration) {}
     }
 
     struct IdlePropWorker;
@@ -5151,13 +5149,13 @@ mod complete_execution_and_runner {
 
     fn run_ports(
         opts: &RunPlanOptions,
-        runner: FakeProcessRunner,
+        mut runner: FakeProcessRunner,
         interrupt: bool,
     ) -> Result<PlanExecutionOutput, AppError> {
         let flag = AtomicBool::new(interrupt);
         crate::execute_plan_with_ports(
             opts,
-            ThreadedProcessSpawner::new(runner),
+            crate::SyncRunnerSpawner(&mut runner),
             &ManualClock::new(),
             &OsTempIdPort::new(),
             &PropDrainWait,
@@ -5600,14 +5598,14 @@ tasks:
                             prop_assert!(g_res.is_ok());
                         }
 
-                        // Exact 4th tick single-task failure -> finish_budget_stop_dyn Halted(Idle) (execution.rs:711-712)!
-                        let mut opts_halt4 = opts_base.clone();
-                        opts_halt4.max_ticks = MaxTicks::const_new::<4>();
-                        let mut h4_runner = FakeProcessRunner::new();
-                        h4_runner.push_error(ProcessError::NoScriptedResponse);
-                        let h4_res = run_ports(&opts_halt4, h4_runner, false);
-                        let is_h4_idle = matches!(h4_res, Err(AppError::SessionHalted(HaltKind::Idle)));
-                        prop_assert!(is_h4_idle);
+                        // Exact 3rd tick single-task spawn failure -> finish_budget_stop_dyn Halted(Idle)!
+                        let mut opts_halt3 = opts_base.clone();
+                        opts_halt3.max_ticks = MaxTicks::const_new::<3>();
+                        let mut h3_runner = FakeProcessRunner::new();
+                        h3_runner.push_error(ProcessError::NoScriptedResponse);
+                        let h3_res = run_ports(&opts_halt3, h3_runner, false);
+                        let is_h3_idle = matches!(h3_res, Err(AppError::SessionHalted(HaltKind::Idle)));
+                        prop_assert!(is_h3_idle);
 
                         // Durable run with max_ticks = 1 -> has_drain_work == false at tick budget (execution.rs:1117)!
                         let state_t1 = tmp.0.join("state_t1");
@@ -6185,6 +6183,43 @@ tasks:
             let snap_t2 = WorkerProgressTelemetry { job_id: j2, elapsed_ms: 500, bytes_observed: 0, idle_ms: 0 };
             tracker.emit_completed(j2, Some(snap_t2), &mut |line| emitted.push(line.to_owned()));
             prop_assert_eq!(emitted.len(), 5);
+
+            // Signal-emitter path inside emit_active driven deterministically with no real clock
+            let telem_root = PropPlanDir::new()?;
+            let telem_dir = telem_root.0.join("telemetry_state");
+            fs::create_dir_all(&telem_dir)?;
+            let mut emitter_tracker = TelemetryEmissionTracker::for_state_dir(Some(&telem_dir));
+            let mut emitter_lines = Vec::new();
+            let snap_over1 = WorkerProgressTelemetry {
+                job_id: j2,
+                elapsed_ms: 60_001,
+                bytes_observed: 0,
+                idle_ms: 0,
+            };
+            let snap_over2 = WorkerProgressTelemetry {
+                job_id: j2,
+                elapsed_ms: 60_002,
+                bytes_observed: 0,
+                idle_ms: 0,
+            };
+            emitter_tracker
+                .emit_active(&[snap_over1], &mut |line| emitter_lines.push(line.to_owned()));
+            emitter_tracker
+                .emit_active(&[snap_over2], &mut |line| emitter_lines.push(line.to_owned()));
+            prop_assert_eq!(emitter_lines.len(), 2);
+            let mut warn_buf = Vec::new();
+            emitter_tracker.release_signal_emitter(&mut warn_buf);
+            prop_assert!(warn_buf.is_empty());
+            let raw_log = fs::read_to_string(
+                telem_dir.join(symbiote_runtime::BABL_SIGNAL_LOG_FILE_NAME),
+            )?;
+            let sig_lines: Vec<&str> =
+                raw_log.lines().filter(|line| !line.trim().is_empty()).collect();
+            prop_assert_eq!(sig_lines.len(), 1);
+            let val: serde_json::Value = serde_json::from_str(sig_lines[0])?;
+            let summary = val["event"]["body"]["summary"].as_str().unwrap_or("");
+            prop_assert!(summary.contains("latency excursion on job 2"));
+            prop_assert!(summary.contains("60001"));
 
             if let (Ok(tmp), Ok(oid)) = (PropPlanDir::new(), GitCommitOid::try_new(oid_hex)) {
                 // active_worktree_starts: incomplete span included, completed span excluded
