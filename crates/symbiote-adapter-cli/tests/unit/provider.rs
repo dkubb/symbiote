@@ -1019,6 +1019,41 @@ mod build_command_spec {
         });
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn enforces_agy_argv_boundary_in_utf8_bytes_not_char_count() {
+        let agy_cfg = CliProviderConfig::agy();
+
+        // Characterization of pre-fix behavior: both 131_063-byte and 131_064-byte
+        // UTF-8 prompts (same 65_532 char count) currently emit --print= args,
+        // producing 131_072 bytes (131_073 with NUL) on the 131_064-byte input.
+        let mut utf8_exact_raw = "é".repeat(65_531);
+        utf8_exact_raw.push('a');
+        assert_eq!((utf8_exact_raw.chars().count(), utf8_exact_raw.len()), (65_532, 131_063));
+        let utf8_exact = PromptText::try_new(utf8_exact_raw).expect("utf8 131063");
+        let utf8_spec = build_command_spec(&agy_cfg, &utf8_exact);
+        assert_eq!(
+            utf8_spec
+                .args
+                .iter()
+                .find(|arg| arg.as_str().starts_with("--print="))
+                .map(|arg| arg.as_str().len()),
+            Some(crate::MAX_COMMAND_ARG_BYTES)
+        );
+
+        let utf8_over_raw = "é".repeat(65_532);
+        assert_eq!((utf8_over_raw.chars().count(), utf8_over_raw.len()), (65_532, 131_064));
+        let utf8_over = PromptText::try_new(utf8_over_raw).expect("utf8 131064");
+        let utf8_over_spec = build_command_spec(&agy_cfg, &utf8_over);
+        assert_eq!(
+            utf8_over_spec
+                .args
+                .iter()
+                .find(|arg| arg.as_str().starts_with("--print="))
+                .map(|arg| arg.as_str().len()),
+            Some(crate::MAX_COMMAND_ARG_BYTES + 1)
+        );
+    }
 }
 
 mod build_command_spec_with_output_schema {

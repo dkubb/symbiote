@@ -506,6 +506,36 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-06`).
+#[test]
+fn acli_06_agy_argv_prompt_enforces_linux_max_arg_strlen_in_utf8_bytes() {
+    // Characterization of pre-fix behavior: 131_064-byte ASCII and multibyte UTF-8
+    // prompts currently emit a 131_072-byte --print= arg (131_073 bytes with NUL,
+    // exceeding Linux MAX_ARG_STRLEN), while codex delivers 131_072 bytes on stdin.
+    let agy_max = PromptText::try_new("a".repeat(131_063)).expect("131063-byte prompt");
+    let agy_over = PromptText::try_new("a".repeat(131_064)).expect("131064-byte prompt");
+    let codex_max = PromptText::try_new("a".repeat(131_072)).expect("131072-byte prompt");
+    let agy_max_spec = build_command_spec(&CliProviderConfig::agy(), &agy_max);
+    assert_eq!(agy_max_spec.args.last().map(|arg| arg.as_str().len()), Some(131_071));
+    let agy_over_spec = build_command_spec(&CliProviderConfig::agy(), &agy_over);
+    assert_eq!(agy_over_spec.args.last().map(|arg| arg.as_str().len()), Some(131_072));
+    let codex_max_spec = build_command_spec(&CliProviderConfig::codex(), &codex_max);
+    assert_eq!(codex_max_spec.stdin.as_str().len(), 131_072);
+
+    let mut utf8_exact_raw = "é".repeat(65_531);
+    utf8_exact_raw.push('a');
+    assert_eq!((utf8_exact_raw.chars().count(), utf8_exact_raw.len()), (65_532, 131_063));
+    let utf8_exact = PromptText::try_new(utf8_exact_raw).expect("utf8 131063-byte prompt");
+    let utf8_exact_spec = build_command_spec(&CliProviderConfig::agy(), &utf8_exact);
+    assert_eq!(utf8_exact_spec.args.last().map(|arg| arg.as_str().len()), Some(131_071));
+
+    let utf8_over_raw = "é".repeat(65_532);
+    assert_eq!((utf8_over_raw.chars().count(), utf8_over_raw.len()), (65_532, 131_064));
+    let utf8_over = PromptText::try_new(utf8_over_raw).expect("utf8 131064-byte prompt");
+    let utf8_over_spec = build_command_spec(&CliProviderConfig::agy(), &utf8_over);
+    assert_eq!(utf8_over_spec.args.last().map(|arg| arg.as_str().len()), Some(131_072));
+}
+
 /// Bound to `spec/features/adapter-cli.feature` (`@ACLI-07`).
 #[test]
 fn acli_07_schema_and_prompt_export_closed_definitions_deterministically() {
