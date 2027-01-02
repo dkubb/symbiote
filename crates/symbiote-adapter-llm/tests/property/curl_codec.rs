@@ -327,3 +327,71 @@ mod build_curl_stdin_config {
         }
     }
 }
+
+mod build_curl_argv {
+    use core::num::NonZeroU16;
+
+    use symbiote_runtime::ManualClock;
+
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn always_emits_globoff_and_canonical_argv_for_glob_bearing_urls(
+            left in "[a-z0-9]{1,8}",
+            right in "[a-z0-9]{1,8}",
+            lo in 0u8..=4,
+            hi in 5u8..=9,
+            timeout_raw in 1u16..=600,
+        ) {
+            let url_raw = format!(
+                "https://api.example.com/v1/items/[{lo}-{hi}]?region={{{left},{right}}}"
+            );
+            let url = EndpointUrl::from_str(&url_raw)
+                .map_err(|err| TestCaseError::fail(format!("url failed: {err}")))?;
+            let body = HttpBody::from_str(r#"{"ok":true}"#)
+                .map_err(|err| TestCaseError::fail(format!("body failed: {err}")))?;
+            let timeout_secs = NonZeroU16::new(timeout_raw)
+                .and_then(|nz| TimeoutSecs::try_new(nz).ok())
+                .ok_or_else(|| TestCaseError::fail("timeout construction failed"))?;
+            let req = HttpRequest {
+                url,
+                headers: HttpHeaders::for_json_request(None),
+                body,
+                timeout_secs,
+            };
+
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout("{}\n200");
+            let mut transport = CurlHttpTransport::with_clock(runner, ManualClock::new());
+            transport
+                .post_json(&req)
+                .map_err(|err| TestCaseError::fail(format!("post_json failed: {err}")))?;
+            let recorded = transport.runner().recorded();
+            prop_assert_eq!(recorded.len(), 1);
+            let spec = &recorded[0];
+            let args: Vec<&str> =
+                spec.args.iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
+            let expected_timeout = timeout_raw.to_string();
+            prop_assert_eq!(args.len(), 11);
+            prop_assert_eq!(args[0], "-q");
+            prop_assert_eq!(args[1], "-sS");
+            prop_assert_eq!(args[2], "--globoff");
+            prop_assert_eq!(args[3], "-X");
+            prop_assert_eq!(args[4], "POST");
+            prop_assert_eq!(args[5], "--max-time");
+            prop_assert_eq!(args[6], expected_timeout.as_str());
+            prop_assert_eq!(args[7], "--write-out");
+            prop_assert_eq!(args[8], "\n%{http_code}");
+            prop_assert_eq!(args[9], "-K");
+            prop_assert_eq!(args[10], "-");
+            let first_line = spec
+                .stdin
+                .as_str()
+                .lines()
+                .next()
+                .ok_or_else(|| TestCaseError::fail("missing url config line"))?;
+            prop_assert_eq!(reference_unescape_curl_quoted(first_line, "url"), Ok(url_raw));
+        }
+    }
+}

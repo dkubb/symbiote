@@ -238,3 +238,129 @@ mod build_curl_stdin_config {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod build_curl_argv {
+    use symbiote_adapter_cli::{CommandSpec, ThreadedProcessSpawner};
+    use symbiote_adapter_llm::{HttpResponse, HttpTransportSpawner, SpawnedHttpRequest};
+    use symbiote_runtime::{ClockPort, ManualClock, SystemClock};
+
+    use super::*;
+
+    fn record_spec(request: &HttpRequest, budget_ms: Option<u64>) -> Result<CommandSpec, String> {
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout("{}\n200");
+        let mut transport = CurlHttpTransport::with_clock(runner, ManualClock::new());
+        match budget_ms {
+            Some(ms) => transport.post_json_with_budget(request, ms),
+            None => transport.post_json(request),
+        }
+        .map_err(|err| format!("post_json failed: {err}"))?;
+        let recorded = transport.runner().recorded();
+        if recorded.len() != 1 {
+            return Err(format!("expected exactly 1 recorded command, got {}", recorded.len()));
+        }
+        Ok(recorded[0].clone())
+    }
+
+    fn poll_until_done<H: SpawnedHttpRequest>(
+        handle: &mut H,
+        timeout_ms: u64,
+    ) -> Result<HttpResponse, String> {
+        let clock = SystemClock::new();
+        let started = clock.now();
+        loop {
+            match handle.try_poll() {
+                Ok(Some(resp)) => return Ok(resp),
+                Ok(None) => {
+                    if clock.now().saturating_duration_since(started) >= timeout_ms {
+                        return Err("timed out waiting for spawned curl request".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+                Err(err) => return Err(format!("spawned curl request failed: {err}")),
+            }
+        }
+    }
+
+    #[test]
+    fn includes_globoff_and_canonical_flags_for_glob_bearing_urls() {
+        for raw_url in [
+            "https://api.example.com/v1/responses?region={us,eu}",
+            "https://api.example.com/v1/items/[0-9]/[a-z]",
+        ] {
+            let checked = EndpointUrl::from_str(raw_url)
+                .ok()
+                .zip(HttpBody::from_str(r#"{"ping":true}"#).ok())
+                .and_then(|(url, body)| {
+                    let req = HttpRequest {
+                        url,
+                        headers: HttpHeaders::for_json_request(None),
+                        body,
+                        timeout_secs: TimeoutSecs::const_new::<30>(),
+                    };
+                    let spec = record_spec(&req, Some(2_500)).ok()?;
+                    let args: Vec<&str> =
+                        spec.args.iter().map(symbiote_adapter_cli::CommandArg::as_str).collect();
+                    assert_eq!(
+                        args,
+                        vec![
+                            "-q",
+                            "-sS",
+                            "--globoff",
+                            "-X",
+                            "POST",
+                            "--max-time",
+                            "2.500",
+                            "--write-out",
+                            "\n%{http_code}",
+                            "-K",
+                            "-",
+                        ]
+                    );
+                    let first_line = spec.stdin.as_str().lines().next()?;
+                    assert_eq!(
+                        reference_unescape_curl_quoted(first_line, "url").as_deref(),
+                        Ok(raw_url)
+                    );
+
+                    let mut spawner_runner = FakeProcessRunner::new();
+                    spawner_runner.push_stdout("{}\n200");
+                    let shared = symbiote_adapter_cli::SharedProcessRunner::new(spawner_runner);
+                    let mut spawner = CurlHttpTransport::with_clock(
+                        ThreadedProcessSpawner::new(shared.clone()),
+                        ManualClock::new(),
+                    );
+                    let mut handle = spawner.spawn_post_json(&req).ok()?;
+                    let polled = poll_until_done(&mut handle, 5_000);
+                    assert!(polled.is_ok(), "{polled:?}");
+                    let spawned_args = shared
+                        .inspect(|inner| {
+                            inner.recorded()[0]
+                                .args
+                                .iter()
+                                .map(|arg| arg.as_str().to_owned())
+                                .collect::<Vec<_>>()
+                        })
+                        .ok()?;
+                    assert_eq!(
+                        spawned_args,
+                        vec![
+                            "-q",
+                            "-sS",
+                            "--globoff",
+                            "-X",
+                            "POST",
+                            "--max-time",
+                            "30",
+                            "--write-out",
+                            "\n%{http_code}",
+                            "-K",
+                            "-",
+                        ]
+                    );
+                    Some(())
+                });
+            assert_eq!(checked, Some(()));
+        }
+    }
+}

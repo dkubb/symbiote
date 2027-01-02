@@ -193,3 +193,13 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       Then a failure sym observed before the signal or a reached deadline still applies
       And otherwise a complete response counts, also one that reports an error
       But a missing response or a transport failure first discovered while stopping the exchange leaves the Job in doubt
+
+  Rule: Curl HTTP transport disables URL globbing so each request targets one literal URL
+
+    @ALLM-20
+    Scenario: Glob-bearing endpoint URLs issue one literal POST without URL expansion
+      Given a curl HTTP transport sending a JSON POST to an endpoint URL containing brace or bracket glob expressions
+      When the curl transport executes the HTTP exchange against a local loopback server
+      Then the curl transport invokes curl with --globoff in process argv
+      And the local loopback server receives exactly one POST request carrying the literal unexpanded URL
+      And the curl transport parses the single response cleanly
