@@ -32,7 +32,7 @@ use serde_json::json;
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin,
     ProcessError, ProcessFailure, ProcessOutput, ProcessRunner, ProgramName, SharedBuildCacheMode,
-    WorkingDir, static_command_arg,
+    WorkingDir, short_command_arg, static_command_arg,
 };
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
@@ -4103,9 +4103,9 @@ fn pass_command_args(
             static_command_arg!("xtask"),
             static_command_arg!("dst-mutants"),
             static_command_arg!("--base"),
-            CommandArg::concat([
-                crate::types::git_oid_command_arg(commit_oid),
-                static_command_arg!("~1"),
+            CommandArg::concat_short([
+                crate::types::git_oid_short_arg(commit_oid),
+                short_command_arg!("~1"),
             ]),
         ]),
     }

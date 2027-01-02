@@ -13,10 +13,10 @@ use super::helper::Answer;
 #[cfg(unix)]
 use super::helper::{Reads, ask};
 #[cfg(unix)]
-use super::types::{CommandArg, CommandArgs, ProgramName};
+use super::types::{CommandArg, CommandArgs, ProgramName, ShortCommandArg};
 use super::types::{ExitCode, ProcessExit};
 #[cfg(unix)]
-use crate::static_command_arg;
+use crate::{short_command_arg, static_command_arg};
 
 /// Maximum valid signed POSIX process or process-group identifier (`i32::MAX as u32`).
 pub const MAX_POSIX_PID: u32 = i32::MAX as u32;
@@ -407,7 +407,7 @@ pub(super) fn kill_process_group(pgid: PosixPid) -> io::Result<GroupKillOutcome>
         static_command_arg!("-s"),
         static_command_arg!("KILL"),
         static_command_arg!("--"),
-        CommandArg::concat([static_command_arg!("-"), CommandArg::from(pgid.as_u32())]),
+        CommandArg::concat_short([short_command_arg!("-"), ShortCommandArg::from(pgid.as_u32())]),
     ]);
     ask(&ProgramName::KILL, &args, Reads::Stderr)
         .and_then(|output| classify_kill_output(output.succeeded, &output.text))
@@ -486,7 +486,7 @@ pub(super) fn process_group_is_absent_via_kill_zero(pgid: PosixPid) -> io::Resul
     let args = CommandArgs::from_validated_array([
         static_command_arg!("-0"),
         static_command_arg!("--"),
-        CommandArg::concat([static_command_arg!("-"), CommandArg::from(pgid.as_u32())]),
+        CommandArg::concat_short([short_command_arg!("-"), ShortCommandArg::from(pgid.as_u32())]),
     ]);
     ask(&ProgramName::KILL, &args, Reads::Stderr)
         .and_then(|output| classify_kill_zero_output(output.succeeded, &output.text))

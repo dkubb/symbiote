@@ -21,7 +21,7 @@ use serde_json::Value;
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandArg, CommandArgs, CommandArgsError, CommandChar,
     CommandSpec, CommandStdin, ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
-    SharedBuildCacheMode, WorkingDir, static_command_arg,
+    SharedBuildCacheMode, ShortCommandArg, WorkingDir, short_command_arg, static_command_arg,
 };
 use symbiote_babl::{
     AffectedCrates, AutofixToolKind, BacktestEventParams, BacktestVerdict, BurndownGateStatus,
@@ -1581,26 +1581,29 @@ pub fn derive_default_rule_id_with_prefix(
     derive_default_rule_id_with_content(prefix, kind, candidate, None)
 }
 
-fn slugify_rule_id_upper_arg(rule_id: &RuleId, max_len: usize) -> CommandArg {
-    let dash = static_command_arg!("-");
-    let mut out = static_command_arg!("");
+fn slugify_rule_id_upper_arg(rule_id: &RuleId, max_len: usize) -> ShortCommandArg {
+    let mut chars = Vec::with_capacity(max_len);
     let mut prev_dash = true;
     for ch in CommandArg::from_domain(rule_id).chars() {
-        if out.as_str().len() >= max_len {
+        if chars.len() >= max_len {
             break;
         }
         if ch.as_char().is_ascii_alphanumeric() {
-            out.push_char(ch.to_ascii_uppercase());
+            chars.push(ch.to_ascii_uppercase());
             prev_dash = false;
         } else if !prev_dash {
-            out = CommandArg::concat([out, dash.clone()]);
+            chars.push(CommandChar::const_new::<'-'>());
             prev_dash = true;
         }
     }
-    while out.as_str().ends_with('-') {
-        let _ = out.pop();
+    while chars.last().is_some_and(|ch| ch.as_char() == '-') {
+        let _ = chars.pop();
     }
-    if out.as_str().is_empty() { static_command_arg!("CANDIDATE") } else { out }
+    if chars.is_empty() {
+        short_command_arg!("CANDIDATE")
+    } else {
+        ShortCommandArg::from_chars_capped(chars, max_len)
+    }
 }
 
 fn derive_burndown_task_id_arg(rule_id: &RuleId) -> CommandArg {
@@ -1610,12 +1613,18 @@ fn derive_burndown_task_id_arg(rule_id: &RuleId) -> CommandArg {
     preimage.extend_from_slice(rule_id.as_str().as_bytes());
     let digest_bytes = sha256(&preimage);
     let hex_chars: Vec<CommandChar> = static_command_arg!("0123456789ABCDEF").chars().collect();
-    let mut digest = static_command_arg!("");
-    for &byte in &digest_bytes[..(BACKTEST_SHORT_DIGEST_HEX_LEN / 2)] {
-        digest.push_char(hex_chars[usize::from(byte >> 4)]);
-        digest.push_char(hex_chars[usize::from(byte & 0x0f)]);
+    let mut digest_chars = Vec::new();
+    for &byte in &digest_bytes {
+        digest_chars.push(hex_chars[usize::from(byte >> 4)]);
+        digest_chars.push(hex_chars[usize::from(byte & 0x0f)]);
     }
-    CommandArg::concat([static_command_arg!("T-BURNDOWN-"), slug, static_command_arg!("-"), digest])
+    let digest = ShortCommandArg::from_chars_capped(digest_chars, BACKTEST_SHORT_DIGEST_HEX_LEN);
+    CommandArg::concat_short([
+        short_command_arg!("T-BURNDOWN-"),
+        slug,
+        short_command_arg!("-"),
+        digest,
+    ])
 }
 
 /// Derive a deterministic `dag-chart` burn-down task ID from `rule_id`, pairing
@@ -2148,19 +2157,15 @@ fn is_yaml_rule_path(spec: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
 }
 
-/// Build a single-rule JSON document (valid YAML 1.2) for `ast-grep scan --inline-rules`.
-fn build_ast_grep_inline_pattern_rule_value(pattern: &CandidateSpec) -> Value {
-    let rule = serde_json::Map::from_iter([(
-        "pattern".to_owned(),
-        Value::String(pattern.as_str().to_owned()),
-    )]);
-    let root = serde_json::Map::from_iter([
-        ("id".to_owned(), Value::String(BACKTEST_INLINE_PATTERN_RULE_ID.to_owned())),
-        ("language".to_owned(), Value::String("Rust".to_owned())),
-        ("severity".to_owned(), Value::String("error".to_owned())),
-        ("rule".to_owned(), Value::Object(rule)),
-    ]);
-    Value::Object(root)
+/// Build the single-document JSON [`CommandArg`] for `ast-grep scan --inline-rules`.
+fn build_ast_grep_inline_pattern_rule_arg(pattern: &CandidateSpec) -> CommandArg {
+    CommandArg::concat_short([
+        short_command_arg!(r#"{"id":""#),
+        short_command_arg!(BACKTEST_INLINE_PATTERN_RULE_ID),
+        short_command_arg!(r#"","language":"Rust","rule":{"pattern":"#),
+        ShortCommandArg::from_json_quoted_path_text(pattern),
+        short_command_arg!(r#"},"severity":"error"}"#),
+    ])
 }
 
 /// Build the single-document JSON `ast-grep scan --inline-rules` rule payload
@@ -2172,7 +2177,7 @@ fn build_ast_grep_inline_pattern_rule_value(pattern: &CandidateSpec) -> Value {
 /// argument starts with `{` rather than `-`.
 #[must_use]
 pub fn build_ast_grep_inline_pattern_rule(pattern: &CandidateSpec) -> String {
-    build_ast_grep_inline_pattern_rule_value(pattern).to_string()
+    build_ast_grep_inline_pattern_rule_arg(pattern).into_inner()
 }
 
 /// Build the bounded [`CommandSpec`] for evaluating `kind` against `worktree_dir`.
@@ -2203,7 +2208,7 @@ pub fn detector_command_spec(
             } else {
                 (
                     static_command_arg!("--inline-rules"),
-                    CommandArg::from_json(&build_ast_grep_inline_pattern_rule_value(candidate)),
+                    build_ast_grep_inline_pattern_rule_arg(candidate),
                 )
             };
             (
@@ -3080,9 +3085,9 @@ pub fn resolve_backtest_plan_file(
 }
 
 fn format_burndown_task_title_arg(rule_id: &RuleId) -> CommandArg {
-    CommandArg::concat([
-        static_command_arg!("Burn down ratified rule "),
-        CommandArg::from_domain(rule_id),
+    CommandArg::concat_short([
+        short_command_arg!("Burn down ratified rule "),
+        ShortCommandArg::from_domain(rule_id),
     ])
 }
 
@@ -3092,12 +3097,12 @@ pub fn format_burndown_task_title(rule_id: &RuleId) -> String {
     format_burndown_task_title_arg(rule_id).into_inner()
 }
 
-fn detector_kind_command_arg(kind: CandidateDetectorKind) -> CommandArg {
+fn detector_kind_short_arg(kind: CandidateDetectorKind) -> ShortCommandArg {
     match kind {
-        CandidateDetectorKind::ClippyConfig => static_command_arg!("clippy_config"),
-        CandidateDetectorKind::AstGrepRule => static_command_arg!("ast_grep_rule"),
-        CandidateDetectorKind::XtaskVerifyCheck => static_command_arg!("xtask_verify_check"),
-        CandidateDetectorKind::GeneratorImprovement => static_command_arg!("generator_improvement"),
+        CandidateDetectorKind::ClippyConfig => short_command_arg!("clippy_config"),
+        CandidateDetectorKind::AstGrepRule => short_command_arg!("ast_grep_rule"),
+        CandidateDetectorKind::XtaskVerifyCheck => short_command_arg!("xtask_verify_check"),
+        CandidateDetectorKind::GeneratorImprovement => short_command_arg!("generator_improvement"),
     }
 }
 
@@ -3106,13 +3111,13 @@ fn format_burndown_task_description_arg(
     candidate: &CandidateSpec,
     fix_commit: &GitOid,
 ) -> CommandArg {
-    CommandArg::concat([
-        static_command_arg!("Apply ratified "),
-        detector_kind_command_arg(detector_kind),
-        static_command_arg!(" candidate `"),
-        CommandArg::from(candidate),
-        static_command_arg!("` from fix commit "),
-        crate::types::git_oid_command_arg(fix_commit),
+    CommandArg::concat_short([
+        short_command_arg!("Apply ratified "),
+        detector_kind_short_arg(detector_kind),
+        short_command_arg!(" candidate `"),
+        ShortCommandArg::from(candidate),
+        short_command_arg!("` from fix commit "),
+        crate::types::git_oid_short_arg(fix_commit),
     ])
 }
 

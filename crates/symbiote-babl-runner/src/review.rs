@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 
 use symbiote_adapter_cli::{
     CommandArg, CommandArgs, CommandSpec, CommandStdin, MAX_PROCESS_OUTPUT_BYTES, ProcessError,
-    ProcessRunner, ProgramName, static_command_arg,
+    ProcessRunner, ProgramName, ShortCommandArg, short_command_arg, static_command_arg,
 };
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
@@ -1562,10 +1562,10 @@ impl PinnedRange {
     }
 
     fn diff_command_arg(&self) -> CommandArg {
-        CommandArg::concat([
-            crate::types::git_oid_command_arg(&self.base),
-            static_command_arg!(".."),
-            crate::types::git_oid_command_arg(&self.head),
+        CommandArg::concat_short([
+            crate::types::git_oid_short_arg(&self.base),
+            short_command_arg!(".."),
+            crate::types::git_oid_short_arg(&self.head),
         ])
     }
 
@@ -3487,8 +3487,10 @@ fn resolve_commit_oid(
     runner: &mut dyn ProcessRunner,
     interrupt: Option<&AtomicBool>,
 ) -> Result<GitOid, RunnerError> {
-    let commit_spec =
-        CommandArg::concat([CommandArg::from_domain(ref_spec), static_command_arg!("^{commit}")]);
+    let commit_spec = CommandArg::concat_short([
+        ShortCommandArg::from_domain(ref_spec),
+        short_command_arg!("^{commit}"),
+    ]);
     let out = run_readonly_git(
         runner,
         CommandArgs::from_validated_array([

@@ -8,7 +8,7 @@ use symbiote_adapter_cli::spec_cli_bytes_nul_free;
 use symbiote_adapter_cli::{
     CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin, ExitCode,
     MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput,
-    ProcessStopStatus, ProgramName, StaticArgStr, static_command_arg,
+    ProcessStopStatus, ProgramName, ShortCommandArg, StaticArgStr, short_command_arg,
 };
 use symbiote_runtime::{ClockPort, MonotonicInstant};
 #[cfg(verus_keep_ghost)]
@@ -67,12 +67,12 @@ pub(super) fn format_curl_max_time(remaining_request_ms: u64) -> CommandArg {
     } else {
         let secs = remaining_request_ms / 1_000;
         let millis = remaining_request_ms % 1_000;
-        CommandArg::concat([
-            CommandArg::from(secs),
-            static_command_arg!("."),
-            CommandArg::from(millis / 100),
-            CommandArg::from((millis / 10) % 10),
-            CommandArg::from(millis % 10),
+        CommandArg::concat_short([
+            ShortCommandArg::from(secs),
+            short_command_arg!("."),
+            ShortCommandArg::from(millis / 100),
+            ShortCommandArg::from((millis / 10) % 10),
+            ShortCommandArg::from(millis % 10),
         ])
     }
 }

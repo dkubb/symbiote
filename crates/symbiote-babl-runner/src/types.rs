@@ -5,7 +5,7 @@ use core::num::{NonZeroU16, NonZeroU32};
 use std::fs::File;
 use std::io;
 
-use symbiote_adapter_cli::CommandArg;
+use symbiote_adapter_cli::ShortCommandArg;
 use symbiote_babl::GitOid;
 use symbiote_kernel::PathText;
 use symbiote_runtime::LogTailHealth;
@@ -21,12 +21,12 @@ pub enum PlanFile {}
 /// Validated non-empty path to a `dag-chart` `plan.yaml` file (`1..=4096` safe single-line UTF-8 bytes).
 pub type PlanPath = PathText<PlanFile, 4096>;
 
-/// Convert a validated lowercase hexadecimal [`GitOid`] into a NUL-free [`CommandArg`].
+/// Convert a validated lowercase hexadecimal [`GitOid`] into a NUL-free [`ShortCommandArg`].
 #[must_use]
-pub(crate) fn git_oid_command_arg(oid: &GitOid) -> CommandArg {
+pub(crate) fn git_oid_short_arg(oid: &GitOid) -> ShortCommandArg {
     match oid {
-        GitOid::Sha1(sha1) => CommandArg::from_domain(sha1),
-        GitOid::Sha256(sha256) => CommandArg::from_domain(sha256),
+        GitOid::Sha1(sha1) => ShortCommandArg::from_domain(sha1),
+        GitOid::Sha256(sha256) => ShortCommandArg::from_domain(sha256),
     }
 }
 
