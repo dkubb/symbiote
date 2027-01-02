@@ -39,6 +39,17 @@ rules, models, and crates.
   backfills in `plan.yaml` exclusively via `dag-chart` CLI (which serializes
   concurrent writes via `<plan>.lock`). Commit external `plan.yaml` additions
   in dedicated atomic commits without piggybacking onto unrelated commits.
+- **One fixed order**: each `dag-chart` edit puts tasks and their `depends_on`
+  lists in one order that does not depend on who added what. Use the installed
+  `dag-chart`, and never rearrange `plan.yaml` by hand or with a script.
+  `cargo xtask verify` (`check_plan_yaml_order`) refuses any other order, and
+  `dag-chart --file plan.yaml fmt` repairs the order of a plan it can read. If a
+  merge or rebase conflicts in `plan.yaml`, write its three versions to files and
+  combine them with `dag-chart merge-plan` (`--base`, `--ours`, `--theirs`,
+  `--output`). If it names a task that both sides changed, use `dag-chart` to
+  give that task the same final state in `ours` and `theirs`, and run it again.
+  If that state needs a task that only one side has, add that dependency with
+  `dag-chart` after the merge.
 - **Authorized docs/skills worktree exception**: the dedicated skills and SDLC
   context may maintain `skills/` and SDLC docs in its own worktree and
   fast-forward onto `main` when ready. Product and `xtask` work funnels through
@@ -267,7 +278,8 @@ qualifies):
     1. `docs/architecture.md` and `docs/verification.md` parity against
        `Cargo.toml`, `PUBLIC_TRAIT_MANIFEST`, and Verus floors.
     1. `plan.yaml` and `docs/plan-archive.yaml` `completed` task OID ancestry,
-       non-empty `evidence:` / `evidence_waived:`, and 48/64 port budget
+       non-empty `evidence:` / `evidence_waived:`, one fixed order of `plan.yaml`
+       (§3, `check_plan_yaml_order`), and 48/64 port budget
        (mirroring `dag-chart --file plan.yaml validate --repo .` with
        `--baseline-ref origin/main --require-evidence`; blank-line enforcement
        between adjacent sibling inline `mod` blocks is
