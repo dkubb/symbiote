@@ -33,6 +33,14 @@ Keep every pull request brief, reviewable, and specific to the branch.
     unused. Replace or remove every HTML comment reminder (`<!-- ... -->`)
     before publishing, and keep paragraphs unwrapped so GitHub does not render
     ragged line breaks.
+- **CLI enforcement:** Use `cargo xtask pr create` and `cargo xtask pr edit`
+    (with `--dry-run` to preview rendered output) to populate the template,
+    default `--assignee @me` on creation, and validate titles, branch names,
+    fetched remote candidate commit ranges, and hygiene rules before mutating
+    GitHub. Both Draft and Ready pull requests enforce full
+    `cargo xtask commit-msg --candidate` admission (reserving `[WIP]` and
+    `fixup!` strictly for unpushed local checkpoints because
+    `.github/workflows/ci.yml` has no Draft-PR exemption).
 
 ## Commit Messages
 

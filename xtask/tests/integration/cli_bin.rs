@@ -21,6 +21,20 @@ fn xtask_binary_prints_usage_when_invoked_without_arguments() -> Result<(), Stri
         stderr.contains("gate [--base <REV>] [--level provisional|publishable|pre-push]"),
         "missing gate usage: {stderr}"
     );
+    for expected in [
+        "pr create --title <TITLE>",
+        "--intent-file <PATH>",
+        "--design-file <PATH>",
+        "--dependencies-file <PATH>",
+        "--acceptance-file <PATH>",
+        "--remote <REMOTE>",
+        "pr edit <PR>",
+        "pr merge <PR>",
+        "pr merge --show-line",
+        "pr merge --prepare",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}` in usage: {stderr}");
+    }
     assert!(stderr.contains("ci-fail-fast --run-id <ID>"), "missing ci-fail-fast usage: {stderr}");
     Ok(())
 }

@@ -179,7 +179,7 @@ Stratum (and one adjacent stratum if crossing a boundary):
   starting from a prerequisite frontier).
 - Follow Minimal-DAG merge topology and ancestor-gated pipelined CI (`sdlc`
   `references/verification-and-testing.md` §8), enforced by
-  `cargo xtask merge-pr <PR> [--base <BRANCH>]`
+  `cargo xtask pr merge <PR> [--base <BRANCH>]`
   ([`references/gates.md`](references/gates.md) §1).
 - Read only active-stratum context, referenced `.feature` specs, target files,
   and exact gates. Surface missing or unnecessary prerequisites before coding.
@@ -272,7 +272,7 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   trivial exemption) per [`references/gates.md`](references/gates.md) §2 and
   [`references/workflow-nets.md`](references/workflow-nets.md): iterate with
   `cargo xtask gate --level provisional` during Stage 1, open a Draft PR early
-  per [`.github/pull_request_template.md`](../../.github/pull_request_template.md),
+  via `cargo xtask pr create --draft` per [`.github/pull_request_template.md`](../../.github/pull_request_template.md),
   `.github/CONTRIBUTING.md`, and
   [`references/workflow-nets.md`](references/workflow-nets.md) §2 so Linux CI
   runs alongside Stage 2 cross-model review, `"$RTI_BIN" --coverage`, and
@@ -280,7 +280,8 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   (`PRE_TREE == REVIEWED_TREE == POST_TREE`, preserving PR conversation history
   and 2-commit characterization-to-fix verification on bug fixes), and complete
   Stage 4 per-commit `publishable` gates, `plan.yaml` reconciliation, pinned
-  lease push, `gh pr ready`, and `cargo xtask merge-pr`.
+  lease push, `cargo xtask pr edit` if needed, `gh pr ready`, and
+  `cargo xtask pr merge`.
 - Never weaken gates or mix product commits with SDLC/SOP commits.
 
 ### 5. Hand off, integrate, and ratchet `[L4]`
@@ -356,6 +357,6 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
   2-commit characterization-to-fix history, hybrid check, and genealogy on bug
   fixes, plus coherent section/topic grain and zero defensive shell scripts on
   Markdown doc PRs)
-  before marking Ready for Review and running `cargo xtask merge-pr`.
+  before marking Ready for Review and running `cargo xtask pr merge`.
 - Product commits and SDLC/SOP commits stayed separate. No worker self-approved
   a policy or gate relaxation.

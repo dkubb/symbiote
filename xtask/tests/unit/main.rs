@@ -79,8 +79,10 @@ fn command_wire_round_trip() {
     assert!(super::is_valid_xtask_command("dst-canary"));
     assert_eq!(TaskCommand::parse("dst-mutants"), Ok(TaskCommand::DstMutants));
     assert!(super::is_valid_xtask_command("dst-mutants"));
-    assert_eq!(TaskCommand::parse("merge-pr"), Ok(TaskCommand::MergePr));
-    assert!(super::is_valid_xtask_command("merge-pr"));
+    assert_eq!(TaskCommand::parse("pr"), Ok(TaskCommand::Pr));
+    assert!(super::is_valid_xtask_command("pr"));
+    assert!(TaskCommand::parse("merge-pr").is_err());
+    assert!(!super::is_valid_xtask_command("merge-pr"));
     assert_eq!(TaskCommand::parse("ci-fail-fast"), Ok(TaskCommand::CiFailFast));
     assert!(super::is_valid_xtask_command("ci-fail-fast"));
     assert_eq!(TaskCommand::parse("try-reparent"), Ok(TaskCommand::TryReparent));
@@ -2255,7 +2257,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
         deny: ok_rec,
         rti: ok_rti,
         primitive_audit: ok_args,
-        merge_pr: ok_args,
+        pr: ok_args,
         ci_fail_fast: ok_exit_args,
         try_reparent: ok_args,
         preferences: ok_args,
@@ -2332,7 +2334,7 @@ fn dispatch_with_telemetry_exports_reports_and_propagates_start_errors() -> Resu
         deny: ok_rec,
         rti: |_, _, _| Ok(ExitCode::SUCCESS),
         primitive_audit: ok_args,
-        merge_pr: ok_args,
+        pr: ok_args,
         ci_fail_fast: |_, _| Ok(ExitCode::SUCCESS),
         try_reparent: ok_args,
         preferences: ok_args,
@@ -2455,7 +2457,7 @@ fn ci_dispatch_runs_cheap_gates_before_slow_gates() {
         deny: ok_rec,
         rti: ok_rti,
         primitive_audit: ok_args,
-        merge_pr: ok_args,
+        pr: ok_args,
         ci_fail_fast: |_, _| Ok(std::process::ExitCode::SUCCESS),
         try_reparent: ok_args,
         preferences: ok_args,

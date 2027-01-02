@@ -573,12 +573,11 @@ evidence is always executed before being recorded and the final published
 
    Then post a brief Stage 3 normalization comment mapping resolved Stage 2 fix
    SHAs to their final atomic commits, verify zero unresolved review threads,
-   update the PR description per
+   update the PR description via `cargo xtask pr edit` per
    [`.github/pull_request_template.md`](../../../.github/pull_request_template.md)
    and [`.github/CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md) if needed,
    mark Ready (`gh pr ready`), watch Linux CI pass, and merge via
-   `cargo xtask merge-pr` (moving to `cargo xtask pr merge`
-   `planned (T-XTASK-PR-NAMESPACE-CREATE-EDIT-MERGE)`).
+   `cargo xtask pr merge`.
    After landing on the PR target branch, re-validate against the freshly
    fetched target branch (`--baseline-ref origin/<target>`), and against
    `origin/main` once any stacked branch reaches `main`.

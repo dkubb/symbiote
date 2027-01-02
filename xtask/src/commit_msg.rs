@@ -16,13 +16,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::domain::{AtomicCommitVerb, GateKind, TaskId};
+use crate::domain::{AtomicCommitVerb, FullGitSha, GateKind, TaskId};
 use crate::runner::NullStdinCommand;
 
 /// Pinned baseline commit SHA (`d766ad76`) after which every non-merge commit
@@ -126,6 +127,18 @@ pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String>
     run_and_print_with(repo_root, extra_args, DEFAULT_COMMIT_MSG_BASELINE, OsStr::new("git"))
 }
 
+/// Validate every commit in `base..head` using full `--candidate` admission rules,
+/// failing closed if the commit range is empty.
+pub(crate) fn validate_candidate_range(
+    repo_root: &Path,
+    base: &FullGitSha,
+    head: &FullGitSha,
+) -> Result<NonZeroUsize, String> {
+    let rev_range = format!("{base}..{head}");
+    let valid_task_ids = load_plan_task_ids(repo_root)?;
+    run_candidate_range_with(repo_root, &rev_range, &valid_task_ids, OsStr::new("git"))
+}
+
 pub(crate) fn run_and_print_with(
     repo_root: &Path,
     extra_args: &[String],
@@ -194,30 +207,36 @@ fn run_with_config_and_git(
             Ok(commits.len())
         }
         CommitAuditMode::Candidate => {
-            ensure_not_shallow_with(repo_root, git_program)?;
-            let resolved = resolve_candidate_range_with(repo_root, &rev_range, git_program)?;
-            let commits = read_candidate_commits_with(
-                repo_root,
-                &resolved.rev_args,
-                &rev_range,
-                git_program,
-            )?;
-            if commits.is_empty() {
-                return Err(format!(
-                    "candidate range `{rev_range}` matched 0 commits; check range endpoints (expected `<base>..<head>`)"
-                ));
-            }
-            let mut lookup_parent =
-                |parent_sha: &str| read_commit_timestamp_with(repo_root, parent_sha, git_program);
-            validate_candidate_commits_with(
-                &commits,
-                resolved.excluded_base.as_deref(),
-                &valid_task_ids,
-                &mut lookup_parent,
-            )?;
-            Ok(commits.len())
+            run_candidate_range_with(repo_root, &rev_range, &valid_task_ids, git_program)
+                .map(NonZeroUsize::get)
         }
     }
+}
+
+fn run_candidate_range_with(
+    repo_root: &Path,
+    rev_range: &str,
+    valid_task_ids: &BTreeSet<TaskId>,
+    git_program: &OsStr,
+) -> Result<NonZeroUsize, String> {
+    ensure_not_shallow_with(repo_root, git_program)?;
+    let resolved = resolve_candidate_range_with(repo_root, rev_range, git_program)?;
+    let commits =
+        read_candidate_commits_with(repo_root, &resolved.rev_args, rev_range, git_program)?;
+    let Some(count) = NonZeroUsize::new(commits.len()) else {
+        return Err(format!(
+            "candidate range `{rev_range}` matched 0 commits; check range endpoints (expected `<base>..<head>`)"
+        ));
+    };
+    let mut lookup_parent =
+        |parent_sha: &str| read_commit_timestamp_with(repo_root, parent_sha, git_program);
+    validate_candidate_commits_with(
+        &commits,
+        resolved.excluded_base.as_deref(),
+        valid_task_ids,
+        &mut lookup_parent,
+    )?;
+    Ok(count)
 }
 
 /// Repository-relative path to the optional archived completed-task manifest.

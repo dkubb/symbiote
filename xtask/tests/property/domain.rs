@@ -925,4 +925,266 @@ proptest! {
         let expected = if threshold < len { Some(threshold) } else { None };
         prop_assert_eq!(w.best(), expected);
     }
+
+    #[test]
+    fn pr_namespace_domain_types_and_decisions_satisfy_invariants(
+        unresolved in 0usize..8,
+        incomplete in any::<bool>(),
+        owner in "[a-z][a-z0-9]{0,5}",
+        slug in "[a-z][a-z0-9]{0,6}(-[a-z0-9]{1,5}){0,2}",
+        scope in "[a-z][a-z0-9_-]{0,6}[a-z0-9]",
+        summary_word in "[a-z]{3,8}",
+    ) {
+        for &sub in super::PrSubcommand::members() {
+            prop_assert_eq!(super::PrSubcommand::parse(sub.as_str()), Ok(sub));
+        }
+        prop_assert!(super::PrSubcommand::parse("nope").is_err());
+
+        for &ty in super::ConventionalCommitType::members() {
+            prop_assert_eq!(super::ConventionalCommitType::parse(ty.as_str()), Ok(ty));
+        }
+        prop_assert!(super::ConventionalCommitType::parse("nope").is_err());
+
+        for &kind in super::PrHygieneViolationKind::members() {
+            prop_assert_eq!(super::PrHygieneViolationKind::parse(kind.as_str()), Ok(kind));
+        }
+        prop_assert!(super::PrHygieneViolationKind::parse("nope").is_err());
+
+        for &bv in super::BranchVerb::members() {
+            prop_assert_eq!(super::BranchVerb::parse(bv.as_str()), Ok(bv));
+        }
+        prop_assert!(super::BranchVerb::parse("invalid").is_err());
+
+        prop_assert!(!super::InvalidGitHubLoginError.to_string().is_empty());
+        prop_assert!(!super::InvalidPrTitleScopeError.to_string().is_empty());
+        prop_assert!(!super::InvalidPrTitleSummaryError.to_string().is_empty());
+        prop_assert!(!super::InvalidBranchSegmentError.to_string().is_empty());
+        prop_assert!(!super::InvalidPrSectionControlCharError.to_string().is_empty());
+
+        let default_assignee = super::PrAssignee::default();
+        prop_assert_eq!(default_assignee.as_str(), "@me");
+        prop_assert_eq!(default_assignee.to_string(), "@me");
+        prop_assert_eq!(super::PrAssignee::parse("@me"), Ok(super::PrAssignee::SelfAssignee));
+        let user_res = super::PrAssignee::parse(&owner);
+        prop_assert!(user_res.is_ok());
+        if let Ok(user) = user_res {
+            prop_assert_eq!(user.as_str(), owner.as_str());
+            prop_assert_eq!(user.to_string(), owner.as_str());
+        }
+        for bad in ["", "-x", "x-", "a--b"] {
+            prop_assert!(super::PrAssignee::parse(bad).is_err());
+        }
+
+        let raw_title = format!("feat({scope}): {summary_word} behavior");
+        let parsed_title = super::PrTitle::parse(&raw_title);
+        prop_assert!(parsed_title.is_ok(), "unexpected error for `{raw_title}`: {parsed_title:?}");
+        if let Ok(title) = parsed_title {
+            prop_assert_eq!(title.to_string(), raw_title);
+        }
+        for bad in [
+            "plain title",
+            "feat: no scope",
+            "feat(scope: unclosed",
+            "bogus(scope): summary",
+            "feat(Bad): upper scope",
+            "feat(-bad): leading dash",
+            "feat(bad-): trailing dash",
+            "feat(a//b): double slash",
+            "feat(scope):  extra space",
+            "feat(scope): Upper summary",
+            "feat(scope): period.",
+        ] {
+            prop_assert!(super::PrTitle::parse(bad).is_err());
+        }
+
+        let raw_branch = format!("{owner}/add/{slug}");
+        let parsed_branch = super::RepoBranchName::parse(&raw_branch);
+        prop_assert!(parsed_branch.is_ok(), "unexpected error for `{raw_branch}`: {parsed_branch:?}");
+        if let Ok(branch) = parsed_branch {
+            prop_assert_eq!(branch.to_string(), raw_branch);
+        }
+        for bad in [
+            "main",
+            "a/b",
+            "a/b/c/d",
+            "Bad/add/slug",
+            "-bad/add/slug",
+            "bad-/add/slug",
+            "a--b/add/slug",
+            "dkubb/update/slug",
+            "dkubb/add/Bad",
+            "dkubb/add/-slug",
+            "dkubb/add/slug-",
+            "dkubb/add/a--b",
+            "dkubb/add/bad.lock",
+        ] {
+            prop_assert!(super::RepoBranchName::parse(bad).is_err());
+        }
+
+        let intent = super::PrSectionContent::parse_multiline("Intent line.\r\nSecond.");
+        let design = super::PrSectionContent::parse_multiline("Design line.");
+        prop_assert!(intent.is_ok() && design.is_ok());
+        if let (Ok(intent), Ok(design)) = (intent, design) {
+            let sections = super::PrBodySections::new(intent.clone(), design.clone(), Some(intent.clone()), Some(design.clone()));
+            prop_assert_eq!(sections.intent(), &intent);
+            prop_assert_eq!(sections.design(), &design);
+            prop_assert_eq!(sections.dependencies(), Some(&intent));
+            prop_assert_eq!(sections.acceptance(), Some(&design));
+        }
+        prop_assert!(super::PrSectionContent::parse_multiline("   ").is_err());
+        prop_assert!(super::PrSectionContent::parse_multiline("a\0b").is_err());
+        prop_assert!(super::PrSectionContent::parse_multiline("a\x07b").is_err());
+
+        let parsed_slug_res = super::RepoSlug::try_new(format!("{owner}/{slug}"));
+        prop_assert!(parsed_slug_res.is_ok());
+        if let Ok(parsed_slug) = parsed_slug_res {
+            prop_assert_eq!(parsed_slug.owner(), owner.as_str());
+            prop_assert_eq!(parsed_slug.repo(), slug.as_str());
+        }
+
+        for &flag in super::PrCliFlag::members() {
+            prop_assert_eq!(super::PrCliFlag::parse(flag.as_str()), Ok(flag));
+        }
+        for &mode in super::PrExecutionMode::members() {
+            prop_assert_eq!(super::PrExecutionMode::parse(mode.as_str()), Ok(mode));
+        }
+
+        let (done_zero, step_zero) = super::ReviewThreadPaginationState::new().step(
+            super::ReviewThreadPageSummary {
+                total_count: unresolved,
+                page_new_nodes: unresolved,
+                page_unresolved_nodes: if incomplete { unresolved + 1 } else { unresolved },
+                has_next_page: false,
+                next_cursor_valid: false,
+            },
+        );
+        prop_assert_eq!(
+            matches!(step_zero, super::ReviewThreadPaginationStep::CompleteZeroUnresolved { .. }),
+            !incomplete && unresolved == 0
+        );
+        let (_, post_term) = done_zero.step(super::ReviewThreadPageSummary {
+            total_count: 0,
+            page_new_nodes: 0,
+            page_unresolved_nodes: 0,
+            has_next_page: false,
+            next_cursor_valid: false,
+        });
+        prop_assert_eq!(
+            post_term,
+            super::ReviewThreadPaginationStep::Refuse(super::ReviewThreadRefusal::AlreadyTerminated)
+        );
+
+        let (p1, p1_step) = super::ReviewThreadPaginationState::new().step(
+            super::ReviewThreadPageSummary {
+                total_count: 2,
+                page_new_nodes: 1,
+                page_unresolved_nodes: 0,
+                has_next_page: true,
+                next_cursor_valid: true,
+            },
+        );
+        prop_assert_eq!(p1_step, super::ReviewThreadPaginationStep::Continue);
+        let (_, drift_step) = p1.step(super::ReviewThreadPageSummary {
+            total_count: 3,
+            page_new_nodes: 1,
+            page_unresolved_nodes: 0,
+            has_next_page: false,
+            next_cursor_valid: false,
+        });
+        let is_drift = matches!(
+            drift_step,
+            super::ReviewThreadPaginationStep::Refuse(
+                super::ReviewThreadRefusal::TotalCountChanged { .. }
+            )
+        );
+        prop_assert!(is_drift);
+        let (_, exceed_step) = p1.step(super::ReviewThreadPageSummary {
+            total_count: 2,
+            page_new_nodes: 2,
+            page_unresolved_nodes: 0,
+            has_next_page: false,
+            next_cursor_valid: false,
+        });
+        let is_exceed = matches!(
+            exceed_step,
+            super::ReviewThreadPaginationStep::Refuse(
+                super::ReviewThreadRefusal::NodeCountExceedsTotal { .. }
+            )
+        );
+        prop_assert!(is_exceed);
+        let (_, bad_cur_step) = p1.step(super::ReviewThreadPageSummary {
+            total_count: 2,
+            page_new_nodes: 1,
+            page_unresolved_nodes: 0,
+            has_next_page: true,
+            next_cursor_valid: false,
+        });
+        prop_assert_eq!(
+            bad_cur_step,
+            super::ReviewThreadPaginationStep::Refuse(
+                super::ReviewThreadRefusal::InvalidOrRepeatedCursor
+            )
+        );
+        let (_, contra_step) = p1.step(super::ReviewThreadPageSummary {
+            total_count: 2,
+            page_new_nodes: 1,
+            page_unresolved_nodes: 0,
+            has_next_page: true,
+            next_cursor_valid: true,
+        });
+        let is_contra = matches!(
+            contra_step,
+            super::ReviewThreadPaginationStep::Refuse(
+                super::ReviewThreadRefusal::ContradictoryContinuation { .. }
+            )
+        );
+        prop_assert!(is_contra);
+        let (_, contra_zero_step) = p1.step(super::ReviewThreadPageSummary {
+            total_count: 2,
+            page_new_nodes: 0,
+            page_unresolved_nodes: 0,
+            has_next_page: true,
+            next_cursor_valid: true,
+        });
+        let is_contra_zero = matches!(
+            contra_zero_step,
+            super::ReviewThreadPaginationStep::Refuse(
+                super::ReviewThreadRefusal::ContradictoryContinuation { .. }
+            )
+        );
+        prop_assert!(is_contra_zero);
+        let (_, inc_step) = p1.step(super::ReviewThreadPageSummary {
+            total_count: 2,
+            page_new_nodes: 0,
+            page_unresolved_nodes: 0,
+            has_next_page: false,
+            next_cursor_valid: false,
+        });
+        let is_inc = matches!(
+            inc_step,
+            super::ReviewThreadPaginationStep::Refuse(
+                super::ReviewThreadRefusal::IncompleteCount { .. }
+            )
+        );
+        prop_assert!(is_inc);
+        let mut cap_state = super::ReviewThreadPaginationState::new();
+        for idx in 1..=super::MAX_REVIEW_THREAD_PAGES {
+            let (next, step) = cap_state.step(super::ReviewThreadPageSummary {
+                total_count: super::MAX_REVIEW_THREAD_PAGES + 5,
+                page_new_nodes: 1,
+                page_unresolved_nodes: 0,
+                has_next_page: true,
+                next_cursor_valid: true,
+            });
+            cap_state = next;
+            if idx == super::MAX_REVIEW_THREAD_PAGES {
+                prop_assert_eq!(
+                    step,
+                    super::ReviewThreadPaginationStep::Refuse(
+                        super::ReviewThreadRefusal::PageLimitExceeded
+                    )
+                );
+            }
+        }
+    }
 }

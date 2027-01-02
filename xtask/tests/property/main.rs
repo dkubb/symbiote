@@ -74,7 +74,7 @@ const STUB_HANDLERS: CommandHandlers = CommandHandlers {
     deny: step_rec_ok_or_fail,
     rti: step_rti_ok,
     primitive_audit: step_args_ok_or_fail,
-    merge_pr: step_args_ok_or_fail,
+    pr: step_args_ok_or_fail,
     ci_fail_fast: step_exit_args_ok_or_fail,
     try_reparent: step_args_ok_or_fail,
     preferences: step_args_ok_or_fail,

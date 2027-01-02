@@ -198,7 +198,7 @@ impl LineScript {
                 "-p",
                 feature,
                 "-m",
-                "Test merge for merge-pr --show-line",
+                "Test merge for pr merge --show-line",
             ],
             result,
         );

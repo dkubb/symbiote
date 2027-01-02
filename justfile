@@ -94,10 +94,10 @@ rti-all *args:
 primitive-audit *args:
     cargo xtask primitive-audit "$@"
 
-# Strictly verify and fast-forward merge a GitHub PR onto its base branch
+# Create, edit, or strictly verify and fast-forward merge a GitHub PR
 [positional-arguments]
-merge-pr *args:
-    cargo xtask merge-pr "$@"
+pr *args:
+    cargo xtask pr "$@"
 
 # Speculatively reparent a stacked branch onto a grandparent base (--onto, --parent, --bisect-parent-prefix, --push-what-if, --collapse, --task, --dep)
 [positional-arguments]
