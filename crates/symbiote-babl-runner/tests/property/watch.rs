@@ -1035,7 +1035,18 @@ proptest! {
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_ok("");
                 runner.push_ok("");
-                prop_assert!(execute_watch_with_ports(&o_b, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
+                let res_b =
+                    execute_watch_with_ports(&o_b, &mut runner, &clock, &temp_id, &drain, &interrupt);
+                prop_assert!(res_b.is_ok());
+                if let Ok(rep_b) = res_b {
+                    prop_assert_eq!(runner.cargo_count, 1);
+                    prop_assert_eq!(rep_b.passes.len(), 2);
+                    prop_assert_eq!(rep_b.passes[0].pass, WatchPassKind::StaticVerify);
+                    prop_assert_eq!(rep_b.passes[0].outcome, WatchPassOutcome::Passed);
+                    prop_assert_eq!(rep_b.passes[1].pass, WatchPassKind::DstSweep);
+                    prop_assert_eq!(rep_b.passes[1].outcome, WatchPassOutcome::TimedOut);
+                    prop_assert_eq!(rep_b.passes[1].elapsed_ms, 0);
+                }
 
                 let swap_log = dir.join("swap.jsonl");
                 let mut o_sw = opts;
@@ -1050,6 +1061,7 @@ proptest! {
                 r_in.push_ok("");
                 let mut r_sw = PropSwapRunner { inner: r_in, swap_path: swap_log, swapped: false };
                 prop_assert!(execute_watch_with_ports(&o_sw, &mut r_sw, &clock, &temp_id, &drain, &interrupt).is_err());
+                prop_assert_eq!(r_sw.inner.cargo_count, 1);
             }
         }
         drop(fs::remove_dir_all(&dir));
