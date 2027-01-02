@@ -53,14 +53,15 @@ rules, models, and crates.
   `planned (T-CHANGE-PLAN-TO-HOLD-MORE-READY-TASKS)`). `cargo xtask verify`
   (`check_plan_yaml_port_budget`) warns at **48** and fails closed above
   **64**. To archive:
-    1. Preview eligible completed tasks without mutating either file (adding
-       `--prune-completed-deps` alongside `--dry-run` once root budget
-       permits), preserving tasks pinned by live-plan tests (such as
-       `T-RUN-PLAN-CLI`):
+    1. Preview which completed tasks can move, without mutating either file.
+       `--prune-completed-deps` removes finished prerequisites from the
+       `depends_on` lists of open tasks, so only a `git_prerequisites` entry of
+       an open task keeps a completed task in the plan. It can add roots, so
+       check the root budget too:
 
        ```bash
        dag-chart --file plan.yaml archive \
-         --to docs/plan-archive.yaml --dry-run
+         --to docs/plan-archive.yaml --prune-completed-deps --dry-run
        ```
     1. Move them losslessly into `docs/plan-archive.yaml` (keeping roots and
        leaves safely within budget).
