@@ -431,6 +431,44 @@ fn resolve_manifest_file_validates_commands_and_per_task_overrides() {
     assert_eq!(resolved.commands_for_task(&task_id("T-2"))[0].display_command(), "cargo clippy");
 }
 
+/// `T-BUG-GATE-FILE-DROPS-COMMANDS`: two entries for one task are accepted, and
+/// the commands of the first one never run.
+#[test]
+fn a_second_entry_for_a_task_replaces_the_commands_of_the_first() {
+    let root = TempFixture::new("manifest-two-entries");
+    let workdir = root.path().join("work");
+    fs::create_dir_all(&workdir).expect("mkdir work");
+    let path = root.path().join("gates.json");
+    let commands_of_t1 = |second_key: &str| {
+        let manifest = format!(
+            r#"{{"format_version": 1, "gates": [{{"program": "make"}}], "task_gates": {{
+                "T-1": [{{"program": "cargo", "args": ["test"], "fails_before_work": true}}],
+                "{second_key}": [{{"program": "true"}}]}}}}"#
+        );
+        fs::write(&path, manifest).expect("write");
+        let config = GateCliConfig {
+            source: GateSpecSource::ManifestFile(
+                GateSpecPath::try_new(path.to_str().expect("utf8").to_owned()).expect("spec path"),
+            ),
+            max_tries: MaxTaskTries::const_new::<3>(),
+        };
+        let policy =
+            ResolvedGatePolicy::resolve(&config, &[task_id("T-1")], &[working_dir(&workdir)])
+                .expect("the gate file is accepted");
+        let commands: Vec<_> = policy
+            .commands_for_task(&task_id("T-1"))
+            .iter()
+            .map(GateCommandSpec::display_command)
+            .collect();
+        (commands, policy.trials_for_task(&task_id("T-1")).count())
+    };
+
+    assert_eq!(commands_of_t1("T-2"), (vec!["cargo test".to_owned()], 1));
+    // The same key twice, and a key that differs only by a space.
+    assert_eq!(commands_of_t1("T-1"), (vec!["true".to_owned()], 0));
+    assert_eq!(commands_of_t1("T-1 "), (vec!["true".to_owned()], 0));
+}
+
 #[test]
 fn validate_persisted_gate_loop_config_checks_all_bounds() {
     let valid_cmd = gate_spec_cmd("cargo", &["test"]);
