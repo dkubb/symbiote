@@ -2823,6 +2823,45 @@ mod emit_signal_record_from_parts {
         )
     }
 
+    /// `T-BUG-WATCH-OVERFILLS-SIGNAL-LOG`: the watcher appends one signal more
+    /// than a log may hold, and then no command can read the log.
+    #[test]
+    fn a_signal_written_to_a_full_log_makes_the_log_unreadable() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("full-signal-log");
+            let path = dir.join("signals.jsonl");
+            let oid = GitOid::try_new(OID_A).ok()?;
+            let pass = (WatchPassKind::StaticVerify, ClaimStatus::Observed);
+            let mut seq = 0;
+            emit_basic(&path, &mut seq, &oid, pass, "ok", (vec![], vec![])).ok()?;
+
+            // Fill the log with copies of that line up to one below the limit.
+            let first = fs::read_to_string(&path).ok()?;
+            assert_eq!(first.matches("\"seq\":1}").count(), 1, "{first}");
+            let almost_full: String = (1..65_536)
+                .map(|n| first.replace("\"seq\":1}", &format!("\"seq\":{n}}}")))
+                .collect();
+            fs::write(&path, almost_full).ok()?;
+
+            emit_basic(&path, &mut seq, &oid, pass, "ok", (vec![], vec![])).ok()?;
+            assert_eq!(seq, 65_536);
+            assert_eq!(load_signal_log(&path).ok()?.0.len(), 65_536);
+
+            let written = emit_basic(&path, &mut seq, &oid, pass, "ok", (vec![], vec![]));
+            assert!(written.is_ok(), "{written:?}");
+            assert_eq!(seq, 65_537);
+            let read = load_signal_log(&path);
+            assert!(
+                matches!(read, Err(RunnerError::InvalidConfig { field: "signal_log", .. })),
+                "{read:?}"
+            );
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     #[test]
     fn rejects_invalid_inputs_without_advancing_cursor() {
         let checked = (|| -> Option<()> {
